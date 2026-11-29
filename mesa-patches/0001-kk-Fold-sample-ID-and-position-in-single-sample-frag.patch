@@ -1,0 +1,119 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 13 Nov 2026 16:28:57 +0300
+Subject: [PATCH 01/27] kk: Fold sample ID and position in single-sample
+ fragment shaders
+
+With a single rasterization sample, the sample ID is always 0 and the
+sample position is the pixel center. Sample shading, the static sample
+mask workaround and the input sample mask all read the sample ID, so
+single-sample fragment shaders end up declaring [[sample_id]] and Metal
+runs them per sample.
+
+Fold load_sample_id, load_sample_pos and load_sample_pos_from_id to
+constants for single-sample pipelines, and don't add the sample ID for
+the input sample mask in nir_to_msl, since the mask has only one bit.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/compiler/nir_to_msl.c |  3 +-
+ src/kosmickrisp/compiler/nir_to_msl.h |  4 +++
+ src/kosmickrisp/vulkan/kk_shader.c    | 43 +++++++++++++++++++++++++++
+ 3 files changed, 49 insertions(+), 1 deletion(-)
+
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.c b/src/kosmickrisp/compiler/nir_to_msl.c
+index 84174eb154b..e16a899d946 100644
+--- a/src/kosmickrisp/compiler/nir_to_msl.c
++++ b/src/kosmickrisp/compiler/nir_to_msl.c
+@@ -2414,7 +2414,8 @@ msl_gather_info(struct nir_to_msl_ctx *ctx, struct nir_to_msl_options *options)
+          /* Metal's sample mask has all the bits when we only care about the bit
+           * the fragment was generated for. This is why we need to compute it
+           * using sample id. */
+-         if (BITSET_TEST(ctx->shader->info.system_values_read,
++         if (!options->single_sample &&
++             BITSET_TEST(ctx->shader->info.system_values_read,
+                          SYSTEM_VALUE_SAMPLE_MASK_IN))
+             BITSET_SET(ctx->shader->info.system_values_read,
+                        SYSTEM_VALUE_SAMPLE_ID);
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.h b/src/kosmickrisp/compiler/nir_to_msl.h
+index d4f63b5012f..3b330cf68bc 100644
+--- a/src/kosmickrisp/compiler/nir_to_msl.h
++++ b/src/kosmickrisp/compiler/nir_to_msl.h
+@@ -23,6 +23,10 @@ struct nir_to_msl_options {
+     * the render target has. This leads to an incorrect calculation of the
+     * component count for the render target formats. */
+    uint8_t rts_component_count[MAX_DRAW_BUFFERS];
++
++   /* Fragment shader of a single-sample pipeline: the input sample mask has
++    * only one bit, so it does not need the sample ID. */
++   bool single_sample;
+ };
+ 
+ /* Assumes nir_shader_gather_info has been called beforehand. */
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index 5d47d73d5b1..69e8c68c8fe 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -999,6 +999,38 @@ kk_nir_lower_vertex_id_zero_base(struct nir_shader *nir)
+    return progress;
+ }
+ 
++static bool
++lower_single_sample(nir_builder *b, nir_intrinsic_instr *intr,
++                    UNUSED void *data)
++{
++   b->cursor = nir_before_instr(&intr->instr);
++   nir_def *value;
++   switch (intr->intrinsic) {
++   case nir_intrinsic_load_sample_id:
++      value = nir_imm_int(b, 0);
++      break;
++   case nir_intrinsic_load_sample_pos:
++   case nir_intrinsic_load_sample_pos_from_id:
++      value = nir_imm_vec2(b, 0.5f, 0.5f);
++      break;
++   default:
++      return false;
++   }
++   nir_def_replace(&intr->def, value);
++   return true;
++}
++
++/* With a single sample, the sample ID is always 0 and the sample position is
++ * the pixel center.  Folding them avoids declaring Metal's [[sample_id]]
++ * input, which makes the fragment shader run per sample.  The
++ * system_values_read bits are recomputed by modify_nir_info. */
++static bool
++kk_nir_lower_single_sample(nir_shader *nir)
++{
++   return nir_shader_intrinsics_pass(nir, lower_single_sample,
++                                     nir_metadata_control_flow, NULL);
++}
++
+ /* Consumes nir */
+ static void
+ kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
+@@ -1007,12 +1039,23 @@ kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
+ {
+    NIR_PASS(_, nir, kk_nir_lower_poly);
+ 
++   const bool single_sample = nir->info.stage == MESA_SHADER_FRAGMENT &&
++                              state && state->ms &&
++                              state->ms->rasterization_samples == 1u;
++   if (single_sample)
++      NIR_PASS(_, nir, kk_nir_lower_single_sample);
++
+    msl_optimize_nir(nir);
+    modify_nir_info(nir);
+ 
++   /* No later pass may bring the sample ID back. */
++   assert(!single_sample ||
++          !BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_SAMPLE_ID));
++
+    struct nir_to_msl_options translate_options = {
+       .mem_ctx = NULL,
+       .disabled_workarounds = pdev->settings.disabled_workarounds,
++      .single_sample = single_sample,
+    };
+ 
+    if (!apply_wa19)

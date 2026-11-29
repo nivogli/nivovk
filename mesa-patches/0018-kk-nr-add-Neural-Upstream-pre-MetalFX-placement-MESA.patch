@@ -1,0 +1,206 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 10:50:05 +0300
+Subject: [PATCH 18/27] kk/nr: add Neural Upstream pre-MetalFX placement
+ (MESA_KK_NR_PRE_MFX + live ctrl.txt placement=pre|post)
+
+---
+ src/kosmickrisp/bridge/mtl_nr.h         |  4 ++
+ src/kosmickrisp/bridge/mtl_nr.m         | 43 ++++++++++++
+ src/kosmickrisp/vulkan/kk_cmd_metalfx.c | 91 ++++++++++++++-----------
+ 3 files changed, 99 insertions(+), 39 deletions(-)
+
+diff --git a/src/kosmickrisp/bridge/mtl_nr.h b/src/kosmickrisp/bridge/mtl_nr.h
+index 986b68bc760..8b6e8f123c1 100644
+--- a/src/kosmickrisp/bridge/mtl_nr.h
++++ b/src/kosmickrisp/bridge/mtl_nr.h
+@@ -34,6 +34,10 @@ bool mtl_nr_encode(struct mtl_nr **nr, mtl_device *device,
+                    uint32_t width, uint32_t height,
+                    const struct mtl_nr_params *params, bool verbose);
+ 
++/* Live check for Pre-MetalFX ("Neural Upstream") vs Post-MetalFX placement.
++ * Defaults to MESA_KK_NR_PRE_MFX env; live-overridden by placement=pre|post in ctrl.txt. */
++bool mtl_nr_is_pre_mfx(void);
++
+ void mtl_nr_destroy(struct mtl_nr **nr);
+ 
+ #endif /* MTL_NR_H */
+diff --git a/src/kosmickrisp/bridge/mtl_nr.m b/src/kosmickrisp/bridge/mtl_nr.m
+index 0798bb226a3..e4502749174 100644
+--- a/src/kosmickrisp/bridge/mtl_nr.m
++++ b/src/kosmickrisp/bridge/mtl_nr.m
+@@ -12,8 +12,10 @@
+ #include <Metal/Metal.h>
+ 
+ #include <dlfcn.h>
++#include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <sys/stat.h>
+ 
+ /* Same layout as nr_params in tools/nr-metal/lib/nrmetal.h. */
+ struct nr_params_abi {
+@@ -116,6 +118,47 @@ mtl_nr_encode(struct mtl_nr **out, mtl_device *device,
+    return true;
+ }
+ 
++bool
++mtl_nr_is_pre_mfx(void)
++{
++   static bool init, pre_mfx, env_default;
++   static time_t mt;
++   static unsigned checks;
++   if (!init) {
++      init = true;
++      const char *e = getenv("MESA_KK_NR_PRE_MFX");
++      env_default = e && atoi(e) != 0;
++      pre_mfx = env_default;
++   }
++   if ((++checks % 15) == 1) {
++      const char *path = getenv("MESA_KK_NR_CTRL");
++      char def[1024];
++      if (!path) {
++         snprintf(def, sizeof(def), "%s/nr-local/ctrl.txt",
++                  getenv("HOME") ? getenv("HOME") : ".");
++         path = def;
++      }
++      struct stat st;
++      if (stat(path, &st) == 0 && st.st_mtime != mt) {
++         mt = st.st_mtime;
++         bool cur = env_default;
++         FILE *f = fopen(path, "r");
++         if (f) {
++            char k[64], v[64], line[256];
++            while (fgets(line, sizeof(line), f)) {
++               if (sscanf(line, " %63[^=]=%63s", k, v) == 2 &&
++                   !strcmp(k, "placement")) {
++                  cur = !strcmp(v, "pre");
++               }
++            }
++            fclose(f);
++         }
++         pre_mfx = cur;
++      }
++   }
++   return pre_mfx;
++}
++
+ void
+ mtl_nr_destroy(struct mtl_nr **out)
+ {
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_metalfx.c b/src/kosmickrisp/vulkan/kk_cmd_metalfx.c
+index c0464674f95..0c880418b09 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_metalfx.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_metalfx.c
+@@ -100,15 +100,6 @@ kk_cmd_metalfx_intercept(struct kk_cmd_buffer *cmd,
+       dev->mfx.fence = mtl_new_fence(dev->mtl_handle);
+    const unsigned n = ++dev->mfx.encodes;
+ 
+-   /* MetalFX's encoders aren't in KK's order, so bracket them with non-empty
+-    * compute encoders. Before: write 4-byte scratch, update the fence MetalFX
+-    * waits on, and end the encoder (also ending any render pass in progress). */
+-   struct kk_ptr pre_scratch = kk_pool_alloc(cmd, 4, 4);
+-   if (pre_scratch.gpu)
+-      kk_cmd_write(cmd, (struct libkk_imm_write){pre_scratch.gpu, 0});
+-   mtl_update_fence(cs_get_compute(cmd), dev->mfx.fence, MTL_STAGE_ALL);
+-   cs_end(cmd);
+-
+    const struct mtl_metalfx_params params = {
+       .color = color->planes[0].mtl_handle,
+       .depth = depth->planes[0].mtl_handle,
+@@ -126,6 +117,56 @@ kk_cmd_metalfx_intercept(struct kk_cmd_buffer *cmd,
+       .reset = info->reset != 0,
+       .depth_reversed = (info->flags & KK_MFX_FLAG_DEPTH_INVERTED) != 0,
+    };
++
++   const bool nr_pre_mfx = dev->mfx.nr_enabled && mtl_nr_is_pre_mfx();
++   const float mv_to_uv_x =
++      (params.motion_scale_x != 0.0f && params.content_width)
++         ? (params.motion_scale_x / (float)params.content_width)
++         : 1.0f;
++   const float mv_to_uv_y =
++      (params.motion_scale_y != 0.0f && params.content_height)
++         ? (params.motion_scale_y / (float)params.content_height)
++         : 1.0f;
++   const float mv_uv_scale_x =
++      motion->vk.extent.width
++         ? ((float)params.content_width / (float)motion->vk.extent.width)
++         : 1.0f;
++   const float mv_uv_scale_y =
++      motion->vk.extent.height
++         ? ((float)params.content_height / (float)motion->vk.extent.height)
++         : 1.0f;
++   const struct mtl_nr_params nr_params = {
++      .paper_white = dev->mfx.nr_paper_white,
++      .strength = dev->mfx.nr_strength,
++      .seed = n,
++      .reset = info->reset != 0,
++      .pre_exposure = params.pre_exposure,
++      .mv_to_uv_x = mv_to_uv_x,
++      .mv_to_uv_y = mv_to_uv_y,
++      .mv_uv_scale_x = mv_uv_scale_x,
++      .mv_uv_scale_y = mv_uv_scale_y,
++   };
++
++   /* Neural Upstream (Pre-MetalFX): run NR on internal render-res `color`
++    * before MetalFX upscales it, cutting pixel count 2.5x-4x with zero
++    * bilinear residual blur. */
++   if (nr_pre_mfx) {
++      cs_end(cmd);
++      mtl_nr_encode(&dev->mfx.nr, dev->mtl_handle, cmd->metal.cmd_buf,
++                    color->planes[0].mtl_handle,
++                    motion->planes[0].mtl_handle, params.content_width,
++                    params.content_height, &nr_params, dev->mfx.log);
++   }
++
++   /* MetalFX's encoders aren't in KK's order, so bracket them with non-empty
++    * compute encoders. Before: write 4-byte scratch, update the fence MetalFX
++    * waits on, and end the encoder (also ending any render pass in progress). */
++   struct kk_ptr pre_scratch = kk_pool_alloc(cmd, 4, 4);
++   if (pre_scratch.gpu)
++      kk_cmd_write(cmd, (struct libkk_imm_write){pre_scratch.gpu, 0});
++   mtl_update_fence(cs_get_compute(cmd), dev->mfx.fence, MTL_STAGE_ALL);
++   cs_end(cmd);
++
+    const bool encoded = mtl_metalfx_temporal_encode(
+       &dev->mfx.cache, dev->mtl_handle, dev->mtl_compiler_handle,
+       cmd->metal.cmd_buf, dev->mfx.fence, &params, n, dev->mfx.log);
+@@ -140,36 +181,8 @@ kk_cmd_metalfx_intercept(struct kk_cmd_buffer *cmd,
+          kk_cmd_write(cmd, (struct libkk_imm_write){post_scratch.gpu, 0});
+       cs_end(cmd);
+ 
+-      /* Local experiment (MESA_KK_NR=1): neural renderer in place on the
+-       * scaled output, on this command buffer, after everything above. */
+-      if (dev->mfx.nr_enabled) {
+-         const float mv_to_uv_x =
+-            (params.motion_scale_x != 0.0f && params.content_width)
+-               ? (params.motion_scale_x / (float)params.content_width)
+-               : 1.0f;
+-         const float mv_to_uv_y =
+-            (params.motion_scale_y != 0.0f && params.content_height)
+-               ? (params.motion_scale_y / (float)params.content_height)
+-               : 1.0f;
+-         const float mv_uv_scale_x =
+-            motion->vk.extent.width
+-               ? ((float)params.content_width / (float)motion->vk.extent.width)
+-               : 1.0f;
+-         const float mv_uv_scale_y =
+-            motion->vk.extent.height
+-               ? ((float)params.content_height / (float)motion->vk.extent.height)
+-               : 1.0f;
+-         const struct mtl_nr_params nr_params = {
+-            .paper_white = dev->mfx.nr_paper_white,
+-            .strength = dev->mfx.nr_strength,
+-            .seed = n,
+-            .reset = info->reset != 0,
+-            .pre_exposure = params.pre_exposure,
+-            .mv_to_uv_x = mv_to_uv_x,
+-            .mv_to_uv_y = mv_to_uv_y,
+-            .mv_uv_scale_x = mv_uv_scale_x,
+-            .mv_uv_scale_y = mv_uv_scale_y,
+-         };
++      /* Post-MetalFX NR (default): runs in place on the scaled `output`. */
++      if (dev->mfx.nr_enabled && !nr_pre_mfx) {
+          simple_mtx_lock(&dev->mfx.lock);
+          mtl_nr_encode(&dev->mfx.nr, dev->mtl_handle, cmd->metal.cmd_buf,
+                        output->planes[0].mtl_handle,

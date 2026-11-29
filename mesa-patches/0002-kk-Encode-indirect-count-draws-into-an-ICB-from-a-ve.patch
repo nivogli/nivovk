@@ -1,0 +1,1123 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 13 Nov 2026 13:39:11 +0300
+Subject: [PATCH 02/27] kk: Encode indirect count draws into an ICB from a
+ vertex dispatch
+
+vkCmdDraw*IndirectCount currently breaks the render pass to unroll the
+draws in a compute pass. As planned in 0126f4388a5 ("kk: One
+MTL4CommandBuffer per VkCommandBuffer"), encode them instead into an
+indirect command buffer from a vertex dispatch with rasterization
+disabled, and execute it in the same render pass after a vertex to vertex
+barrier with device visibility. Barriers in a render pass that include the
+draw indirect stage now also order vertex stage writes for that dispatch.
+
+ICBs come from per command pool free lists and are released on pool
+destroy, trim and reset with release resources.
+
+The previous path is kept for secondary command buffers, tessellation and
+geometry shaders, draws that need unrolling or have adjacency, indexed
+draws with robustBufferAccess2 (ICB draws have no index buffer bounds),
+and pipelines that fail CTS on macOS 27 with ICB support: multisampled
+ones and fragment shaders with no-perspective inputs or sample ID reads.
+
+MESA_KK_DEBUG=no_icb disables the new path.
+
+Enshrouded (Wine, M5 Pro, macOS 27.2): 30.5 to 37.4 average FPS.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/bridge/meson.build          |   2 +
+ src/kosmickrisp/bridge/mtl_bridge.h         |   1 +
+ src/kosmickrisp/bridge/mtl_compiler.h       |   4 +
+ src/kosmickrisp/bridge/mtl_compiler.m       |  13 ++
+ src/kosmickrisp/bridge/mtl_icb.h            |  27 +++
+ src/kosmickrisp/bridge/mtl_icb.m            |  49 ++++++
+ src/kosmickrisp/bridge/mtl_types.h          |   1 +
+ src/kosmickrisp/bridge/stubs/mtl_compiler.c |   6 +
+ src/kosmickrisp/bridge/stubs/mtl_icb.c      |  25 +++
+ src/kosmickrisp/vulkan/kk_cmd_buffer.c      |  62 ++++++-
+ src/kosmickrisp/vulkan/kk_cmd_buffer.h      |  11 ++
+ src/kosmickrisp/vulkan/kk_cmd_draw.c        | 174 ++++++++++++++++++++
+ src/kosmickrisp/vulkan/kk_cmd_pool.c        |  47 ++++++
+ src/kosmickrisp/vulkan/kk_cmd_pool.h        |  10 ++
+ src/kosmickrisp/vulkan/kk_debug.c           |   1 +
+ src/kosmickrisp/vulkan/kk_debug.h           |   2 +
+ src/kosmickrisp/vulkan/kk_device.h          |  35 ++++
+ src/kosmickrisp/vulkan/kk_device_lib.c      | 128 +++++++++++++-
+ src/kosmickrisp/vulkan/kk_shader.c          |  56 ++++++-
+ src/kosmickrisp/vulkan/kk_shader.h          |  22 +++
+ 20 files changed, 668 insertions(+), 8 deletions(-)
+ create mode 100644 src/kosmickrisp/bridge/mtl_icb.h
+ create mode 100644 src/kosmickrisp/bridge/mtl_icb.m
+ create mode 100644 src/kosmickrisp/bridge/stubs/mtl_icb.c
+
+diff --git a/src/kosmickrisp/bridge/meson.build b/src/kosmickrisp/bridge/meson.build
+index 03ba43b4248..7241ac818bb 100644
+--- a/src/kosmickrisp/bridge/meson.build
++++ b/src/kosmickrisp/bridge/meson.build
+@@ -19,6 +19,7 @@ if host_machine.system() == 'darwin'
+     'mtl_device.m',
+     'mtl_encoder.m',
+     'mtl_heap.m',
++    'mtl_icb.m',
+     'mtl_render_state.m',
+     'mtl_residency_set.m',
+     'mtl_sampler.m',
+@@ -37,6 +38,7 @@ else
+     'stubs/mtl_device.c',
+     'stubs/mtl_encoder.c',
+     'stubs/mtl_heap.c',
++    'stubs/mtl_icb.c',
+     'stubs/mtl_render_state.c',
+     'stubs/mtl_residency_set.c',
+     'stubs/mtl_sampler.c',
+diff --git a/src/kosmickrisp/bridge/mtl_bridge.h b/src/kosmickrisp/bridge/mtl_bridge.h
+index 2e5f83e2d63..83a48d1c1f1 100644
+--- a/src/kosmickrisp/bridge/mtl_bridge.h
++++ b/src/kosmickrisp/bridge/mtl_bridge.h
+@@ -30,6 +30,7 @@
+ #include "mtl_encoder.h"
+ #include "mtl_format.h"
+ #include "mtl_heap.h"
++#include "mtl_icb.h"
+ #include "mtl_render_state.h"
+ #include "mtl_residency_set.h"
+ #include "mtl_sampler.h"
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.h b/src/kosmickrisp/bridge/mtl_compiler.h
+index d0976539b3c..271254af650 100644
+--- a/src/kosmickrisp/bridge/mtl_compiler.h
++++ b/src/kosmickrisp/bridge/mtl_compiler.h
+@@ -37,6 +37,10 @@ mtl_new_compute_pipeline_state(mtl_compiler *compiler,
+ /* Render pipeline descriptor */
+ mtl_render_pipeline_descriptor *mtl_new_render_pipeline_descriptor(void);
+ 
++/* Lets indirect command buffers inherit the pipeline */
++void mtl_render_pipeline_descriptor_set_support_icb(
++   mtl_render_pipeline_descriptor *descriptor, bool support);
++
+ void mtl_render_pipeline_descriptor_set_vertex_shader(
+    mtl_render_pipeline_descriptor *descriptor, mtl_function_descriptor *shader);
+ 
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.m b/src/kosmickrisp/bridge/mtl_compiler.m
+index f0f6a612ca2..fbd7a6eced5 100644
+--- a/src/kosmickrisp/bridge/mtl_compiler.m
++++ b/src/kosmickrisp/bridge/mtl_compiler.m
+@@ -112,6 +112,19 @@ mtl_new_render_pipeline_descriptor()
+    }
+ }
+ 
++void
++mtl_render_pipeline_descriptor_set_support_icb(
++   mtl_render_pipeline_descriptor *descriptor, bool support)
++{
++   @autoreleasepool {
++      MTL4RenderPipelineDescriptor *desc =
++         (MTL4RenderPipelineDescriptor *)descriptor;
++      desc.supportIndirectCommandBuffers =
++         support ? MTL4IndirectCommandBufferSupportStateEnabled
++                 : MTL4IndirectCommandBufferSupportStateDisabled;
++   }
++}
++
+ void
+ mtl_render_pipeline_descriptor_set_vertex_shader(mtl_render_pipeline_descriptor *descriptor,
+                                                  mtl_function_descriptor *shader)
+diff --git a/src/kosmickrisp/bridge/mtl_icb.h b/src/kosmickrisp/bridge/mtl_icb.h
+new file mode 100644
+index 00000000000..3a8c4bf444d
+--- /dev/null
++++ b/src/kosmickrisp/bridge/mtl_icb.h
+@@ -0,0 +1,27 @@
++/*
++ * Copyright 2026 Sercan Firat, Nivogli
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef MTL_ICB_H
++#define MTL_ICB_H 1
++
++#include "mtl_types.h"
++
++#include <inttypes.h>
++
++
++/* Draw and indexed-draw commands that inherit the pipeline and render state
++ * but set their own buffers (root, samplers and per-draw data at 0..2). */
++mtl_indirect_command_buffer *mtl_new_icb(mtl_device *device,
++                                         uint32_t max_count);
++
++uint64_t mtl_icb_resource_id(mtl_indirect_command_buffer *icb);
++
++/* Runs the range of commands that the MTLIndirectCommandBufferExecutionRange
++ * at range_addr describes */
++void mtl_render_execute_icb_indirect(mtl_render_encoder *encoder,
++                                     mtl_indirect_command_buffer *icb,
++                                     uint64_t range_addr);
++
++#endif /* MTL_ICB_H */
+diff --git a/src/kosmickrisp/bridge/mtl_icb.m b/src/kosmickrisp/bridge/mtl_icb.m
+new file mode 100644
+index 00000000000..c6c080af265
+--- /dev/null
++++ b/src/kosmickrisp/bridge/mtl_icb.m
+@@ -0,0 +1,49 @@
++/*
++ * Copyright 2026 Sercan Firat, Nivogli
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "mtl_icb.h"
++
++#include <Metal/MTLIndirectCommandBuffer.h>
++#include <Metal/MTL4RenderCommandEncoder.h>
++
++mtl_indirect_command_buffer *
++mtl_new_icb(mtl_device *device, uint32_t max_count)
++{
++   @autoreleasepool {
++      id<MTLDevice> dev = (id<MTLDevice>)device;
++      MTLIndirectCommandBufferDescriptor *desc =
++         [[MTLIndirectCommandBufferDescriptor new] autorelease];
++      desc.commandTypes =
++         MTLIndirectCommandTypeDraw | MTLIndirectCommandTypeDrawIndexed;
++      desc.inheritPipelineState = YES;
++      desc.inheritBuffers = NO;
++      desc.maxVertexBufferBindCount = 3;
++      desc.maxFragmentBufferBindCount = 3;
++      return [dev newIndirectCommandBufferWithDescriptor:desc
++                                         maxCommandCount:max_count
++                                                 options:MTLResourceStorageModePrivate];
++   }
++}
++
++uint64_t
++mtl_icb_resource_id(mtl_indirect_command_buffer *icb)
++{
++   @autoreleasepool {
++      id<MTLIndirectCommandBuffer> i = (id<MTLIndirectCommandBuffer>)icb;
++      return i.gpuResourceID._impl;
++   }
++}
++
++void
++mtl_render_execute_icb_indirect(mtl_render_encoder *encoder,
++                                mtl_indirect_command_buffer *icb,
++                                uint64_t range_addr)
++{
++   @autoreleasepool {
++      id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
++      [enc executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)icb
++                    indirectBuffer:range_addr];
++   }
++}
+diff --git a/src/kosmickrisp/bridge/mtl_types.h b/src/kosmickrisp/bridge/mtl_types.h
+index 5501e3d1fb3..eee28ac9e99 100644
+--- a/src/kosmickrisp/bridge/mtl_types.h
++++ b/src/kosmickrisp/bridge/mtl_types.h
+@@ -43,6 +43,7 @@ typedef void mtl_render_pass_attachment_descriptor;
+ typedef void mtl_residency_set;
+ typedef void mtl_allocation;
+ typedef void mtl_compiler;
++typedef void mtl_indirect_command_buffer;
+ typedef void mtl_argument_table_descriptor;
+ typedef void mtl_argument_table;
+ typedef void mtl_commit_options;
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_compiler.c b/src/kosmickrisp/bridge/stubs/mtl_compiler.c
+index 11af4e79ba5..e46c63b4bb8 100644
+--- a/src/kosmickrisp/bridge/stubs/mtl_compiler.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_compiler.c
+@@ -99,3 +99,9 @@ mtl_new_render_pipeline(mtl_compiler *compiler,
+ {
+    return NULL;
+ }
++
++void
++mtl_render_pipeline_descriptor_set_support_icb(
++   mtl_render_pipeline_descriptor *descriptor, bool support)
++{
++}
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_icb.c b/src/kosmickrisp/bridge/stubs/mtl_icb.c
+new file mode 100644
+index 00000000000..eebb416af7b
+--- /dev/null
++++ b/src/kosmickrisp/bridge/stubs/mtl_icb.c
+@@ -0,0 +1,25 @@
++/*
++ * Copyright 2026 Sercan Firat, Nivogli
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "mtl_icb.h"
++
++mtl_indirect_command_buffer *
++mtl_new_icb(mtl_device *device, uint32_t max_count)
++{
++   return NULL;
++}
++
++uint64_t
++mtl_icb_resource_id(mtl_indirect_command_buffer *icb)
++{
++   return 0u;
++}
++
++void
++mtl_render_execute_icb_indirect(mtl_render_encoder *encoder,
++                                mtl_indirect_command_buffer *icb,
++                                uint64_t range_addr)
++{
++}
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index 6c313ca5da6..ea93f3268b0 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -55,6 +55,11 @@ kk_cmd_release_resources(struct kk_device *dev, struct kk_cmd_buffer *cmd)
+       kk_destroy_bo(dev, *bo);
+    }
+    util_dynarray_clear(&cmd->large_bos);
++
++   util_dynarray_foreach(&cmd->icbs, struct kk_cmd_icb, icb)
++      kk_cmd_pool_return_icb(pool, icb->cls, icb->icb);
++   util_dynarray_clear(&cmd->icbs);
++
+    util_dynarray_clear(&cmd->post_render_writes);
+    util_dynarray_clear(&cmd->ts_resolves);
+    util_dynarray_clear(&cmd->ts_stage_map);
+@@ -122,6 +127,7 @@ kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
+ 
+    kk_cmd_release_resources(dev, cmd);
+    util_dynarray_fini(&cmd->large_bos);
++   util_dynarray_fini(&cmd->icbs);
+    util_dynarray_fini(&cmd->post_render_writes);
+    util_dynarray_fini(&cmd->ts_resolves);
+    util_dynarray_fini(&cmd->ts_stage_map);
+@@ -157,6 +163,7 @@ kk_create_cmd_buffer(struct vk_command_pool *vk_pool,
+    cmd->ts_resolves = UTIL_DYNARRAY_INIT;
+    cmd->ts_stage_map = UTIL_DYNARRAY_INIT;
+    cmd->post_render_writes = UTIL_DYNARRAY_INIT;
++   cmd->icbs = UTIL_DYNARRAY_INIT;
+ 
+    {
+       mtl_argument_table_descriptor *desc = mtl_new_argument_table_descriptor();
+@@ -319,6 +326,26 @@ kk_cmd_flush_pending_barriers(struct kk_cmd_buffer *cmd,
+    cmd->barrier.pending.after = 0u;
+ }
+ 
++/* Returns an indirect command buffer of at least max_count commands from the
++ * command pool, or NULL if max_count is too large.  It goes back to the pool
++ * when the command buffer is reset or destroyed. */
++mtl_indirect_command_buffer *
++kk_cmd_get_icb(struct kk_cmd_buffer *cmd, uint32_t max_count)
++{
++   uint32_t log2 = MAX2(util_logbase2_ceil(max_count), KK_ICB_MIN_LOG2);
++   uint32_t cls = log2 - KK_ICB_MIN_LOG2;
++   if (cls >= KK_ICB_CLASSES)
++      return NULL;
++
++   mtl_indirect_command_buffer *icb =
++      kk_cmd_pool_get_icb(kk_cmd_buffer_pool(cmd), cls);
++   if (icb) {
++      struct kk_cmd_icb entry = {.icb = icb, .cls = cls};
++      util_dynarray_append(&cmd->icbs, entry);
++   }
++   return icb;
++}
++
+ void
+ cs_start_render(struct kk_cmd_buffer *cmd)
+ {
+@@ -652,6 +679,25 @@ kk_barrier_requires_encoder_split(struct kk_cmd_buffer *cmd,
+           (dst & VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT);
+ }
+ 
++static bool
++kk_barrier_has_indirect_dst(const VkDependencyInfo *dep)
++{
++   const VkPipelineStageFlags2 indirect_stages =
++      VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
++      VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
++      VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
++   VkPipelineStageFlags2 dst = 0;
++
++   for (uint32_t i = 0; i < dep->memoryBarrierCount; i++)
++      dst |= dep->pMemoryBarriers[i].dstStageMask;
++   for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; i++)
++      dst |= dep->pBufferMemoryBarriers[i].dstStageMask;
++   for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; i++)
++      dst |= dep->pImageMemoryBarriers[i].dstStageMask;
++
++   return dst & indirect_stages;
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ kk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
+                        const VkDependencyInfo *pDependencyInfo)
+@@ -701,9 +747,19 @@ kk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
+             /* Barriers in Vulkan render passes only support stages related to
+              * render passes. So we can just use the intra-encoder barrier here.
+              */
+-            mtl_barrier_after_encoder_stages(
+-               cmd->metal.render, after_stages, before_stages,
+-               MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++            enum mtl_visibility_options visibility =
++               MTL_VISIBILITY_OPTION_RESOURCE_ALIAS;
++
++            /* kk_draw_icb reads the count and indirect commands from a vertex
++             * shader in this encoder, so the writes must be made visible to
++             * the device.
++             */
++            if (dev->icb.enabled &&
++                kk_barrier_has_indirect_dst(pDependencyInfo))
++               visibility |= MTL_VISIBILITY_OPTION_DEVICE;
++
++            mtl_barrier_after_encoder_stages(cmd->metal.render, after_stages,
++                                             before_stages, visibility);
+          }
+       }
+    } else {
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+index 514ed85cb29..6ed8b068e6b 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -228,6 +228,11 @@ struct kk_ts_resolve {
+    uint64_t dst_addr;
+ };
+ 
++struct kk_cmd_icb {
++   mtl_indirect_command_buffer *icb;
++   uint32_t cls;
++};
++
+ struct kk_ts_stage_entry {
+    mtl_counter_heap *heap;
+    enum mtl_render_stages stage;
+@@ -243,6 +248,10 @@ struct kk_cmd_buffer {
+       mtl_render_encoder *render;
+       mtl_compute_encoder *compute;
+    } metal;
++
++   /* Indirect command buffers taken from the command pool (struct
++    * kk_cmd_icb) */
++   struct util_dynarray icbs;
+    /* Pending timestamp resolves (struct kk_ts_resolve), flushed at cs_end. */
+    struct util_dynarray ts_resolves;
+    /* Timestamps already sampled by the current render encoder. (struct
+@@ -325,6 +334,8 @@ void cs_start_render(struct kk_cmd_buffer *cmd);
+ mtl_render_encoder *cs_get_render(struct kk_cmd_buffer *cmd);
+ mtl_compute_encoder *cs_get_compute(struct kk_cmd_buffer *cmd);
+ void cs_end(struct kk_cmd_buffer *cmd);
++mtl_indirect_command_buffer *kk_cmd_get_icb(struct kk_cmd_buffer *cmd,
++                                            uint32_t max_count);
+ void kk_cmd_bind_root_to_argument_table(struct kk_cmd_buffer *cmd,
+                                         uint64_t addr);
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index dc79dd457fc..d37dec92b46 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -2443,6 +2443,175 @@ build_draw_data(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
+    return draw;
+ }
+ 
++/* Whether an indirect-count draw can run from an indirect command buffer */
++static bool
++kk_draw_can_use_icb(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
++{
++   struct kk_device *dev = kk_cmd_buffer_device(cmd);
++
++   /* The ICB is executed from the primary command buffer's render encoder */
++   if (!dev->icb.enabled || cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY)
++      return false;
++
++   /* The generator evaluates the draw count and conditional rendering only */
++   if ((data->predicate_count != 1 && data->predicate_count != 2) ||
++       data->predicate_op[0] != KK_PREDICATE_GT_DRAW_ID)
++      return false;
++
++   /* Tessellation and geometry shaders run as compute passes */
++   if (cmd->state.shaders[MESA_SHADER_TESS_EVAL] ||
++       cmd->state.shaders[MESA_SHADER_GEOMETRY])
++      return false;
++
++   struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
++   if (!vs || vs->pipeline.gfx.icb_support != KK_ICB_SUPPORTED)
++      return false;
++
++   /* An ICB draw takes the index buffer as a pointer without a length, so
++    * nothing bounds its index reads.  Reading past the index buffer is only
++    * valid with robustBufferAccess2
++    * (VUID-VkDrawIndexedIndirectCommand-robustBufferAccess2-08798).  Also keep
++    * the existing path for pipelines that ask for that behavior for their
++    * vertex inputs. */
++   if (data->indexed && (dev->vk.enabled_features.robustBufferAccess2 ||
++                         vs->info.vs.robust2_vertex_inputs))
++      return false;
++
++   if (requires_unroll(cmd, data) || mesa_prim_has_adjacency(data->prim))
++      return false;
++
++   if (data->indexed) {
++      if (data->index_buffer_el_size_B != 2 &&
++          data->index_buffer_el_size_B != 4)
++         return false;
++
++      /* A null index buffer has no address to give the ICB */
++      if (data->index_buffer.addr == 0u || data->index_buffer.range == 0u)
++         return false;
++   }
++
++   return true;
++}
++
++/* Indirect-count draw without CPU work per draw and without ending the
++ * render encoder.  A rasterizer-disabled vertex shader (dev->icb.gen_vs)
++ * runs in the render encoder, encodes the first min(count, draw_count) draws
++ * into an ICB and writes its execution range, then a barrier orders it
++ * before executeCommandsInBuffer.  Returns false if the draw has to take the
++ * existing path.
++ *
++ * A shader write that feeds the count or indirect buffer inside the same
++ * render pass is only legal from a pre-rasterization stage in a VkRenderPass
++ * self-dependency (VUID-vkCmdPipelineBarrier2-None-07890 and
++ * VUID-vkCmdPipelineBarrier2-srcStageMask-09556).  kk_CmdPipelineBarrier2
++ * orders such writes before later vertex shaders in the encoder, which
++ * include the generator.
++ */
++static bool
++kk_draw_icb(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
++{
++   struct kk_device *dev = kk_cmd_buffer_device(cmd);
++   struct kk_graphics_state *gfx = &cmd->state.gfx;
++
++   if (unlikely(data->draw_count == 0))
++      return true;
++
++   if (!kk_draw_can_use_icb(cmd, data))
++      return false;
++
++   assert(data->predicate_addr[0] != 0u);
++
++   if (gfx->need_to_start_render_pass)
++      kk_flush_gfx_state(cmd);
++
++   /* kk_pool_alloc and kk_pool_upload set the command buffer error */
++   struct kk_ptr range = kk_pool_alloc(cmd, 2 * sizeof(uint32_t), 8u);
++   if (unlikely(!range.gpu))
++      return false;
++
++   /* The generator writes draw_id per draw.  The other fields are only used
++    * with tessellation and geometry shaders, which don't take this path. */
++   struct kk_per_draw_data tmpl_data = gfx->per_draw_data;
++   tmpl_data.draw_id = 0u;
++   uint32_t pd_size = sizeof(tmpl_data);
++   struct kk_ptr tmpl = kk_pool_upload(cmd, &tmpl_data, pd_size, 8u);
++
++   struct kk_ptr per_draw =
++      data->upload_mask
++         ? kk_pool_alloc(cmd, (uint64_t)pd_size * data->draw_count, 8u)
++         : (struct kk_ptr){0};
++
++   if (unlikely(!tmpl.gpu || (data->upload_mask && !per_draw.gpu)))
++      return false;
++
++   /* Last, so that no failure above leaves an unused ICB with the command
++    * buffer */
++   mtl_indirect_command_buffer *icb = kk_cmd_get_icb(cmd, data->draw_count);
++   if (unlikely(!icb))
++      return false;
++
++   struct kk_addr_range index = data->index_buffer;
++   struct kk_icb_gen_args args = {
++      .icb_id = mtl_icb_resource_id(icb),
++      .count_addr = data->predicate_addr[0],
++      .indirect_addr = data->indirect_command.addr,
++      .range_addr = range.gpu,
++      .index_addr = data->indexed ? index.addr : 0u,
++      .root_addr = cmd->state.root_addr,
++      .sampler_addr = dev->samplers.table.bo->gpu,
++      .per_draw_static = tmpl.gpu,
++      .per_draw_out = per_draw.gpu,
++      .per_draw_tmpl = tmpl.gpu,
++      .cond_addr = data->predicate_count == 2 ? data->predicate_addr[1] : 0u,
++      .max_draws = data->draw_count,
++      .in_stride_el = data->indirect_command.stride / sizeof(uint32_t),
++      .index_el_size_B = data->indexed ? data->index_buffer_el_size_B : 0u,
++      .prim_type = mesa_prim_to_mtl_primitive_type(data->prim),
++      .per_draw_size_el = data->upload_mask ? pd_size / sizeof(uint32_t) : 0u,
++      .cond_inverted = data->predicate_count == 2 &&
++                       data->predicate_op[1] == KK_PREDICATE_EQ_ZERO,
++   };
++
++   struct kk_ptr args_gpu = kk_pool_upload(cmd, &args, sizeof(args), 8u);
++   if (unlikely(!args_gpu.gpu))
++      return false;
++
++   mtl_render_encoder *enc = cs_get_render(cmd);
++   uint32_t view_mask = gfx->render.view_mask;
++   bool multiview = util_bitcount(view_mask) > 1u;
++   if (multiview) {
++      uint32_t zero_layer = 0u;
++      mtl_set_vertex_amplification_count(enc, &zero_layer, 1u);
++   }
++
++   mtl_set_address(cmd->argument_table, args_gpu.gpu, 0u);
++   mtl_render_set_pipeline_state(enc, dev->icb.gen_vs);
++   mtl_draw_primitives(enc, MTL_PRIMITIVE_TYPE_POINT, 0u, data->draw_count,
++                       1u, 0u);
++
++   /* Metal documents no stage for the ICB and execution range reads of
++    * executeCommandsInBuffer.  Vertex to vertex with device visibility was
++    * verified on Apple M5 Pro by a probe and by dEQP-VK. */
++   mtl_barrier_after_encoder_stages(
++      enc, MTL_STAGE_VERTEX, MTL_STAGE_VERTEX, MTL_VISIBILITY_OPTION_DEVICE);
++
++   if (multiview) {
++      uint32_t layer_ids[KK_MAX_MULTIVIEW_VIEW_COUNT] = {};
++      uint32_t count = 0u;
++      u_foreach_bit(id, view_mask)
++         layer_ids[count++] = id;
++      mtl_set_vertex_amplification_count(enc, layer_ids, count);
++   }
++
++   /* Restore the application's pipeline and root table */
++   struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
++   mtl_render_set_pipeline_state(enc, vs->pipeline.gfx.render);
++   mtl_set_address(cmd->argument_table, cmd->state.root_addr, 0u);
++
++   mtl_render_execute_icb_indirect(enc, icb, range.gpu);
++   return true;
++}
++
+ static void
+ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+ {
+@@ -2456,6 +2625,11 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+    data->flatshade_first =
+       dyn->rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT;
+ 
++   if (data->indirect && data->predicate_count > 0 &&
++       data->predicate_op[0] == KK_PREDICATE_GT_DRAW_ID &&
++       kk_draw_icb(cmd, data))
++      return;
++
+    /* Convert to indirect and process predicates. Skip draw if we fail. */
+    bool draw_was_predicated = data->predicate_count > 0;
+    if (data->predicate_count > 0 && !kk_predicate_draws(cmd, data))
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_pool.c b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+index e2c2fc81d2f..1e1938cbf34 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_pool.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+@@ -123,6 +123,31 @@ kk_cmd_pool_return_cmd_buf(struct kk_cmd_pool *pool,
+    util_dynarray_append(&pool->metal.free_cmd_bufs, cmd_buf);
+ }
+ 
++/* Returns a free ICB of class cls, or a new one */
++mtl_indirect_command_buffer *
++kk_cmd_pool_get_icb(struct kk_cmd_pool *pool, uint32_t cls)
++{
++   struct util_dynarray *free_icbs = &pool->metal.free_icbs[cls];
++   if (util_dynarray_num_elements(free_icbs, mtl_indirect_command_buffer *) >
++       0u)
++      return util_dynarray_pop(free_icbs, mtl_indirect_command_buffer *);
++
++   struct kk_device *dev = kk_cmd_pool_device(pool);
++   mtl_indirect_command_buffer *icb =
++      mtl_new_icb(dev->mtl_handle, 1u << (cls + KK_ICB_MIN_LOG2));
++   /* Resident until the pool releases it */
++   if (icb)
++      kk_device_add_buffer_to_residency_set(dev, icb);
++   return icb;
++}
++
++void
++kk_cmd_pool_return_icb(struct kk_cmd_pool *pool, uint32_t cls,
++                       mtl_indirect_command_buffer *icb)
++{
++   util_dynarray_append(&pool->metal.free_icbs[cls], icb);
++}
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ kk_CreateCommandPool(VkDevice _device,
+                      const VkCommandPoolCreateInfo *pCreateInfo,
+@@ -146,6 +171,8 @@ kk_CreateCommandPool(VkDevice _device,
+ 
+    pool->metal.free_allocators = UTIL_DYNARRAY_INIT;
+    pool->metal.free_cmd_bufs = UTIL_DYNARRAY_INIT;
++   for (uint32_t i = 0; i < KK_ICB_CLASSES; i++)
++      pool->metal.free_icbs[i] = UTIL_DYNARRAY_INIT;
+ 
+    list_inithead(&pool->free_bos);
+ 
+@@ -154,9 +181,26 @@ kk_CreateCommandPool(VkDevice _device,
+    return VK_SUCCESS;
+ }
+ 
++static void
++kk_cmd_pool_release_icbs(struct kk_cmd_pool *pool)
++{
++   struct kk_device *dev = kk_cmd_pool_device(pool);
++
++   for (uint32_t i = 0; i < KK_ICB_CLASSES; i++) {
++      util_dynarray_foreach(&pool->metal.free_icbs[i],
++                            mtl_indirect_command_buffer *, icb) {
++         kk_device_remove_buffer_from_residency_set(dev, *icb);
++         mtl_release(*icb);
++      }
++      util_dynarray_clear(&pool->metal.free_icbs[i]);
++   }
++}
++
+ static void
+ kk_cmd_pool_release_mtl_objects(struct kk_cmd_pool *pool)
+ {
++   kk_cmd_pool_release_icbs(pool);
++
+    util_dynarray_foreach(&pool->metal.free_allocators, mtl_command_allocator *,
+                          allocator) {
+       mtl_release(*allocator);
+@@ -185,6 +229,8 @@ kk_DestroyCommandPool(VkDevice _device, VkCommandPool commandPool,
+    kk_cmd_pool_release_mtl_objects(pool);
+    util_dynarray_fini(&pool->metal.free_allocators);
+    util_dynarray_fini(&pool->metal.free_cmd_bufs);
++   for (uint32_t i = 0; i < KK_ICB_CLASSES; i++)
++      util_dynarray_fini(&pool->metal.free_icbs[i]);
+    vk_free2(&device->vk.alloc, pAllocator, pool);
+ }
+ 
+@@ -213,6 +259,7 @@ kk_TrimCommandPool(VkDevice device, VkCommandPool commandPool,
+ 
+    vk_command_pool_trim(&pool->vk, flags);
+    kk_cmd_pool_destroy_bos(pool);
++   kk_cmd_pool_release_icbs(pool);
+ }
+ 
+ void
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_pool.h b/src/kosmickrisp/vulkan/kk_cmd_pool.h
+index 479e70e0a7c..911eb5d4a41 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_pool.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_pool.h
+@@ -17,6 +17,10 @@
+ #define KK_CMD_BO_SIZE     (1024 * 128)
+ #define KK_CMD_POOL_BO_MAX 32
+ 
++/* Indirect command buffer (ICB) classes: class c holds 64 << c commands */
++#define KK_ICB_CLASSES  15u
++#define KK_ICB_MIN_LOG2 6u
++
+ /* Recyclable command buffer BO, used for both push buffers and upload */
+ struct kk_cmd_bo {
+    struct kk_bo *bo;
+@@ -35,6 +39,8 @@ struct kk_cmd_pool {
+    struct {
+       struct util_dynarray free_allocators;
+       struct util_dynarray free_cmd_bufs;
++      /* Free ICBs (mtl_indirect_command_buffer *) by class */
++      struct util_dynarray free_icbs[KK_ICB_CLASSES];
+    } metal;
+ };
+ 
+@@ -58,6 +64,10 @@ void kk_cmd_pool_return_allocator(struct kk_cmd_pool *pool,
+ mtl_command_buffer *kk_cmd_pool_get_cmd_buf(struct kk_cmd_pool *pool);
+ void kk_cmd_pool_return_cmd_buf(struct kk_cmd_pool *pool,
+                                 mtl_command_buffer *cmd_buf);
++mtl_indirect_command_buffer *kk_cmd_pool_get_icb(struct kk_cmd_pool *pool,
++                                                 uint32_t cls);
++void kk_cmd_pool_return_icb(struct kk_cmd_pool *pool, uint32_t cls,
++                            mtl_indirect_command_buffer *icb);
+ 
+ void kk_cmd_pool_set_label(struct kk_cmd_pool *pool, const char *label);
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_debug.c b/src/kosmickrisp/vulkan/kk_debug.c
+index 41084410180..9c6733070e9 100644
+--- a/src/kosmickrisp/vulkan/kk_debug.c
++++ b/src/kosmickrisp/vulkan/kk_debug.c
+@@ -11,6 +11,7 @@ const struct debug_named_value debug_flags[] = {
+    {"nir", KK_DEBUG_NIR},
+    {"msl", KK_DEBUG_MSL},
+    {"force_robustness", KK_DEBUG_FORCE_ROBUSTNESS},
++   {"no_icb", KK_DEBUG_NO_ICB},
+    {NULL, 0},
+ };
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_debug.h b/src/kosmickrisp/vulkan/kk_debug.h
+index d29718a26a0..7ae416b15c3 100644
+--- a/src/kosmickrisp/vulkan/kk_debug.h
++++ b/src/kosmickrisp/vulkan/kk_debug.h
+@@ -12,6 +12,8 @@ enum kk_debug {
+    KK_DEBUG_MSL = 1ull << 1,
+    /* Forces robustness for all shaders */
+    KK_DEBUG_FORCE_ROBUSTNESS = 1ull << 2,
++   /* Never run indirect-count draws from indirect command buffers */
++   KK_DEBUG_NO_ICB = 1ull << 3,
+ };
+ 
+ extern enum kk_debug kk_mesa_debug_flags;
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+index 926e6903a1f..aa5f5088dc2 100644
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -106,8 +106,43 @@ struct kk_device {
+    util_once_flag heap_init_once;
+ 
+    bool gpu_capture_active;
++
++   /* Indirect-count draws run from indirect command buffers (ICBs) that a
++    * rasterizer-disabled vertex shader fills inside the render pass, see
++    * kk_draw_icb() */
++   struct {
++      bool enabled;
++      mtl_render_pipeline_state *gen_vs;
++   } icb;
++};
++
++/* Arguments of the ICB generator.  The layout must match
++ * kk_icb_gen_args_msl in kk_device_lib.c, which nothing checks. */
++struct kk_icb_gen_args {
++   uint64_t icb_id;          /* MTLResourceID of the ICB */
++   uint64_t count_addr;      /* draw count */
++   uint64_t indirect_addr;   /* indirect draw commands */
++   uint64_t range_addr;      /* MTLIndirectCommandBufferExecutionRange out */
++   uint64_t index_addr;      /* index buffer, or 0 if not indexed */
++   uint64_t root_addr;       /* root argument table */
++   uint64_t sampler_addr;    /* sampler argument table */
++   uint64_t per_draw_static; /* per-draw data if it doesn't vary by draw */
++   uint64_t per_draw_out;    /* per-draw data array, one per draw */
++   uint64_t per_draw_tmpl;   /* per-draw data the array is built from */
++   uint64_t cond_addr;       /* conditional rendering predicate, or 0 */
++   uint32_t max_draws;
++   uint32_t in_stride_el;     /* indirect command stride in uint32s */
++   uint32_t index_el_size_B;  /* 2, 4, or 0 if not indexed */
++   uint32_t prim_type;        /* MTLPrimitiveType */
++   uint32_t per_draw_size_el; /* per-draw data size in uint32s, or 0 */
++   uint32_t cond_inverted;
+ };
+ 
++static_assert(sizeof(struct kk_icb_gen_args) == 112,
++              "kk_icb_gen_args must match kk_icb_gen_args_msl");
++static_assert(offsetof(struct kk_icb_gen_args, max_draws) == 88,
++              "kk_icb_gen_args must match kk_icb_gen_args_msl");
++
+ VK_DEFINE_HANDLE_CASTS(kk_device, vk.base, VkDevice, VK_OBJECT_TYPE_DEVICE)
+ 
+ static inline struct kk_physical_device *
+diff --git a/src/kosmickrisp/vulkan/kk_device_lib.c b/src/kosmickrisp/vulkan/kk_device_lib.c
+index 8651af30916..0c74f5a0d50 100644
+--- a/src/kosmickrisp/vulkan/kk_device_lib.c
++++ b/src/kosmickrisp/vulkan/kk_device_lib.c
+@@ -17,6 +17,8 @@
+ #include "nir/nir.h"
+ #include "nir/nir_builder.h"
+ 
++#include "kk_debug.h"
++
+ static VkResult
+ build_precompiled_shaders(struct kk_device *dev)
+ {
+@@ -61,10 +63,131 @@ fail:
+    return vk_error(dev, VK_ERROR_INVALID_SHADER_NV);
+ }
+ 
++/* Fills an indirect command buffer from indirect draw commands inside the
++ * render pass.  It runs as a rasterizer-disabled vertex shader with one
++ * vertex per draw slot.  Vertex 0 writes the execution range: the draw count,
++ * clamped to max_draws, or 0 if conditional rendering discards the draws.
++ * Every vertex below the draw count encodes its draw, or resets its command
++ * if the draw is empty.  kk_icb_gen_args_msl must match struct
++ * kk_icb_gen_args in kk_device.h, which nothing checks.
++ */
++static const char kk_icb_gen_msl[] =
++   "#include <metal_stdlib>\n"
++   "using namespace metal;\n"
++   "struct kk_icb_gen_args_msl {\n"
++   "   command_buffer icb;\n"
++   "   device const uint *count_ptr;\n"
++   "   device const uint *indirect_data;\n"
++   "   device uint2 *range_out;\n"
++   "   device const void *index_buffer;\n"
++   "   device const ulong *root_table;\n"
++   "   device const ulong *sampler_table;\n"
++   "   device const uchar *per_draw_static;\n"
++   "   device uchar *per_draw_out;\n"
++   "   device const uint *per_draw_tmpl;\n"
++   "   device const uint *cond_ptr;\n"
++   "   uint max_draws;\n"
++   "   uint in_stride_el;\n"
++   "   uint index_el_size_B;\n"
++   "   uint prim_type;\n"
++   "   uint per_draw_size_el;\n"
++   "   uint cond_inverted;\n"
++   "};\n"
++   "static inline uint eval_draw_count(device const kk_icb_gen_args_msl &a)\n"
++   "{\n"
++   "   if (a.cond_ptr) {\n"
++   "      bool cond_val = (*a.cond_ptr != 0u);\n"
++   "      if (a.cond_inverted) cond_val = !cond_val;\n"
++   "      if (!cond_val) return 0u;\n"
++   "   }\n"
++   "   return min(*a.count_ptr, a.max_draws);\n"
++   "}\n"
++   "vertex void kk_icb_gen_vs(uint i [[vertex_id]],\n"
++   "                          device const kk_icb_gen_args_msl &a [[buffer(0)]])\n"
++   "{\n"
++   "   uint actual_count = eval_draw_count(a);\n"
++   "   if (i == 0u) {\n"
++   "      *a.range_out = uint2(0u, actual_count);\n"
++   "   }\n"
++   "   if (i >= actual_count)\n"
++   "      return;\n"
++   "   render_command cmd(a.icb, i);\n"
++   "   device const uint *d = a.indirect_data + (uint64_t)i * a.in_stride_el;\n"
++   "   uint count        = d[0];\n"
++   "   uint instance_cnt = d[1];\n"
++   "   uint first_val    = d[2];\n"
++   "   if (instance_cnt == 0u || count == 0u) {\n"
++   "      cmd.reset();\n"
++   "      return;\n"
++   "   }\n"
++   "   device const uchar *pd = a.per_draw_static;\n"
++   "   if (a.per_draw_size_el) {\n"
++   "      device uint *o = (device uint *)(a.per_draw_out + (uint64_t)i * a.per_draw_size_el * 4u);\n"
++   "      device const uint *tmpl = a.per_draw_tmpl;\n"
++   "      for (uint k = 1u; k < a.per_draw_size_el; k++)\n"
++   "         o[k] = tmpl[k];\n"
++   "      o[0] = i;\n"
++   "      pd = (device const uchar *)o;\n"
++   "   }\n"
++   "   cmd.set_vertex_buffer(a.root_table, 0);\n"
++   "   cmd.set_vertex_buffer(a.sampler_table, 1);\n"
++   "   cmd.set_vertex_buffer(pd, 2);\n"
++   "   cmd.set_fragment_buffer(a.root_table, 0);\n"
++   "   cmd.set_fragment_buffer(a.sampler_table, 1);\n"
++   "   cmd.set_fragment_buffer(pd, 2);\n"
++   "   primitive_type prim = static_cast<primitive_type>(a.prim_type);\n"
++   "   if (a.index_el_size_B == 2) {\n"
++   "      cmd.draw_indexed_primitives(prim, count,\n"
++   "         (device const ushort *)a.index_buffer + first_val,\n"
++   "         instance_cnt, as_type<int>(d[3]), d[4]);\n"
++   "   } else if (a.index_el_size_B == 4) {\n"
++   "      cmd.draw_indexed_primitives(prim, count,\n"
++   "         (device const uint *)a.index_buffer + first_val,\n"
++   "         instance_cnt, as_type<int>(d[3]), d[4]);\n"
++   "   } else {\n"
++   "      cmd.draw_primitives(prim, first_val, count, instance_cnt, d[3]);\n"
++   "   }\n"
++   "}\n";
++
++static VkResult
++build_icb_generator(struct kk_device *dev)
++{
++   struct kk_physical_device *pdev = kk_device_physical(dev);
++
++   dev->icb.enabled = false;
++   if (KK_DEBUG(NO_ICB))
++      return VK_SUCCESS;
++
++   /* Without the generator, draws take the existing indirect-count path */
++   mtl_library *library = mtl_new_library(
++      dev->mtl_compiler_handle, kk_icb_gen_msl, pdev->info.msl_version,
++      MTL_MATH_MODE_SAFE, MTL_MATH_FLOATING_POINT_FUNCTIONS_PRECISE);
++   if (library == NULL)
++      return VK_SUCCESS;
++
++   mtl_function_descriptor *fn_main =
++      mtl_new_library_function_descriptor(library, "kk_icb_gen_vs");
++   mtl_render_pipeline_descriptor *pdesc =
++      mtl_new_render_pipeline_descriptor();
++   mtl_render_pipeline_descriptor_set_vertex_shader(pdesc, fn_main);
++   mtl_render_pipeline_descriptor_set_rasterization_enabled(pdesc, false);
++   dev->icb.gen_vs = mtl_new_render_pipeline(dev->mtl_compiler_handle, pdesc);
++   mtl_release(pdesc);
++   mtl_release(fn_main);
++   mtl_release(library);
++
++   dev->icb.enabled = dev->icb.gen_vs != NULL;
++   return VK_SUCCESS;
++}
++
+ VkResult
+ kk_device_init_lib(struct kk_device *dev)
+ {
+-   return build_precompiled_shaders(dev);
++   VkResult result = build_precompiled_shaders(dev);
++   if (result != VK_SUCCESS)
++      return result;
++
++   return build_icb_generator(dev);
+ }
+ 
+ void
+@@ -72,4 +195,7 @@ kk_device_finish_lib(struct kk_device *dev)
+ {
+    for (uint32_t i = 0; i < LIBKK_NUM_PROGRAMS; ++i)
+       mtl_release(dev->precompiled_cache.shaders[i].pipeline);
++
++   if (dev->icb.gen_vs)
++      mtl_release(dev->icb.gen_vs);
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index 69e8c68c8fe..88dc0e38cbb 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -1031,11 +1031,42 @@ kk_nir_lower_single_sample(nir_shader *nir)
+                                      nir_metadata_control_flow, NULL);
+ }
+ 
+-/* Consumes nir */
++/* Returns why render pipelines with this fragment shader can't support
++ * indirect command buffers, see enum kk_icb_support.  Must run after
++ * nir_to_msl, which adds the sample ID when the shader reads the sample
++ * position or the input sample mask. */
++static enum kk_icb_support
++kk_fs_icb_support(nir_shader *nir)
++{
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++            if (intr->intrinsic != nir_intrinsic_load_interpolated_input)
++               continue;
++            nir_intrinsic_instr *bary = nir_src_as_intrinsic(intr->src[0]);
++            if (bary &&
++                nir_intrinsic_interp_mode(bary) == INTERP_MODE_NOPERSPECTIVE)
++               return KK_ICB_NO_NOPERSPECTIVE;
++         }
++      }
++   }
++
++   if (BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_SAMPLE_ID))
++      return KK_ICB_NO_SAMPLE_ID;
++
++   return KK_ICB_SUPPORTED;
++}
++
++/* Consumes nir.  For a fragment shader, icb_support gets its enum
++ * kk_icb_support if not NULL. */
+ static void
+ kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
+                const struct vk_graphics_pipeline_state *state,
+-               struct msl_compile_data *data, const bool apply_wa19)
++               struct msl_compile_data *data, const bool apply_wa19,
++               uint8_t *icb_support)
+ {
+    NIR_PASS(_, nir, kk_nir_lower_poly);
+ 
+@@ -1082,6 +1113,8 @@ kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
+    }
+ 
+    data->code = nir_to_msl(nir, &translate_options);
++   if (icb_support && nir->info.stage == MESA_SHADER_FRAGMENT)
++      *icb_support = kk_fs_icb_support(nir);
+    const char *entrypoint_name = nir_shader_get_entrypoint(nir)->function->name;
+ 
+    /* We need to steal so it doesn't get destroyed with the nir. Needs to happen
+@@ -1213,7 +1246,7 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
+       nir->info.stage = MESA_SHADER_COMPUTE;
+       memset(&nir->info.cs, 0, sizeof(nir->info.cs));
+       nir->xfb_info = NULL;
+-      kk_compile_msl(pdev, nir, state, &shader->gs_main, apply_wa19);
++      kk_compile_msl(pdev, nir, state, &shader->gs_main, apply_wa19, NULL);
+ 
+       /* From here on, nir is the rasterization VS of the GS */
+       nir = rast;
+@@ -1232,7 +1265,9 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
+    /* KK_WORKAROUND_19 Only the stage that feeds geometry will be dispatched
+     * through the buggy Metal entry point. */
+    apply_wa19 &= next_stage == MESA_SHADER_GEOMETRY;
+-   kk_compile_msl(pdev, nir, state, &shader->msl_data[stage], apply_wa19);
++   kk_compile_msl(pdev, nir, state, &shader->msl_data[stage], apply_wa19,
++                  stage == MESA_SHADER_FRAGMENT ? &shader->info.fs.icb_support
++                                                : NULL);
+ 
+    *shader_out = shader;
+ 
+@@ -1528,6 +1563,9 @@ gather_graphics_pipeline_create_info(
+ 
+       info->vs.additional_stages_bits |= BITFIELD_BIT(stage);
+ 
++      if (stage == MESA_SHADER_FRAGMENT)
++         info->vs.fs_icb_support = s->info.fs.icb_support;
++
+       if (s->info.stage == MESA_SHADER_TESS_CTRL)
+          info->vs.tess_local_thread_size = s->info.tess.tcs_output_patch_size;
+ 
+@@ -1669,6 +1707,13 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
+          pipeline_descriptor, vs->info.vs.sample_count);
+    }
+ 
++   /* Only single-sample pipelines support ICBs, see enum kk_icb_support */
++   pipe->gfx.icb_support = vs->info.vs.has_ms && vs->info.vs.sample_count == 1u
++                              ? vs->info.vs.fs_icb_support
++                              : KK_ICB_NO_MULTISAMPLE;
++   if (device->icb.enabled && pipe->gfx.icb_support == KK_ICB_SUPPORTED)
++      mtl_render_pipeline_descriptor_set_support_icb(pipeline_descriptor, true);
++
+    pipe->gfx.render =
+       mtl_new_render_pipeline(device->mtl_compiler_handle, pipeline_descriptor);
+    if (pipe->gfx.render == NULL)
+@@ -1851,6 +1896,9 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+                                      local_size_threads, &s->pipeline.cs);
+    } else {
+       gather_graphics_pipeline_create_info(state, shaders, total_shaders);
++      shaders[0]->info.vs.robust2_vertex_inputs =
++         vertex_robustness->vertex_inputs ==
++         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2;
+       result = kk_compile_graphics_pipeline(dev, shaders[0]);
+ 
+       /* Free generated fragment shader */
+diff --git a/src/kosmickrisp/vulkan/kk_shader.h b/src/kosmickrisp/vulkan/kk_shader.h
+index b6039438e5c..f1e796def5e 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.h
++++ b/src/kosmickrisp/vulkan/kk_shader.h
+@@ -47,6 +47,18 @@ kk_tess_info_merge(struct kk_tess_info a, struct kk_tess_info b)
+    return out;
+ }
+ 
++/* Whether a render pipeline also supports indirect command buffers (ICBs),
++ * else why not.  With ICB support, macOS 27.2 fails dEQP-VK multisample,
++ * input attachment and custom resolve cases for multisampled pipelines,
++ * linear interpolation cases for no-perspective inputs, and a custom resolve
++ * case for fragment shaders that read the sample ID. */
++enum kk_icb_support {
++   KK_ICB_SUPPORTED = 0,
++   KK_ICB_NO_MULTISAMPLE,
++   KK_ICB_NO_NOPERSPECTIVE,
++   KK_ICB_NO_SAMPLE_ID,
++};
++
+ struct kk_shader_info {
+    mesa_shader_stage stage;
+    bool uses_per_draw_data;
+@@ -90,6 +102,12 @@ struct kk_shader_info {
+          bool has_ds;
+          bool has_depth_write;
+          bool has_stencil_test;
++
++         /* enum kk_icb_support of the fragment shader */
++         uint8_t fs_icb_support;
++
++         /* Vertex inputs use robustBufferAccess2 behavior */
++         bool robust2_vertex_inputs;
+       } vs;
+ 
+       struct {
+@@ -105,6 +123,8 @@ struct kk_shader_info {
+ 
+       struct {
+          bool uses_flat_varyings;
++         /* enum kk_icb_support */
++         uint8_t icb_support;
+       } fs;
+ 
+       struct {
+@@ -127,6 +147,8 @@ struct kk_pipeline_handles {
+          mtl_compute_pipeline_state *pre_render[4];
+          mtl_depth_stencil_state *ds_handle;
+          uint32_t pre_render_count;
++         /* enum kk_icb_support of render */
++         uint8_t icb_support;
+       } gfx;
+       mtl_compute_pipeline_state *cs;
+    };

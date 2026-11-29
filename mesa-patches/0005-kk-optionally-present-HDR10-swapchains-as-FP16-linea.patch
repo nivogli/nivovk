@@ -1,0 +1,508 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 20 Nov 2026 14:58:05 +0300
+Subject: [PATCH 05/27] kk: optionally present HDR10 swapchains as FP16 linear
+ light
+
+The Metal WSI presents VK_COLOR_SPACE_HDR10_ST2084_EXT swapchains on a
+kCGColorSpaceITUR_2100_PQ layer. The layer only gets
+wantsExtendedDynamicRangeContent with a float format, and HDR10
+swapchains are usually A2B10G10R10, so macOS composites them without
+EDR.
+
+With MESA_KK_HDR_LINEAR=1, such swapchains (10-bit UNORM or
+R16G16B16A16_SFLOAT formats) are presented on an RGBA16Float
+kCGColorSpaceExtendedLinearITUR_2020 layer with EDR instead. The present
+blit decodes the PQ signal with the SMPTE ST 2084 EOTF and writes linear
+light, scaled so that MESA_KK_EDR_WHITE nits (default 200, clamped to
+1..10000) is 1.0. vkSetHdrMetadataEXT is ignored for these swapchains,
+since the metadata describes the PQ signal.
+
+- vk_meta: add vk_meta_blit_image_pq_to_linear(), a blit whose shader
+  applies the PQ EOTF. The blit key gets a pq_scale field, which is 0
+  for every other blit.
+- wsi/metal: add wsi_device::metal::hdr10_linear_scale, set by the
+  driver, and pass the scale to cmd_blit_image. In this mode the layer
+  and the per-image blit target are FP16.
+- kk: read the two options and use the new meta blit when the scale is
+  set.
+
+The option is off by default; without it the generated code is the same
+apart from the extra key field.
+
+Assisted-by: LLM
+(cherry picked from commit 17b458751ea95ff4e7f7833b2b92e32392162b69)
+---
+ docs/drivers/kosmickrisp.rst              |  2 +
+ src/kosmickrisp/vulkan/kk_cmd_meta.c      | 17 ++++
+ src/kosmickrisp/vulkan/kk_wsi.c           | 16 +++-
+ src/kosmickrisp/vulkan/kk_wsi.h           |  5 ++
+ src/vulkan/runtime/vk_meta.h              | 11 +++
+ src/vulkan/runtime/vk_meta_blit_resolve.c | 99 ++++++++++++++++++++---
+ src/vulkan/wsi/wsi_common.h               | 12 ++-
+ src/vulkan/wsi/wsi_common_metal.c         | 67 ++++++++++++++-
+ src/vulkan/wsi/wsi_common_metal_layer.h   |  3 +-
+ src/vulkan/wsi/wsi_common_metal_layer.m   | 12 ++-
+ 10 files changed, 224 insertions(+), 20 deletions(-)
+
+diff --git a/docs/drivers/kosmickrisp.rst b/docs/drivers/kosmickrisp.rst
+index fdb3d288781..8cc37dc48a0 100644
+--- a/docs/drivers/kosmickrisp.rst
++++ b/docs/drivers/kosmickrisp.rst
+@@ -80,6 +80,8 @@ KosmicKrisp specific environment variables:
+ - ``MESA_KK_GPU_CAPTURE_IMMEDIATELY``: Starts Metal capture at device creation and ends it at device destruction. Set to ``1`` to activate.
+ - ``MESA_KK_GPU_CAPTURE_DIRECTORY``: Metal capture will be saved to the specified directory. Defaults to Xcode if no path is provided.
+ - ``MESA_KK_DISABLE_WORKAROUNDS``: Provide ``all`` to disable all workarounds. Otherwise, provide a comma separated list to disable wanted workarounds e.g. ``1,3,4`` to disable workaround 1, 3 and 4.
++- ``MESA_KK_HDR_LINEAR``: Set to ``1`` to present swapchains using ``VK_COLOR_SPACE_HDR10_ST2084_EXT`` with a 10-bit UNORM or ``VK_FORMAT_R16G16B16A16_SFLOAT`` format as linear light: the PQ signal is decoded during presentation into an FP16 extended-linear BT.2020 layer, which macOS composites with EDR. ``vkSetHdrMetadataEXT`` metadata is ignored for these swapchains.
++- ``MESA_KK_EDR_WHITE``: With ``MESA_KK_HDR_LINEAR``, the PQ level in nits (1 to 10000) that is shown at the SDR reference white, 1.0 on the layer. Defaults to ``200``.
+ - ``MESA_KK_EXPERIMENTAL``: Enables advertising experimental features which may not provide full correctness or may negatively impact performance when enabled. Provide ``all`` to advertise all listed features.
+   - ``custom_border`` to advertise ``VK_EXT_custom_border_color`` and ``VK_EXT_border_color_swizzle``.
+   - ``image_view_min_lod`` to advertise ``VK_EXT_image_view_min_lod`` for M1-M5 GPUs.
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_meta.c b/src/kosmickrisp/vulkan/kk_cmd_meta.c
+index 9163df5643a..1b91d00b3c3 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_meta.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_meta.c
+@@ -12,6 +12,7 @@
+ #include "kk_buffer.h"
+ #include "kk_cmd_buffer.h"
+ #include "kk_physical_device.h"
++#include "kk_wsi.h"
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+ 
+@@ -246,6 +247,22 @@ kk_CmdBlitImage2(VkCommandBuffer commandBuffer,
+    kk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_GRAPHICS);
+ }
+ 
++void
++kk_cmd_blit_image_pq_to_linear(VkCommandBuffer commandBuffer,
++                               const VkBlitImageInfo2 *pBlitImageInfo,
++                               float scale)
++{
++   VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
++   struct kk_device *dev = kk_cmd_buffer_device(cmd);
++
++   struct kk_meta_save save;
++   kk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_GRAPHICS,
++                 "meta:wsi PQ to linear");
++   vk_meta_blit_image_pq_to_linear(&cmd->vk, &dev->meta, pBlitImageInfo,
++                                   scale);
++   kk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_GRAPHICS);
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ kk_CmdResolveImage2(VkCommandBuffer commandBuffer,
+                     const VkResolveImageInfo2 *pResolveImageInfo)
+diff --git a/src/kosmickrisp/vulkan/kk_wsi.c b/src/kosmickrisp/vulkan/kk_wsi.c
+index d86376656ef..621324d7d77 100644
+--- a/src/kosmickrisp/vulkan/kk_wsi.c
++++ b/src/kosmickrisp/vulkan/kk_wsi.c
+@@ -14,6 +14,9 @@
+ #include "kk_instance.h"
+ #include "wsi_common.h"
+ 
++#include "util/macros.h"
++#include "util/u_debug.h"
++
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+ 
+ static PFN_vkVoidFunction
+@@ -70,7 +73,7 @@ kk_bind_drawable_to_vkimage(VkImage vk_image, void *drawable)
+ 
+ static void
+ kk_wsi_cmd_blit_image(VkCommandBuffer vk_cmd, const VkBlitImageInfo2 *blit_info,
+-                      bool opaque_alpha)
++                      bool opaque_alpha, float pq_scale)
+ {
+    VK_FROM_HANDLE(kk_image, src, blit_info->srcImage);
+ 
+@@ -79,6 +82,11 @@ kk_wsi_cmd_blit_image(VkCommandBuffer vk_cmd, const VkBlitImageInfo2 *blit_info,
+     * property of the swapchain, so it never changes for a given image. */
+    src->wsi_opaque_alpha = opaque_alpha;
+ 
++   if (pq_scale > 0.0f) {
++      kk_cmd_blit_image_pq_to_linear(vk_cmd, blit_info, pq_scale);
++      return;
++   }
++
+    kk_CmdBlitImage2(vk_cmd, blit_info);
+ }
+ 
+@@ -130,6 +138,12 @@ kk_init_wsi(struct kk_physical_device *pdev)
+    wsi->metal.encode_drawable_present = kk_encode_drawable_present;
+    wsi->metal.cmd_blit_image = kk_wsi_cmd_blit_image;
+    wsi->metal.get_mtl4_command_queue = kk_get_mtl4_command_queue;
++   if (debug_get_bool_option("MESA_KK_HDR_LINEAR", false)) {
++      /* Reference white in nits, the level that maps to 1.0 on the layer. */
++      const int64_t white_nits =
++         CLAMP(debug_get_num_option("MESA_KK_EDR_WHITE", 200), 1, 10000);
++      wsi->metal.hdr10_linear_scale = 1.0f / (float)white_nits;
++   }
+    wsi->get_blit_queue = kk_get_blit_queue;
+ 
+    pdev->vk.wsi_device = wsi;
+diff --git a/src/kosmickrisp/vulkan/kk_wsi.h b/src/kosmickrisp/vulkan/kk_wsi.h
+index 0a9fbd214b3..fbe2dd1075a 100644
+--- a/src/kosmickrisp/vulkan/kk_wsi.h
++++ b/src/kosmickrisp/vulkan/kk_wsi.h
+@@ -13,4 +13,9 @@
+ VkResult kk_init_wsi(struct kk_physical_device *pdev);
+ void kk_finish_wsi(struct kk_physical_device *pdev);
+ 
++/* kk_cmd_meta.c: the WSI present blit of an HDR10 image as linear light. */
++void kk_cmd_blit_image_pq_to_linear(VkCommandBuffer cmd,
++                                    const VkBlitImageInfo2 *blit_info,
++                                    float scale);
++
+ #endif /* KK_WSI_H */
+diff --git a/src/vulkan/runtime/vk_meta.h b/src/vulkan/runtime/vk_meta.h
+index 4ebd7db0bb3..7d270c32201 100644
+--- a/src/vulkan/runtime/vk_meta.h
++++ b/src/vulkan/runtime/vk_meta.h
+@@ -353,6 +353,17 @@ void vk_meta_blit_image(struct vk_command_buffer *cmd,
+                         const VkImageBlit2 *regions,
+                         VkFilter filter);
+ 
++/* Like vk_meta_blit_image2(), but the source colour is decoded with the
++ * SMPTE ST 2084 (PQ) EOTF and written as linear light: nits times scale
++ * (scale > 0, typically 1 / reference white in nits), alpha 1. The
++ * destination must have a float format and both images a colour aspect.
++ * Used by the Metal WSI to show HDR10 swapchains on an extended-linear
++ * layer. */
++void vk_meta_blit_image_pq_to_linear(struct vk_command_buffer *cmd,
++                                     struct vk_meta_device *meta,
++                                     const VkBlitImageInfo2 *blit,
++                                     float scale);
++
+ void vk_meta_blit_image2(struct vk_command_buffer *cmd,
+                          struct vk_meta_device *meta,
+                          const VkBlitImageInfo2 *blit);
+diff --git a/src/vulkan/runtime/vk_meta_blit_resolve.c b/src/vulkan/runtime/vk_meta_blit_resolve.c
+index 474412f91c0..9bf0536d770 100644
+--- a/src/vulkan/runtime/vk_meta_blit_resolve.c
++++ b/src/vulkan/runtime/vk_meta_blit_resolve.c
+@@ -43,6 +43,10 @@ struct vk_meta_blit_key {
+    bool need_int_clamp;
+    VkFormat dst_format;
+    VkImageAspectFlags aspects;
++   /* If > 0, the source colour is SMPTE ST 2084 (PQ) encoded and is written
++    * as linear light in nits times this value, with alpha 1. Only set by
++    * vk_meta_blit_image_pq_to_linear(). */
++   float pq_scale;
+ };
+ 
+ static enum glsl_sampler_dim
+@@ -343,6 +347,32 @@ build_blit_shader(const struct vk_meta_blit_key *key)
+             val = nir_format_clamp_sint(b, val, bits);
+       }
+ 
++      if (key->pq_scale > 0.0f) {
++         /* SMPTE ST 2084 EOTF: nits = 10000 * (max(p - c1, 0) / (c2 - c3 p))
++          * ^ (1/m1) with p = e ^ (1/m2); out = nits * scale, alpha 1. */
++         const float m1 = 2610.0f / 16384.0f;
++         const float m2 = 2523.0f / 4096.0f * 128.0f;
++         const float c1 = 3424.0f / 4096.0f;
++         const float c2 = 2413.0f / 4096.0f * 32.0f;
++         const float c3 = 2392.0f / 4096.0f * 32.0f;
++         /* Both pow bases are kept above 0, so that black does not depend on
++          * how pow/log2 of 0 is evaluated; both clamps still give 0 nits
++          * after rounding to FP16. */
++         nir_def *e = nir_fmax(b, nir_fsat(b, nir_trim_vector(b, val, 3)),
++                               nir_imm_float(b, 1e-6f));
++         nir_def *p = nir_fpow(b, e, nir_imm_float(b, 1.0f / m2));
++         nir_def *num = nir_fmax(b, nir_fsub(b, p, nir_imm_float(b, c1)),
++                                 nir_imm_float(b, 0.0f));
++         nir_def *den = nir_fsub(b, nir_imm_float(b, c2),
++                                 nir_fmul_imm(b, p, c3));
++         nir_def *ratio = nir_fmax(b, nir_fdiv(b, num, den),
++                                   nir_imm_float(b, 1e-12f));
++         nir_def *l = nir_fpow(b, ratio, nir_imm_float(b, 1.0f / m1));
++         l = nir_fmul_imm(b, l, 10000.0f * key->pq_scale);
++         val = nir_vec4(b, nir_channel(b, l, 0), nir_channel(b, l, 1),
++                        nir_channel(b, l, 2), nir_imm_float(b, 1.0f));
++      }
++
+       if (key->stencil_as_discard) {
+          assert(key->aspects == VK_IMAGE_ASPECT_STENCIL_BIT);
+          nir_def *stencil_bit = nir_channel(b, z_xform, 3);
+@@ -742,18 +772,19 @@ do_blit(struct vk_command_buffer *cmd,
+    }
+ }
+ 
+-void
+-vk_meta_blit_image(struct vk_command_buffer *cmd,
+-                   struct vk_meta_device *meta,
+-                   struct vk_image *src_image,
+-                   VkFormat src_format,
+-                   VkImageLayout src_image_layout,
+-                   struct vk_image *dst_image,
+-                   VkFormat dst_format,
+-                   VkImageLayout dst_image_layout,
+-                   uint32_t region_count,
+-                   const VkImageBlit2 *regions,
+-                   VkFilter filter)
++static void
++vk_meta_blit_image_impl(struct vk_command_buffer *cmd,
++                        struct vk_meta_device *meta,
++                        struct vk_image *src_image,
++                        VkFormat src_format,
++                        VkImageLayout src_image_layout,
++                        struct vk_image *dst_image,
++                        VkFormat dst_format,
++                        VkImageLayout dst_image_layout,
++                        uint32_t region_count,
++                        const VkImageBlit2 *regions,
++                        VkFilter filter,
++                        float pq_scale)
+ {
+    struct vk_device *device = cmd->base.device;
+    VkResult result;
+@@ -772,6 +803,7 @@ vk_meta_blit_image(struct vk_command_buffer *cmd,
+    key.dim = vk_image_sampler_dim(src_image);
+    key.dst_format = dst_format;
+    key.need_int_clamp = meta->sw_clamp_int_blits && dst_format != src_format;
++   key.pq_scale = pq_scale;
+ 
+    for (uint32_t r = 0; r < region_count; r++) {
+       struct vk_meta_blit_push_data push = {0};
+@@ -843,6 +875,49 @@ vk_meta_blit_image(struct vk_command_buffer *cmd,
+    }
+ }
+ 
++void
++vk_meta_blit_image(struct vk_command_buffer *cmd,
++                   struct vk_meta_device *meta,
++                   struct vk_image *src_image,
++                   VkFormat src_format,
++                   VkImageLayout src_image_layout,
++                   struct vk_image *dst_image,
++                   VkFormat dst_format,
++                   VkImageLayout dst_image_layout,
++                   uint32_t region_count,
++                   const VkImageBlit2 *regions,
++                   VkFilter filter)
++{
++   vk_meta_blit_image_impl(cmd, meta, src_image, src_format, src_image_layout,
++                           dst_image, dst_format, dst_image_layout,
++                           region_count, regions, filter, 0.0f);
++}
++
++void
++vk_meta_blit_image_pq_to_linear(struct vk_command_buffer *cmd,
++                                struct vk_meta_device *meta,
++                                const VkBlitImageInfo2 *blit,
++                                float scale)
++{
++   VK_FROM_HANDLE(vk_image, src_image, blit->srcImage);
++   VK_FROM_HANDLE(vk_image, dst_image, blit->dstImage);
++
++   assert(scale > 0.0f);
++   assert(vk_format_is_float(dst_image->format));
++   for (uint32_t r = 0; r < blit->regionCount; r++) {
++      assert(blit->pRegions[r].srcSubresource.aspectMask ==
++             VK_IMAGE_ASPECT_COLOR_BIT);
++      assert(blit->pRegions[r].dstSubresource.aspectMask ==
++             VK_IMAGE_ASPECT_COLOR_BIT);
++   }
++
++   vk_meta_blit_image_impl(cmd, meta,
++                           src_image, src_image->format, blit->srcImageLayout,
++                           dst_image, dst_image->format, blit->dstImageLayout,
++                           blit->regionCount, blit->pRegions, blit->filter,
++                           scale);
++}
++
+ void
+ vk_meta_blit_image2(struct vk_command_buffer *cmd,
+                     struct vk_meta_device *meta,
+diff --git a/src/vulkan/wsi/wsi_common.h b/src/vulkan/wsi/wsi_common.h
+index fef8aeef8bf..f15d3d516b3 100644
+--- a/src/vulkan/wsi/wsi_common.h
++++ b/src/vulkan/wsi/wsi_common.h
+@@ -160,10 +160,18 @@ struct wsi_device {
+       /* Does not transfer the ownership to the command buffer. The command
+        * buffer must retain the drawable to ensure lifespan. */
+       void (*encode_drawable_present)(VkCommandBuffer cmd, void *drawable);
+-      /* Required to work around Metal4 presentation bug. */
++      /* Required to work around Metal4 presentation bug. pq_scale is 0 for a
++       * plain blit, see hdr10_linear_scale. */
+       void (*cmd_blit_image)(VkCommandBuffer cmd,
+                              const VkBlitImageInfo2 *blit_info,
+-                             bool opaque_alpha);
++                             bool opaque_alpha, float pq_scale);
++      /* If > 0, swapchains with VK_COLOR_SPACE_HDR10_ST2084_EXT and a 10-bit
++       * UNORM or FP16 format are presented on an FP16 extended-linear
++       * BT.2020 layer: cmd_blit_image is then called with pq_scale set to
++       * this value and must decode PQ into linear light, in nits times
++       * pq_scale (1 / reference white in nits). 0 keeps the PQ layer.
++       */
++      float hdr10_linear_scale;
+    } metal;
+ 
+ 
+diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
+index b1e3f2ec22d..0797beba42c 100644
+--- a/src/vulkan/wsi/wsi_common_metal.c
++++ b/src/vulkan/wsi/wsi_common_metal.c
+@@ -366,6 +366,11 @@ struct wsi_metal_swapchain {
+    /* VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR */
+    bool opaque_composition;
+ 
++   /* If > 0, the HDR10 images are presented as linear light: the layer is
++    * FP16 and the present blit decodes PQ, scaled by this value. See
++    * wsi_device::metal::hdr10_linear_scale. */
++   float pq_scale;
++
+    struct wsi_metal_image images[0];
+ };
+ VK_DEFINE_NONDISP_HANDLE_CASTS(wsi_metal_swapchain, base.base, VkSwapchainKHR,
+@@ -561,7 +566,8 @@ wsi_cmd_blit_image_to_image(const struct wsi_swapchain *chain,
+        * that. This is due to a Metal bug.
+        */
+       wsi->metal.cmd_blit_image(image->blit.cmd_buffers[i], &blit_info,
+-                                metal_chain->opaque_composition);
++                                metal_chain->opaque_composition,
++                                metal_chain->pq_scale);
+ 
+       img_mem_barriers[0].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+       img_mem_barriers[0].dstAccessMask = 0;
+@@ -770,6 +776,10 @@ wsi_metal_swapchain_set_hdr_metadata(struct wsi_swapchain *wsi_chain,
+ {
+    struct wsi_metal_swapchain *chain =
+       (struct wsi_metal_swapchain *)wsi_chain;
++   /* The metadata describes the PQ signal, which is decoded before it
++    * reaches the extended-linear layer, so it is not passed on. */
++   if (chain->pq_scale > 0.0f)
++      return;
+    wsi_metal_layer_set_hdr_metadata(chain->surface->pLayer, pMetadata);
+ }
+ 
+@@ -829,6 +839,26 @@ wsi_metal_create_image(const struct wsi_metal_swapchain *metal_chain,
+    /* We perform blit through rendering */
+    VkImageCreateInfo blit_create = chain->image_info.create;
+    blit_create.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
++   struct wsi_image_create_info blit_wsi;
++   VkImageUsageFlags2CreateInfoKHR blit_usage2;
++   if (metal_chain->pq_scale > 0.0f) {
++      /* The drawable is FP16 while the application's image keeps its HDR10
++       * format, so the blit target has its own format and no view formats.
++       */
++      blit_create.format = VK_FORMAT_R16G16B16A16_SFLOAT;
++      blit_create.flags &= ~(VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
++                             VK_IMAGE_CREATE_EXTENDED_USAGE_BIT);
++      blit_create.pNext = NULL;
++
++      blit_wsi = chain->image_info.wsi;
++      blit_wsi.pNext = NULL;
++      __vk_append_struct(&blit_create, &blit_wsi);
++
++      blit_usage2 = chain->image_info.usage2;
++      blit_usage2.pNext = NULL;
++      blit_usage2.usage |= VK_IMAGE_USAGE_2_COLOR_ATTACHMENT_BIT_KHR;
++      __vk_append_struct(&blit_create, &blit_usage2);
++   }
+ 
+    result = wsi->CreateImage(chain->device, &blit_create,
+                              &chain->alloc, &image->blit.image);
+@@ -874,6 +904,26 @@ wsi_metal_swapchain_destroy(struct wsi_swapchain *wsi_chain,
+    return VK_SUCCESS;
+ }
+ 
++static float
++wsi_metal_hdr10_linear_scale(const struct wsi_device *wsi_device,
++                             const VkSwapchainCreateInfoKHR *pCreateInfo)
++{
++   if (wsi_device->sw || !(wsi_device->metal.hdr10_linear_scale > 0.0f) ||
++       pCreateInfo->imageColorSpace != VK_COLOR_SPACE_HDR10_ST2084_EXT)
++      return 0.0f;
++
++   /* Formats whose values are the PQ signal itself; an sRGB format would be
++    * decoded twice. */
++   switch (pCreateInfo->imageFormat) {
++   case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
++   case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
++   case VK_FORMAT_R16G16B16A16_SFLOAT:
++      return wsi_device->metal.hdr10_linear_scale;
++   default:
++      return 0.0f;
++   }
++}
++
+ static VkResult
+ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+                                       VkDevice device,
+@@ -902,10 +952,20 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+    const bool layer_opaque = opaque_composition && wsi_device->sw;
+    const bool framebuffer_only = !wsi_device->sw;
+ 
++   /* An HDR10 swapchain can be presented as linear light: the present blit
++    * decodes PQ into an FP16 extended-linear layer. A PQ layer only gets
++    * EDR with a float format, which HDR10 swapchains rarely use.
++    */
++   const float pq_scale =
++      wsi_metal_hdr10_linear_scale(wsi_device, pCreateInfo);
++   const bool hdr_linear = pq_scale > 0.0f;
++
+    VkResult result = wsi_metal_layer_configure(metal_surface->pLayer,
+       pCreateInfo->imageExtent.width, pCreateInfo->imageExtent.height,
+-      num_images, pCreateInfo->imageFormat, pCreateInfo->imageColorSpace,
+-      layer_opaque, immediate_mode, framebuffer_only);
++      num_images,
++      hdr_linear ? VK_FORMAT_R16G16B16A16_SFLOAT : pCreateInfo->imageFormat,
++      pCreateInfo->imageColorSpace,
++      layer_opaque, immediate_mode, framebuffer_only, hdr_linear);
+    if (result != VK_SUCCESS)
+       return result;
+ 
+@@ -950,6 +1010,7 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+    chain->surface = metal_surface;
+    chain->current_image_index = 0;
+    chain->opaque_composition = opaque_composition;
++   chain->pq_scale = pq_scale;
+ 
+    chain->present_info = wsi_metal_create_present_info();
+    if (chain->present_info == NULL) {
+diff --git a/src/vulkan/wsi/wsi_common_metal_layer.h b/src/vulkan/wsi/wsi_common_metal_layer.h
+index f98fd1a1c74..d8a7ff349c2 100644
+--- a/src/vulkan/wsi/wsi_common_metal_layer.h
++++ b/src/vulkan/wsi/wsi_common_metal_layer.h
+@@ -27,7 +27,8 @@ VkResult
+ wsi_metal_layer_configure(const CAMetalLayer *metal_layer,
+    uint32_t width, uint32_t height, uint32_t image_count,
+    VkFormat format, VkColorSpaceKHR color_space,
+-   bool enable_opaque, bool enable_immediate, bool framebuffer_only);
++   bool enable_opaque, bool enable_immediate, bool framebuffer_only,
++   bool hdr_linear);
+ 
+ void
+ wsi_metal_layer_set_hdr_metadata(const CAMetalLayer *metal_layer,
+diff --git a/src/vulkan/wsi/wsi_common_metal_layer.m b/src/vulkan/wsi/wsi_common_metal_layer.m
+index 6308d70da11..551d30e8011 100644
+--- a/src/vulkan/wsi/wsi_common_metal_layer.m
++++ b/src/vulkan/wsi/wsi_common_metal_layer.m
+@@ -146,7 +146,8 @@ VkResult
+ wsi_metal_layer_configure(const CAMetalLayer *metal_layer,
+    uint32_t width, uint32_t height, uint32_t image_count,
+    VkFormat format, VkColorSpaceKHR color_space,
+-   bool enable_opaque, bool enable_immediate, bool framebuffer_only)
++   bool enable_opaque, bool enable_immediate, bool framebuffer_only,
++   bool hdr_linear)
+ {
+    @autoreleasepool {
+       MTLPixelFormat metal_format;
+@@ -160,6 +161,15 @@ wsi_metal_layer_configure(const CAMetalLayer *metal_layer,
+       if (result != VK_SUCCESS)
+          return result;
+ 
++      /* HDR10 presented as linear light: an FP16 extended-linear BT.2020
++       * layer with EDR, 1.0 being the reference white. */
++      if (hdr_linear) {
++         CGColorSpaceRelease(cg_color_space);
++         cg_color_space = CGColorSpaceCreateWithName(
++            kCGColorSpaceExtendedLinearITUR_2020);
++         wants_edr = true;
++      }
++
+       if (metal_layer.device == nil)
+          metal_layer.device = metal_layer.preferredDevice;
+ 

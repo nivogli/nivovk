@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 02:59:54 +0300
+Subject: [PATCH 15/27] kk: NR hook allocates once for a maximum size, size
+ taken per frame (fixes crash on resolution change)
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/bridge/mtl_nr.m | 12 ++++++------
+ 1 file changed, 6 insertions(+), 6 deletions(-)
+
+diff --git a/src/kosmickrisp/bridge/mtl_nr.m b/src/kosmickrisp/bridge/mtl_nr.m
+index e64817a5f9d..bdd2d24a28d 100644
+--- a/src/kosmickrisp/bridge/mtl_nr.m
++++ b/src/kosmickrisp/bridge/mtl_nr.m
+@@ -64,12 +64,12 @@ mtl_nr_encode(struct mtl_nr **out, mtl_device *device,
+       return false;
+ 
+    id<MTLTexture> tex = (id<MTLTexture>)scene;
+-   if (!nr->ctx || nr->width != width || nr->height != height) {
++   if (!nr->ctx) {
++      const uint32_t cw = (uint32_t)(getenv("MESA_KK_NR_MAX_W") ? atoi(getenv("MESA_KK_NR_MAX_W")) : 1920);
++      const uint32_t ch = (uint32_t)(getenv("MESA_KK_NR_MAX_H") ? atoi(getenv("MESA_KK_NR_MAX_H")) : 1088);
+       const char *dir = getenv("MESA_KK_NR_DIR");
+       char err[512] = "";
+-      if (nr->ctx)
+-         nr->destroy(nr->ctx);
+-      nr->ctx = dir ? nr->create((id<MTLDevice>)device, dir, width, height, err, sizeof(err)) : NULL;
++      nr->ctx = dir ? nr->create((id<MTLDevice>)device, dir, cw, ch, err, sizeof(err)) : NULL;
+       if (!nr->ctx) {
+          mesa_logw("create failed (%s)", dir ? err : "MESA_KK_NR_DIR unset");
+          nr->failed = true;
+@@ -77,7 +77,7 @@ mtl_nr_encode(struct mtl_nr **out, mtl_device *device,
+       }
+       nr->width = width;
+       nr->height = height;
+-      mesa_logi("created %ux%u, scene format %lu usage 0x%lx", width, height,
++      mesa_logi("created for up to %ux%u, scene format %lu usage 0x%lx", cw, ch,
+                 (unsigned long)tex.pixelFormat, (unsigned long)tex.usage);
+    }
+ 
+@@ -93,7 +93,7 @@ mtl_nr_encode(struct mtl_nr **out, mtl_device *device,
+    };
+    const int rc = nr->encode(nr->ctx, (id<MTL4CommandBuffer>)cmd_buf, tex, &p);
+    if (rc == 0) {
+-      mesa_logw_once("scene texture format %lu unsupported", (unsigned long)tex.pixelFormat);
++      mesa_logw_once("scene %lux%lu format %lu unsupported or larger than MESA_KK_NR_MAX_W/H", (unsigned long)tex.width, (unsigned long)tex.height, (unsigned long)tex.pixelFormat);
+       return false;
+    }
+    if (verbose && (++nr->encodes % 120) == 1)

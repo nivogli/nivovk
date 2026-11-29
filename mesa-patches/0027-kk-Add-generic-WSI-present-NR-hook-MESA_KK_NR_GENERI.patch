@@ -1,0 +1,331 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 15:08:35 +0300
+Subject: [PATCH 27/27] kk: Add generic WSI-present NR hook
+ (MESA_KK_NR_GENERIC=1)
+
+Enable Open NivoANE v1.0, Color & Clarity, and .cube LUTs on any Vulkan /
+DX12 / DX11 game without DLSS/NGX or NVIDIA vendor spoofing.
+
+- Force late_drawable in wsi_common_metal.c when MESA_KK_NR_GENERIC=1.
+- In kk_wsi_cmd_blit_image, when no DLSS/MetalFX frame ran within the last
+  8 presents, blit swapchain src -> internal RGBA16F VkImage (Pass 1),
+  run mtl_nr_encode in-place (Pass 2), and KK meta draw -> drawable (Pass 3).
+- Reset NR history cleanly on generic <-> DLSS transitions; wait queue idle
+  before resizing/destroying the intermediate image; bump default NR max
+  context to 3840x2160.
+- Also drop unused fail_query_table label in kk_device.c.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/bridge/mtl_nr.m         |   4 +-
+ src/kosmickrisp/vulkan/kk_cmd_metalfx.c |  23 ++++
+ src/kosmickrisp/vulkan/kk_device.c      |   1 -
+ src/kosmickrisp/vulkan/kk_device.h      |   7 ++
+ src/kosmickrisp/vulkan/kk_wsi.c         | 155 ++++++++++++++++++++++++
+ src/vulkan/wsi/wsi_common_metal.c       |   4 +-
+ 6 files changed, 190 insertions(+), 4 deletions(-)
+
+diff --git a/src/kosmickrisp/bridge/mtl_nr.m b/src/kosmickrisp/bridge/mtl_nr.m
+index 93b2aa3330d..edb16ca9b50 100644
+--- a/src/kosmickrisp/bridge/mtl_nr.m
++++ b/src/kosmickrisp/bridge/mtl_nr.m
+@@ -98,8 +98,8 @@ mtl_nr_encode(struct mtl_nr **out, mtl_device *device,
+ 
+    id<MTLTexture> tex = (id<MTLTexture>)scene;
+    if (!nr->ctx) {
+-      const uint32_t def_w = tex.width > 3072 ? (uint32_t)tex.width : 3072;
+-      const uint32_t def_h = tex.height > 2048 ? (uint32_t)tex.height : 2048;
++      const uint32_t def_w = tex.width > 3840 ? (uint32_t)tex.width : 3840;
++      const uint32_t def_h = tex.height > 2160 ? (uint32_t)tex.height : 2160;
+       const uint32_t cw = (uint32_t)(getenv("MESA_KK_NR_MAX_W") ? atoi(getenv("MESA_KK_NR_MAX_W")) : def_w);
+       const uint32_t ch = (uint32_t)(getenv("MESA_KK_NR_MAX_H") ? atoi(getenv("MESA_KK_NR_MAX_H")) : def_h);
+       const char *dir = getenv("MESA_KK_NR_DIR");
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_metalfx.c b/src/kosmickrisp/vulkan/kk_cmd_metalfx.c
+index 256f3685454..67962ee197b 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_metalfx.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_metalfx.c
+@@ -168,6 +168,12 @@ kk_cmd_metalfx_intercept(struct kk_cmd_buffer *cmd,
+     * bilinear residual blur. */
+    if (nr_pre_mfx) {
+       cs_end(cmd);
++      p_atomic_set(&dev->mfx.last_mfx_present_seq,
++                   p_atomic_read(&dev->mfx.present_seq));
++      if (dev->mfx.last_nr_was_generic) {
++         nr_params.reset = true;
++         dev->mfx.last_nr_was_generic = false;
++      }
+       nr_params.placement = 1;
+       mtl_nr_encode(&dev->mfx.nr, dev->mtl_handle, cmd->metal.cmd_buf,
+                     color->planes[0].mtl_handle,
+@@ -203,6 +209,12 @@ kk_cmd_metalfx_intercept(struct kk_cmd_buffer *cmd,
+        * BEFORE interpolation so FG interpolates the NR-enhanced image. */
+       if (dev->mfx.nr_enabled && !nr_pre_mfx) {
+          simple_mtx_lock(&dev->mfx.lock);
++         p_atomic_set(&dev->mfx.last_mfx_present_seq,
++                      p_atomic_read(&dev->mfx.present_seq));
++         if (dev->mfx.last_nr_was_generic) {
++            nr_params.reset = true;
++            dev->mfx.last_nr_was_generic = false;
++         }
+          nr_params.placement = 0;
+          mtl_nr_encode(&dev->mfx.nr, dev->mtl_handle, cmd->metal.cmd_buf,
+                        output->planes[0].mtl_handle,
+@@ -279,6 +291,7 @@ kk_device_metalfx_init(struct kk_device *dev)
+    dev->mfx.log = debug_get_bool_option("MESA_KK_MFX_LOG", false);
+    simple_mtx_init(&dev->mfx.lock, mtx_plain);
+    dev->mfx.nr_enabled = dev->mfx.enabled && debug_get_bool_option("MESA_KK_NR", false);
++   dev->mfx.nr_generic = debug_get_bool_option("MESA_KK_NR_GENERIC", false);
+    dev->mfx.nr_paper_white = debug_get_num_option("MESA_KK_NR_PAPER_X100", 100) / 100.0f;
+    dev->mfx.nr_strength = debug_get_num_option("MESA_KK_NR_STRENGTH_X100", 100) / 100.0f;
+    if (dev->mfx.enabled) {
+@@ -301,6 +314,16 @@ kk_device_metalfx_finish(struct kk_device *dev)
+                 (uint64_t)p_atomic_read(&dev->mfx.push_v1_calls),
+                 (uint64_t)p_atomic_read(&dev->mfx.push_v2_calls));
+    }
++   if (dev->mfx.gen_img != VK_NULL_HANDLE) {
++      dev->vk.dispatch_table.DestroyImage(kk_device_to_handle(dev),
++                                          dev->mfx.gen_img, NULL);
++      dev->mfx.gen_img = VK_NULL_HANDLE;
++   }
++   if (dev->mfx.gen_mem != VK_NULL_HANDLE) {
++      dev->vk.dispatch_table.FreeMemory(kk_device_to_handle(dev),
++                                        dev->mfx.gen_mem, NULL);
++      dev->mfx.gen_mem = VK_NULL_HANDLE;
++   }
+    mtl_nr_destroy(&dev->mfx.nr);
+    mtl_metalfx_cache_destroy(&dev->mfx.cache);
+    if (dev->mfx.fence)
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index 5e2eae524af..2d8ac6dc404 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -523,7 +523,6 @@ fail_ts:
+    }
+    util_vma_heap_finish(&dev->ts.vma);
+    simple_mtx_destroy(&dev->ts.lock);
+-fail_query_table:
+    kk_query_table_finish(dev, &dev->occlusion_queries);
+ fail_meta:
+    kk_device_finish_meta(dev);
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+index aef86d43aa1..30c7de951ae 100644
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -154,8 +154,15 @@ struct kk_device {
+       PFN_vkCmdPushConstants next_push_constants;
+       PFN_vkCmdPushConstants2KHR next_push_constants2;
+       bool nr_enabled;
++      bool nr_generic;
+       float nr_paper_white, nr_strength;
+       struct mtl_nr *nr;
++      uint64_t present_seq;
++      uint64_t last_mfx_present_seq;
++      bool last_nr_was_generic;
++      VkImage gen_img;
++      VkDeviceMemory gen_mem;
++      uint32_t gen_w, gen_h;
+    } mfx;
+ };
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_wsi.c b/src/kosmickrisp/vulkan/kk_wsi.c
+index 625a2639ac0..6e927f7b603 100644
+--- a/src/kosmickrisp/vulkan/kk_wsi.c
++++ b/src/kosmickrisp/vulkan/kk_wsi.c
+@@ -19,6 +19,7 @@
+ #include "util/u_debug.h"
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
++#include "kosmickrisp/bridge/mtl_nr.h"
+ 
+ static PFN_vkVoidFunction
+ kk_instance_get_proc_addr_unchecked(const struct vk_instance *instance,
+@@ -72,17 +73,171 @@ kk_bind_drawable_to_vkimage(VkImage vk_image, void *drawable)
+    return VK_SUCCESS;
+ }
+ 
++static bool
++kk_wsi_ensure_gen_nr_image(struct kk_device *dev, uint32_t w, uint32_t h)
++{
++   if (dev->mfx.gen_img != VK_NULL_HANDLE &&
++       dev->mfx.gen_w == w && dev->mfx.gen_h == h)
++      return true;
++
++   VkDevice vk_dev = kk_device_to_handle(dev);
++   if (dev->mfx.gen_img != VK_NULL_HANDLE) {
++      if (dev->has_queue) {
++         simple_mtx_unlock(&dev->mfx.lock);
++         dev->vk.dispatch_table.QueueWaitIdle(vk_queue_to_handle(&dev->queue.vk));
++         simple_mtx_lock(&dev->mfx.lock);
++      }
++      if (dev->mfx.gen_img != VK_NULL_HANDLE) {
++         dev->vk.dispatch_table.DestroyImage(vk_dev, dev->mfx.gen_img, NULL);
++         dev->mfx.gen_img = VK_NULL_HANDLE;
++      }
++      if (dev->mfx.gen_mem != VK_NULL_HANDLE) {
++         dev->vk.dispatch_table.FreeMemory(vk_dev, dev->mfx.gen_mem, NULL);
++         dev->mfx.gen_mem = VK_NULL_HANDLE;
++      }
++      dev->mfx.gen_w = 0;
++      dev->mfx.gen_h = 0;
++   }
++
++   const VkImageCreateInfo img_info = {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
++      .imageType = VK_IMAGE_TYPE_2D,
++      .format = VK_FORMAT_R16G16B16A16_SFLOAT,
++      .extent = {w, h, 1},
++      .mipLevels = 1,
++      .arrayLayers = 1,
++      .samples = VK_SAMPLE_COUNT_1_BIT,
++      .tiling = VK_IMAGE_TILING_OPTIMAL,
++      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
++               VK_IMAGE_USAGE_SAMPLED_BIT |
++               VK_IMAGE_USAGE_STORAGE_BIT |
++               VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
++               VK_IMAGE_USAGE_TRANSFER_DST_BIT,
++      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
++   };
++
++   VkImage img = VK_NULL_HANDLE;
++   if (dev->vk.dispatch_table.CreateImage(vk_dev, &img_info, NULL, &img) !=
++       VK_SUCCESS)
++      return false;
++
++   VkMemoryRequirements2 reqs = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
++   };
++   const VkImageMemoryRequirementsInfo2 req_info = {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
++      .image = img,
++   };
++   dev->vk.dispatch_table.GetImageMemoryRequirements2(vk_dev, &req_info, &reqs);
++   if (reqs.memoryRequirements.memoryTypeBits == 0) {
++      dev->vk.dispatch_table.DestroyImage(vk_dev, img, NULL);
++      return false;
++   }
++
++   const VkMemoryAllocateInfo alloc_info = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++      .allocationSize = reqs.memoryRequirements.size,
++      .memoryTypeIndex = (uint32_t)(ffs(reqs.memoryRequirements.memoryTypeBits) - 1),
++   };
++   VkDeviceMemory mem = VK_NULL_HANDLE;
++   if (dev->vk.dispatch_table.AllocateMemory(vk_dev, &alloc_info, NULL, &mem) !=
++       VK_SUCCESS) {
++      dev->vk.dispatch_table.DestroyImage(vk_dev, img, NULL);
++      return false;
++   }
++
++   const VkBindImageMemoryInfo bind_info = {
++      .sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO,
++      .image = img,
++      .memory = mem,
++      .memoryOffset = 0,
++   };
++   if (dev->vk.dispatch_table.BindImageMemory2(vk_dev, 1, &bind_info) !=
++       VK_SUCCESS) {
++      dev->vk.dispatch_table.DestroyImage(vk_dev, img, NULL);
++      dev->vk.dispatch_table.FreeMemory(vk_dev, mem, NULL);
++      return false;
++   }
++
++   dev->mfx.gen_img = img;
++   dev->mfx.gen_mem = mem;
++   dev->mfx.gen_w = w;
++   dev->mfx.gen_h = h;
++   return true;
++}
++
+ static void
+ kk_wsi_cmd_blit_image(VkCommandBuffer vk_cmd, const VkBlitImageInfo2 *blit_info,
+                       bool opaque_alpha, float pq_scale)
+ {
++   VK_FROM_HANDLE(kk_cmd_buffer, cmd, vk_cmd);
+    VK_FROM_HANDLE(kk_image, src, blit_info->srcImage);
++   VK_FROM_HANDLE(kk_image, dst, blit_info->dstImage);
++   struct kk_device *dev = kk_cmd_buffer_device(cmd);
+ 
+    /* The blit samples the source through a view the meta path creates for
+     * itself, and that view is where the alpha gets dropped. The value is a
+     * property of the swapchain, so it never changes for a given image. */
+    src->wsi_opaque_alpha = opaque_alpha;
+ 
++   uint64_t seq = p_atomic_inc_return(&dev->mfx.present_seq);
++   uint64_t last_mfx = p_atomic_read(&dev->mfx.last_mfx_present_seq);
++   if (dev->mfx.nr_generic && seq > 8 && (seq - last_mfx) > 8 &&
++       blit_info->regionCount == 1 &&
++       dst->vk.extent.width >= 64 && dst->vk.extent.height >= 64) {
++      const uint32_t w = dst->vk.extent.width;
++      const uint32_t h = dst->vk.extent.height;
++      simple_mtx_lock(&dev->mfx.lock);
++      if (kk_wsi_ensure_gen_nr_image(dev, w, h)) {
++         VK_FROM_HANDLE(kk_image, gen_img, dev->mfx.gen_img);
++         gen_img->wsi_opaque_alpha = opaque_alpha;
++
++         /* Pass 1: decode/blit swapchain src -> linear FP16 intermediate. */
++         VkBlitImageInfo2 to_gen = *blit_info;
++         to_gen.dstImage = dev->mfx.gen_img;
++         to_gen.dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++         if (pq_scale > 0.0f)
++            kk_cmd_blit_image_pq_to_linear(vk_cmd, &to_gen, pq_scale);
++         else
++            kk_CmdBlitImage2(vk_cmd, &to_gen);
++
++         /* Pass 2: run Open NivoANE / Color / LUTs in place on FP16 intermediate. */
++         cs_end(cmd);
++         float pw = dev->mfx.nr_paper_white;
++         if (pq_scale > 0.0f && pw <= 1.0f)
++            pw = 2.5f;
++         struct mtl_nr_params nr_params = {
++            .paper_white = pw,
++            .strength = dev->mfx.nr_strength,
++            .pre_exposure = 1.0f,
++            .seed = (unsigned)seq,
++            .reset = !dev->mfx.last_nr_was_generic,
++            .content_width = w,
++            .content_height = h,
++         };
++         dev->mfx.last_nr_was_generic = true;
++         mtl_nr_encode(&dev->mfx.nr, dev->mtl_handle, cmd->metal.cmd_buf,
++                       gen_img->planes[0].mtl_handle, NULL, NULL,
++                       w, h, &nr_params, dev->mfx.log);
++
++         /* Pass 3: KK meta fullscreen draw from FP16 intermediate -> drawable. */
++         VkImageBlit2 from_reg = blit_info->pRegions[0];
++         from_reg.srcSubresource = from_reg.dstSubresource;
++         from_reg.srcOffsets[0] = from_reg.dstOffsets[0];
++         from_reg.srcOffsets[1] = from_reg.dstOffsets[1];
++         VkBlitImageInfo2 from_gen = *blit_info;
++         from_gen.srcImage = dev->mfx.gen_img;
++         from_gen.srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++         from_gen.pRegions = &from_reg;
++         kk_CmdBlitImage2(vk_cmd, &from_gen);
++
++         simple_mtx_unlock(&dev->mfx.lock);
++         return;
++      }
++      simple_mtx_unlock(&dev->mfx.lock);
++   }
++
+    if (pq_scale > 0.0f) {
+       kk_cmd_blit_image_pq_to_linear(vk_cmd, blit_info, pq_scale);
+       return;
+diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
+index 65de65c0176..1b1a5b46237 100644
+--- a/src/vulkan/wsi/wsi_common_metal.c
++++ b/src/vulkan/wsi/wsi_common_metal.c
+@@ -1304,9 +1304,11 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+    const char *late = getenv("MESA_KK_LATE_DRAWABLE");
+    const char *interp = getenv("MESA_KK_MFX_INTERP");
+    const char *mfx = getenv("MESA_KK_MFX");
++   const char *nr_gen = getenv("MESA_KK_NR_GENERIC");
+    chain->interp_enabled = !is_sw_driver && interp && atoi(interp) && mfx && atoi(mfx) &&
+       wsi_device->metal.note_hdr_image;
+-   chain->late_drawable = !is_sw_driver && ((late && atoi(late)) || chain->interp_enabled) &&
++   chain->late_drawable = !is_sw_driver &&
++      ((late && atoi(late)) || chain->interp_enabled || (nr_gen && atoi(nr_gen))) &&
+       !(pCreateInfo->flags & VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT) &&
+       !vk_dev->enabled_extensions.GOOGLE_display_timing;
+    chain->interp_enabled &= chain->late_drawable;

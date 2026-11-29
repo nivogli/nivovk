@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 18:41:40 +0300
+Subject: [PATCH 20/27] kk/nr: bump default max W/H to 3072x2048 for full
+ Retina Post-MFX
+
+---
+ src/kosmickrisp/bridge/mtl_nr.m | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/src/kosmickrisp/bridge/mtl_nr.m b/src/kosmickrisp/bridge/mtl_nr.m
+index 401a1e9a366..5266d3e145f 100644
+--- a/src/kosmickrisp/bridge/mtl_nr.m
++++ b/src/kosmickrisp/bridge/mtl_nr.m
+@@ -73,8 +73,8 @@ mtl_nr_encode(struct mtl_nr **out, mtl_device *device,
+ 
+    id<MTLTexture> tex = (id<MTLTexture>)scene;
+    if (!nr->ctx) {
+-      const uint32_t def_w = tex.width > 2560 ? (uint32_t)tex.width : 2560;
+-      const uint32_t def_h = tex.height > 1600 ? (uint32_t)tex.height : 1600;
++      const uint32_t def_w = tex.width > 3072 ? (uint32_t)tex.width : 3072;
++      const uint32_t def_h = tex.height > 2048 ? (uint32_t)tex.height : 2048;
+       const uint32_t cw = (uint32_t)(getenv("MESA_KK_NR_MAX_W") ? atoi(getenv("MESA_KK_NR_MAX_W")) : def_w);
+       const uint32_t ch = (uint32_t)(getenv("MESA_KK_NR_MAX_H") ? atoi(getenv("MESA_KK_NR_MAX_H")) : def_h);
+       const char *dir = getenv("MESA_KK_NR_DIR");

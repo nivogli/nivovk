@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 18:13:40 +0300
+Subject: [PATCH 19/27] kk/nr: nanosecond+inode ctrl.txt polling and
+ Retina-sized default max W/H
+
+---
+ src/kosmickrisp/bridge/mtl_nr.m | 20 ++++++++++++++------
+ 1 file changed, 14 insertions(+), 6 deletions(-)
+
+diff --git a/src/kosmickrisp/bridge/mtl_nr.m b/src/kosmickrisp/bridge/mtl_nr.m
+index e4502749174..401a1e9a366 100644
+--- a/src/kosmickrisp/bridge/mtl_nr.m
++++ b/src/kosmickrisp/bridge/mtl_nr.m
+@@ -73,8 +73,10 @@ mtl_nr_encode(struct mtl_nr **out, mtl_device *device,
+ 
+    id<MTLTexture> tex = (id<MTLTexture>)scene;
+    if (!nr->ctx) {
+-      const uint32_t cw = (uint32_t)(getenv("MESA_KK_NR_MAX_W") ? atoi(getenv("MESA_KK_NR_MAX_W")) : 1920);
+-      const uint32_t ch = (uint32_t)(getenv("MESA_KK_NR_MAX_H") ? atoi(getenv("MESA_KK_NR_MAX_H")) : 1088);
++      const uint32_t def_w = tex.width > 2560 ? (uint32_t)tex.width : 2560;
++      const uint32_t def_h = tex.height > 1600 ? (uint32_t)tex.height : 1600;
++      const uint32_t cw = (uint32_t)(getenv("MESA_KK_NR_MAX_W") ? atoi(getenv("MESA_KK_NR_MAX_W")) : def_w);
++      const uint32_t ch = (uint32_t)(getenv("MESA_KK_NR_MAX_H") ? atoi(getenv("MESA_KK_NR_MAX_H")) : def_h);
+       const char *dir = getenv("MESA_KK_NR_DIR");
+       char err[512] = "";
+       nr->ctx = dir ? nr->create((id<MTLDevice>)device, dir, cw, ch, err, sizeof(err)) : NULL;
+@@ -122,7 +124,9 @@ bool
+ mtl_nr_is_pre_mfx(void)
+ {
+    static bool init, pre_mfx, env_default;
+-   static time_t mt;
++   static ino_t ino;
++   static time_t mt_sec;
++   static long mt_nsec;
+    static unsigned checks;
+    if (!init) {
+       init = true;
+@@ -130,7 +134,7 @@ mtl_nr_is_pre_mfx(void)
+       env_default = e && atoi(e) != 0;
+       pre_mfx = env_default;
+    }
+-   if ((++checks % 15) == 1) {
++   if ((++checks % 4) == 1) {
+       const char *path = getenv("MESA_KK_NR_CTRL");
+       char def[1024];
+       if (!path) {
+@@ -139,8 +143,12 @@ mtl_nr_is_pre_mfx(void)
+          path = def;
+       }
+       struct stat st;
+-      if (stat(path, &st) == 0 && st.st_mtime != mt) {
+-         mt = st.st_mtime;
++      if (stat(path, &st) == 0 &&
++          (st.st_ino != ino || st.st_mtimespec.tv_sec != mt_sec ||
++           st.st_mtimespec.tv_nsec != mt_nsec)) {
++         ino = st.st_ino;
++         mt_sec = st.st_mtimespec.tv_sec;
++         mt_nsec = st.st_mtimespec.tv_nsec;
+          bool cur = env_default;
+          FILE *f = fopen(path, "r");
+          if (f) {

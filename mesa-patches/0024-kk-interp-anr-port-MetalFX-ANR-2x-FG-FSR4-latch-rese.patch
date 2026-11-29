@@ -1,0 +1,2140 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 12:19:23 +0300
+Subject: [PATCH 24/27] kk-interp+anr: port MetalFX/ANR 2x FG + FSR4 latch
+ reset + KKb6 variant onto upstream main
+
+---
+ src/kosmickrisp/bridge/mtl_metalfx.h       |  39 ++
+ src/kosmickrisp/bridge/mtl_metalfx.m       | 466 ++++++++++++++-
+ src/kosmickrisp/bridge/mtl_nr.h            |   2 +
+ src/kosmickrisp/bridge/mtl_nr.m            |  65 ++-
+ src/kosmickrisp/bridge/stubs/mtl_metalfx.c |  40 ++
+ src/kosmickrisp/bridge/stubs/mtl_nr.c      |  18 +
+ src/kosmickrisp/vulkan/kk_cmd_buffer.c     |   2 +
+ src/kosmickrisp/vulkan/kk_cmd_buffer.h     |   7 +
+ src/kosmickrisp/vulkan/kk_cmd_dispatch.c   |  35 +-
+ src/kosmickrisp/vulkan/kk_cmd_interp.c     | 646 +++++++++++++++++++++
+ src/kosmickrisp/vulkan/kk_cmd_interp.h     |  97 ++++
+ src/kosmickrisp/vulkan/kk_cmd_metalfx.c    |  18 +-
+ src/kosmickrisp/vulkan/kk_device.c         |   4 +
+ src/kosmickrisp/vulkan/kk_device.h         |   2 +
+ src/kosmickrisp/vulkan/kk_image.c          |   3 +
+ src/kosmickrisp/vulkan/kk_image.h          |   3 +
+ src/kosmickrisp/vulkan/kk_image_view.c     |   4 +
+ src/kosmickrisp/vulkan/kk_queue.c          |   3 +
+ src/kosmickrisp/vulkan/kk_shader.c         |   3 +
+ src/kosmickrisp/vulkan/kk_shader.h         |   1 +
+ src/kosmickrisp/vulkan/kk_wsi.c            |  11 +
+ src/kosmickrisp/vulkan/meson.build         |   1 +
+ src/vulkan/wsi/kk_perf_variant.h           |   2 +-
+ src/vulkan/wsi/wsi_common.c                |  23 +-
+ src/vulkan/wsi/wsi_common.h                |   7 +
+ src/vulkan/wsi/wsi_common_metal.c          | 111 +++-
+ src/vulkan/wsi/wsi_common_private.h        |   2 +
+ 27 files changed, 1594 insertions(+), 21 deletions(-)
+ create mode 100644 src/kosmickrisp/vulkan/kk_cmd_interp.c
+ create mode 100644 src/kosmickrisp/vulkan/kk_cmd_interp.h
+
+diff --git a/src/kosmickrisp/bridge/mtl_metalfx.h b/src/kosmickrisp/bridge/mtl_metalfx.h
+index 3451c2d2d44..1bc966aee48 100644
+--- a/src/kosmickrisp/bridge/mtl_metalfx.h
++++ b/src/kosmickrisp/bridge/mtl_metalfx.h
+@@ -38,4 +38,43 @@ bool mtl_metalfx_temporal_encode(struct mtl_metalfx_cache **cache,
+ 
+ void mtl_metalfx_cache_destroy(struct mtl_metalfx_cache **cache);
+ 
++struct mtl_metalfx_interp_params {
++   mtl_texture *color;
++   mtl_texture *prev_color;
++   mtl_texture *depth;
++   mtl_texture *motion;
++   mtl_texture *output;
++   uint32_t content_width, content_height;
++   float jitter_x, jitter_y;
++   float motion_scale_x, motion_scale_y;
++   float delta_time, near_plane, far_plane, fov, aspect;
++   bool depth_reversed;
++   bool reset;
++};
++
++/* The frame interpolator (MESA_KK_MFX_INTERP=1). *interp is the caller's cache:
++ * created on first use, rebuilt when a size or format changes. Returns false if
++ * it can't be made or can't take these textures; *fresh says a new one was made
++ * and history is gone. *color_usage and *output_usage are what the caller's own
++ * textures need. */
++bool mtl_metalfx_interp_prepare(void **interp, mtl_device *device,
++                                mtl_compiler *compiler, mtl_texture *output,
++                                mtl_texture *depth, mtl_texture *motion,
++                                bool *fresh, uint64_t *color_usage,
++                                uint64_t *output_usage);
++void mtl_metalfx_interp_encode(void *interp, mtl_device *device,
++                               mtl_command_buffer *cmd_buf, mtl_fence *fence,
++                               const struct mtl_metalfx_interp_params *params);
++void mtl_metalfx_interp_destroy(void **interp, mtl_device *device);
++
++/* A private texture of the format and size of like, for the interpolator's own
++ * images. The caller makes it resident. */
++bool mtl_metalfx_texture_matches(mtl_texture *texture, mtl_texture *like,
++                                 uint64_t usage);
++mtl_texture *mtl_metalfx_new_texture_like(mtl_device *device, mtl_texture *like,
++                                          uint64_t usage);
++
++/* Presents a drawable whose work the queue already committed and signalled. */
++void mtl_metalfx_present_drawable(void *drawable);
++
+ #endif /* MTL_METALFX_H */
+diff --git a/src/kosmickrisp/bridge/mtl_metalfx.m b/src/kosmickrisp/bridge/mtl_metalfx.m
+index 5b5c2da834d..1bd63938e9c 100644
+--- a/src/kosmickrisp/bridge/mtl_metalfx.m
++++ b/src/kosmickrisp/bridge/mtl_metalfx.m
+@@ -231,7 +231,7 @@ fsr4_try_encode(struct mtl_metalfx_cache *c, mtl_device *device,
+                 const struct mtl_metalfx_params *p, unsigned n, bool verbose)
+ {
+    const struct kk_fsr4_lib *lib = fsr4_get_lib();
+-   if (!lib->loaded || c->fsr4_failed)
++   if (!lib->loaded)
+       return false;
+ 
+    id<MTLDevice> dev = (id<MTLDevice>)device;
+@@ -242,8 +242,12 @@ fsr4_try_encode(struct mtl_metalfx_cache *c, mtl_device *device,
+             lib->invalidate((void *)dev, (void *)c);
+          c->fsr4_active = false;
+       }
++      c->fsr4_failed = false;
++      c->fsr4_consec_fails = 0;
+       return false;
+    }
++   if (c->fsr4_failed)
++      return false;
+ 
+    id<MTLTexture> color = (id<MTLTexture>)p->color;
+    id<MTLTexture> depth = (id<MTLTexture>)p->depth;
+@@ -612,3 +616,463 @@ mtl_metalfx_cache_destroy(struct mtl_metalfx_cache **cache)
+       *cache = NULL;
+    }
+ }
++
++#define KK_FSR4_ANR_FG_ABI 1u
++
++struct kk_anr_frame {
++   uint32_t struct_size, abi_version;
++   void *device, *command_buffer, *owner;
++   void *color, *previous_color, *depth, *motion, *output, *ui, *fence;
++   uint32_t rw, rh, uw, uh;
++   float motion_scale_x, motion_scale_y, jitter_x, jitter_y;
++   float near_plane, far_plane, delta_time, field_of_view, aspect_ratio;
++   int reset, depth_reversed, ui_composited;
++   int color_encoding;
++};
++
++_Static_assert(sizeof(struct kk_anr_frame) == 160, "anr frame ABI");
++_Static_assert(offsetof(struct kk_anr_frame, device) == 8, "anr device off");
++_Static_assert(offsetof(struct kk_anr_frame, color) == 32, "anr color off");
++_Static_assert(offsetof(struct kk_anr_frame, rw) == 88, "anr rw off");
++_Static_assert(offsetof(struct kk_anr_frame, motion_scale_x) == 104, "anr mv off");
++_Static_assert(offsetof(struct kk_anr_frame, reset) == 140, "anr reset off");
++_Static_assert(offsetof(struct kk_anr_frame, color_encoding) == 152, "anr enc off");
++
++typedef int (*kk_anr_encode_fn)(const struct kk_anr_frame *);
++typedef void (*kk_anr_invalidate_fn)(void *, void *);
++typedef void (*kk_anr_release_fn)(void *, void *);
++typedef void (*kk_anr_set_mode_fn)(int);
++
++struct kk_anr_lib {
++   int anr_env; /* 0 = off, 1 = ctrl.txt, 2 = force */
++   bool anr_ready;
++   kk_anr_encode_fn anr_encode;
++   kk_anr_invalidate_fn anr_invalidate;
++   kk_anr_release_fn anr_release;
++   kk_anr_set_mode_fn anr_set_mode;
++};
++
++static const struct kk_anr_lib *
++anr_get_lib(void)
++{
++   static struct kk_anr_lib g_lib;
++   static dispatch_once_t once;
++   dispatch_once(&once, ^{
++      const char *ea = getenv("MESA_KK_ANR");
++      if (!ea || !ea[0] || strcmp(ea, "0") == 0)
++         return;
++      g_lib.anr_env = (strcmp(ea, "force") == 0) ? 2 : 1;
++
++      const char *root = getenv("FSR4_ROOT");
++      const char *anr_rt = getenv("FSR4_ANR_RUNTIME");
++      if (!root || !root[0] || !anr_rt || !anr_rt[0]) {
++         mesa_logw("MESA_KK_ANR set but FSR4_ROOT or FSR4_ANR_RUNTIME unset");
++         return;
++      }
++
++      char default_path[1024];
++      const char *path = getenv("MESA_KK_FSR4_LIB");
++      if (!path || !path[0]) {
++         const char *home = getenv("HOME");
++         if (!home || !home[0])
++            return;
++         snprintf(default_path, sizeof(default_path),
++                  "%s/nr-local/fsr4-mac/libfsr4_kk.dylib", home);
++         path = default_path;
++      }
++
++      void *h = dlopen(path, RTLD_NOW);
++      if (!h) {
++         mesa_logw("MESA_KK_ANR: dlopen(%s) failed: %s", path, dlerror());
++         return;
++      }
++      g_lib.anr_encode = (kk_anr_encode_fn)dlsym(h, "fsr4_anr_encode_frame");
++      g_lib.anr_invalidate = (kk_anr_invalidate_fn)dlsym(h, "fsr4_anr_invalidate_owner");
++      g_lib.anr_release = (kk_anr_release_fn)dlsym(h, "fsr4_anr_release_owner");
++      g_lib.anr_set_mode = (kk_anr_set_mode_fn)dlsym(h, "fsr4_anr_set_mode");
++      if (g_lib.anr_encode) {
++         if (g_lib.anr_set_mode)
++            g_lib.anr_set_mode(1); /* 2x ANR */
++         g_lib.anr_ready = true;
++         mesa_logi("MESA_KK_ANR: loaded %s (mode=%s)", path,
++                   g_lib.anr_env == 2 ? "force" : "ctrl");
++      }
++   });
++   return &g_lib;
++}
++
++struct kk_anr_ctrl_poll {
++   unsigned checks;
++   ino_t ino;
++   time_t sec;
++   long nsec;
++   bool want;
++};
++
++static bool
++anr_poll_want(struct kk_anr_ctrl_poll *p, int env_mode)
++{
++   if (env_mode == 2)
++      return true;
++   if (p->checks++ % 30 != 0)
++      return p->want;
++
++   char default_ctrl[1024];
++   const char *path = getenv("MESA_KK_ANR_CTRL");
++   if (!path || !path[0]) {
++      const char *home = getenv("HOME");
++      if (!home || !home[0])
++         return p->want;
++      snprintf(default_ctrl, sizeof(default_ctrl), "%s/nr-local/ctrl.txt", home);
++      path = default_ctrl;
++   }
++
++   struct stat st;
++   if (stat(path, &st) != 0)
++      return p->want;
++   if (st.st_ino == p->ino && st.st_mtimespec.tv_sec == p->sec &&
++       st.st_mtimespec.tv_nsec == p->nsec)
++      return p->want;
++
++   p->ino = st.st_ino;
++   p->sec = st.st_mtimespec.tv_sec;
++   p->nsec = st.st_mtimespec.tv_nsec;
++
++   FILE *f = fopen(path, "r");
++   if (!f)
++      return p->want;
++   bool want = false;
++   char line[256];
++   while (fgets(line, sizeof(line), f)) {
++      if (strncmp(line, "fg_engine=", 10) == 0) {
++         want = (strncmp(line + 10, "anr", 3) == 0);
++         break;
++      }
++   }
++   fclose(f);
++   if (want != p->want) {
++      mesa_logi("MESA_KK_ANR: live fg_engine -> %s", want ? "anr" : "metalfx");
++      p->want = want;
++   }
++   return p->want;
++}
++
++struct kk_interp_state {
++   id<MTL4FXFrameInterpolator> fi;
++   bool anr_active;
++   bool anr_used_ever;
++   bool anr_failed;
++   bool force_mfx_reset;
++   unsigned anr_consec_fails;
++   struct kk_anr_ctrl_poll ctrl;
++};
++
++static Class
++metalfx_interp_descriptor_class(void)
++{
++   metalfx_descriptor_class();
++   return NSClassFromString(@"MTLFXFrameInterpolatorDescriptor");
++}
++
++bool
++mtl_metalfx_interp_prepare(void **interp, mtl_device *device,
++                           mtl_compiler *compiler, mtl_texture *output_tex,
++                           mtl_texture *depth_tex, mtl_texture *motion_tex,
++                           bool *fresh, uint64_t *color_usage,
++                           uint64_t *output_usage)
++{
++   @autoreleasepool {
++      id<MTLDevice> dev = (id<MTLDevice>)device;
++      id<MTLTexture> output = (id<MTLTexture>)output_tex;
++      id<MTLTexture> depth = (id<MTLTexture>)depth_tex;
++      id<MTLTexture> motion = (id<MTLTexture>)motion_tex;
++      struct kk_interp_state *st = (struct kk_interp_state *)*interp;
++      if (!st) {
++         st = calloc(1, sizeof(*st));
++         if (!st)
++            return false;
++         *interp = st;
++      }
++      id<MTL4FXFrameInterpolator> fi = st->fi;
++      *fresh = false;
++
++      if (!fi || fi.outputWidth != output.width ||
++          fi.outputHeight != output.height || fi.inputWidth != depth.width ||
++          fi.inputHeight != depth.height ||
++          fi.colorTextureFormat != output.pixelFormat ||
++          fi.depthTextureFormat != depth.pixelFormat ||
++          fi.motionTextureFormat != motion.pixelFormat) {
++         if (st->anr_used_ever && device) {
++            const struct kk_anr_lib *lib = anr_get_lib();
++            if (lib->anr_ready && lib->anr_release)
++               lib->anr_release((void *)device, (void *)st);
++            st->anr_active = false;
++            st->anr_used_ever = false;
++         }
++         [fi release];
++         fi = nil;
++         st->fi = nil;
++         *fresh = true;
++         Class cls = metalfx_interp_descriptor_class();
++         if (cls && [cls supportsMetal4FX:dev]) {
++            MTLFXFrameInterpolatorDescriptor *d = [[cls alloc] init];
++            d.colorTextureFormat = output.pixelFormat;
++            d.outputTextureFormat = output.pixelFormat;
++            d.depthTextureFormat = depth.pixelFormat;
++            d.motionTextureFormat = motion.pixelFormat;
++            d.inputWidth = depth.width;
++            d.inputHeight = depth.height;
++            d.outputWidth = output.width;
++            d.outputHeight = output.height;
++            fi = [d newFrameInterpolatorWithDevice:dev
++                                          compiler:(id<MTL4Compiler>)compiler];
++            [d release];
++         }
++         st->fi = fi;
++         mesa_logi("interpolator colour %lux%lu fmt %lu, depth %lux%lu fmt %lu, motion fmt %lu: %s",
++                   (unsigned long)output.width, (unsigned long)output.height,
++                   (unsigned long)output.pixelFormat, (unsigned long)depth.width,
++                   (unsigned long)depth.height, (unsigned long)depth.pixelFormat,
++                   (unsigned long)motion.pixelFormat, fi ? "created" : "FAILED");
++      }
++      if (!fi)
++         return false;
++
++      if ((depth.usage & fi.depthTextureUsage) != fi.depthTextureUsage ||
++          (motion.usage & fi.motionTextureUsage) != fi.motionTextureUsage) {
++         return false;
++      }
++      *color_usage = fi.colorTextureUsage | MTLTextureUsageShaderRead;
++      *output_usage = fi.outputTextureUsage | MTLTextureUsageShaderWrite;
++      return true;
++   }
++}
++
++static int
++anr_color_encoding(MTLPixelFormat fmt)
++{
++   switch (fmt) {
++   case MTLPixelFormatRGBA8Unorm:
++   case MTLPixelFormatRGBA8Unorm_sRGB:
++   case MTLPixelFormatBGRA8Unorm:
++   case MTLPixelFormatBGRA8Unorm_sRGB:
++      return 1;
++   case MTLPixelFormatRGB10A2Unorm:
++   case MTLPixelFormatBGR10A2Unorm:
++      return 2;
++   default:
++      return 0;
++   }
++}
++
++static bool
++anr_try_encode(struct kk_interp_state *st, mtl_device *device,
++               mtl_command_buffer *cmd_buf, mtl_fence *fence,
++               const struct mtl_metalfx_interp_params *p)
++{
++   const struct kk_anr_lib *lib = anr_get_lib();
++   if (!lib->anr_ready || !device)
++      return false;
++
++   const bool want = anr_poll_want(&st->ctrl, lib->anr_env);
++   if (!want) {
++      if (st->anr_active) {
++         if (lib->anr_invalidate)
++            lib->anr_invalidate((void *)device, (void *)st);
++         st->anr_active = false;
++         st->force_mfx_reset = true;
++      }
++      st->anr_failed = false;
++      st->anr_consec_fails = 0;
++      return false;
++   }
++   if (st->anr_failed)
++      return false;
++
++   id<MTLTexture> color = (id<MTLTexture>)p->color;
++   id<MTLTexture> prev = (id<MTLTexture>)p->prev_color;
++   id<MTLTexture> depth = (id<MTLTexture>)p->depth;
++   id<MTLTexture> motion = (id<MTLTexture>)p->motion;
++   id<MTLTexture> output = (id<MTLTexture>)p->output;
++   if (!fsr4_tex_ok(color, MTLTextureUsageShaderRead) ||
++       !fsr4_tex_ok(depth, MTLTextureUsageShaderRead) ||
++       !fsr4_tex_ok(motion, MTLTextureUsageShaderRead) ||
++       !fsr4_tex_ok(output, MTLTextureUsageShaderWrite))
++      return false;
++
++   if (depth.pixelFormat == MTLPixelFormatDepth32Float ||
++       depth.pixelFormat == MTLPixelFormatDepth32Float_Stencil8) {
++      st->force_mfx_reset = true;
++      return false;
++   }
++
++   const uint32_t uw = (uint32_t)output.width;
++   const uint32_t uh = (uint32_t)output.height;
++   const uint32_t rw = (p->content_width && p->content_width <= uw)
++                          ? p->content_width
++                          : (uint32_t)depth.width;
++   const uint32_t rh = (p->content_height && p->content_height <= uh)
++                          ? p->content_height
++                          : (uint32_t)depth.height;
++   if (!rw || !rh || rw > uw || rh > uh ||
++       !isfinite(p->motion_scale_x) || !isfinite(p->motion_scale_y) ||
++       p->motion_scale_x == 0.0f || p->motion_scale_y == 0.0f)
++      return false;
++
++   struct kk_anr_frame f;
++   memset(&f, 0, sizeof(f));
++   f.struct_size = (uint32_t)sizeof(f);
++   f.abi_version = KK_FSR4_ANR_FG_ABI;
++   f.device = (void *)device;
++   f.command_buffer = (void *)cmd_buf;
++   f.owner = (void *)st;
++   f.color = (void *)color;
++   f.previous_color = (void *)prev;
++   f.depth = (void *)depth;
++   f.motion = (void *)motion;
++   f.output = (void *)output;
++   f.ui = NULL;
++   f.fence = (void *)fence;
++   f.rw = rw;
++   f.rh = rh;
++   f.uw = uw;
++   f.uh = uh;
++   f.motion_scale_x = p->motion_scale_x;
++   f.motion_scale_y = p->motion_scale_y;
++   f.jitter_x = p->jitter_x;
++   f.jitter_y = p->jitter_y;
++   f.near_plane = (isfinite(p->near_plane) && p->near_plane > 0.0f) ? p->near_plane : 0.1f;
++   f.far_plane = (isfinite(p->far_plane) && p->far_plane > f.near_plane) ? p->far_plane : 10000.0f;
++   f.delta_time = (isfinite(p->delta_time) && p->delta_time > 0.0f) ? p->delta_time : (1.0f / 60.0f);
++   f.field_of_view = p->fov;
++   f.aspect_ratio = p->aspect;
++   f.reset = (p->reset || !st->anr_active) ? 1 : 0;
++   f.depth_reversed = p->depth_reversed ? 1 : 0;
++   f.ui_composited = 0;
++   f.color_encoding = anr_color_encoding(color.pixelFormat);
++
++   const int rc = lib->anr_encode(&f);
++   if (rc == 1) {
++      if (!st->anr_active)
++         mesa_logi("ANR 2x active (%ux%u -> %ux%u enc=%d)", rw, rh, uw, uh, f.color_encoding);
++      st->anr_active = true;
++      st->anr_used_ever = true;
++      st->anr_consec_fails = 0;
++      return true;
++   }
++   if (rc == 2) {
++      st->anr_used_ever = true;
++      st->anr_consec_fails = 0;
++      st->force_mfx_reset = true;
++      return false;
++   }
++
++   if (++st->anr_consec_fails >= 3) {
++      mesa_logw("ANR encode failed (consec=%u); latching fallback to MetalFX", st->anr_consec_fails);
++      st->anr_failed = true;
++   }
++   if (st->anr_active) {
++      if (lib->anr_invalidate)
++         lib->anr_invalidate((void *)device, (void *)st);
++      st->anr_active = false;
++      st->force_mfx_reset = true;
++   }
++   return false;
++}
++
++void
++mtl_metalfx_interp_encode(void *interp, mtl_device *device,
++                          mtl_command_buffer *cmd_buf, mtl_fence *fence,
++                          const struct mtl_metalfx_interp_params *p)
++{
++   @autoreleasepool {
++      struct kk_interp_state *st = (struct kk_interp_state *)interp;
++      if (!st || !st->fi)
++         return;
++
++      if (anr_try_encode(st, device, cmd_buf, fence, p))
++         return;
++
++      id<MTL4FXFrameInterpolator> fi = st->fi;
++      fi.colorTexture = (id<MTLTexture>)p->color;
++      fi.prevColorTexture = (id<MTLTexture>)p->prev_color;
++      fi.depthTexture = (id<MTLTexture>)p->depth;
++      fi.motionTexture = (id<MTLTexture>)p->motion;
++      fi.outputTexture = (id<MTLTexture>)p->output;
++      fi.uiTexture = nil;
++      fi.motionVectorScaleX = p->motion_scale_x;
++      fi.motionVectorScaleY = p->motion_scale_y;
++      fi.jitterOffsetX = p->jitter_x;
++      fi.jitterOffsetY = p->jitter_y;
++      fi.deltaTime = p->delta_time;
++      fi.nearPlane = p->near_plane;
++      fi.farPlane = p->far_plane;
++      fi.fieldOfView = p->fov;
++      fi.aspectRatio = p->aspect;
++      fi.depthReversed = p->depth_reversed;
++      fi.shouldResetHistory = (p->reset || st->force_mfx_reset) ? YES : NO;
++      st->force_mfx_reset = false;
++      fi.contentWidth = p->content_width;
++      fi.contentHeight = p->content_height;
++      fi.fence = (id<MTLFence>)fence;
++      [fi encodeToCommandBuffer:(id<MTL4CommandBuffer>)cmd_buf];
++      fi.colorTexture = nil;
++      fi.prevColorTexture = nil;
++      fi.depthTexture = nil;
++      fi.motionTexture = nil;
++      fi.outputTexture = nil;
++   }
++}
++
++void
++mtl_metalfx_interp_destroy(void **interp, mtl_device *device)
++{
++   if (!interp || !*interp)
++      return;
++   @autoreleasepool {
++      struct kk_interp_state *st = (struct kk_interp_state *)*interp;
++      if (st->anr_used_ever && device) {
++         const struct kk_anr_lib *lib = anr_get_lib();
++         if (lib->anr_ready && lib->anr_release)
++            lib->anr_release((void *)device, (void *)st);
++      }
++      [st->fi release];
++      free(st);
++      *interp = NULL;
++   }
++}
++
++bool
++mtl_metalfx_texture_matches(mtl_texture *texture, mtl_texture *like_tex,
++                            uint64_t usage)
++{
++   id<MTLTexture> t = (id<MTLTexture>)texture;
++   id<MTLTexture> like = (id<MTLTexture>)like_tex;
++   return t.pixelFormat == like.pixelFormat && t.width == like.width &&
++          t.height == like.height && (t.usage & usage) == usage;
++}
++
++mtl_texture *
++mtl_metalfx_new_texture_like(mtl_device *device, mtl_texture *like_tex,
++                             uint64_t usage)
++{
++   @autoreleasepool {
++      id<MTLTexture> like = (id<MTLTexture>)like_tex;
++      MTLTextureDescriptor *td = [MTLTextureDescriptor
++         texture2DDescriptorWithPixelFormat:like.pixelFormat
++                                      width:like.width
++                                     height:like.height
++                                  mipmapped:NO];
++      td.usage = (MTLTextureUsage)usage | MTLTextureUsageShaderRead;
++      td.storageMode = MTLStorageModePrivate;
++      return (mtl_texture *)[(id<MTLDevice>)device newTextureWithDescriptor:td];
++   }
++}
++
++void
++mtl_metalfx_present_drawable(void *drawable)
++{
++   @autoreleasepool {
++      [(id<MTLDrawable>)drawable present];
++   }
++}
+diff --git a/src/kosmickrisp/bridge/mtl_nr.h b/src/kosmickrisp/bridge/mtl_nr.h
+index 85232152ccc..357113281f0 100644
+--- a/src/kosmickrisp/bridge/mtl_nr.h
++++ b/src/kosmickrisp/bridge/mtl_nr.h
+@@ -44,6 +44,8 @@ bool mtl_nr_encode(struct mtl_nr **nr, mtl_device *device,
+ /* Live check for Pre-MetalFX ("Neural Upstream") vs Post-MetalFX placement.
+  * Defaults to MESA_KK_NR_PRE_MFX env; live-overridden by placement=pre|post in ctrl.txt. */
+ bool mtl_nr_is_pre_mfx(void);
++bool mtl_nr_is_fg_enabled(void);
++double mtl_nr_fg_slow_s(void);
+ 
+ void mtl_nr_destroy(struct mtl_nr **nr);
+ 
+diff --git a/src/kosmickrisp/bridge/mtl_nr.m b/src/kosmickrisp/bridge/mtl_nr.m
+index 8e543c0b010..93b2aa3330d 100644
+--- a/src/kosmickrisp/bridge/mtl_nr.m
++++ b/src/kosmickrisp/bridge/mtl_nr.m
+@@ -165,10 +165,11 @@ mtl_nr_encode(struct mtl_nr **out, mtl_device *device,
+    return true;
+ }
+ 
+-bool
+-mtl_nr_is_pre_mfx(void)
++static void
++mtl_nr_poll_ctrl(bool *out_pre_mfx, bool *out_fg, double *out_fg_slow_s)
+ {
+-   static bool init, pre_mfx, env_default;
++   static bool init, pre_mfx, env_pre_default, fg_on, env_fg_default;
++   static double fg_slow_s, env_slow_default;
+    static ino_t ino;
+    static time_t mt_sec;
+    static long mt_nsec;
+@@ -176,8 +177,14 @@ mtl_nr_is_pre_mfx(void)
+    if (!init) {
+       init = true;
+       const char *e = getenv("MESA_KK_NR_PRE_MFX");
+-      env_default = e && atoi(e) != 0;
+-      pre_mfx = env_default;
++      env_pre_default = e && atoi(e) != 0;
++      pre_mfx = env_pre_default;
++      const char *fge = getenv("MESA_KK_MFX_INTERP");
++      env_fg_default = fge && atoi(fge) != 0;
++      fg_on = env_fg_default;
++      const char *se = getenv("MESA_KK_INTERP_SLOW_MS");
++      env_slow_default = (se && atof(se) > 0.0) ? (atof(se) * 1e-3) : 0.10;
++      fg_slow_s = env_slow_default;
+    }
+    if ((++checks % 4) == 1) {
+       const char *path = getenv("MESA_KK_NR_CTRL");
+@@ -194,22 +201,56 @@ mtl_nr_is_pre_mfx(void)
+          ino = st.st_ino;
+          mt_sec = st.st_mtimespec.tv_sec;
+          mt_nsec = st.st_mtimespec.tv_nsec;
+-         bool cur = env_default;
++         bool cur_pre = env_pre_default;
++         bool cur_fg = env_fg_default;
++         double cur_slow = env_slow_default;
+          FILE *f = fopen(path, "r");
+          if (f) {
+             char k[64], v[64], line[256];
+             while (fgets(line, sizeof(line), f)) {
+-               if (sscanf(line, " %63[^=]=%63s", k, v) == 2 &&
+-                   !strcmp(k, "placement")) {
+-                  cur = !strcmp(v, "pre");
+-               }
++               if (sscanf(line, " %63[^=]=%63s", k, v) != 2)
++                  continue;
++               if (!strcmp(k, "placement"))
++                  cur_pre = !strcmp(v, "pre");
++               else if (!strcmp(k, "fg"))
++                  cur_fg = (!strcmp(v, "on") || atoi(v) != 0);
++               else if (!strcmp(k, "fg_slow") && atof(v) > 0.0)
++                  cur_slow = atof(v) * 1e-3;
+             }
+             fclose(f);
+          }
+-         pre_mfx = cur;
++         pre_mfx = cur_pre;
++         fg_on = cur_fg;
++         fg_slow_s = cur_slow;
+       }
+    }
+-   return pre_mfx;
++   if (out_pre_mfx) *out_pre_mfx = pre_mfx;
++   if (out_fg) *out_fg = fg_on;
++   if (out_fg_slow_s) *out_fg_slow_s = fg_slow_s;
++}
++
++bool
++mtl_nr_is_pre_mfx(void)
++{
++   bool pre = false;
++   mtl_nr_poll_ctrl(&pre, NULL, NULL);
++   return pre;
++}
++
++bool
++mtl_nr_is_fg_enabled(void)
++{
++   bool fg = true;
++   mtl_nr_poll_ctrl(NULL, &fg, NULL);
++   return fg;
++}
++
++double
++mtl_nr_fg_slow_s(void)
++{
++   double s = 0.10;
++   mtl_nr_poll_ctrl(NULL, NULL, &s);
++   return s;
+ }
+ 
+ void
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_metalfx.c b/src/kosmickrisp/bridge/stubs/mtl_metalfx.c
+index 529423cc382..fc30fd173c6 100644
+--- a/src/kosmickrisp/bridge/stubs/mtl_metalfx.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_metalfx.c
+@@ -19,3 +19,43 @@ void
+ mtl_metalfx_cache_destroy(struct mtl_metalfx_cache **cache)
+ {
+ }
++
++bool
++mtl_metalfx_interp_prepare(void **interp, mtl_device *device,
++                           mtl_compiler *compiler, mtl_texture *output,
++                           mtl_texture *depth, mtl_texture *motion, bool *fresh,
++                           uint64_t *color_usage, uint64_t *output_usage)
++{
++   return false;
++}
++
++void
++mtl_metalfx_interp_encode(void *interp, mtl_device *device,
++                          mtl_command_buffer *cmd_buf, mtl_fence *fence,
++                          const struct mtl_metalfx_interp_params *params)
++{
++}
++
++void
++mtl_metalfx_interp_destroy(void **interp, mtl_device *device)
++{
++}
++
++bool
++mtl_metalfx_texture_matches(mtl_texture *texture, mtl_texture *like,
++                            uint64_t usage)
++{
++   return false;
++}
++
++mtl_texture *
++mtl_metalfx_new_texture_like(mtl_device *device, mtl_texture *like,
++                             uint64_t usage)
++{
++   return NULL;
++}
++
++void
++mtl_metalfx_present_drawable(void *drawable)
++{
++}
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_nr.c b/src/kosmickrisp/bridge/stubs/mtl_nr.c
+index 55fb4f28e45..ee2362991b4 100644
+--- a/src/kosmickrisp/bridge/stubs/mtl_nr.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_nr.c
+@@ -16,6 +16,24 @@ mtl_nr_encode(struct mtl_nr **nr, mtl_device *device,
+    return false;
+ }
+ 
++bool
++mtl_nr_is_pre_mfx(void)
++{
++   return false;
++}
++
++bool
++mtl_nr_is_fg_enabled(void)
++{
++   return false;
++}
++
++double
++mtl_nr_fg_slow_s(void)
++{
++   return 0.10;
++}
++
+ void
+ mtl_nr_destroy(struct mtl_nr **nr)
+ {
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index bb7ba434dcc..851f506855c 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -115,6 +115,7 @@ kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
+ {
+    struct kk_cmd_buffer *cmd =
+       container_of(vk_cmd_buffer, struct kk_cmd_buffer, vk);
++   kk_cmd_interp_reset(cmd);
+    struct kk_cmd_pool *pool = kk_cmd_buffer_pool(cmd);
+ 
+    if (cmd->drawable)
+@@ -200,6 +201,7 @@ alloc_fail:
+ static void
+ kk_reset_cmd_buffer_internal(struct kk_cmd_buffer *cmd)
+ {
++   kk_cmd_interp_reset(cmd);
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+ 
+    /* Ensure closed command buffer so we can start it again */
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+index 28baaa9fc1f..c46410c01fb 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -265,6 +265,13 @@ struct kk_cmd_buffer {
+    struct util_dynarray post_render_writes;
+ 
+    void *drawable;
++   void *interp_chain;
++   VkImage interp_target;
++   uint64_t interp_generation;
++   unsigned interp_cur;
++   bool interp_history;
++   bool interp_recorded;
++   bool interp_replay;
+    mtl_argument_table *argument_table;
+ 
+    struct {
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_dispatch.c b/src/kosmickrisp/vulkan/kk_cmd_dispatch.c
+index c3f5e1040ff..340919e56c0 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_dispatch.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_dispatch.c
+@@ -18,7 +18,8 @@
+ #include "vk_common_entrypoints.h"
+ 
+ static void
+-kk_flush_compute_state(struct kk_cmd_buffer *cmd)
++kk_flush_compute_state_with_pipeline(struct kk_cmd_buffer *cmd,
++                                     mtl_compute_pipeline_state *pipeline)
+ {
+    mtl_compute_encoder *encoder = cs_get_compute(cmd);
+ 
+@@ -36,8 +37,24 @@ kk_flush_compute_state(struct kk_cmd_buffer *cmd)
+    if (desc->root.addr)
+       kk_cmd_bind_root_to_argument_table(cmd, desc->root.addr);
+ 
+-   mtl_compute_set_pipeline_state(
+-      encoder, cmd->state.shaders[MESA_SHADER_COMPUTE]->pipeline.cs);
++   mtl_compute_set_pipeline_state(encoder, pipeline);
++}
++
++static void
++kk_flush_compute_state(struct kk_cmd_buffer *cmd)
++{
++   kk_flush_compute_state_with_pipeline(
++      cmd, cmd->state.shaders[MESA_SHADER_COMPUTE]->pipeline.cs);
++}
++
++/* The bound state is still the game's, and the flush binds it on any encoder. */
++void
++kk_cmd_interp_replay(struct kk_cmd_buffer *cmd,
++                     const struct kk_interp_dispatch *dispatch)
++{
++   kk_flush_compute_state_with_pipeline(cmd, dispatch->pipeline);
++   mtl_dispatch_threads(cs_get_compute(cmd), dispatch->grid, dispatch->local);
++   kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_DISPATCH);
+ }
+ 
+ static void
+@@ -115,6 +132,18 @@ kk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX,
+          .z = groupCountZ * local_size.z,
+       };
+ 
++      struct kk_device *dev = kk_cmd_buffer_device(cmd);
++      if (unlikely(dev->interp.enabled) && p_atomic_read(&dev->interp.active)) {
++         const struct kk_interp_dispatch replay = {
++            .pipeline = cs->pipeline.cs,
++            .grid = grid_size,
++            .local = local_size,
++         };
++         kk_cmd_interp_dispatch(cmd, &replay);
++         /* It may have ended this encoder. */
++         encoder = cs_get_compute(cmd);
++      }
++
+       kk_flush_compute_state(cmd);
+       mtl_dispatch_threads(encoder, grid_size, local_size);
+    }
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_interp.c b/src/kosmickrisp/vulkan/kk_cmd_interp.c
+new file mode 100644
+index 00000000000..0492cc007a5
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_cmd_interp.c
+@@ -0,0 +1,646 @@
++/*
++ * Copyright 2026 Sercan Firat, Nivogli
++ * SPDX-License-Identifier: MIT
++ */
++
++/* MetalFX frame interpolation for HDR-linear swapchains, MESA_KK_MFX_INTERP=1
++ * with MESA_KK_MFX=1 and MESA_KK_HDR_LINEAR=1. The interpolator works on the
++ * MetalFX output (MO). The game's own tone map and upscale (c1: reads MO, writes
++ * SCENE) and composite with the HUD (c8: reads SCENE, writes the swapchain
++ * image) then run twice, once on the generated frame, so the HUD doesn't move:
++ *
++ * after the scale: copy MO -> hist[cur]; interpolate hist[prev], hist[cur] -> G
++ * at c1: copy G -> MO; dispatch -> SCENE is generated; copy SCENE -> Sgen;
++ *        copy hist[cur] -> MO; the game's own dispatch
++ * at c8: copy SCENE -> Sreal; copy Sgen -> SCENE;
++ *        dispatch -> swapchain image is generated; copy PQ to per-image scratch;
++ *        copy Sreal -> SCENE; the game's own dispatch
++ *
++ * WSI takes both drawables at present after the producer is submitted. Each
++ * record is paired with its swapchain image's acquire generation. A Metal 4
++ * compute encoder can run its copies and dispatches
++ * concurrently, so each step that depends on the one before has its own
++ * encoder: the end-of-encoder barrier orders them.
++ */
++
++#include "kk_cmd_buffer.h"
++#include "kk_cmd_interp.h"
++#include "kosmickrisp/bridge/mtl_nr.h"
++#include "kk_descriptor_set.h"
++#include "kk_descriptor_set_layout.h"
++#include "kk_device.h"
++#include "kk_image.h"
++#include "kk_image_view.h"
++#include "kk_shader.h"
++
++#include "kosmickrisp/bridge/mtl_bridge.h"
++#include "kosmickrisp/bridge/mtl_metalfx.h"
++#include "kosmickrisp/bridge/mtl_sync.h"
++
++#include "util/hash_table.h"
++#include "util/macros.h"
++#include "util/os_time.h"
++#include "util/u_atomic.h"
++#include "util/u_debug.h"
++
++#include "wsi_common.h"
++
++#include <stdio.h>
++#include <string.h>
++
++#define KK_INTERP_MAX_ARRAY    16
++#define KK_INTERP_MAX_FOUND    32
++#define KK_INTERP_SLOW_S       0.05
++#define KK_INTERP_LOG_NS       5000000000ll
++
++/* Metal's MTLTextureUsageShaderRead */
++#define KK_INTERP_USAGE_SHADER_READ 1ull
++
++static void
++kk_interp_table_set(struct kk_device_interp *it, uint64_t id, void *image)
++{
++   if (id)
++      _mesa_hash_table_u64_insert(it->images, id, image);
++}
++
++void
++kk_interp_view_init(struct kk_device *dev, struct kk_image_view *view,
++                    struct kk_image *image)
++{
++   struct kk_device_interp *it = &dev->interp;
++   if (likely(!it->enabled))
++      return;
++
++   simple_mtx_lock(&it->table_lock);
++   for (uint8_t p = 0; p < view->plane_count; p++) {
++      kk_interp_table_set(it, view->planes[p].sampled_gpu_resource_id, image);
++      kk_interp_table_set(it, view->planes[p].storage_gpu_resource_id, image);
++   }
++   simple_mtx_unlock(&it->table_lock);
++}
++
++void
++kk_interp_view_finish(struct kk_device *dev, struct kk_image_view *view)
++{
++   struct kk_device_interp *it = &dev->interp;
++   if (likely(!it->enabled))
++      return;
++
++   simple_mtx_lock(&it->table_lock);
++   for (uint8_t p = 0; p < view->plane_count; p++) {
++      if (view->planes[p].sampled_gpu_resource_id)
++         _mesa_hash_table_u64_remove(it->images,
++                                     view->planes[p].sampled_gpu_resource_id);
++      if (view->planes[p].storage_gpu_resource_id)
++         _mesa_hash_table_u64_remove(it->images,
++                                     view->planes[p].storage_gpu_resource_id);
++   }
++   simple_mtx_unlock(&it->table_lock);
++}
++
++void
++kk_device_interp_init(struct kk_device *dev)
++{
++   struct kk_device_interp *it = &dev->interp;
++   simple_mtx_init(&it->lock, mtx_plain);
++   simple_mtx_init(&it->table_lock, mtx_plain);
++   util_dynarray_init(&it->retired, NULL);
++   if (dev->mfx.enabled && debug_get_bool_option("MESA_KK_MFX_INTERP", false)) {
++      it->images = _mesa_hash_table_u64_create(NULL);
++      it->enabled = it->images != NULL;
++      it->reset_pending = true;
++      fprintf(stderr, "[kk-interp] on\n");
++   }
++}
++
++static void
++kk_interp_drop_texture(struct kk_device *dev, mtl_texture *texture)
++{
++   simple_mtx_lock(&dev->residency_set.mutex);
++   mtl_residency_set_remove_allocation(dev->residency_set.handle, texture);
++   simple_mtx_unlock(&dev->residency_set.mutex);
++   mtl_release(texture);
++}
++
++void
++kk_device_interp_finish(struct kk_device *dev)
++{
++   struct kk_device_interp *it = &dev->interp;
++   mtl_texture *const textures[] = { it->hist[0], it->hist[1], it->gen, it->sgen,
++                                     it->sreal };
++   for (unsigned i = 0; i < ARRAY_SIZE(textures); i++) {
++      if (textures[i])
++         kk_interp_drop_texture(dev, textures[i]);
++   }
++   util_dynarray_foreach(&it->retired, mtl_texture *, texture)
++      kk_interp_drop_texture(dev, *texture);
++   util_dynarray_fini(&it->retired);
++   if (it->interpolator)
++      mtl_metalfx_interp_destroy(&it->interpolator, dev->mtl_handle);
++   if (it->history_output)
++      mtl_release(it->history_output);
++   if (it->images)
++      _mesa_hash_table_u64_destroy(it->images);
++   it->enabled = false;
++   simple_mtx_destroy(&it->table_lock);
++   simple_mtx_destroy(&it->lock);
++}
++
++/* A texture of ours, resident: as on V19k, one that isn't page-faults. The old
++ * one may be in use by a frame in flight, so it waits for device destroy. Size
++ * changes are rare. Sets *rebuilt on a change. */
++static bool
++kk_interp_ensure(struct kk_device *dev, mtl_texture **texture, mtl_texture *like,
++                 uint64_t usage, bool *rebuilt)
++{
++   struct kk_device_interp *it = &dev->interp;
++   if (*texture && mtl_metalfx_texture_matches(*texture, like, usage))
++      return true;
++   if (*texture)
++      util_dynarray_append(&it->retired, *texture);
++
++   *texture = mtl_metalfx_new_texture_like(dev->mtl_handle, like, usage);
++   if (!*texture)
++      return false;
++   simple_mtx_lock(&dev->residency_set.mutex);
++   mtl_residency_set_add_allocation(dev->residency_set.handle, *texture);
++   simple_mtx_unlock(&dev->residency_set.mutex);
++   *rebuilt = true;
++   return true;
++}
++
++static struct mtl_size
++kk_interp_size(const struct kk_image *image)
++{
++   return (struct mtl_size){ image->vk.extent.width, image->vk.extent.height, 1 };
++}
++
++static void
++kk_interp_copy_on(mtl_compute_encoder *encoder, mtl_texture *src,
++                  mtl_texture *dst, struct mtl_size size)
++{
++   const struct mtl_origin zero = { 0, 0, 0 };
++   mtl_copy_from_texture_to_texture(encoder, src, 0, 0, zero, size, dst, 0, 0,
++                                    zero);
++}
++
++/* A step of its own: its encoder's end barrier orders it against the next. */
++static void
++kk_interp_copy(struct kk_cmd_buffer *cmd, mtl_texture *src, mtl_texture *dst,
++               struct mtl_size size)
++{
++   kk_interp_copy_on(cs_get_compute(cmd), src, dst, size);
++   cs_end(cmd);
++}
++
++void
++kk_cmd_interp_reset(struct kk_cmd_buffer *cmd)
++{
++   struct kk_device_interp *it = &kk_cmd_buffer_device(cmd)->interp;
++   if (!it->enabled)
++      return;
++   simple_mtx_lock(&it->lock);
++   if (it->owner == cmd) {
++      it->owner = NULL;
++      it->have_prev = false;
++      it->reset_pending = true;
++      it->gen_ready = it->sgen_ready = false;
++      p_atomic_set(&it->active, 0);
++   }
++   cmd->interp_chain = NULL;
++   cmd->interp_history = cmd->interp_recorded = cmd->interp_replay = false;
++   simple_mtx_unlock(&it->lock);
++}
++
++void
++kk_cmd_interp_submitted(struct kk_cmd_buffer *cmd, bool replay)
++{
++   struct kk_device_interp *it = &kk_cmd_buffer_device(cmd)->interp;
++   simple_mtx_lock(&it->lock);
++   if (replay) {
++      it->have_prev = false;
++      it->reset_pending = true;
++   }
++   if (it->owner == cmd) {
++      it->cur = cmd->interp_cur;
++      it->have_prev = cmd->interp_history && !replay;
++      it->owner = NULL;
++      it->gen_ready = it->sgen_ready = false;
++      p_atomic_set(&it->active, 0);
++   }
++   if (cmd->interp_chain)
++      wsi_metal_interp_publish(cmd->interp_chain, cmd->interp_target,
++                               replay ? 0 : cmd->interp_generation,
++                               cmd->interp_recorded && !replay);
++   simple_mtx_unlock(&it->lock);
++}
++
++static void
++kk_interp_log(struct kk_device_interp *it, int64_t now)
++{
++   if (!it->log_ns)
++      it->log_ns = now;
++   const int64_t elapsed = now - it->log_ns;
++   if (elapsed < KK_INTERP_LOG_NS)
++      return;
++
++   const double s = elapsed * 1e-9;
++   fprintf(stderr,
++           "[kk-interp] %.1f s: scale recordings %u (%.1f/s) generated recordings %u, frame %.2f ms, "
++           "skips: first %u reset %u slow %u noC1 %u noScene %u noC8 %u noTarget %u owner %u\n",
++           s, it->rendered, it->rendered / s, it->generated,
++           it->rendered ? it->frame_s * 1000.0 / it->rendered : 0.0,
++           it->skip_first, it->skip_reset, it->skip_slow, it->skip_c1,
++           it->skip_scene, it->skip_c8, it->skip_drawable, it->skip_owner);
++   it->log_ns = now;
++   it->rendered = it->generated = 0;
++   it->frame_s = 0.0;
++   it->skip_first = it->skip_reset = it->skip_slow = it->skip_c1 = 0;
++   it->skip_scene = it->skip_c8 = it->skip_drawable = 0;
++   it->skip_owner = 0;
++}
++
++void
++kk_cmd_interp_after_scale(struct kk_cmd_buffer *cmd, struct kk_image *output,
++                          struct kk_image *depth, struct kk_image *motion,
++                          const struct mtl_metalfx_params *params,
++                          mtl_fence *fence)
++{
++   struct kk_device *dev = kk_cmd_buffer_device(cmd);
++   struct kk_device_interp *it = &dev->interp;
++
++   simple_mtx_lock(&it->lock);
++   /* Shared temporal scratch is safe only for one recording owner. Vulkan
++    * rerecords execute ordinary game draws and invalidate history at submit. */
++   if (!p_atomic_read(&it->hdr_images)) {
++      it->have_prev = false;
++      goto out;
++   }
++   if (cmd->interp_replay || (it->owner && it->owner != cmd)) {
++      it->skip_owner++;
++      kk_interp_log(it, os_time_get_nano());
++      goto out;
++   }
++   if (it->owner == cmd) {
++      it->gen_ready = it->sgen_ready = false;
++      cmd->interp_recorded = cmd->interp_history = false;
++      it->have_prev = false;
++      p_atomic_set(&it->active, 0);
++      goto out;
++   }
++   it->owner = cmd;
++   if (it->failed)
++      goto out;
++
++   const int64_t now = os_time_get_nano();
++   const double dt = it->last_ns ? (now - it->last_ns) * 1e-9 : 0.0;
++   it->last_ns = now;
++   it->rendered++;
++   it->total_rendered++;
++   it->frame_s += dt;
++   if (dt > 0.0 && dt < 0.15)
++      it->dt_ema = it->dt_ema > 0.0 ? it->dt_ema * 0.9 + dt * 0.1 : dt;
++
++   /* What the last frame didn't get to. */
++   if (it->gen_ready)
++      it->skip_c1++;
++   else if (it->sgen_ready)
++      it->skip_c8++;
++   it->gen_ready = it->sgen_ready = false;
++   p_atomic_set(&it->active, 0);
++
++   bool rebuilt = false;
++   uint64_t color_usage = 0, output_usage = 0;
++   mtl_texture *mo = output->planes[0].mtl_handle;
++   if (it->history_output != mo) {
++      it->have_prev = false;
++      it->reset_pending = true;
++      if (it->history_output)
++         mtl_release(it->history_output);
++      it->history_output = mtl_retain(mo);
++      it->c1_shader = it->c8_shader = NULL;
++   }
++   if (!mtl_metalfx_interp_prepare(&it->interpolator, dev->mtl_handle,
++                                   dev->mtl_compiler_handle, mo,
++                                   depth->planes[0].mtl_handle,
++                                   motion->planes[0].mtl_handle, &rebuilt,
++                                   &color_usage, &output_usage) ||
++       !kk_interp_ensure(dev, &it->hist[0], mo, color_usage, &rebuilt) ||
++       !kk_interp_ensure(dev, &it->hist[1], mo, color_usage, &rebuilt) ||
++       !kk_interp_ensure(dev, &it->gen, mo, output_usage, &rebuilt)) {
++      fprintf(stderr, "[kk-interp] can't interpolate, off\n");
++      it->failed = true;
++      goto out;
++   }
++   if (rebuilt) {
++      it->have_prev = false;
++      it->reset_pending = true;
++      it->c1_shader = it->c8_shader = NULL;
++   }
++
++   const unsigned prev = it->cur;
++   const unsigned cur = 1 - prev;
++   const struct mtl_size size = kk_interp_size(output);
++
++   /* The MetalFX bracket's fence, for the interpolator to wait on. */
++   mtl_compute_encoder *encoder = cs_get_compute(cmd);
++   kk_interp_copy_on(encoder, mo, it->hist[cur], size);
++   mtl_update_fence(encoder, fence, MTL_STAGE_ALL);
++   cs_end(cmd);
++
++   const bool have_prev = it->have_prev;
++   cmd->interp_history = true;
++   cmd->interp_cur = cur;
++
++   if (!have_prev) {
++      it->skip_first++;
++      it->reset_pending = true;
++   } else if (params->reset) {
++      it->skip_reset++;
++      it->reset_pending = true;
++   } else if (dt > mtl_nr_fg_slow_s()) {
++      it->skip_slow++;
++      it->reset_pending = true;
++   } else {
++      const struct mtl_metalfx_interp_params interp = {
++         .color = it->hist[cur],
++         .prev_color = it->hist[prev],
++         .depth = params->depth,
++         .motion = params->motion,
++         .output = it->gen,
++         .content_width = params->content_width,
++         .content_height = params->content_height,
++         .jitter_x = params->jitter_x,
++         .jitter_y = params->jitter_y,
++         .motion_scale_x = params->motion_scale_x,
++         .motion_scale_y = params->motion_scale_y,
++         .delta_time = (float)it->dt_ema,
++         /* Not in the DLSS inputs: the same guesses as V19t. */
++         .near_plane = 0.1f,
++         .far_plane = 10000.0f,
++         .fov = 60.0f,
++         .aspect = (float)size.x / (float)size.y,
++         .depth_reversed = params->depth_reversed,
++         .reset = it->reset_pending,
++      };
++      mtl_metalfx_interp_encode(it->interpolator, dev->mtl_handle,
++                                cmd->metal.cmd_buf, fence, &interp);
++      it->reset_pending = false;
++      mtl_wait_for_fence(cs_get_compute(cmd), fence,
++                         MTL_STAGE_ALL);
++      cs_end(cmd);
++
++      it->mo = output;
++      it->gen_ready = true;
++      p_atomic_set(&it->active, 1);
++   }
++   kk_interp_log(it, now);
++
++out:
++   simple_mtx_unlock(&it->lock);
++}
++
++struct kk_interp_bound {
++   struct kk_image *sampled[KK_INTERP_MAX_FOUND];
++   struct kk_image *storage[KK_INTERP_MAX_FOUND];
++   unsigned sampled_count, storage_count;
++};
++
++/* The images of the bound descriptor sets. The first field of a sampled and a
++ * storage image descriptor is the texture's resource ID, of the view's own
++ * texture, so the table gives the image behind it. */
++static void
++kk_interp_scan(struct kk_device_interp *it,
++               const struct kk_descriptor_state *desc,
++               const struct kk_shader *shader,
++               struct kk_interp_bound *bound)
++{
++   STATIC_ASSERT(offsetof(struct kk_sampled_image_descriptor,
++                          image_gpu_resource_id) == 0);
++   STATIC_ASSERT(offsetof(struct kk_storage_image_descriptor,
++                          image_gpu_resource_id) == 0);
++
++   bound->sampled_count = bound->storage_count = 0;
++   simple_mtx_lock(&it->table_lock);
++   /* Only the sets of the shader's layout: a higher one can still be bound from
++    * an earlier pipeline. */
++   const unsigned set_count = MIN2(shader->info.cs.set_layout_count, KK_MAX_SETS);
++   for (unsigned s = 0; s < set_count; s++) {
++      const struct kk_descriptor_set *set = desc->sets[s];
++      if (!set || !set->mapped_ptr)
++         continue;
++      const struct kk_descriptor_set_layout *layout = set->layout;
++      for (unsigned b = 0; b < layout->binding_count; b++) {
++         const struct kk_descriptor_set_binding_layout *binding =
++            &layout->binding[b];
++         bool storage;
++         switch (binding->type) {
++         case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
++         case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
++            storage = false;
++            break;
++         case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
++            storage = true;
++            break;
++         default:
++            continue;
++         }
++         const unsigned count = MIN2(binding->array_size, KK_INTERP_MAX_ARRAY);
++         for (unsigned i = 0; i < count; i++) {
++            const uint64_t offset =
++               (uint64_t)binding->offset + (uint64_t)i * binding->stride;
++            uint64_t id;
++            if (offset + sizeof(id) > set->size)
++               break;
++            memcpy(&id, (const uint8_t *)set->mapped_ptr + offset, sizeof(id));
++            struct kk_image *image =
++               id ? _mesa_hash_table_u64_search(it->images, id) : NULL;
++            if (!image)
++               continue;
++            if (storage && bound->storage_count < KK_INTERP_MAX_FOUND)
++               bound->storage[bound->storage_count++] = image;
++            else if (!storage && bound->sampled_count < KK_INTERP_MAX_FOUND)
++               bound->sampled[bound->sampled_count++] = image;
++         }
++      }
++   }
++   simple_mtx_unlock(&it->table_lock);
++}
++
++static bool
++kk_interp_reads(const struct kk_interp_bound *bound, const struct kk_image *image)
++{
++   for (unsigned i = 0; i < bound->sampled_count; i++) {
++      if (bound->sampled[i] == image)
++         return true;
++   }
++   return false;
++}
++
++static void
++kk_interp_at_c1(struct kk_cmd_buffer *cmd, struct kk_device_interp *it,
++                const struct kk_interp_dispatch *dispatch,
++                const struct kk_shader *shader)
++{
++   struct kk_device *dev = kk_cmd_buffer_device(cmd);
++   struct kk_interp_bound bound;
++   kk_interp_scan(it, &cmd->state.cs.descriptors, shader, &bound);
++   if (!kk_interp_reads(&bound, it->mo))
++      return;
++
++   /* From here this dispatch is c1. */
++   struct kk_image *scene =
++      bound.storage_count ? bound.storage[bound.storage_count - 1] : NULL;
++   if (!scene || scene->plane_count != 1 || !scene->planes[0].mtl_handle ||
++       scene->wsi_interp_chain) {
++      it->skip_scene++;
++      it->gen_ready = false;
++      p_atomic_set(&it->active, 0);
++      return;
++   }
++   if (it->c1_shader != shader) {
++      it->c1_shader = shader;
++      fprintf(stderr, "[kk-interp] c1 found, SCENE %ux%u\n",
++              scene->vk.extent.width, scene->vk.extent.height);
++   }
++
++   mtl_texture *scene_tex = scene->planes[0].mtl_handle;
++   mtl_texture *mo = it->mo->planes[0].mtl_handle;
++   const struct mtl_size mo_size = kk_interp_size(it->mo);
++   bool rebuilt = false;
++   if (!kk_interp_ensure(dev, &it->sgen, scene_tex, KK_INTERP_USAGE_SHADER_READ,
++                         &rebuilt) ||
++       !kk_interp_ensure(dev, &it->sreal, scene_tex, KK_INTERP_USAGE_SHADER_READ,
++                         &rebuilt)) {
++      it->skip_scene++;
++      it->gen_ready = false;
++      p_atomic_set(&it->active, 0);
++      return;
++   }
++
++   kk_interp_copy(cmd, it->gen, mo, mo_size);
++   kk_cmd_interp_replay(cmd, dispatch);
++   cs_end(cmd);
++   kk_interp_copy(cmd, scene_tex, it->sgen, kk_interp_size(scene));
++   kk_interp_copy(cmd, it->hist[cmd->interp_cur], mo, mo_size);
++
++   it->scene = scene;
++   it->gen_ready = false;
++   it->sgen_ready = true;
++}
++
++static void
++kk_interp_at_c8(struct kk_cmd_buffer *cmd, struct kk_device_interp *it,
++                const struct kk_interp_dispatch *dispatch,
++                const struct kk_shader *shader)
++{
++   struct kk_interp_bound bound;
++   kk_interp_scan(it, &cmd->state.cs.descriptors, shader, &bound);
++   if (!kk_interp_reads(&bound, it->scene))
++      return;
++
++   struct kk_image *target = NULL;
++   for (unsigned i = 0; i < bound.storage_count && !target; i++) {
++      if (bound.storage[i]->wsi_interp_chain)
++         target = bound.storage[i];
++   }
++   if (!target)
++      return;
++
++   /* From here this dispatch is c8. */
++   if (it->c8_shader != shader) {
++      it->c8_shader = shader;
++      fprintf(stderr, "[kk-interp] c8 found, swapchain image %ux%u\n",
++              target->vk.extent.width, target->vk.extent.height);
++   }
++
++   it->sgen_ready = false;
++   /* The blit below is outside what the dispatch hook should see. */
++   p_atomic_set(&it->active, 0);
++
++   VkImage scratch;
++   uint64_t generation;
++   if (!wsi_metal_interp_target(target->wsi_interp_chain,
++                                 kk_image_to_handle(target), &generation, &scratch)) {
++      it->skip_drawable++;
++      return;
++   }
++
++   mtl_texture *scene_tex = it->scene->planes[0].mtl_handle;
++   const struct mtl_size size = kk_interp_size(it->scene);
++   kk_interp_copy(cmd, scene_tex, it->sreal, size);
++   kk_interp_copy(cmd, it->sgen, scene_tex, size);
++   kk_cmd_interp_replay(cmd, dispatch);
++   cs_end(cmd);
++
++   VK_FROM_HANDLE(kk_image, pq, scratch);
++   kk_interp_copy(cmd, target->planes[0].mtl_handle,
++                   pq->planes[0].mtl_handle, kk_interp_size(target));
++
++   kk_interp_copy(cmd, it->sreal, scene_tex, size);
++   cmd->interp_chain = target->wsi_interp_chain;
++   cmd->interp_target = kk_image_to_handle(target);
++   cmd->interp_generation = generation;
++   cmd->interp_recorded = true;
++   it->generated++;
++}
++
++/* MESA_KK_INTERP_TRACE=<rendered frame>: every dispatch after that frame's
++ * MetalFX call, with the images its bound sets hold. Detection diagnostics. */
++static void
++kk_interp_trace(struct kk_device_interp *it,
++                const struct kk_descriptor_state *desc,
++                const struct kk_shader *shader)
++{
++   static int want = -1;
++   static unsigned printed;
++   if (want < 0) {
++      const char *env = getenv("MESA_KK_INTERP_TRACE");
++      want = env ? atoi(env) : 0;
++   }
++   if (!want || it->total_rendered != (unsigned)want || printed >= 120)
++      return;
++   printed++;
++
++   struct kk_interp_bound bound;
++   kk_interp_scan(it, desc, shader, &bound);
++   fprintf(stderr, "[kk-interp-trace] %u shader %p gen %d sgen %d mo %p:", printed,
++           (void *)shader, it->gen_ready, it->sgen_ready, (void *)it->mo);
++   for (unsigned i = 0; i < bound.sampled_count; i++)
++      fprintf(stderr, " r%s %ux%u/%d", bound.sampled[i] == it->mo ? "(MO)" : "",
++              bound.sampled[i]->vk.extent.width,
++              bound.sampled[i]->vk.extent.height, bound.sampled[i]->vk.format);
++   for (unsigned i = 0; i < bound.storage_count; i++)
++      fprintf(stderr, " w%s %ux%u/%d",
++              bound.storage[i]->wsi_interp_chain ? "(SWAP)" : "",
++              bound.storage[i]->vk.extent.width,
++              bound.storage[i]->vk.extent.height, bound.storage[i]->vk.format);
++   fprintf(stderr, "\n");
++}
++
++void
++kk_cmd_interp_dispatch(struct kk_cmd_buffer *cmd,
++                       const struct kk_interp_dispatch *dispatch)
++{
++   struct kk_device *dev = kk_cmd_buffer_device(cmd);
++   struct kk_device_interp *it = &dev->interp;
++   if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY)
++      return;
++
++   const struct kk_shader *shader = cmd->state.shaders[MESA_SHADER_COMPUTE];
++   if (!shader)
++      return;
++
++   simple_mtx_lock(&it->lock);
++   if (cmd->interp_replay || it->owner != cmd) {
++      it->skip_owner++;
++      simple_mtx_unlock(&it->lock);
++      return;
++   }
++   kk_interp_trace(it, &cmd->state.cs.descriptors, shader);
++   if (it->gen_ready)
++      kk_interp_at_c1(cmd, it, dispatch, shader);
++   else if (it->sgen_ready)
++      kk_interp_at_c8(cmd, it, dispatch, shader);
++   simple_mtx_unlock(&it->lock);
++}
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_interp.h b/src/kosmickrisp/vulkan/kk_cmd_interp.h
+new file mode 100644
+index 00000000000..2ee462665e3
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_cmd_interp.h
+@@ -0,0 +1,97 @@
++/*
++ * Copyright 2026 Sercan Firat, Nivogli
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef KK_CMD_INTERP_H
++#define KK_CMD_INTERP_H 1
++
++#include "kosmickrisp/bridge/mtl_types.h"
++
++#include "util/simple_mtx.h"
++#include "util/u_dynarray.h"
++
++#include <stdbool.h>
++#include <stdint.h>
++
++struct hash_table_u64;
++struct kk_cmd_buffer;
++struct kk_device;
++struct kk_image;
++struct kk_image_view;
++struct mtl_metalfx_params;
++
++/* MetalFX frame interpolation (kk_cmd_interp.c), MESA_KK_MFX_INTERP=1 */
++struct kk_device_interp {
++   bool enabled;
++   /* A generated frame is on its way: dispatches look for c1 and c8. */
++   int active;
++   int hdr_images;
++
++   /* Everything below but the table. A blit under this lock creates image
++    * views, which take table_lock, so the table has its own. */
++   simple_mtx_t lock;
++   simple_mtx_t table_lock;
++   /* GPU resource ID of an image view's texture -> kk_image */
++   struct hash_table_u64 *images;
++
++   void *interpolator;
++   mtl_texture *hist[2]; /* MetalFX output of the last two frames */
++   mtl_texture *gen;     /* the interpolator's output */
++   mtl_texture *sgen;    /* SCENE of the generated frame */
++   mtl_texture *sreal;   /* SCENE of the real frame */
++   struct util_dynarray retired; /* textures a frame in flight may use */
++   unsigned cur;
++   bool have_prev;
++   bool reset_pending;
++   bool failed;
++   struct kk_cmd_buffer *owner;
++   mtl_texture *history_output;
++
++   struct kk_image *mo;
++   struct kk_image *scene;
++   bool gen_ready;
++   bool sgen_ready;
++   const void *c1_shader;
++   const void *c8_shader;
++
++   double dt_ema;
++   int64_t last_ns;
++
++   int64_t log_ns;
++   unsigned rendered, generated, total_rendered;
++   double frame_s;
++   unsigned skip_first, skip_reset, skip_slow, skip_c1, skip_scene, skip_c8,
++      skip_drawable, skip_owner;
++};
++
++/* A dispatch to run again on generated content */
++struct kk_interp_dispatch {
++   mtl_compute_pipeline_state *pipeline;
++   struct mtl_size grid;
++   struct mtl_size local;
++};
++
++void kk_device_interp_init(struct kk_device *dev);
++void kk_device_interp_finish(struct kk_device *dev);
++void kk_cmd_interp_reset(struct kk_cmd_buffer *cmd);
++void kk_cmd_interp_submitted(struct kk_cmd_buffer *cmd, bool replay);
++void kk_interp_view_init(struct kk_device *dev, struct kk_image_view *view,
++                         struct kk_image *image);
++void kk_interp_view_finish(struct kk_device *dev, struct kk_image_view *view);
++
++/* Straight after the MetalFX scale of a frame. */
++void kk_cmd_interp_after_scale(struct kk_cmd_buffer *cmd,
++                               struct kk_image *output, struct kk_image *depth,
++                               struct kk_image *motion,
++                               const struct mtl_metalfx_params *params,
++                               mtl_fence *fence);
++/* Before a direct dispatch, while a generated frame is on its way. Ends any
++ * encoder, so the caller gets a new one. */
++void kk_cmd_interp_dispatch(struct kk_cmd_buffer *cmd,
++                            const struct kk_interp_dispatch *dispatch);
++/* kk_cmd_dispatch.c */
++void kk_cmd_interp_replay(struct kk_cmd_buffer *cmd,
++                          const struct kk_interp_dispatch *dispatch);
++
++#endif /* KK_CMD_INTERP_H */
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_metalfx.c b/src/kosmickrisp/vulkan/kk_cmd_metalfx.c
+index d2586c458ef..256f3685454 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_metalfx.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_metalfx.c
+@@ -199,7 +199,8 @@ kk_cmd_metalfx_intercept(struct kk_cmd_buffer *cmd,
+          kk_cmd_write(cmd, (struct libkk_imm_write){post_scratch.gpu, 0});
+       cs_end(cmd);
+ 
+-      /* Post-MetalFX NR (default): runs in place on the scaled `output`. */
++      /* Post-MetalFX NR (default): runs in place on the scaled `output`,
++       * BEFORE interpolation so FG interpolates the NR-enhanced image. */
+       if (dev->mfx.nr_enabled && !nr_pre_mfx) {
+          simple_mtx_lock(&dev->mfx.lock);
+          nr_params.placement = 0;
+@@ -210,6 +211,21 @@ kk_cmd_metalfx_intercept(struct kk_cmd_buffer *cmd,
+                        info->out_height, &nr_params, dev->mfx.log);
+          simple_mtx_unlock(&dev->mfx.lock);
+       }
++
++      if (unlikely(dev->interp.enabled)) {
++         if (mtl_nr_is_fg_enabled()) {
++            kk_cmd_interp_after_scale(cmd, output, depth, motion, &params,
++                                      dev->mfx.fence);
++         } else {
++            simple_mtx_lock(&dev->interp.lock);
++            dev->interp.have_prev = false;
++            dev->interp.reset_pending = true;
++            dev->interp.gen_ready = false;
++            dev->interp.sgen_ready = false;
++            p_atomic_set(&dev->interp.active, 0);
++            simple_mtx_unlock(&dev->interp.lock);
++         }
++      }
+    }
+    return true;
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index 7e09b8c7d18..cc5f7d4f79f 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -10,6 +10,7 @@
+ #include "kk_buffer.h"
+ #include "kk_buffer_view.h"
+ #include "kk_cmd_buffer.h"
++#include "kk_debug.h"
+ #include "kk_entrypoints.h"
+ #include "kk_image.h"
+ #include "kk_image_view.h"
+@@ -495,6 +496,7 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+       goto fail_null_textures;
+ 
+    kk_device_metalfx_init(dev);
++   kk_device_interp_init(dev);
+    if (pdev->settings.gpu_capture_immediately) {
+       mtl_start_gpu_capture(dev->mtl_handle, pdev->settings.gpu_capture_dir);
+       dev->gpu_capture_active = true;
+@@ -543,6 +545,8 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+       mtl_stop_gpu_capture();
+    }
+ 
++   kk_device_interp_finish(dev);
++   kk_device_metalfx_finish(dev);
+    /* Meta first since it may destroy Vulkan objects */
+    kk_device_finish_meta(dev);
+    kk_device_finish_lib(dev);
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+index 9d4575e904b..6104db16e57 100644
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -10,6 +10,7 @@
+ 
+ #include "kk_private.h"
+ 
++#include "kk_cmd_interp.h"
+ #include "kk_query_table.h"
+ #include "kk_queue.h"
+ 
+@@ -97,6 +98,7 @@ struct kk_device {
+ 
+    struct kk_precompiled_cache precompiled_cache;
+ 
++   struct kk_device_interp interp;
+    bool has_queue;
+    struct kk_queue queue;
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_image.c b/src/kosmickrisp/vulkan/kk_image.c
+index f03ba7a39ac..2c391571b48 100644
+--- a/src/kosmickrisp/vulkan/kk_image.c
++++ b/src/kosmickrisp/vulkan/kk_image.c
+@@ -20,6 +20,7 @@
+ #include "vk_enum_to_str.h"
+ #include "vk_format.h"
+ #include "wsi_common_private.h"
++#include "util/u_atomic.h"
+ 
+ static bool
+ vk_format_is_bc(VkFormat format)
+@@ -690,6 +691,8 @@ kk_DestroyImage(VkDevice device, VkImage _image,
+    if (!image)
+       return;
+ 
++   if (image->wsi_interp_chain)
++      p_atomic_dec(&dev->interp.hdr_images);
+    kk_image_finish(dev, image, pAllocator);
+    vk_free2(&dev->vk.alloc, pAllocator, image);
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_image.h b/src/kosmickrisp/vulkan/kk_image.h
+index 40e75a2bd6c..43bbf2383da 100644
+--- a/src/kosmickrisp/vulkan/kk_image.h
++++ b/src/kosmickrisp/vulkan/kk_image.h
+@@ -53,6 +53,9 @@ struct kk_image {
+    /* Forces alpha value to be one when creating views. Needed for WSI */
+    bool wsi_opaque_alpha;
+ 
++   /* The HDR-linear swapchain the game writes this image for, with
++    * MESA_KK_MFX_INTERP=1. */
++   void *wsi_interp_chain;
+    uint8_t plane_count;
+    struct kk_image_plane planes[3];
+ };
+diff --git a/src/kosmickrisp/vulkan/kk_image_view.c b/src/kosmickrisp/vulkan/kk_image_view.c
+index d87825821f2..dbf3cfcff36 100644
+--- a/src/kosmickrisp/vulkan/kk_image_view.c
++++ b/src/kosmickrisp/vulkan/kk_image_view.c
+@@ -254,12 +254,16 @@ kk_image_view_init(struct kk_device *dev, struct kk_image_view *view,
+       }
+    }
+ 
++   kk_interp_view_init(dev, view, image);
++
+    return VK_SUCCESS;
+ }
+ 
+ void
+ kk_image_view_finish(struct kk_device *dev, struct kk_image_view *view)
+ {
++   kk_interp_view_finish(dev, view);
++
+    for (uint8_t plane = 0; plane < view->plane_count; plane++) {
+       if (view->planes[plane].mtl_handle_sampled)
+          mtl_release(view->planes[plane].mtl_handle_sampled);
+diff --git a/src/kosmickrisp/vulkan/kk_queue.c b/src/kosmickrisp/vulkan/kk_queue.c
+index 5509318ffa0..b4041ad4e71 100644
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -137,6 +137,7 @@ rerecord_and_commit_cmd_buffer(struct kk_queue *queue,
+    if (result != VK_SUCCESS)
+       goto release;
+ 
++   rerecord->interp_replay = true;
+    vk_cmd_queue_execute(&cmd->vk.cmd_queue, rerecord_handle,
+                         &dev->vk.dispatch_table);
+ 
+@@ -213,6 +214,8 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+          kk_queue_commit(queue, cmd_buffer, commit_callback, dev);
+       }
+ 
++      if (unlikely(dev->interp.enabled))
++         kk_cmd_interp_submitted(cmd_buffer, cmd_buffer->submitted);
+       cmd_buffer->submitted = true;
+ 
+       if (cmd_buffer->drawable) {
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index efaafd13d31..d26901e9773 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -1884,6 +1884,9 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+ 
+          return result;
+       }
++
++      if (shaders[i]->info.stage == MESA_SHADER_COMPUTE)
++         shaders[i]->info.cs.set_layout_count = infos[i].set_layout_count;
+    }
+ 
+    /* Compile pipeline:
+diff --git a/src/kosmickrisp/vulkan/kk_shader.h b/src/kosmickrisp/vulkan/kk_shader.h
+index f1e796def5e..fc37b3fdb5e 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.h
++++ b/src/kosmickrisp/vulkan/kk_shader.h
+@@ -129,6 +129,7 @@ struct kk_shader_info {
+ 
+       struct {
+          struct mtl_size local_size;
++         uint32_t set_layout_count;
+       } cs;
+    };
+ };
+diff --git a/src/kosmickrisp/vulkan/kk_wsi.c b/src/kosmickrisp/vulkan/kk_wsi.c
+index 621324d7d77..625a2639ac0 100644
+--- a/src/kosmickrisp/vulkan/kk_wsi.c
++++ b/src/kosmickrisp/vulkan/kk_wsi.c
+@@ -13,6 +13,7 @@
+ #include "kk_image.h"
+ #include "kk_instance.h"
+ #include "wsi_common.h"
++#include "util/u_atomic.h"
+ 
+ #include "util/macros.h"
+ #include "util/u_debug.h"
+@@ -120,6 +121,15 @@ kk_get_blit_queue(VkDevice device)
+    return &dev->queue.vk;
+ }
+ 
++static void
++kk_note_hdr_image(VkDevice device, VkImage vk_image, void *swapchain)
++{
++   VK_FROM_HANDLE(kk_device, dev, device);
++   VK_FROM_HANDLE(kk_image, image, vk_image);
++   image->wsi_interp_chain = swapchain;
++   p_atomic_inc(&dev->interp.hdr_images);
++}
++
+ VkResult
+ kk_init_wsi(struct kk_physical_device *pdev)
+ {
+@@ -136,6 +146,7 @@ kk_init_wsi(struct kk_physical_device *pdev)
+ 
+    wsi->metal.bind_drawable_to_vkimage = kk_bind_drawable_to_vkimage;
+    wsi->metal.encode_drawable_present = kk_encode_drawable_present;
++   wsi->metal.note_hdr_image = kk_note_hdr_image;
+    wsi->metal.cmd_blit_image = kk_wsi_cmd_blit_image;
+    wsi->metal.get_mtl4_command_queue = kk_get_mtl4_command_queue;
+    if (debug_get_bool_option("MESA_KK_HDR_LINEAR", false)) {
+diff --git a/src/kosmickrisp/vulkan/meson.build b/src/kosmickrisp/vulkan/meson.build
+index cbce996fb22..5b8a88218f6 100644
+--- a/src/kosmickrisp/vulkan/meson.build
++++ b/src/kosmickrisp/vulkan/meson.build
+@@ -60,6 +60,7 @@ kk_files = files(
+   'kk_cmd_buffer.c',
+   'kk_cmd_clear.c',
+   'kk_cmd_copy.c',
++  'kk_cmd_interp.c',
+   'kk_cmd_dispatch.c',
+   'kk_cmd_draw.c',
+   'kk_cmd_meta.c',
+diff --git a/src/vulkan/wsi/kk_perf_variant.h b/src/vulkan/wsi/kk_perf_variant.h
+index 7cc03b05fe2..c372a786abb 100644
+--- a/src/vulkan/wsi/kk_perf_variant.h
++++ b/src/vulkan/wsi/kk_perf_variant.h
+@@ -1,3 +1,3 @@
+ /* Names an Enshrouded perf-test build of KosmicKrisp (enshrouded-kk tools/kk_logger_patch_upstream.py). */
+ #pragma once
+-#define KK_PERF_VARIANT_NAME "KKb3"
++#define KK_PERF_VARIANT_NAME "KKb6"
+diff --git a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
+index 7c9c55dd2ab..9b2326d7a5c 100644
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -2650,6 +2650,11 @@ wsi_common_queue_present(const struct wsi_device *wsi,
+       VK_FROM_HANDLE(wsi_swapchain, swapchain, pPresentInfo->pSwapchains[i]);
+       if (!swapchain->prepare_present || results[i] != VK_SUCCESS)
+          continue;
++      const VkSwapchainPresentModeInfoKHR *late_modes =
++         vk_find_struct_const(pPresentInfo->pNext, SWAPCHAIN_PRESENT_MODE_INFO_KHR);
++      if (late_modes && late_modes->pPresentModes && swapchain->set_present_mode &&
++          wsi->override_present_mode == VK_PRESENT_MODE_MAX_ENUM_KHR)
++         swapchain->set_present_mode(swapchain, late_modes->pPresentModes[i]);
+       const VkFenceCreateInfo fence_info = {
+          .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+       };
+@@ -2740,7 +2745,7 @@ wsi_common_queue_present(const struct wsi_device *wsi,
+     */
+    {
+       STACK_ARRAY(VkCommandBufferSubmitInfo, command_buffer_infos,
+-                  pPresentInfo->swapchainCount * 2);
++                  pPresentInfo->swapchainCount * 3);
+       STACK_ARRAY(VkSemaphoreSubmitInfo, signal_semaphore_infos,
+                   pPresentInfo->swapchainCount *
+                   ARRAY_SIZE(image_signal_infos[0].semaphore_infos));
+@@ -2801,6 +2806,13 @@ wsi_common_queue_present(const struct wsi_device *wsi,
+          }
+ 
+          if (swapchain->blit.type != WSI_SWAPCHAIN_NO_BLIT) {
++            VkCommandBuffer extra = swapchain->extra_present_blit ?
++               swapchain->extra_present_blit(swapchain, image_index) : VK_NULL_HANDLE;
++            if (extra != VK_NULL_HANDLE)
++               command_buffer_infos[command_buffer_count++] = (VkCommandBufferSubmitInfo) {
++                  .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
++                  .commandBuffer = extra,
++               };
+             command_buffer_infos[command_buffer_count++] = (VkCommandBufferSubmitInfo) {
+                .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+                .commandBuffer =
+@@ -2862,9 +2874,16 @@ wsi_common_queue_present(const struct wsi_device *wsi,
+          .semaphore = swapchain->blit.semaphores[image_index],
+       };
+ 
+-      VkCommandBufferSubmitInfo command_buffer_infos[2];
++      VkCommandBufferSubmitInfo command_buffer_infos[3];
+       uint32_t command_buffer_count = 0;
+ 
++      VkCommandBuffer extra = swapchain->extra_present_blit ?
++         swapchain->extra_present_blit(swapchain, image_index) : VK_NULL_HANDLE;
++      if (extra != VK_NULL_HANDLE)
++         command_buffer_infos[command_buffer_count++] = (VkCommandBufferSubmitInfo) {
++            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
++            .commandBuffer = extra,
++         };
+       command_buffer_infos[command_buffer_count++] = (VkCommandBufferSubmitInfo) {
+          .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+          .commandBuffer = image->blit.cmd_buffers[0],
+diff --git a/src/vulkan/wsi/wsi_common.h b/src/vulkan/wsi/wsi_common.h
+index f15d3d516b3..459c64b179c 100644
+--- a/src/vulkan/wsi/wsi_common.h
++++ b/src/vulkan/wsi/wsi_common.h
+@@ -38,6 +38,12 @@
+ extern "C" {
+ #endif
+ 
++/* Optional local MetalFX frame output, identified by an acquire generation. */
++bool wsi_metal_interp_target(void *chain, VkImage image, uint64_t *generation,
++                             VkImage *scratch);
++void wsi_metal_interp_publish(void *chain, VkImage image, uint64_t generation,
++                              bool valid);
++
+ #ifndef WSI_ENTRYPOINTS_H
+ extern const struct vk_instance_entrypoint_table wsi_instance_entrypoints;
+ extern const struct vk_physical_device_entrypoint_table wsi_physical_device_entrypoints;
+@@ -172,6 +178,7 @@ struct wsi_device {
+        * pq_scale (1 / reference white in nits). 0 keeps the PQ layer.
+        */
+       float hdr10_linear_scale;
++      void (*note_hdr_image)(VkDevice device, VkImage image, void *swapchain);
+    } metal;
+ 
+ 
+diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
+index 9eeb7769eda..65de65c0176 100644
+--- a/src/vulkan/wsi/wsi_common_metal.c
++++ b/src/vulkan/wsi/wsi_common_metal.c
+@@ -410,6 +410,9 @@ struct wsi_metal_image {
+    struct wsi_image base;
+    CAMetalDrawable *drawable;
+    bool late_acquired;
++   uint64_t acquire_generation;
++   bool generated_ready;
++   struct wsi_metal_image *generated;
+ };
+ 
+ struct wsi_metal_present_info {
+@@ -447,6 +450,7 @@ struct wsi_metal_swapchain {
+    bool late_drawable;
+    VkResult late_error;
+    uint64_t present_start_ns;
++   bool interp_enabled;
+ 
+    struct wsi_metal_image images[0];
+ };
+@@ -697,6 +701,8 @@ wsi_metal_acquire_late_image(struct wsi_metal_swapchain *chain,
+          if (result != VK_SUCCESS)
+             goto done;
+          image->late_acquired = true;
++         image->acquire_generation++;
++         image->generated_ready = false;
+          chain->current_image_index = (i + 1) % chain->base.image_count;
+          *image_index = i;
+          goto done;
+@@ -739,11 +745,84 @@ wsi_metal_prepare_present(struct wsi_swapchain *wsi_chain, uint32_t image_index)
+          image->base.blit.image, image->drawable);
+       if (res != VK_SUCCESS)
+          return res;
++      bool ready;
++      mtx_lock(&chain->present_info->mutex);
++      ready = image->generated_ready;
++      image->generated_ready = false;
++      mtx_unlock(&chain->present_info->mutex);
++      if (ready && image->generated && image->drawable &&
++          wsi_chain->present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR) {
++         CAMetalDrawable *second =
++            wsi_metal_layer_acquire_drawable(chain->surface->pLayer);
++         if (second) {
++            struct wsi_metal_image *gen = image->generated;
++            gen->drawable = image->drawable;
++            image->drawable = second;
++            res = wsi_chain->wsi->metal.bind_drawable_to_vkimage(
++               gen->base.blit.image, gen->drawable);
++            if (res != VK_SUCCESS)
++               return res;
++            res = wsi_cmd_blit_image_to_image(wsi_chain, &wsi_chain->image_info,
++                                              &gen->base);
++            if (res != VK_SUCCESS)
++               return res;
++            res = wsi_chain->wsi->metal.bind_drawable_to_vkimage(
++               image->base.blit.image, image->drawable);
++            if (res != VK_SUCCESS)
++               return res;
++         }
++      }
+       return wsi_cmd_blit_image_to_image(wsi_chain, &wsi_chain->image_info, &image->base);
+    }
+    return VK_SUCCESS;
+ }
+ 
++static VkCommandBuffer
++wsi_metal_extra_present_blit(struct wsi_swapchain *wsi_chain, uint32_t image_index)
++{
++   struct wsi_metal_swapchain *chain = (struct wsi_metal_swapchain *)wsi_chain;
++   struct wsi_metal_image *gen = chain->images[image_index].generated;
++   return gen && gen->drawable ? gen->base.blit.cmd_buffers[0] : VK_NULL_HANDLE;
++}
++
++bool
++wsi_metal_interp_target(void *swapchain, VkImage target, uint64_t *generation,
++                        VkImage *scratch)
++{
++   struct wsi_metal_swapchain *chain = swapchain;
++   bool found = false;
++   mtx_lock(&chain->present_info->mutex);
++   if (chain->interp_enabled && chain->base.present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR) {
++      for (uint32_t i = 0; i < chain->base.image_count; i++) {
++         struct wsi_metal_image *image = &chain->images[i];
++         if (image->base.image != target || !image->late_acquired || !image->generated)
++            continue;
++         *generation = image->acquire_generation;
++         *scratch = image->generated->base.image;
++         found = true;
++         break;
++      }
++   }
++   mtx_unlock(&chain->present_info->mutex);
++   return found;
++}
++
++void
++wsi_metal_interp_publish(void *swapchain, VkImage target, uint64_t generation, bool valid)
++{
++   struct wsi_metal_swapchain *chain = swapchain;
++   mtx_lock(&chain->present_info->mutex);
++   for (uint32_t i = 0; i < chain->base.image_count; i++) {
++      struct wsi_metal_image *image = &chain->images[i];
++      if (image->base.image == target && image->late_acquired &&
++          (image->acquire_generation == generation || (!valid && generation == 0))) {
++         image->generated_ready = valid;
++         break;
++      }
++   }
++   mtx_unlock(&chain->present_info->mutex);
++}
++
+ static void
+ wsi_metal_finish_present_blit(struct wsi_swapchain *wsi_chain, uint32_t image_index,
+                               VkFence fence, VkResult result)
+@@ -911,6 +990,8 @@ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+          image->base.row_pitches[0]);
+    } else {
+       /* Blit is already recorded, just present now */
++      if (image->generated && image->generated->drawable)
++         wsi_metal_layer_present(&image->generated->drawable);
+       wsi_metal_layer_present(&image->drawable);
+    }
+ 
+@@ -986,6 +1067,15 @@ static void
+ wsi_metal_destroy_image(const struct wsi_metal_swapchain *metal_chain,
+                         struct wsi_metal_image *metal_image)
+ {
++   if (metal_image->generated) {
++      wsi_metal_destroy_image(metal_chain, metal_image->generated);
++      vk_free(&metal_chain->base.alloc, metal_image->generated);
++      metal_image->generated = NULL;
++   }
++   if (metal_image->drawable) {
++      wsi_metal_release_drawable(metal_image->drawable);
++      metal_image->drawable = NULL;
++   }
+    const struct wsi_swapchain *chain = &metal_chain->base;
+    const struct wsi_device *wsi = chain->wsi;
+    struct wsi_image *image = &metal_image->base;
+@@ -1212,12 +1302,18 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+    chain->pq_scale = pq_scale;
+    VK_FROM_HANDLE(vk_device, vk_dev, device);
+    const char *late = getenv("MESA_KK_LATE_DRAWABLE");
+-   chain->late_drawable = !is_sw_driver && late && atoi(late) &&
++   const char *interp = getenv("MESA_KK_MFX_INTERP");
++   const char *mfx = getenv("MESA_KK_MFX");
++   chain->interp_enabled = !is_sw_driver && interp && atoi(interp) && mfx && atoi(mfx) &&
++      wsi_device->metal.note_hdr_image;
++   chain->late_drawable = !is_sw_driver && ((late && atoi(late)) || chain->interp_enabled) &&
+       !(pCreateInfo->flags & VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT) &&
+       !vk_dev->enabled_extensions.GOOGLE_display_timing;
++   chain->interp_enabled &= chain->late_drawable;
+    if (chain->late_drawable) {
+       chain->base.prepare_present = wsi_metal_prepare_present;
+       chain->base.finish_present_blit = wsi_metal_finish_present_blit;
++      chain->base.extra_present_blit = wsi_metal_extra_present_blit;
+    }
+ 
+    chain->present_info = wsi_metal_create_present_info();
+@@ -1241,6 +1337,19 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+ 
+       chain->images[i].drawable = NULL;
+       created_image_count++;
++      if (chain->interp_enabled) {
++         struct wsi_metal_image *gen = vk_zalloc(&chain->base.alloc, sizeof(*gen), 8,
++                                                 VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++         if (gen) {
++            VkResult gen_result = wsi_metal_create_image(chain, &chain->base.image_info, gen);
++            if (gen_result == VK_SUCCESS) {
++               chain->images[i].generated = gen;
++               wsi_device->metal.note_hdr_image(device, chain->images[i].base.image, chain);
++            } else {
++               vk_free(&chain->base.alloc, gen);
++            }
++         }
++      }
+    }
+ 
+    if (is_sw_driver)
+diff --git a/src/vulkan/wsi/wsi_common_private.h b/src/vulkan/wsi/wsi_common_private.h
+index f320c0f7dbe..b42a3f11dc3 100644
+--- a/src/vulkan/wsi/wsi_common_private.h
++++ b/src/vulkan/wsi/wsi_common_private.h
+@@ -317,6 +317,8 @@ struct wsi_swapchain {
+                              uint32_t image_index,
+                              uint64_t present_id,
+                              const VkPresentRegionKHR *damage);
++   VkCommandBuffer (*extra_present_blit)(struct wsi_swapchain *swapchain,
++                                         uint32_t image_index);
+    VkResult (*wait_for_present)(struct wsi_swapchain *swap_chain,
+                                 uint64_t present_id,
+                                 uint64_t timeout);

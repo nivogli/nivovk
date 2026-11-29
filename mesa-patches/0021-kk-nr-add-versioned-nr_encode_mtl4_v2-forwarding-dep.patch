@@ -1,0 +1,219 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 11:48:23 +0300
+Subject: [PATCH 21/27] kk-nr: add versioned nr_encode_mtl4_v2 forwarding
+ depth, jitter, content rect, and explicit placement
+
+---
+ src/kosmickrisp/bridge/mtl_nr.h         |  9 ++++-
+ src/kosmickrisp/bridge/mtl_nr.m         | 53 +++++++++++++++++++++++--
+ src/kosmickrisp/bridge/stubs/mtl_nr.c   |  3 +-
+ src/kosmickrisp/vulkan/kk_cmd_metalfx.c | 26 ++++++++++--
+ 4 files changed, 82 insertions(+), 9 deletions(-)
+
+diff --git a/src/kosmickrisp/bridge/mtl_nr.h b/src/kosmickrisp/bridge/mtl_nr.h
+index 8b6e8f123c1..85232152ccc 100644
+--- a/src/kosmickrisp/bridge/mtl_nr.h
++++ b/src/kosmickrisp/bridge/mtl_nr.h
+@@ -25,12 +25,19 @@ struct mtl_nr_params {
+    float pre_exposure;
+    float mv_to_uv_x, mv_to_uv_y;
+    float mv_uv_scale_x, mv_uv_scale_y;
++   /* v2 depth + jitter + explicit placement fields */
++   bool depth_reversed;
++   uint32_t placement; /* 0 = Post-MetalFX, 1 = Pre-MetalFX */
++   uint32_t content_width, content_height;
++   float jitter_x, jitter_y;
++   float depth_uv_scale_x, depth_uv_scale_y;
+ };
+ 
+ /* Returns false and encodes nothing if the library, weights or texture are
+  * unusable. *nr is created on first use and recreated if the size changes. */
+ bool mtl_nr_encode(struct mtl_nr **nr, mtl_device *device,
+-                   mtl_command_buffer *cmd_buf, mtl_texture *scene, mtl_texture *motion,
++                   mtl_command_buffer *cmd_buf, mtl_texture *scene,
++                   mtl_texture *motion, mtl_texture *depth,
+                    uint32_t width, uint32_t height,
+                    const struct mtl_nr_params *params, bool verbose);
+ 
+diff --git a/src/kosmickrisp/bridge/mtl_nr.m b/src/kosmickrisp/bridge/mtl_nr.m
+index 5266d3e145f..8e543c0b010 100644
+--- a/src/kosmickrisp/bridge/mtl_nr.m
++++ b/src/kosmickrisp/bridge/mtl_nr.m
+@@ -17,7 +17,7 @@
+ #include <string.h>
+ #include <sys/stat.h>
+ 
+-/* Same layout as nr_params in tools/nr-metal/lib/nrmetal.h. */
++/* Frozen v1 layout matching nr_params in tools/nr-metal/lib/nrmetal.h. */
+ struct nr_params_abi {
+    float paper_white, style, tone, structure, skin, intensity, strength;
+    unsigned seed;
+@@ -29,15 +29,36 @@ struct nr_params_abi {
+    float mv_uv_scale_x, mv_uv_scale_y;
+ };
+ 
++/* Versioned v2 layout (starts with size + version + flags) for depth/jitter/placement. */
++#define NR_ABI_V2_VERSION       2u
++#define NR_ABI_FLAG_DEPTH_REV   (1u << 0)
++#define NR_ABI_FLAG_PRE_MFX     (1u << 1)
++
++struct nr_params_abi_v2 {
++   uint32_t size;
++   uint32_t version;
++   uint32_t flags;
++   uint32_t content_width, content_height;
++   float jitter_x, jitter_y;
++   float depth_uv_scale_x, depth_uv_scale_y;
++   struct nr_params_abi base;
++};
++_Static_assert(sizeof(struct nr_params_abi) == 68, "nr_params_abi v1 size frozen");
++_Static_assert(sizeof(struct nr_params_abi_v2) == 104, "nr_params_abi_v2 size");
++
+ typedef void *(*nr_create_fn)(id<MTLDevice>, const char *, int, int, char *, int);
+ typedef int (*nr_encode_fn)(void *, id<MTL4CommandBuffer>, id<MTLTexture>,
+                             id<MTLTexture>, const struct nr_params_abi *);
++typedef int (*nr_encode_v2_fn)(void *, id<MTL4CommandBuffer>, id<MTLTexture>,
++                               id<MTLTexture>, id<MTLTexture>,
++                               const struct nr_params_abi_v2 *);
+ typedef void (*nr_destroy_fn)(void *);
+ 
+ struct mtl_nr {
+    void *lib;
+    nr_create_fn create;
+    nr_encode_fn encode;
++   nr_encode_v2_fn encode_v2;
+    nr_destroy_fn destroy;
+    void *ctx;
+    uint32_t width, height;
+@@ -47,7 +68,8 @@ struct mtl_nr {
+ 
+ bool
+ mtl_nr_encode(struct mtl_nr **out, mtl_device *device,
+-              mtl_command_buffer *cmd_buf, mtl_texture *scene, mtl_texture *motion,
++              mtl_command_buffer *cmd_buf, mtl_texture *scene,
++              mtl_texture *motion, mtl_texture *depth,
+               uint32_t width,
+               uint32_t height, const struct mtl_nr_params *params,
+               bool verbose)
+@@ -61,11 +83,14 @@ mtl_nr_encode(struct mtl_nr **out, mtl_device *device,
+       if (nr->lib) {
+          nr->create = (nr_create_fn)dlsym(nr->lib, "nr_create");
+          nr->encode = (nr_encode_fn)dlsym(nr->lib, "nr_encode_mtl4");
++         nr->encode_v2 = (nr_encode_v2_fn)dlsym(nr->lib, "nr_encode_mtl4_v2");
+          nr->destroy = (nr_destroy_fn)dlsym(nr->lib, "nr_destroy");
+       }
+-      if (!nr->create || !nr->encode || !nr->destroy) {
++      if (!nr->create || (!nr->encode && !nr->encode_v2) || !nr->destroy) {
+          mesa_logw("cannot load library from MESA_KK_NR_LIB (%s)", path ? path : "unset");
+          nr->failed = true;
++      } else if (nr->encode_v2) {
++         mesa_logi("using versioned nr_encode_mtl4_v2 (depth+jitter+placement)");
+       }
+    }
+    if (nr->failed)
+@@ -110,7 +135,27 @@ mtl_nr_encode(struct mtl_nr **out, mtl_device *device,
+       .mv_uv_scale_x = params->mv_uv_scale_x,
+       .mv_uv_scale_y = params->mv_uv_scale_y,
+    };
+-   const int rc = nr->encode(nr->ctx, (id<MTL4CommandBuffer>)cmd_buf, tex, (id<MTLTexture>)motion, &p);
++   int rc = 0;
++   if (nr->encode_v2) {
++      const struct nr_params_abi_v2 p2 = {
++         .size = (uint32_t)sizeof(struct nr_params_abi_v2),
++         .version = NR_ABI_V2_VERSION,
++         .flags = (params->depth_reversed ? NR_ABI_FLAG_DEPTH_REV : 0u) |
++                  (params->placement ? NR_ABI_FLAG_PRE_MFX : 0u),
++         .content_width = params->content_width,
++         .content_height = params->content_height,
++         .jitter_x = params->jitter_x,
++         .jitter_y = params->jitter_y,
++         .depth_uv_scale_x = params->depth_uv_scale_x,
++         .depth_uv_scale_y = params->depth_uv_scale_y,
++         .base = p,
++      };
++      rc = nr->encode_v2(nr->ctx, (id<MTL4CommandBuffer>)cmd_buf, tex,
++                         (id<MTLTexture>)motion, (id<MTLTexture>)depth, &p2);
++   } else {
++      rc = nr->encode(nr->ctx, (id<MTL4CommandBuffer>)cmd_buf, tex,
++                      (id<MTLTexture>)motion, &p);
++   }
+    if (rc == 0) {
+       mesa_logw_once("scene %lux%lu format %lu unsupported or larger than MESA_KK_NR_MAX_W/H", (unsigned long)tex.width, (unsigned long)tex.height, (unsigned long)tex.pixelFormat);
+       return false;
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_nr.c b/src/kosmickrisp/bridge/stubs/mtl_nr.c
+index ebc79144f8b..55fb4f28e45 100644
+--- a/src/kosmickrisp/bridge/stubs/mtl_nr.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_nr.c
+@@ -7,7 +7,8 @@
+ 
+ bool
+ mtl_nr_encode(struct mtl_nr **nr, mtl_device *device,
+-              mtl_command_buffer *cmd_buf, mtl_texture *scene, mtl_texture *motion,
++              mtl_command_buffer *cmd_buf, mtl_texture *scene,
++              mtl_texture *motion, mtl_texture *depth,
+               uint32_t width,
+               uint32_t height, const struct mtl_nr_params *params,
+               bool verbose)
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_metalfx.c b/src/kosmickrisp/vulkan/kk_cmd_metalfx.c
+index 0c880418b09..d2586c458ef 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_metalfx.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_metalfx.c
+@@ -135,7 +135,15 @@ kk_cmd_metalfx_intercept(struct kk_cmd_buffer *cmd,
+       motion->vk.extent.height
+          ? ((float)params.content_height / (float)motion->vk.extent.height)
+          : 1.0f;
+-   const struct mtl_nr_params nr_params = {
++   const float depth_uv_scale_x =
++      depth->vk.extent.width
++         ? ((float)params.content_width / (float)depth->vk.extent.width)
++         : 1.0f;
++   const float depth_uv_scale_y =
++      depth->vk.extent.height
++         ? ((float)params.content_height / (float)depth->vk.extent.height)
++         : 1.0f;
++   struct mtl_nr_params nr_params = {
+       .paper_white = dev->mfx.nr_paper_white,
+       .strength = dev->mfx.nr_strength,
+       .seed = n,
+@@ -145,6 +153,14 @@ kk_cmd_metalfx_intercept(struct kk_cmd_buffer *cmd,
+       .mv_to_uv_y = mv_to_uv_y,
+       .mv_uv_scale_x = mv_uv_scale_x,
+       .mv_uv_scale_y = mv_uv_scale_y,
++      .depth_reversed = params.depth_reversed,
++      .placement = 0,
++      .content_width = params.content_width,
++      .content_height = params.content_height,
++      .jitter_x = params.jitter_x,
++      .jitter_y = params.jitter_y,
++      .depth_uv_scale_x = depth_uv_scale_x,
++      .depth_uv_scale_y = depth_uv_scale_y,
+    };
+ 
+    /* Neural Upstream (Pre-MetalFX): run NR on internal render-res `color`
+@@ -152,9 +168,11 @@ kk_cmd_metalfx_intercept(struct kk_cmd_buffer *cmd,
+     * bilinear residual blur. */
+    if (nr_pre_mfx) {
+       cs_end(cmd);
++      nr_params.placement = 1;
+       mtl_nr_encode(&dev->mfx.nr, dev->mtl_handle, cmd->metal.cmd_buf,
+                     color->planes[0].mtl_handle,
+-                    motion->planes[0].mtl_handle, params.content_width,
++                    motion->planes[0].mtl_handle,
++                    depth->planes[0].mtl_handle, params.content_width,
+                     params.content_height, &nr_params, dev->mfx.log);
+    }
+ 
+@@ -184,9 +202,11 @@ kk_cmd_metalfx_intercept(struct kk_cmd_buffer *cmd,
+       /* Post-MetalFX NR (default): runs in place on the scaled `output`. */
+       if (dev->mfx.nr_enabled && !nr_pre_mfx) {
+          simple_mtx_lock(&dev->mfx.lock);
++         nr_params.placement = 0;
+          mtl_nr_encode(&dev->mfx.nr, dev->mtl_handle, cmd->metal.cmd_buf,
+                        output->planes[0].mtl_handle,
+-                       motion->planes[0].mtl_handle, info->out_width,
++                       motion->planes[0].mtl_handle,
++                       depth->planes[0].mtl_handle, info->out_width,
+                        info->out_height, &nr_params, dev->mfx.log);
+          simple_mtx_unlock(&dev->mfx.lock);
+       }

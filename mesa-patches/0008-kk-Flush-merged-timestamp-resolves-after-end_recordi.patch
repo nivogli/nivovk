@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 20 Nov 2026 16:58:50 +0300
+Subject: [PATCH 08/27] kk: Flush merged timestamp resolves after
+ end_recording's last encoder
+
+With the barrier rework, end_recording emits the end-of-buffer chain
+barrier through cs_get_compute, which also closes an open render encoder
+with its store ops. Ending the encoders early in vkEndCommandBuffer to
+flush the resolves bypasses that path and makes
+dEQP-VK.renderpasses.dynamic_rendering.primary_cmd_buff.basic.
+contents_2_primary_secondary_cmdbuffers_resuming_att_single_color_end_rendering_2
+fail intermittently (about 1 run in 4). Flush the resolves inside
+end_recording, after its final cs_end, and only from vkEndCommandBuffer.
+
+Assisted-by: LLM
+(cherry picked from commit 0816aa191fa52b05101072492927b8af0e344113)
+---
+ src/kosmickrisp/vulkan/kk_cmd_buffer.c | 16 ++++++++--------
+ 1 file changed, 8 insertions(+), 8 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index 9398cbc1dd2..f62c1759555 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -69,7 +69,7 @@ kk_cmd_release_resources(struct kk_device *dev, struct kk_cmd_buffer *cmd)
+ 
+ /* Ends Metal command buffer recording and returns allocator to pool for reuse */
+ static void
+-end_recording(struct kk_cmd_buffer *cmd)
++end_recording(struct kk_cmd_buffer *cmd, bool flush_ts_resolves)
+ {
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+ 
+@@ -101,6 +101,10 @@ end_recording(struct kk_cmd_buffer *cmd)
+    }
+ 
+    cs_end(cmd);
++   /* Timestamp resolves are encoded only from vkEndCommandBuffer, after the
++    * last encoder; a reset or freed command buffer drops them. */
++   if (flush_ts_resolves)
++      kk_cmd_flush_ts_resolves(cmd);
+    mtl_end_command_buffer(cmd->metal.cmd_buf);
+    kk_cmd_pool_return_allocator(kk_cmd_buffer_pool(cmd), cmd->metal.allocator);
+    cmd->metal.allocator = NULL;
+@@ -117,7 +121,7 @@ kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
+       mtl_release(cmd->drawable);
+ 
+    /* Ensure closed command buffer for safe returns to pool */
+-   end_recording(cmd);
++   end_recording(cmd, false);
+    if (cmd->metal.cmd_buf)
+       kk_cmd_pool_return_cmd_buf(pool, cmd->metal.cmd_buf);
+    cmd->metal.cmd_buf = NULL;
+@@ -199,7 +203,7 @@ kk_reset_cmd_buffer_internal(struct kk_cmd_buffer *cmd)
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+ 
+    /* Ensure closed command buffer so we can start it again */
+-   end_recording(cmd);
++   end_recording(cmd, false);
+    kk_cmd_release_resources(dev, cmd);
+ 
+    cmd->uploader.bo = NULL;
+@@ -282,11 +286,7 @@ kk_EndCommandBuffer(VkCommandBuffer commandBuffer)
+ {
+    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+ 
+-   if (cmd->vk.state == MESA_VK_COMMAND_BUFFER_STATE_RECORDING) {
+-      cs_end(cmd);
+-      kk_cmd_flush_ts_resolves(cmd);
+-   }
+-   end_recording(cmd);
++   end_recording(cmd, true);
+ 
+    return vk_command_buffer_end(&cmd->vk);
+ }

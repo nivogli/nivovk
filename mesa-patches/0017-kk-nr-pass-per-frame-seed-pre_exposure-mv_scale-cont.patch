@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 04:40:21 +0300
+Subject: [PATCH 17/27] kk/nr: pass per-frame seed, pre_exposure, mv_scale,
+ content subrect, intensity ABI
+
+---
+ src/kosmickrisp/bridge/mtl_nr.h         |  3 +++
+ src/kosmickrisp/bridge/mtl_nr.m         | 13 +++++++++++--
+ src/kosmickrisp/vulkan/kk_cmd_metalfx.c | 23 ++++++++++++++++++++++-
+ 3 files changed, 36 insertions(+), 3 deletions(-)
+
+diff --git a/src/kosmickrisp/bridge/mtl_nr.h b/src/kosmickrisp/bridge/mtl_nr.h
+index c64924a45af..986b68bc760 100644
+--- a/src/kosmickrisp/bridge/mtl_nr.h
++++ b/src/kosmickrisp/bridge/mtl_nr.h
+@@ -22,6 +22,9 @@ struct mtl_nr_params {
+    float paper_white, strength;
+    uint32_t seed;
+    bool reset; /* history invalid (first frame, camera cut) */
++   float pre_exposure;
++   float mv_to_uv_x, mv_to_uv_y;
++   float mv_uv_scale_x, mv_uv_scale_y;
+ };
+ 
+ /* Returns false and encodes nothing if the library, weights or texture are
+diff --git a/src/kosmickrisp/bridge/mtl_nr.m b/src/kosmickrisp/bridge/mtl_nr.m
+index ba3b37b5264..0798bb226a3 100644
+--- a/src/kosmickrisp/bridge/mtl_nr.m
++++ b/src/kosmickrisp/bridge/mtl_nr.m
+@@ -17,11 +17,14 @@
+ 
+ /* Same layout as nr_params in tools/nr-metal/lib/nrmetal.h. */
+ struct nr_params_abi {
+-   float paper_white, style, tone, structure, skin, strength;
++   float paper_white, style, tone, structure, skin, intensity, strength;
+    unsigned seed;
+    int auto_mask;
+    float blend, mvsign;
+    int reset;
++   float pre_exposure;
++   float mv_to_uv_x, mv_to_uv_y;
++   float mv_uv_scale_x, mv_uv_scale_y;
+ };
+ 
+ typedef void *(*nr_create_fn)(id<MTLDevice>, const char *, int, int, char *, int);
+@@ -90,12 +93,18 @@ mtl_nr_encode(struct mtl_nr **out, mtl_device *device,
+       .tone = 1.0f,
+       .structure = 1.0f,
+       .skin = -1.0f,
++      .intensity = 1.0f,
+       .strength = params->strength,
+       .seed = params->seed,
+       .auto_mask = 1,
+-      .blend = 1.0f,
++      .blend = 0.0f,
+       .mvsign = 1.0f,
+       .reset = params->reset,
++      .pre_exposure = params->pre_exposure,
++      .mv_to_uv_x = params->mv_to_uv_x,
++      .mv_to_uv_y = params->mv_to_uv_y,
++      .mv_uv_scale_x = params->mv_uv_scale_x,
++      .mv_uv_scale_y = params->mv_uv_scale_y,
+    };
+    const int rc = nr->encode(nr->ctx, (id<MTL4CommandBuffer>)cmd_buf, tex, (id<MTLTexture>)motion, &p);
+    if (rc == 0) {
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_metalfx.c b/src/kosmickrisp/vulkan/kk_cmd_metalfx.c
+index 5240cb82b68..c0464674f95 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_metalfx.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_metalfx.c
+@@ -143,11 +143,32 @@ kk_cmd_metalfx_intercept(struct kk_cmd_buffer *cmd,
+       /* Local experiment (MESA_KK_NR=1): neural renderer in place on the
+        * scaled output, on this command buffer, after everything above. */
+       if (dev->mfx.nr_enabled) {
++         const float mv_to_uv_x =
++            (params.motion_scale_x != 0.0f && params.content_width)
++               ? (params.motion_scale_x / (float)params.content_width)
++               : 1.0f;
++         const float mv_to_uv_y =
++            (params.motion_scale_y != 0.0f && params.content_height)
++               ? (params.motion_scale_y / (float)params.content_height)
++               : 1.0f;
++         const float mv_uv_scale_x =
++            motion->vk.extent.width
++               ? ((float)params.content_width / (float)motion->vk.extent.width)
++               : 1.0f;
++         const float mv_uv_scale_y =
++            motion->vk.extent.height
++               ? ((float)params.content_height / (float)motion->vk.extent.height)
++               : 1.0f;
+          const struct mtl_nr_params nr_params = {
+             .paper_white = dev->mfx.nr_paper_white,
+             .strength = dev->mfx.nr_strength,
+-            .seed = 1,
++            .seed = n,
+             .reset = info->reset != 0,
++            .pre_exposure = params.pre_exposure,
++            .mv_to_uv_x = mv_to_uv_x,
++            .mv_to_uv_y = mv_to_uv_y,
++            .mv_uv_scale_x = mv_uv_scale_x,
++            .mv_uv_scale_y = mv_uv_scale_y,
+          };
+          simple_mtx_lock(&dev->mfx.lock);
+          mtl_nr_encode(&dev->mfx.nr, dev->mtl_handle, cmd->metal.cmd_buf,

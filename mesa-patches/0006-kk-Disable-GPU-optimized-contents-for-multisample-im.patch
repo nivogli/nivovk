@@ -1,0 +1,136 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 20 Nov 2026 14:58:05 +0300
+Subject: [PATCH 06/27] kk: Disable GPU-optimized contents for multisample
+ images
+
+Multisample attachments created with allowGPUOptimizedContents can come
+back with whole 8x4 pixel blocks corrupted when several render passes
+load and store them in one command buffer while the GPU is busy.  This
+shows up as random failures of the multisample multi_renderpass tests
+in CTS when several CTS processes share the GPU.  With optimization off
+for multisample images the failures go away.  A device and resource
+alias flush at encoder end and a queue barrier at render start did not
+help.  The root cause is not known.
+
+Do not optimize multisample images, the same way optimization is
+already avoided for attachment feedback loop images, and add
+MESA_KK_EXPERIMENTAL=optimize_multisample to turn it back on for
+debugging and performance comparisons.
+
+The rule lives in kk_image_layout_can_optimize(), which now takes the
+sample count.  The host image copy performance query passes
+VK_SAMPLE_COUNT_1_BIT, since VkPhysicalDeviceImageFormatInfo2 has no sample
+count.
+
+Assisted-by: LLM
+(cherry picked from commit 591ec4b58eac6582e4922b7c57893d6c6b2a96eb)
+---
+ src/kosmickrisp/vulkan/kk_debug.c        |  1 +
+ src/kosmickrisp/vulkan/kk_debug.h        |  3 +++
+ src/kosmickrisp/vulkan/kk_image.c        |  5 +++--
+ src/kosmickrisp/vulkan/kk_image_layout.c | 20 ++++++++++++++++++--
+ src/kosmickrisp/vulkan/kk_image_layout.h |  1 +
+ 5 files changed, 26 insertions(+), 4 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_debug.c b/src/kosmickrisp/vulkan/kk_debug.c
+index 9c6733070e9..baf036a49ed 100644
+--- a/src/kosmickrisp/vulkan/kk_debug.c
++++ b/src/kosmickrisp/vulkan/kk_debug.c
+@@ -24,6 +24,7 @@ const struct debug_named_value experimental_flags[] = {
+    {"custom_border", KK_EXPERIMENTAL_CUSTOM_BORDER},
+    {"image_view_min_lod", KK_EXPERIMENTAL_IMAGE_VIEW_MIN_LOD},
+    {"optimize_e5b9g9r9", KK_EXPERIMENTAL_OPTIMIZE_E5B9G9R9},
++   {"optimize_multisample", KK_EXPERIMENTAL_OPTIMIZE_MULTISAMPLE},
+    {NULL, 0},
+ };
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_debug.h b/src/kosmickrisp/vulkan/kk_debug.h
+index 7ae416b15c3..c091740f2a8 100644
+--- a/src/kosmickrisp/vulkan/kk_debug.h
++++ b/src/kosmickrisp/vulkan/kk_debug.h
+@@ -28,6 +28,9 @@ enum kk_experimental {
+    /* Using allowGPUOptimizedContents for this format causes
+     * vkCmdCopyImage() tests in CTS to fail, but it is otherwise usable */
+    KK_EXPERIMENTAL_OPTIMIZE_E5B9G9R9 = 1ull << 2,
++   /* Using allowGPUOptimizedContents for multisample images causes
++    * multi_renderpass tests in CTS to flake, but it is otherwise usable */
++   KK_EXPERIMENTAL_OPTIMIZE_MULTISAMPLE = 1ull << 3,
+ };
+ 
+ extern enum kk_experimental kk_mesa_experimental_flags;
+diff --git a/src/kosmickrisp/vulkan/kk_image.c b/src/kosmickrisp/vulkan/kk_image.c
+index dd4ad75a911..f03ba7a39ac 100644
+--- a/src/kosmickrisp/vulkan/kk_image.c
++++ b/src/kosmickrisp/vulkan/kk_image.c
+@@ -544,10 +544,11 @@ kk_GetPhysicalDeviceImageFormatProperties2(
+           * is the same both with and without host transfer usage */
+          bool with_host_transfer = kk_image_layout_can_optimize(
+             pdev, all_usage, pImageFormatInfo->tiling, pImageFormatInfo->flags,
+-            p_format);
++            VK_SAMPLE_COUNT_1_BIT, p_format);
+          bool without_host_transfer = kk_image_layout_can_optimize(
+             pdev, all_usage & ~VK_IMAGE_USAGE_HOST_TRANSFER_BIT,
+-            pImageFormatInfo->tiling, pImageFormatInfo->flags, p_format);
++            pImageFormatInfo->tiling, pImageFormatInfo->flags,
++            VK_SAMPLE_COUNT_1_BIT, p_format);
+          host_props->optimalDeviceAccess =
+             with_host_transfer == without_host_transfer;
+          host_props->identicalMemoryLayout = host_props->optimalDeviceAccess;
+diff --git a/src/kosmickrisp/vulkan/kk_image_layout.c b/src/kosmickrisp/vulkan/kk_image_layout.c
+index e31bd928c12..e8659d80dd1 100644
+--- a/src/kosmickrisp/vulkan/kk_image_layout.c
++++ b/src/kosmickrisp/vulkan/kk_image_layout.c
+@@ -78,7 +78,9 @@ vk_image_usage_flags_to_mtl_texture_usage(VkImageUsageFlags usage_flags,
+ bool
+ kk_image_layout_can_optimize(const struct kk_physical_device *pdev,
+                              VkImageUsageFlags usage, VkImageTiling tiling,
+-                             VkImageCreateFlags flags, enum pipe_format format)
++                             VkImageCreateFlags flags,
++                             VkSampleCountFlagBits samples,
++                             enum pipe_format format)
+ {
+    /* Can only optimize if tiling is optimal */
+    if (tiling != VK_IMAGE_TILING_OPTIMAL)
+@@ -108,6 +110,20 @@ kk_image_layout_can_optimize(const struct kk_physical_device *pdev,
+    if (usage & VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT)
+       return false;
+ 
++   /* Multisample images with optimization may come back with whole 8x4 pixel
++    * blocks corrupted when several render passes load and store them in one
++    * command buffer while the GPU is busy, causing flakes in CTS. A device and
++    * resource alias flush at encoder end and a queue barrier at render start
++    * did not help; the root cause is unknown.
++    *
++    * E.g. `dEQP-VK.pipeline.monolithic.multisample.misc.dynamic_rendering.
++    * multi_renderpass.
++    * r8g8b8a8_unorm_r16g16b16a16_sfloat_r32g32b32a32_uint_d16_unorm.random_180`
++    */
++   if (!KK_EXPERIMENTAL(OPTIMIZE_MULTISAMPLE) &&
++       samples > VK_SAMPLE_COUNT_1_BIT)
++      return false;
++
+    /* Optimization is disabled for block texel view to ensure we can correctly
+     * locate and alias each subresource */
+    if (flags & VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT)
+@@ -273,7 +289,7 @@ kk_image_layout_init(const struct kk_device *dev, const struct vk_image *image,
+    layout->levels = image->mip_levels;
+    layout->linear = image->tiling != VK_IMAGE_TILING_OPTIMAL;
+    layout->optimized_layout = kk_image_layout_can_optimize(
+-      pdev, usage, image->tiling, image->create_flags, format);
++      pdev, usage, image->tiling, image->create_flags, image->samples, format);
+    layout->usage = vk_image_usage_flags_to_mtl_texture_usage(
+       usage, image->create_flags, supported_format->atomic);
+    layout->create_flags = image->create_flags;
+diff --git a/src/kosmickrisp/vulkan/kk_image_layout.h b/src/kosmickrisp/vulkan/kk_image_layout.h
+index d997f97c15f..0578dc32f94 100644
+--- a/src/kosmickrisp/vulkan/kk_image_layout.h
++++ b/src/kosmickrisp/vulkan/kk_image_layout.h
+@@ -214,6 +214,7 @@ kk_get_level_size_B(const struct kk_image_layout *layout, unsigned level)
+ bool kk_image_layout_can_optimize(const struct kk_physical_device *pdev,
+                                   VkImageUsageFlags usage, VkImageTiling tiling,
+                                   VkImageCreateFlags flags,
++                                  VkSampleCountFlagBits samples,
+                                   enum pipe_format format);
+ 
+ void kk_image_layout_init(const struct kk_device *dev,

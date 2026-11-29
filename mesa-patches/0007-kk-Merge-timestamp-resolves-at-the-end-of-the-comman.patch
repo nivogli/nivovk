@@ -1,0 +1,181 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Wed, 18 Nov 2026 21:57:19 +0300
+Subject: [PATCH 07/27] kk: Merge timestamp resolves at the end of the command
+ buffer
+
+Each resolveCounterHeap runs as a separate encoder inside the command
+buffer and the GPU idles around it. Resolving after every encoder that
+wrote a timestamp therefore costs an idle gap per encoder.
+
+Keep pending resolves until the command buffer ends, or until a query
+reset or copy needs them, then sort them and merge runs of consecutive
+heap entries with contiguous reports into one resolve.
+
+Resolves are only encoded from vkEndCommandBuffer. Resetting or freeing
+a command buffer that is still recording drops them, so a query pool
+destroyed in the meantime is never touched.
+
+Assisted-by: LLM
+(cherry picked from commit c424f38ffbaf80116469dbb16f05810ea80b92fc)
+---
+ src/kosmickrisp/vulkan/kk_cmd_buffer.c | 58 ++++++++++++++++++++++++--
+ src/kosmickrisp/vulkan/kk_cmd_buffer.h |  6 ++-
+ src/kosmickrisp/vulkan/kk_query_pool.c | 13 +++++-
+ 3 files changed, 69 insertions(+), 8 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index ea93f3268b0..9398cbc1dd2 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -7,6 +7,8 @@
+ 
+ #include "kk_cmd_buffer.h"
+ 
++#include <stdlib.h>
++
+ #include "kk_buffer.h"
+ #include "kk_cmd_pool.h"
+ #include "kk_descriptor_set_layout.h"
+@@ -280,6 +282,10 @@ kk_EndCommandBuffer(VkCommandBuffer commandBuffer)
+ {
+    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+ 
++   if (cmd->vk.state == MESA_VK_COMMAND_BUFFER_STATE_RECORDING) {
++      cs_end(cmd);
++      kk_cmd_flush_ts_resolves(cmd);
++   }
+    end_recording(cmd);
+ 
+    return vk_command_buffer_end(&cmd->vk);
+@@ -448,11 +454,55 @@ end_encoder(struct kk_cmd_buffer *cmd, mtl_command_encoder *encoder)
+ 
+    mtl_end_encoding(encoder);
+    mtl_release(encoder);
++}
++
++static int
++kk_ts_resolve_compare(const void *a, const void *b)
++{
++   const struct kk_ts_resolve *x = a, *y = b;
++   if (x->heap != y->heap)
++      return (uintptr_t)x->heap < (uintptr_t)y->heap ? -1 : 1;
++   if (x->index != y->index)
++      return x->index < y->index ? -1 : 1;
++   if (x->dst_addr != y->dst_addr)
++      return x->dst_addr < y->dst_addr ? -1 : 1;
++   return 0;
++}
++
++/* Each counter-heap resolve runs as a separate encoder that Metal inserts into
++ * the command buffer, and the GPU idles around each one. Pending resolves are
++ * therefore kept until the command buffer ends, or until a query reset or copy
++ * needs them, and runs of consecutive entries are merged into one resolve.
++ *
++ * Must be called with no encoder open, so that every timestamp write has passed
++ * its encoder's end barrier.
++ */
++void
++kk_cmd_flush_ts_resolves(struct kk_cmd_buffer *cmd)
++{
++   assert(!cmd->metal.render && !cmd->metal.compute);
+ 
+-   /* Fold the pending timestamp counter-heap resolves into `cmd_buf` */
+-   util_dynarray_foreach(&cmd->ts_resolves, struct kk_ts_resolve, r) {
+-      mtl_command_resolve_counter_heap(cmd->metal.cmd_buf, r->heap, r->index,
+-                                       1u, r->dst_addr);
++   const unsigned count =
++      util_dynarray_num_elements(&cmd->ts_resolves, struct kk_ts_resolve);
++   if (!count)
++      return;
++
++   struct kk_ts_resolve *r = cmd->ts_resolves.data;
++   qsort(r, count, sizeof(*r), kk_ts_resolve_compare);
++
++   /* A run of consecutive heap entries can be merged only if their reports are
++    * contiguous too. Both a timestamp heap entry and a query report are one
++    * uint64_t, and reports are laid out back to back.
++    */
++   for (unsigned i = 0; i < count;) {
++      unsigned n = 1;
++      while (i + n < count && r[i + n].heap == r[i].heap &&
++             r[i + n].index == r[i].index + n &&
++             r[i + n].dst_addr == r[i].dst_addr + n * sizeof(uint64_t))
++         n++;
++      mtl_command_resolve_counter_heap(cmd->metal.cmd_buf, r[i].heap,
++                                       r[i].index, n, r[i].dst_addr);
++      i += n;
+    }
+ 
+    util_dynarray_clear(&cmd->ts_resolves);
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+index 6ed8b068e6b..f00027f3094 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -221,7 +221,8 @@ struct kk_uploader {
+ };
+ 
+ /* A pending resolve of one timestamp counter-heap entry into a query pool BO.
+- * Recorded by vkCmdWriteTimestamp2 and flushed on the GPU timeline at cs_end. */
++ * Recorded by vkCmdWriteTimestamp2 and flushed, merged, when the command buffer
++ * ends or before a query reset or copy. */
+ struct kk_ts_resolve {
+    mtl_counter_heap *heap;
+    uint32_t index;
+@@ -252,7 +253,7 @@ struct kk_cmd_buffer {
+    /* Indirect command buffers taken from the command pool (struct
+     * kk_cmd_icb) */
+    struct util_dynarray icbs;
+-   /* Pending timestamp resolves (struct kk_ts_resolve), flushed at cs_end. */
++   /* Pending timestamp resolves (struct kk_ts_resolve). */
+    struct util_dynarray ts_resolves;
+    /* Timestamps already sampled by the current render encoder. (struct
+     * kk_ts_stage_entry). */
+@@ -333,6 +334,7 @@ kk_get_descriptors_state(struct kk_cmd_buffer *cmd,
+ void cs_start_render(struct kk_cmd_buffer *cmd);
+ mtl_render_encoder *cs_get_render(struct kk_cmd_buffer *cmd);
+ mtl_compute_encoder *cs_get_compute(struct kk_cmd_buffer *cmd);
++void kk_cmd_flush_ts_resolves(struct kk_cmd_buffer *cmd);
+ void cs_end(struct kk_cmd_buffer *cmd);
+ mtl_indirect_command_buffer *kk_cmd_get_icb(struct kk_cmd_buffer *cmd,
+                                             uint32_t max_count);
+diff --git a/src/kosmickrisp/vulkan/kk_query_pool.c b/src/kosmickrisp/vulkan/kk_query_pool.c
+index 732e477d343..aee32122886 100644
+--- a/src/kosmickrisp/vulkan/kk_query_pool.c
++++ b/src/kosmickrisp/vulkan/kk_query_pool.c
+@@ -25,6 +25,11 @@ struct kk_query_report {
+    uint64_t value;
+ };
+ 
++/* Timestamp resolves are merged on the assumption that reports are one
++ * uint64_t each, back to back. */
++static_assert(sizeof(struct kk_query_report) == sizeof(uint64_t),
++              "query reports must be 64-bit");
++
+ uint16_t *
+ kk_pool_index_ptr(const struct kk_query_pool *pool)
+ {
+@@ -317,8 +322,10 @@ kk_CmdResetQueryPool(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
+    /* A prior timestamp write may have a resolve still pending. Land it before
+     * the reset zeroes the pool BO, otherwise the deferred resolve would clobber
+     * the reset and leave the query spuriously available. */
+-   if (util_dynarray_num_elements(&cmd->ts_resolves, struct kk_ts_resolve) > 0)
++   if (util_dynarray_num_elements(&cmd->ts_resolves, struct kk_ts_resolve)) {
+       cs_end(cmd);
++      kk_cmd_flush_ts_resolves(cmd);
++   }
+ 
+    /* The Vulkan spec section on vkCmdResetQueryPool states:
+     * This command defines an execution dependency between other query commands
+@@ -643,8 +650,10 @@ kk_CmdCopyQueryPoolResultsToMemoryKHR(
+    /* Timestamp results are resolved into the pool BO on a deferred command
+     * buffer; make sure any pending resolve lands before this copy reads it.
+     * This also gives VK_QUERY_RESULT_WAIT_BIT its meaning for timestamps. */
+-   if (util_dynarray_num_elements(&cmd->ts_resolves, struct kk_ts_resolve) > 0)
++   if (util_dynarray_num_elements(&cmd->ts_resolves, struct kk_ts_resolve)) {
+       cs_end(cmd);
++      kk_cmd_flush_ts_resolves(cmd);
++   }
+ 
+    enum mtl_stages after_stages = kk_query_stages(pool);
+ 

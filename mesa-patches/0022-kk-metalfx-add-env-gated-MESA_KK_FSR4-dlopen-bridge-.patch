@@ -1,0 +1,375 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 04:04:02 +0300
+Subject: [PATCH 22/27] kk-metalfx: add env-gated MESA_KK_FSR4 dlopen bridge
+ for FSR 4.1.2
+
+---
+ src/kosmickrisp/bridge/mtl_metalfx.m | 322 ++++++++++++++++++++++++++-
+ 1 file changed, 319 insertions(+), 3 deletions(-)
+
+diff --git a/src/kosmickrisp/bridge/mtl_metalfx.m b/src/kosmickrisp/bridge/mtl_metalfx.m
+index 8d0b65dfbc7..5b5c2da834d 100644
+--- a/src/kosmickrisp/bridge/mtl_metalfx.m
++++ b/src/kosmickrisp/bridge/mtl_metalfx.m
+@@ -14,8 +14,122 @@
+ 
+ #include <dlfcn.h>
+ #include <math.h>
++#include <stddef.h>
++#include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <sys/stat.h>
++
++/* ABI mirror of Fsr4LiveFrameV2 (src/live/fsr4_live.h + src/common/fsr4_input.h)
++ * for optional local dlopen of libfsr4_kk.dylib (MESA_KK_FSR4=1|force). */
++#define KK_FSR4_LIVE_FRAME_ABI_V2 2u
++
++struct kk_fsr4_surface {
++   uint32_t width, height;
++   uint32_t offset_x, offset_y;
++};
++
++struct kk_fsr4_geometry {
++   struct kk_fsr4_surface color, depth, motion, output;
++   uint32_t max_input_width, max_input_height;
++};
++
++struct kk_fsr4_live_frame {
++   void *device;
++   void *command_buffer;
++   void *owner;
++   void *color, *depth, *motion, *output, *exposure;
++   uint32_t rw, rh, uw, uh;
++   float jitter_x, jitter_y;
++   float mv_scale_x, mv_scale_y;
++   float pre_exposure;
++   int reset;
++   int depth_reversed;
++   int jittered_mv;
++   int output_res_mv;
++   int auto_exposure;
++   uint32_t mv_off_x, mv_off_y;
++};
++
++struct kk_fsr4_live_frame_v2 {
++   uint32_t struct_size;
++   uint32_t abi_version;
++   struct kk_fsr4_live_frame frame;
++   struct kk_fsr4_geometry geometry;
++   int input_content_properties;
++   uint32_t reserved;
++};
++
++_Static_assert(sizeof(struct kk_fsr4_surface) == 16, "fsr4 surface ABI");
++_Static_assert(sizeof(struct kk_fsr4_geometry) == 72, "fsr4 geometry ABI");
++_Static_assert(sizeof(struct kk_fsr4_live_frame) == 128, "fsr4 live frame ABI");
++_Static_assert(sizeof(struct kk_fsr4_live_frame_v2) == 216, "fsr4 live frame v2 ABI");
++_Static_assert(offsetof(struct kk_fsr4_live_frame_v2, frame) == 8, "fsr4 v2 frame offset");
++_Static_assert(offsetof(struct kk_fsr4_live_frame_v2, geometry) == 136, "fsr4 v2 geometry offset");
++_Static_assert(offsetof(struct kk_fsr4_live_frame_v2, input_content_properties) == 208,
++               "fsr4 v2 inputContentProperties offset");
++
++typedef int (*kk_fsr4_encode_v2_fn)(const struct kk_fsr4_live_frame_v2 *);
++typedef void (*kk_fsr4_invalidate_fn)(void *, void *);
++typedef void (*kk_fsr4_release_fn)(void *, void *);
++
++struct kk_fsr4_lib {
++   int env_mode; /* 0 = off, 1 = ctrl.txt toggle, 2 = force */
++   bool loaded;
++   kk_fsr4_encode_v2_fn encode_v2;
++   kk_fsr4_invalidate_fn invalidate;
++   kk_fsr4_release_fn release;
++};
++
++static const struct kk_fsr4_lib *
++fsr4_get_lib(void)
++{
++   static struct kk_fsr4_lib g_lib;
++   static dispatch_once_t once;
++   dispatch_once(&once, ^{
++      const char *env = getenv("MESA_KK_FSR4");
++      if (!env || !env[0] || strcmp(env, "0") == 0)
++         return;
++      g_lib.env_mode = (strcmp(env, "force") == 0) ? 2 : 1;
++
++      const char *root = getenv("FSR4_ROOT");
++      if (!root || !root[0]) {
++         mesa_logw("MESA_KK_FSR4 set but FSR4_ROOT is unset; keeping MetalFX");
++         return;
++      }
++
++      char default_path[1024];
++      const char *path = getenv("MESA_KK_FSR4_LIB");
++      if (!path || !path[0]) {
++         const char *home = getenv("HOME");
++         if (!home || !home[0]) {
++            mesa_logw("MESA_KK_FSR4: HOME unset and MESA_KK_FSR4_LIB unset");
++            return;
++         }
++         snprintf(default_path, sizeof(default_path),
++                  "%s/nr-local/fsr4-mac/libfsr4_kk.dylib", home);
++         path = default_path;
++      }
++
++      /* Never dlclose: libfsr4_kk.dylib is ObjC++ with registered classes & dispatch queues. */
++      void *h = dlopen(path, RTLD_NOW);
++      if (!h) {
++         mesa_logw("MESA_KK_FSR4: dlopen(%s) failed: %s", path, dlerror());
++         return;
++      }
++      g_lib.encode_v2 = (kk_fsr4_encode_v2_fn)dlsym(h, "fsr4_encode_live_frame_v2");
++      g_lib.invalidate = (kk_fsr4_invalidate_fn)dlsym(h, "fsr4_invalidate_live_owner");
++      g_lib.release = (kk_fsr4_release_fn)dlsym(h, "fsr4_release_live_owner");
++      if (!g_lib.encode_v2) {
++         mesa_logw("MESA_KK_FSR4: missing fsr4_encode_live_frame_v2 in %s", path);
++         return;
++      }
++      g_lib.loaded = true;
++      mesa_logi("MESA_KK_FSR4: loaded %s (mode=%s, root=%s)", path,
++                g_lib.env_mode == 2 ? "force" : "ctrl", root);
++   });
++   return &g_lib;
++}
+ 
+ struct mtl_metalfx_key {
+    uint32_t input_width;
+@@ -41,8 +155,199 @@ struct mtl_metalfx_cache {
+    size_t capacity;
+    id<MTL4FXTemporalScaler> last_scaler;
+    uint32_t logged_usage;
++   mtl_device *device;
++   bool fsr4_active;
++   bool fsr4_used_ever;
++   bool fsr4_failed;
++   unsigned fsr4_consec_fails;
++   unsigned fsr4_ctrl_checks;
++   ino_t fsr4_ctrl_ino;
++   time_t fsr4_ctrl_sec;
++   long fsr4_ctrl_nsec;
++   bool fsr4_ctrl_want;
+ };
+ 
++static bool
++fsr4_poll_want(struct mtl_metalfx_cache *c, int env_mode)
++{
++   if (env_mode == 2)
++      return true;
++   if (c->fsr4_ctrl_checks++ % 30 != 0)
++      return c->fsr4_ctrl_want;
++
++   char default_ctrl[1024];
++   const char *path = getenv("MESA_KK_FSR4_CTRL");
++   if (!path || !path[0]) {
++      const char *home = getenv("HOME");
++      if (!home || !home[0])
++         return c->fsr4_ctrl_want;
++      snprintf(default_ctrl, sizeof(default_ctrl), "%s/nr-local/ctrl.txt", home);
++      path = default_ctrl;
++   }
++
++   struct stat st;
++   if (stat(path, &st) != 0)
++      return c->fsr4_ctrl_want;
++   if (st.st_ino == c->fsr4_ctrl_ino &&
++       st.st_mtimespec.tv_sec == c->fsr4_ctrl_sec &&
++       st.st_mtimespec.tv_nsec == c->fsr4_ctrl_nsec)
++      return c->fsr4_ctrl_want;
++
++   c->fsr4_ctrl_ino = st.st_ino;
++   c->fsr4_ctrl_sec = st.st_mtimespec.tv_sec;
++   c->fsr4_ctrl_nsec = st.st_mtimespec.tv_nsec;
++
++   FILE *f = fopen(path, "r");
++   if (!f)
++      return c->fsr4_ctrl_want;
++   bool want = false;
++   char line[256];
++   while (fgets(line, sizeof(line), f)) {
++      if (strncmp(line, "upscaler=", 9) == 0) {
++         const char *v = line + 9;
++         want = (strncmp(v, "fsr4", 4) == 0);
++         break;
++      }
++   }
++   fclose(f);
++   if (want != c->fsr4_ctrl_want) {
++      mesa_logi("MESA_KK_FSR4: live upscaler switch -> %s",
++                want ? "FSR 4.1.2" : "MetalFX Temporal");
++      c->fsr4_ctrl_want = want;
++   }
++   return c->fsr4_ctrl_want;
++}
++
++static bool
++fsr4_tex_ok(id<MTLTexture> tex, MTLTextureUsage need)
++{
++   return tex != nil && tex.textureType == MTLTextureType2D &&
++          tex.sampleCount == 1 && (tex.usage & need) == need;
++}
++
++static bool
++fsr4_try_encode(struct mtl_metalfx_cache *c, mtl_device *device,
++                mtl_command_buffer *cmd_buf,
++                const struct mtl_metalfx_params *p, unsigned n, bool verbose)
++{
++   const struct kk_fsr4_lib *lib = fsr4_get_lib();
++   if (!lib->loaded || c->fsr4_failed)
++      return false;
++
++   id<MTLDevice> dev = (id<MTLDevice>)device;
++   const bool want = fsr4_poll_want(c, lib->env_mode);
++   if (!want) {
++      if (c->fsr4_active) {
++         if (lib->invalidate)
++            lib->invalidate((void *)dev, (void *)c);
++         c->fsr4_active = false;
++      }
++      return false;
++   }
++
++   id<MTLTexture> color = (id<MTLTexture>)p->color;
++   id<MTLTexture> depth = (id<MTLTexture>)p->depth;
++   id<MTLTexture> motion = (id<MTLTexture>)p->motion;
++   id<MTLTexture> output = (id<MTLTexture>)p->output;
++   if (!fsr4_tex_ok(color, MTLTextureUsageShaderRead) ||
++       !fsr4_tex_ok(depth, MTLTextureUsageShaderRead) ||
++       !fsr4_tex_ok(motion, MTLTextureUsageShaderRead) ||
++       !fsr4_tex_ok(output, MTLTextureUsageShaderWrite)) {
++      if (c->fsr4_active) {
++         if (lib->invalidate)
++            lib->invalidate((void *)dev, (void *)c);
++         c->fsr4_active = false;
++      }
++      return false;
++   }
++   if ((p->out_width && p->out_width > output.width) ||
++       (p->out_height && p->out_height > output.height)) {
++      if (c->fsr4_active) {
++         if (lib->invalidate)
++            lib->invalidate((void *)dev, (void *)c);
++         c->fsr4_active = false;
++      }
++      return false;
++   }
++
++   const uint32_t rw =
++      (p->content_width && p->content_width <= color.width)
++         ? p->content_width
++         : (uint32_t)color.width;
++   const uint32_t rh =
++      (p->content_height && p->content_height <= color.height)
++         ? p->content_height
++         : (uint32_t)color.height;
++   const uint32_t uw = (uint32_t)output.width;
++   const uint32_t uh = (uint32_t)output.height;
++   const bool dynamic = (rw != color.width || rh != color.height);
++   const int reset = (p->reset || !c->fsr4_active) ? 1 : 0;
++
++   struct kk_fsr4_live_frame_v2 v2;
++   memset(&v2, 0, sizeof(v2));
++   v2.struct_size = (uint32_t)sizeof(v2);
++   v2.abi_version = KK_FSR4_LIVE_FRAME_ABI_V2;
++   v2.frame.device = (void *)dev;
++   v2.frame.command_buffer = (void *)cmd_buf;
++   v2.frame.owner = (void *)c;
++   v2.frame.color = (void *)color;
++   v2.frame.depth = (void *)depth;
++   v2.frame.motion = (void *)motion;
++   v2.frame.output = (void *)output;
++   v2.frame.exposure = NULL;
++   v2.frame.rw = rw;
++   v2.frame.rh = rh;
++   v2.frame.uw = uw;
++   v2.frame.uh = uh;
++   v2.frame.jitter_x = p->jitter_x;
++   v2.frame.jitter_y = p->jitter_y;
++   v2.frame.mv_scale_x = p->motion_scale_x;
++   v2.frame.mv_scale_y = p->motion_scale_y;
++   v2.frame.pre_exposure = p->pre_exposure;
++   v2.frame.reset = reset;
++   v2.frame.depth_reversed = p->depth_reversed ? 1 : 0;
++   v2.frame.jittered_mv = 0;
++   v2.frame.output_res_mv = 0;
++   v2.frame.auto_exposure = 0;
++   v2.geometry.color.width = (uint32_t)color.width;
++   v2.geometry.color.height = (uint32_t)color.height;
++   v2.geometry.depth.width = (uint32_t)depth.width;
++   v2.geometry.depth.height = (uint32_t)depth.height;
++   v2.geometry.motion.width = (uint32_t)motion.width;
++   v2.geometry.motion.height = (uint32_t)motion.height;
++   v2.geometry.output.width = uw;
++   v2.geometry.output.height = uh;
++   v2.geometry.max_input_width = (uint32_t)color.width;
++   v2.geometry.max_input_height = (uint32_t)color.height;
++   v2.input_content_properties = dynamic ? 1 : 0;
++
++   if (lib->encode_v2(&v2)) {
++      if (verbose && (!c->fsr4_active || n <= 3 || n % 600 == 0)) {
++         mesa_logi("fsr4 #%u content %ux%u -> %ux%u jitter (%g,%g) mvscale (%g,%g) reset %d depthReversed %d",
++                   n, rw, rh, uw, uh, p->jitter_x, p->jitter_y,
++                   p->motion_scale_x, p->motion_scale_y, reset,
++                   v2.frame.depth_reversed);
++      }
++      c->fsr4_active = true;
++      c->fsr4_used_ever = true;
++      c->fsr4_consec_fails = 0;
++      c->last_scaler = nil;
++      return true;
++   }
++
++   if (!c->fsr4_active || ++c->fsr4_consec_fails >= 3) {
++      mesa_logw("MESA_KK_FSR4: encode failed (consec=%u); latching fallback to MetalFX",
++                c->fsr4_consec_fails);
++      c->fsr4_failed = true;
++   }
++   if (c->fsr4_active) {
++      if (lib->invalidate)
++         lib->invalidate((void *)dev, (void *)c);
++      c->fsr4_active = false;
++   }
++   return false;
++}
++
+ /* Loaded on first use, so a driver that never upscales never loads MetalFX. */
+ static Class
+ metalfx_descriptor_class(void)
+@@ -140,9 +445,6 @@ mtl_metalfx_temporal_encode(struct mtl_metalfx_cache **cache,
+       id<MTLTexture> depth = (id<MTLTexture>)p->depth;
+       id<MTLTexture> motion = (id<MTLTexture>)p->motion;
+       id<MTLTexture> output = (id<MTLTexture>)p->output;
+-      Class cls = metalfx_descriptor_class();
+-      if (!cls)
+-         return false;
+ 
+       if (!*cache) {
+          *cache = calloc(1, sizeof(**cache));
+@@ -150,6 +452,15 @@ mtl_metalfx_temporal_encode(struct mtl_metalfx_cache **cache,
+             return false;
+       }
+       struct mtl_metalfx_cache *c = *cache;
++      c->device = device;
++
++      /* Try optional FSR 4.1.2 before lazily loading/compiling MetalFX (~1.1s). */
++      if (fsr4_try_encode(c, device, cmd_buf, p, n, verbose))
++         return true;
++
++      Class cls = metalfx_descriptor_class();
++      if (!cls)
++         return false;
+ 
+       if ((p->out_width && p->out_width != output.width) ||
+           (p->out_height && p->out_height != output.height)) {
+@@ -288,6 +599,11 @@ mtl_metalfx_cache_destroy(struct mtl_metalfx_cache **cache)
+       return;
+    @autoreleasepool {
+       struct mtl_metalfx_cache *c = *cache;
++      if (c->fsr4_used_ever && c->device) {
++         const struct kk_fsr4_lib *lib = fsr4_get_lib();
++         if (lib->loaded && lib->release)
++            lib->release((void *)c->device, (void *)c);
++      }
+       for (size_t i = 0; i < c->count; i++) {
+          [c->entries[i].scaler release];
+       }
