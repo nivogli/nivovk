@@ -6,7 +6,7 @@
         "library_path": "./libVkLayer_enshrouded_nvidia_id.dylib",
         "api_version": "1.4.0",
         "implementation_version": "2",
-        "description": "Enshrouded M1-1/M1-2: reports an NVIDIA GPU identity, optionally fake NVX extensions (NVLAYER_NVX=1), and logs requests (local only)",
+        "description": "NivoVK: reports an NVIDIA GPU identity so games offer DLSS, optionally adds stand-in NVX extensions (NVLAYER_NVX=1), and logs requests",
         "device_extensions": [
             {
                 "name": "VK_NVX_binary_import",
