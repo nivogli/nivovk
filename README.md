@@ -18,6 +18,7 @@
 - **Mac:** Apple Silicon (M3 / M4 / M5 recommended)
 - **OS:** macOS 26+ (Metal 4)
 - **Package manager:** [Homebrew](https://brew.sh)
+- **Build tools:** Apple's Command Line Tools for your macOS version (Homebrew builds NivoVK from source). Install with `xcode-select --install`; Xcode also works.
 - **Optional, for FSR 4:** Xcode with its Metal Toolchain (see below)
 
 ---
@@ -28,10 +29,12 @@
 *(Don’t have Homebrew yet? Install it first from [brew.sh](https://brew.sh).)*
 ```bash
 brew tap nivogli/tap
+brew trust --formula nivogli/tap/nivovk   # Homebrew 7+: allow this one formula from the tap
 brew install nivovk
 nivovk setup
 nivovk          # Run from any Terminal folder, or open "NivoVK" from Spotlight / ~/Applications
 ```
+If `brew install` says your Command Line Tools are outdated, update them in System Settings → General → Software Update (or remove and reinstall them with `xcode-select --install`), then run `brew install nivovk` again.
 
 ### Option B — Verify Security First with AI
 Not sure whether to trust a new open-source tool? Copy and paste this prompt into Claude, ChatGPT, or Gemini to audit NivoVK before installing:
@@ -53,7 +56,7 @@ Copy and paste this prompt into your terminal coding agent:
 ```text
 Help me install and verify NivoVK on my Apple Silicon Mac:
 1. Check if Homebrew is installed (`command -v brew`); if not, tell me how to install it from https://brew.sh and wait before continuing.
-2. Run `brew tap nivogli/tap && brew install nivovk`.
+2. Run `brew tap nivogli/tap`, then `brew trust --formula nivogli/tap/nivovk` (Homebrew 7+; skip it if brew says the command does not exist), then `brew install nivovk`. If brew says the Command Line Tools are missing or outdated, tell me how to update them and wait.
 3. Run `nivovk setup` and `nivovk doctor` and show me the output.
 4. Confirm macOS 26+ (Metal 4), KosmicKrisp ICD, Mach9 Wine, and Open NivoANE v1.0 are all detected cleanly.
 5. Once verified, launch the NivoVK Launcher (`nivovk`) so I can open Steam and install my games.
