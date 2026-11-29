@@ -51,6 +51,7 @@ for f in "$R/nr/lib/"*.dylib "$R/nr/bin/nr_ane5_daemon"; do codesign -f -s - "$f
 
 # --- Licences and versions ---
 cp "$HERE/LICENSE" "$R/licenses/NivoVK-Apache-2.0.txt"
+cp "$HERE/NOTICE" "$R/licenses/NivoVK-NOTICE.txt"
 cat > "$R/licenses/KosmicKrisp-Mesa.txt" <<'EOF'
 The KosmicKrisp Vulkan driver (kk/lib/libvulkan_kosmickrisp.dylib) is built from Mesa
 (https://gitlab.freedesktop.org/mesa/mesa) with NivoVK's patches on top. Most of Mesa,
