@@ -1,0 +1,75 @@
+#!/bin/bash
+# build_runtime.sh — package the NivoVK runtime tarball (KosmicKrisp driver + Open NivoANE runtime).
+# Copyright 2026 Sercan Firat, Nivogli. Apache-2.0.
+#
+#   scripts/build_runtime.sh <kk-build-dir> <tools-dir> [version]
+#
+# <kk-build-dir>   a finished KK build, e.g. builds/KK-base6-fsr4 in the KK checkout
+# <tools-dir>      source of the NR runtime: nr-metal/lib, nr-open, ane-probe
+# MESA_SRC         Mesa checkout the KK build came from, for its licenses/ folder
+#                  (default: <tools-dir>/../src/mesa)
+# Output: dist/nivovk-runtime-<version>.tar.gz and its SHA-256 (paste it into the formula).
+#
+# Not shipped here (fetched on the user's Mac instead):
+#   - Mach9 Wine: `nivovk setup` downloads the upstream release at a pinned SHA-256.
+#   - FSR 4 runtime: Get FSR 4… downloads fsr4-native-macos and builds libfsr4_kk.dylib locally.
+set -euo pipefail
+
+KK="${1:?usage: build_runtime.sh <kk-build-dir> <tools-dir> [version]}"
+TOOLS="${2:?usage: build_runtime.sh <kk-build-dir> <tools-dir> [version]}"
+VER="${3:-0.1.0}"
+MESA_SRC="${MESA_SRC:-$TOOLS/../src/mesa}"
+[ -d "$MESA_SRC/licenses" ] || { echo "no Mesa licences at $MESA_SRC/licenses (set MESA_SRC)" >&2; exit 1; }
+HERE="$(cd "$(dirname "$0")/.." && pwd)"
+MIN=26.0
+SDK="$(xcrun --show-sdk-path)"
+CF=(-O2 -fobjc-arc -arch arm64 -mmacosx-version-min=$MIN -isysroot "$SDK")
+
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+R="$WORK/nivovk-runtime"
+mkdir -p "$R/kk/lib" "$R/kk/share/vulkan/icd.d" "$R/nr/lib" "$R/nr/bin" "$R/licenses"
+
+# --- KosmicKrisp: the Vulkan driver only (the Vulkan loader comes with Mach9 Wine) ---
+cp "$KK/lib/libvulkan_kosmickrisp.dylib" "$R/kk/lib/"
+cp "$KK/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json" "$R/kk/share/vulkan/icd.d/"
+cp "$KK/build-info.txt" "$R/kk/BUILD-INFO.txt"
+otool -L "$R/kk/lib/libvulkan_kosmickrisp.dylib" | tail -n +2 | grep -v -E "^\s*(/System/|/usr/lib/|@loader_path/libvulkan_kosmickrisp)" \
+  && { echo "KK driver links a non-system library; not self-contained" >&2; exit 1; } || true
+
+# --- Open NivoANE runtime (all Sercan's own code) ---
+clang "${CF[@]}" -dynamiclib -framework Metal -framework Foundation \
+  -install_name @rpath/libnrmetal.dylib -o "$R/nr/lib/libnrmetal.dylib" "$TOOLS/nr-metal/lib/nrmetal.m"
+clang++ -std=c++17 "${CF[@]}" -dynamiclib -framework Metal -framework Foundation -framework IOSurface \
+  -framework CoreFoundation -install_name @rpath/libnrane5.dylib \
+  -o "$R/nr/lib/libnrane5.dylib" "$TOOLS/nr-open/open_ane5_runtime.mm"
+clang++ -std=c++17 "${CF[@]}" -framework Foundation -framework CoreML -framework IOSurface -framework CoreVideo \
+  -o "$R/nr/bin/nr_ane5_daemon" "$TOOLS/ane-probe/nr_ane5_daemon.mm"
+xcrun metal -std=metal4.0 -O2 -mmacosx-version-min=$MIN -c "$TOOLS/nr-open/open_ane5.metal" -o "$WORK/open_ane5.air"
+xcrun metallib "$WORK/open_ane5.air" -o "$R/nr/lib/open_ane5.metallib"
+for f in "$R/nr/lib/"*.dylib "$R/nr/bin/nr_ane5_daemon"; do codesign -f -s - "$f"; done
+
+# --- Licences and versions ---
+cp "$HERE/LICENSE" "$R/licenses/NivoVK-Apache-2.0.txt"
+cat > "$R/licenses/KosmicKrisp-Mesa.txt" <<'EOF'
+The KosmicKrisp Vulkan driver (kk/lib/libvulkan_kosmickrisp.dylib) is built from Mesa
+(https://gitlab.freedesktop.org/mesa/mesa) with NivoVK's patches on top. Most of Mesa,
+including its Vulkan driver code, is under the MIT licence; individual source files carry
+SPDX identifiers for the licence that applies to them. The licence texts from Mesa's
+licenses/ folder are in licenses/mesa/. The exact source commit is in kk/BUILD-INFO.txt.
+EOF
+cp -R "$MESA_SRC/licenses" "$R/licenses/mesa"
+{
+  echo "nivovk-runtime $VER"
+  echo "built: $(date '+%Y-%m-%d %H:%M:%S %z')  macOS SDK $(xcrun --show-sdk-version)  min macOS $MIN"
+  echo
+  echo "[kk]"; cat "$R/kk/BUILD-INFO.txt"
+  echo
+  echo "[sha256]"
+  (cd "$R" && find kk nr -type f | sort | xargs shasum -a 256)
+} > "$R/VERSIONS.txt"
+
+mkdir -p "$HERE/dist"
+OUT="$HERE/dist/nivovk-runtime-$VER.tar.gz"
+COPYFILE_DISABLE=1 tar -C "$WORK" --no-xattrs -czf "$OUT" nivovk-runtime
+shasum -a 256 "$OUT"
