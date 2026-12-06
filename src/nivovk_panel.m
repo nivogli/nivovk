@@ -3,7 +3,7 @@
 //
 // Controls (zero preset bar, zero dev/debug bloat):
 //   - Upscaler:         MetalFX | FSR 4.1.2 (unlocked after Get FSR 4… in the Launcher)
-//   - Frame Gen:        Off | MetalFX 2x | ANR 2x (ANR only when the ANR add-on runtime is present)
+//   - Frame Gen:        Off | MFX 2× | ANR 2× | MAKO FG (MAKO FG by Eugenio Segala, optional download)
 //   - Open NivoANE v1.0: Off | On + Strength, Tone, GI/AO, Specular
 //   - Color & Clarity:  Saturation, Contrast, Detail (+ Reset)
 //   - LUT (.cube):      Picker + Open Folder + Strength
@@ -26,9 +26,10 @@
   NSString *lutDir;
   BOOL hasFsr4;
   BOOL hasAnr;   // ANR 2x needs the AMD ANR add-on runtime (build/anr_runtime_v20 in the FSR 4 root)
+  BOOL hasMako;  // MAKO FG by Eugenio Segala (optional macOS runtime in Application Support/NivoVK/mako-fg)
 
   NSButton *btnPin;
-  NSSegmentedControl *segUpscaler, *segFg, *segAneMode;
+  NSSegmentedControl *segUpscaler, *segFg, *segMakoFactor, *segMakoFlow, *segMakoPeriod, *segAneMode;
   NSSlider *slStr, *slTone, *slGi, *slSpec;
   NSSlider *slSat, *slCon, *slDet;
   NSPopUpButton *popLut;
@@ -125,6 +126,10 @@
 
   BOOL aneOn = (segAneMode.selectedSegment == 1);
   slStr.enabled = aneOn; slTone.enabled = aneOn; slGi.enabled = aneOn; slSpec.enabled = aneOn;
+  BOOL makoOn = (segFg.selectedSegment == 3 && hasMako);
+  segMakoFactor.enabled = makoOn;
+  segMakoFlow.enabled   = makoOn;
+  segMakoPeriod.enabled = makoOn;
   BOOL lutOn = (popLut.indexOfSelectedItem > 0);
   slLutStr.enabled = lutOn;
 }
@@ -140,7 +145,7 @@
   loading = YES;
 
   BOOL fgOn = NO;
-  BOOL fgAnr = NO;
+  NSString *fgEngVal = @"metalfx";
   for (NSString *raw in [txt componentsSeparatedByString:@"\n"]) {
     NSString *line = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     NSRange eq = [line rangeOfString:@"="];
@@ -151,7 +156,13 @@
     if ([k isEqualToString:@"mode"]) segAneMode.selectedSegment = [val isEqualToString:@"on"] ? 1 : 0;
     else if ([k isEqualToString:@"upscaler"]) segUpscaler.selectedSegment = ([val isEqualToString:@"fsr4"] && hasFsr4) ? 1 : 0;
     else if ([k isEqualToString:@"fg"]) fgOn = ([val isEqualToString:@"on"] || val.intValue != 0);
-    else if ([k isEqualToString:@"fg_engine"]) fgAnr = [val isEqualToString:@"anr"];
+    else if ([k isEqualToString:@"fg_engine"]) fgEngVal = val;
+    else if ([k isEqualToString:@"mako_factor"]) segMakoFactor.selectedSegment = (val.intValue == 4) ? 1 : 0;
+    else if ([k isEqualToString:@"mako_flow"]) {
+      double fv = val.doubleValue;
+      segMakoFlow.selectedSegment = (fv < 0.65) ? 0 : ((fv < 0.90) ? 1 : 2);
+    }
+    else if ([k isEqualToString:@"mako_period"]) segMakoPeriod.selectedSegment = MIN(3, MAX(0, val.intValue - 1));
     else if ([k isEqualToString:@"strength"]) slStr.doubleValue = MIN(1.0, MAX(0.0, val.doubleValue));
     else if ([k isEqualToString:@"vx_tone"])  slTone.doubleValue = MIN(1.5, MAX(0.0, val.doubleValue));
     else if ([k isEqualToString:@"vx_gi"])    slGi.doubleValue = MIN(1.5, MAX(0.0, val.doubleValue));
@@ -166,7 +177,10 @@
       slLutStr.doubleValue = MIN(1.0, MAX(0.0, val.doubleValue));
     }
   }
-  segFg.selectedSegment = !fgOn ? 0 : ((fgAnr && hasAnr) ? 2 : 1);
+  if (!fgOn) segFg.selectedSegment = 0;
+  else if ([fgEngVal isEqualToString:@"mako"] && hasMako) segFg.selectedSegment = 3;
+  else if ([fgEngVal isEqualToString:@"anr"] && hasAnr) segFg.selectedSegment = 2;
+  else segFg.selectedSegment = 1;
   [self updateLabels];
   loading = NO;
 }
@@ -179,10 +193,16 @@
   [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
 
   BOOL fgOn = (segFg.selectedSegment > 0);
-  NSString *fgEng = (segFg.selectedSegment == 2 && hasAnr) ? @"anr" : @"metalfx";
+  NSString *fgEng = @"metalfx";
+  if (segFg.selectedSegment == 3 && hasMako) fgEng = @"mako";
+  else if (segFg.selectedSegment == 2 && hasAnr) fgEng = @"anr";
   NSString *upscaler = (segUpscaler.selectedSegment == 1 && hasFsr4) ? @"fsr4" : @"metalfx";
   NSInteger li = popLut.indexOfSelectedItem;
   NSString *lval = (li >= 0 && li < (NSInteger)lutNames.count) ? lutNames[li] : @"off";
+  static const double kMakoFlows[3] = {0.50, 0.80, 1.00};
+  double mflow = (segMakoFlow.selectedSegment >= 0 && segMakoFlow.selectedSegment < 3) ? kMakoFlows[segMakoFlow.selectedSegment] : 0.50;
+  int mfactor = (segMakoFactor.selectedSegment == 1) ? 4 : 2;
+  int mperiod = (int)(segMakoPeriod.selectedSegment + 1);
 
   NSMutableString *out = [NSMutableString string];
   [out appendFormat:@"mode=%@\n", segAneMode.selectedSegment == 1 ? @"on" : @"off"];
@@ -190,6 +210,9 @@
   [out appendFormat:@"upscaler=%@\n", upscaler];
   [out appendFormat:@"fg_engine=%@\n", fgEng];
   [out appendFormat:@"fg=%@\n", fgOn ? @"on" : @"off"];
+  [out appendFormat:@"mako_factor=%d\n", mfactor];
+  [out appendFormat:@"mako_flow=%.2f\n", mflow];
+  [out appendFormat:@"mako_period=%d\n", mperiod];
   [out appendString:@"fg_slow=100\n"];
   [out appendString:@"placement=post\n"];
   [out appendFormat:@"strength=%.2f\n", slStr.doubleValue];
@@ -209,9 +232,16 @@
     if (stat(ctrlPath.UTF8String, &st) == 0) {
       lastIno = st.st_ino; lastMtSec = st.st_mtimespec.tv_sec; lastMtNsec = st.st_mtimespec.tv_nsec;
     }
+    NSString *fgTxt = @"FG Off";
+    if (fgOn) {
+      if ([fgEng isEqualToString:@"mako"])
+        fgTxt = (mfactor == 4) ? @"MAKO 4×" : @"MAKO 2×";
+      else
+        fgTxt = [fgEng isEqualToString:@"anr"] ? @"ANR 2×" : @"MFX 2×";
+    }
     lbStatus.stringValue = [NSString stringWithFormat:@"%@ · %@ · NivoANE %@",
                             [upscaler isEqualToString:@"fsr4"] ? @"FSR 4.1.2" : @"MetalFX",
-                            !fgOn ? @"FG Off" : ([fgEng isEqualToString:@"anr"] ? @"ANR 2×" : @"MFX 2×"),
+                            fgTxt,
                             segAneMode.selectedSegment == 1 ? @"ON" : @"OFF"];
   }
 }
@@ -279,7 +309,12 @@
     }
   }
 
-  const CGFloat W = 360.0, H = 434.0;
+  const char *makoEnv = getenv("NIVOVK_MAKO_HOST");
+  NSString *makoHost = (makoEnv && makoEnv[0]) ? @(makoEnv)
+                       : [support stringByAppendingPathComponent:@"mako-fg/MAKOFGHost.xpc/Contents/MacOS/mako-fg-host"];
+  hasMako = [[NSFileManager defaultManager] isExecutableFileAtPath:makoHost];
+
+  const CGFloat W = 360.0, H = 508.0;
   win = [[NivoStickyPanel alloc] initWithContentRect:NSMakeRect(80, 320, W, H)
                                            styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskUtilityWindow)
                                              backing:NSBackingStoreBuffered defer:NO];
@@ -315,15 +350,43 @@
   [v addSubview:segUpscaler];
 
   y -= 26;
-  [v addSubview:[self makeLabel:@"Frame Gen" frame:NSMakeRect(14, y + 3, 100, 16) align:NSTextAlignmentLeft size:11 bold:NO]];
-  segFg = [NSSegmentedControl segmentedControlWithLabels:@[@"Off", @"MetalFX 2×", @"ANR 2×"]
+  [v addSubview:[self makeLabel:@"Frame Gen" frame:NSMakeRect(14, y + 3, 86, 16) align:NSTextAlignmentLeft size:11 bold:NO]];
+  segFg = [NSSegmentedControl segmentedControlWithLabels:@[@"Off", @"MFX 2×", @"ANR 2×", @"MAKO FG"]
                                             trackingMode:NSSegmentSwitchTrackingSelectOne
                                                   target:self action:@selector(onChanged:)];
-  segFg.frame = NSMakeRect(118, y + 1, 228, 20); segFg.controlSize = NSControlSizeSmall;
+  segFg.frame = NSMakeRect(102, y + 1, 244, 20); segFg.controlSize = NSControlSizeSmall;
   segFg.selectedSegment = 0;
   [segFg setEnabled:hasAnr forSegment:2];
-  if (!hasAnr) segFg.toolTip = @"ANR 2× needs AMD's ANR add-on (see the fsr4-native-macos README). MetalFX 2× works without it.";
+  [segFg setEnabled:hasMako forSegment:3];
+  if (!hasMako) segFg.toolTip = @"Click Get MAKO FG… in the NivoVK Launcher (MAKO FG by Eugenio Segala)";
   [v addSubview:segFg];
+
+  y -= 24;
+  [v addSubview:[self makeLabel:@"MAKO Factor" frame:NSMakeRect(14, y + 3, 100, 16) align:NSTextAlignmentLeft size:11 bold:NO]];
+  segMakoFactor = [NSSegmentedControl segmentedControlWithLabels:@[@"2×", @"4×"]
+                                                    trackingMode:NSSegmentSwitchTrackingSelectOne
+                                                          target:self action:@selector(onChanged:)];
+  segMakoFactor.frame = NSMakeRect(118, y + 1, 228, 20); segMakoFactor.controlSize = NSControlSizeSmall;
+  segMakoFactor.selectedSegment = 0;
+  [v addSubview:segMakoFactor];
+
+  y -= 24;
+  [v addSubview:[self makeLabel:@"MAKO Flow" frame:NSMakeRect(14, y + 3, 100, 16) align:NSTextAlignmentLeft size:11 bold:NO]];
+  segMakoFlow = [NSSegmentedControl segmentedControlWithLabels:@[@"0.5", @"0.8", @"1.0"]
+                                                  trackingMode:NSSegmentSwitchTrackingSelectOne
+                                                        target:self action:@selector(onChanged:)];
+  segMakoFlow.frame = NSMakeRect(118, y + 1, 228, 20); segMakoFlow.controlSize = NSControlSizeSmall;
+  segMakoFlow.selectedSegment = 0;
+  [v addSubview:segMakoFlow];
+
+  y -= 24;
+  [v addSubview:[self makeLabel:@"MAKO Period" frame:NSMakeRect(14, y + 3, 100, 16) align:NSTextAlignmentLeft size:11 bold:NO]];
+  segMakoPeriod = [NSSegmentedControl segmentedControlWithLabels:@[@"Qual", @"Bal", @"Perf", @"Extra"]
+                                                    trackingMode:NSSegmentSwitchTrackingSelectOne
+                                                          target:self action:@selector(onChanged:)];
+  segMakoPeriod.frame = NSMakeRect(118, y + 1, 228, 20); segMakoPeriod.controlSize = NSControlSizeSmall;
+  segMakoPeriod.selectedSegment = 1;
+  [v addSubview:segMakoPeriod];
 
   // Open NivoANE v1.0
   y -= 30;

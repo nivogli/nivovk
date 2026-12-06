@@ -1,0 +1,1392 @@
+From 3ea1847deadb1bed0650e520c9aebd61148337c5 Mon Sep 17 00:00:00 2001
+From: nivogli <224451320+nivogli@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 22:28:58 +0300
+Subject: [PATCH 28/29] kk/wsi: add env-gated MESA_KK_MAKO_FG out-of-process
+ MAKO FG present hook
+
+---
+ src/kosmickrisp/bridge/meson.build         |   4 +-
+ src/kosmickrisp/bridge/mtl_mako_fg.h       |  42 +
+ src/kosmickrisp/bridge/mtl_mako_fg.m       | 922 +++++++++++++++++++++
+ src/kosmickrisp/bridge/stubs/mtl_mako_fg.c |  51 ++
+ src/kosmickrisp/vulkan/kk_wsi.c            |  56 ++
+ src/vulkan/wsi/wsi_common.h                |  14 +
+ src/vulkan/wsi/wsi_common_metal.c          | 140 +++-
+ 7 files changed, 1225 insertions(+), 4 deletions(-)
+ create mode 100644 src/kosmickrisp/bridge/mtl_mako_fg.h
+ create mode 100644 src/kosmickrisp/bridge/mtl_mako_fg.m
+ create mode 100644 src/kosmickrisp/bridge/stubs/mtl_mako_fg.c
+
+diff --git a/src/kosmickrisp/bridge/meson.build b/src/kosmickrisp/bridge/meson.build
+index 4eb47ff9126..8a7c6f9ab55 100644
+--- a/src/kosmickrisp/bridge/meson.build
++++ b/src/kosmickrisp/bridge/meson.build
+@@ -19,6 +19,7 @@ if host_machine.system() == 'darwin'
+     'mtl_device.m',
+     'mtl_encoder.m',
+     'mtl_heap.m',
++    'mtl_mako_fg.m',
+     'mtl_metalfx.m',
+     'mtl_icb.m',
+     'mtl_nr.m',
+@@ -40,6 +41,7 @@ else
+     'stubs/mtl_device.c',
+     'stubs/mtl_encoder.c',
+     'stubs/mtl_heap.c',
++    'stubs/mtl_mako_fg.c',
+     'stubs/mtl_metalfx.c',
+     'stubs/mtl_icb.c',
+     'stubs/mtl_nr.c',
+@@ -60,7 +62,7 @@ mtl_bridge_dependencies = [
+ if host_machine.system() == 'darwin'
+   mtl_bridge_dependencies += dependency(
+     'appleframeworks',
+-    modules : ['Foundation']
++    modules : ['Foundation', 'IOSurface']
+   )
+ endif
+ 
+diff --git a/src/kosmickrisp/bridge/mtl_mako_fg.h b/src/kosmickrisp/bridge/mtl_mako_fg.h
+new file mode 100644
+index 00000000000..4e9225bd6bc
+--- /dev/null
++++ b/src/kosmickrisp/bridge/mtl_mako_fg.h
+@@ -0,0 +1,42 @@
++/*
++ * Copyright 2026 Sercan Firat, Nivogli
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef MTL_MAKO_FG_H
++#define MTL_MAKO_FG_H 1
++
++#include "mtl_types.h"
++
++#include <stdbool.h>
++#include <stdint.h>
++
++struct mtl_mako_session;
++
++typedef void (*mtl_mako_drawable_cb)(void *ctx, void *drawable);
++
++bool mtl_mako_enabled(void);
++
++struct mtl_mako_session *
++mtl_mako_create(mtl_device *device, uint32_t width, uint32_t height,
++                uint32_t vk_format, uint32_t vk_colorspace, float pq_scale,
++                uint32_t image_count);
++
++bool mtl_mako_image_busy(struct mtl_mako_session *session, uint32_t image_index);
++
++void mtl_mako_enqueue_present(struct mtl_mako_session *session,
++                              mtl_command_queue *kk_queue,
++                              mtl_texture *src_tex,
++                              uint32_t image_index,
++                              void *ca_metal_layer,
++                              double dt_s,
++                              double slice_hold_s,
++                              double real_min_dur_s,
++                              bool allow_fg,
++                              mtl_mako_drawable_cb on_real_drawable,
++                              mtl_mako_drawable_cb on_gen_drawable,
++                              void *cb_ctx);
++
++void mtl_mako_destroy(struct mtl_mako_session *session);
++
++#endif /* MTL_MAKO_FG_H */
+diff --git a/src/kosmickrisp/bridge/mtl_mako_fg.m b/src/kosmickrisp/bridge/mtl_mako_fg.m
+new file mode 100644
+index 00000000000..74a96a1a918
+--- /dev/null
++++ b/src/kosmickrisp/bridge/mtl_mako_fg.m
+@@ -0,0 +1,922 @@
++/*
++ * Copyright 2026 Sercan Firat, Nivogli
++ * SPDX-License-Identifier: MIT
++ *
++ * Out-of-process MAKO FG client bridge (Mach service XPC + IOSurface +
++ * MTLSharedEvent). Connects to an unmodified external MAKOFGHost.xpc helper
++ * registered via --mach-service. No MAKO runtime code, shaders, or weights
++ * are linked or bundled here.
++ */
++
++#include "mtl_mako_fg.h"
++
++#import <Foundation/Foundation.h>
++#import <IOSurface/IOSurface.h>
++#import <IOSurface/IOSurfaceObjC.h>
++#import <Metal/Metal.h>
++#import <QuartzCore/CAMetalLayer.h>
++
++#include <math.h>
++#include <pthread.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++
++#define MAKO_DEFAULT_SERVICE "io.nivovk.mako-fg"
++#define MAKO_MAX_OUTPUTS     3
++#define MAKO_MAX_SURFACES    (2 + MAKO_MAX_OUTPUTS)
++#define MAKO_MAX_IMAGES      16
++
++/* VkFormat / VkColorSpaceKHR numeric constants (avoids Vulkan header coupling). */
++#define KK_VK_FORMAT_R8G8B8A8_UNORM             37u
++#define KK_VK_FORMAT_R8G8B8A8_SRGB              43u
++#define KK_VK_FORMAT_B8G8R8A8_UNORM             44u
++#define KK_VK_FORMAT_B8G8R8A8_SRGB              50u
++#define KK_VK_FORMAT_A2B10G10R10_UNORM_PACK32   64u
++#define KK_VK_FORMAT_R16G16B16A16_SFLOAT        97u
++#define KK_VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR  1000104002u
++#define KK_VK_COLOR_SPACE_HDR10_ST2084          1000104008u
++
++/* MAKO FG wire protocol (public XPC ABI). */
++typedef NS_ENUM(uint32_t, MAKOFGEncoding) {
++   MAKOFGSDR8 = 0,
++   MAKOFGSDRHighPrecision = 1,
++   MAKOFGHDR10PQ = 2,
++   MAKOFGHDR10Packed = 3,
++   MAKOFGScRGB = 4,
++};
++
++@protocol MAKOFGHost
++- (void)openVersion:(uint32_t)version
++             device:(uint64_t)registryID
++           encoding:(MAKOFGEncoding)encoding
++           surfaces:(NSArray<IOSurface *> *)surfaces
++              input:(MTLSharedEventHandle *)input
++             output:(MTLSharedEventHandle *)output
++               flow:(float)flow
++        halfStorage:(BOOL)half
++              reply:(void (^)(int pid, NSString *error))reply;
++- (void)submit:(uint64_t)sequence
++         times:(NSArray<NSNumber *> *)times
++      interval:(double)seconds
++        period:(int)period
++         reply:(void (^)(double gpuSeconds, NSString *error))reply;
++@end
++
++static NSXPCInterface *
++mako_xpc_interface(void)
++{
++   NSXPCInterface *iface = [NSXPCInterface interfaceWithProtocol:@protocol(MAKOFGHost)];
++   [iface setClasses:[NSSet setWithObjects:NSArray.class, IOSurface.class, nil]
++         forSelector:@selector(openVersion:device:encoding:surfaces:input:output:flow:halfStorage:reply:)
++       argumentIndex:3
++             ofReply:NO];
++   [iface setClasses:[NSSet setWithObjects:NSArray.class, NSNumber.class, nil]
++         forSelector:@selector(submit:times:interval:period:reply:)
++       argumentIndex:1
++             ofReply:NO];
++   return iface;
++}
++
++static NSString *const kMakoShadersMSL = @""
++   "#include <metal_stdlib>\n"
++   "using namespace metal;\n"
++   "kernel void mako_copy_in(texture2d<float, access::read> src [[texture(0)]],\n"
++   "                         texture2d<float, access::write> dst [[texture(1)]],\n"
++   "                         uint2 gid [[thread_position_in_grid]]) {\n"
++   "   if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;\n"
++   "   dst.write(src.read(gid), gid);\n"
++   "}\n"
++   "struct VsOut { float4 pos [[position]]; };\n"
++   "vertex VsOut mako_present_vs(uint vid [[vertex_id]]) {\n"
++   "   VsOut o;\n"
++   "   float2 p = float2((vid == 1) ? 3.0f : -1.0f, (vid == 2) ? 3.0f : -1.0f);\n"
++   "   o.pos = float4(p, 0.0f, 1.0f);\n"
++   "   return o;\n"
++   "}\n"
++   "fragment float4 mako_present_fs(VsOut in [[stage_in]],\n"
++   "                                texture2d<float, access::read> src [[texture(0)]],\n"
++   "                                constant float &pq_scale [[buffer(0)]]) {\n"
++   "   uint2 p = uint2(in.pos.xy);\n"
++   "   p.x = min(p.x, src.get_width() - 1u);\n"
++   "   p.y = min(p.y, src.get_height() - 1u);\n"
++   "   float4 v = src.read(p);\n"
++   "   if (pq_scale > 0.0f) {\n"
++   "      const float m1 = 2610.0f / 16384.0f;\n"
++   "      const float m2 = (2523.0f / 4096.0f) * 128.0f;\n"
++   "      const float c1 = 3424.0f / 4096.0f;\n"
++   "      const float c2 = (2413.0f / 4096.0f) * 32.0f;\n"
++   "      const float c3 = (2392.0f / 4096.0f) * 32.0f;\n"
++   "      float3 e = clamp(v.rgb, 0.0f, 1.0f);\n"
++   "      float3 pr = pow(e, float3(1.0f / m2));\n"
++   "      float3 num = max(pr - c1, float3(0.0f));\n"
++   "      float3 den = max(c2 - c3 * pr, float3(1e-6f));\n"
++   "      float3 lin = pow(num / den, float3(1.0f / m1)) * (10000.0f * pq_scale);\n"
++   "      return float4(lin, 1.0f);\n"
++   "   }\n"
++   "   return float4(v.rgb, 1.0f);\n"
++   "}\n";
++
++struct mako_job {
++   uint64_t copy_ready_val;
++   id<MTLTexture> src_tex;
++   CAMetalLayer *layer;
++   uint32_t image_index;
++   double dt_s;
++   double slice_hold_s;
++   double real_min_dur_s;
++   bool allow_fg;
++   mtl_mako_drawable_cb on_real_drawable;
++   mtl_mako_drawable_cb on_gen_drawable;
++   void *cb_ctx;
++};
++
++struct mtl_mako_session {
++   id<MTLDevice> dev;
++   id<MTLCommandQueue> blit_queue;
++
++   id<MTLComputePipelineState> copy_in_pso;
++   id<MTLRenderPipelineState> present_pso;
++   MTLPixelFormat present_pso_fmt;
++
++   uint32_t width, height;
++   uint32_t image_count;
++   float pq_scale;
++
++   MAKOFGEncoding encoding;
++   uint32_t fourcc;
++   MTLPixelFormat mako_fmt;
++   unsigned bpp;
++
++   int factor;
++   int period;
++   float flow;
++   BOOL half_storage;
++   char service_name[128];
++   bool log_enabled;
++
++   NSXPCConnection *conn;
++   bool stream_open;
++   int reconnect_attempts;
++   uint64_t last_fail_ns;
++   uint64_t mako_seq;
++
++   id<MTLSharedEvent> kk_done_event;
++   uint64_t kk_done_seq;
++
++   id<MTLSharedEvent> input_ready;
++   id<MTLSharedEvent> output_done;
++
++   id<MTLSharedEvent> slot_done[2];
++   uint64_t slot_done_val[2];
++
++   id<MTLSharedEvent> img_done_event;
++   uint64_t img_done_seq;
++   uint64_t img_done_val[MAKO_MAX_IMAGES];
++   uint32_t img_pending[MAKO_MAX_IMAGES];
++
++   IOSurface *surfaces[MAKO_MAX_SURFACES];
++   id<MTLTexture> tex[MAKO_MAX_SURFACES];
++   unsigned surface_count;
++
++   pthread_t worker;
++   bool worker_started;
++   pthread_mutex_t mu;
++   pthread_cond_t cv_work;
++   pthread_cond_t cv_space;
++   bool stopping;
++   bool has_job;
++   struct mako_job job;
++
++   /* Telemetry */
++   uint64_t log_start_ns;
++   uint32_t stat_real;
++   uint32_t stat_gen;
++   uint32_t stat_fallback;
++   uint32_t stat_drawable_nil;
++   double stat_gpu_s;
++};
++
++static uint64_t
++mako_now_ns(void)
++{
++   return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++}
++
++static bool
++mako_map_format(uint32_t vk_format, uint32_t vk_colorspace,
++                MAKOFGEncoding *enc, uint32_t *fourcc,
++                MTLPixelFormat *fmt, unsigned *bpp)
++{
++   switch (vk_format) {
++   case KK_VK_FORMAT_B8G8R8A8_UNORM:
++   case KK_VK_FORMAT_B8G8R8A8_SRGB:
++      *enc = MAKOFGSDR8;
++      *fourcc = 'BGRA';
++      *fmt = MTLPixelFormatBGRA8Unorm;
++      *bpp = 4;
++      return true;
++   case KK_VK_FORMAT_R8G8B8A8_UNORM:
++   case KK_VK_FORMAT_R8G8B8A8_SRGB:
++      *enc = MAKOFGSDR8;
++      *fourcc = 'RGBA';
++      *fmt = MTLPixelFormatRGBA8Unorm;
++      *bpp = 4;
++      return true;
++   case KK_VK_FORMAT_A2B10G10R10_UNORM_PACK32:
++      if (vk_colorspace == KK_VK_COLOR_SPACE_HDR10_ST2084) {
++         *enc = MAKOFGHDR10Packed;
++         *fourcc = 'l10r';
++         *fmt = MTLPixelFormatBGR10A2Unorm;
++         *bpp = 4;
++         return true;
++      }
++      return false;
++   case KK_VK_FORMAT_R16G16B16A16_SFLOAT:
++      *enc = (vk_colorspace == KK_VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR)
++                ? MAKOFGScRGB
++                : MAKOFGSDRHighPrecision;
++      *fourcc = 'RGhA';
++      *fmt = MTLPixelFormatRGBA16Float;
++      *bpp = 8;
++      return true;
++   default:
++      return false;
++   }
++}
++
++static id<MTLTexture>
++mako_raw_unorm_view(id<MTLTexture> tex)
++{
++   MTLPixelFormat f = tex.pixelFormat;
++   if (f == MTLPixelFormatBGRA8Unorm_sRGB)
++      return [tex newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm];
++   if (f == MTLPixelFormatRGBA8Unorm_sRGB)
++      return [tex newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm];
++   return [tex retain];
++}
++
++static id<MTLRenderPipelineState>
++mako_get_present_pso(struct mtl_mako_session *s, MTLPixelFormat dst_fmt)
++{
++   if (s->present_pso && s->present_pso_fmt == dst_fmt)
++      return s->present_pso;
++
++   NSError *err = nil;
++   id<MTLLibrary> lib = [s->dev newLibraryWithSource:kMakoShadersMSL options:nil error:&err];
++   if (!lib) {
++      fprintf(stderr, "[kk-mako-fg] shader compile failed: %s\n",
++              err ? err.localizedDescription.UTF8String : "unknown");
++      return nil;
++   }
++   id<MTLFunction> vs = [lib newFunctionWithName:@"mako_present_vs"];
++   id<MTLFunction> fs = [lib newFunctionWithName:@"mako_present_fs"];
++   MTLRenderPipelineDescriptor *desc = [[MTLRenderPipelineDescriptor alloc] init];
++   desc.vertexFunction = vs;
++   desc.fragmentFunction = fs;
++   desc.colorAttachments[0].pixelFormat = dst_fmt;
++   id<MTLRenderPipelineState> pso = [s->dev newRenderPipelineStateWithDescriptor:desc error:&err];
++   [desc release];
++   [vs release];
++   [fs release];
++   [lib release];
++   if (!pso) {
++      fprintf(stderr, "[kk-mako-fg] present PSO failed: %s\n",
++              err ? err.localizedDescription.UTF8String : "unknown");
++      return nil;
++   }
++   [s->present_pso release];
++   s->present_pso = pso;
++   s->present_pso_fmt = dst_fmt;
++   return pso;
++}
++
++static void
++mako_close_stream(struct mtl_mako_session *s)
++{
++   if (s->conn) {
++      [s->conn invalidate];
++      [s->conn release];
++      s->conn = nil;
++   }
++   [s->input_ready release];
++   s->input_ready = nil;
++   [s->output_done release];
++   s->output_done = nil;
++   s->stream_open = false;
++   s->mako_seq = 0;
++}
++
++static bool
++mako_ensure_stream(struct mtl_mako_session *s)
++{
++   if (s->stream_open && s->conn)
++      return true;
++
++   const uint64_t now = mako_now_ns();
++   if (s->reconnect_attempts >= 3)
++      return false;
++   if (s->last_fail_ns && (now - s->last_fail_ns) < 2000000000ull)
++      return false;
++
++   mako_close_stream(s);
++
++   s->input_ready = [s->dev newSharedEvent];
++   s->output_done = [s->dev newSharedEvent];
++   if (!s->input_ready || !s->output_done) {
++      s->last_fail_ns = now;
++      s->reconnect_attempts++;
++      return false;
++   }
++
++   NSMutableArray<IOSurface *> *arr = [NSMutableArray arrayWithCapacity:s->surface_count];
++   for (unsigned i = 0; i < s->surface_count; i++)
++      [arr addObject:s->surfaces[i]];
++
++   NSString *svc = [NSString stringWithUTF8String:s->service_name];
++   NSXPCConnection *conn = [[NSXPCConnection alloc] initWithMachServiceName:svc options:0];
++   conn.remoteObjectInterface = mako_xpc_interface();
++   [conn resume];
++
++   dispatch_semaphore_t sem = dispatch_semaphore_create(0);
++   __block NSString *failure = nil;
++   __block int host_pid = 0;
++
++   id<MAKOFGHost> proxy = [conn remoteObjectProxyWithErrorHandler:^(NSError *error) {
++      failure = [error.localizedDescription copy];
++      dispatch_semaphore_signal(sem);
++   }];
++   [proxy openVersion:1
++               device:s->dev.registryID
++             encoding:s->encoding
++             surfaces:arr
++                input:[s->input_ready newSharedEventHandle]
++               output:[s->output_done newSharedEventHandle]
++                 flow:s->flow
++          halfStorage:s->half_storage
++                reply:^(int pid, NSString *error) {
++      host_pid = pid;
++      if (error)
++         failure = [error copy];
++      dispatch_semaphore_signal(sem);
++   }];
++
++   long timed_out = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
++   dispatch_release(sem);
++
++   if (timed_out != 0 || failure != nil || host_pid <= 0) {
++      fprintf(stderr, "[kk-mako-fg] open failed (service=%s): %s\n",
++              s->service_name,
++              timed_out ? "timeout" : (failure ? failure.UTF8String : "invalid pid"));
++      [failure release];
++      [conn invalidate];
++      [conn release];
++      s->last_fail_ns = mako_now_ns();
++      s->reconnect_attempts++;
++      return false;
++   }
++
++   s->conn = conn;
++   s->stream_open = true;
++   s->mako_seq = 0;
++   s->reconnect_attempts = 0;
++   fprintf(stderr, "[kk-mako-fg] connected host=%d service=%s %ux%u enc=%u factor=%d flow=%.2f period=%d half=%d\n",
++           host_pid, s->service_name, s->width, s->height, (unsigned)s->encoding,
++           s->factor, s->flow, s->period, (int)s->half_storage);
++   return true;
++}
++
++static void
++mako_present_one(struct mtl_mako_session *s,
++                 CAMetalLayer *layer,
++                 id<MTLTexture> src_tex,
++                 id<MTLSharedEvent> wait_ev,
++                 uint64_t wait_val,
++                 id<MTLSharedEvent> sig_ev,
++                 uint64_t sig_val,
++                 double min_dur_s,
++                 mtl_mako_drawable_cb cb,
++                 void *cb_ctx)
++{
++   id<CAMetalDrawable> drawable = [layer nextDrawable];
++   if (!drawable) {
++      s->stat_drawable_nil++;
++      if (sig_ev) {
++         id<MTLCommandBuffer> cb_sig = [s->blit_queue commandBuffer];
++         if (wait_ev && wait_val)
++            [cb_sig encodeWaitForEvent:wait_ev value:wait_val];
++         [cb_sig encodeSignalEvent:sig_ev value:sig_val];
++         [cb_sig commit];
++      }
++      if (cb)
++         cb(cb_ctx, NULL);
++      return;
++   }
++
++   id<MTLTexture> dst = drawable.texture;
++   id<MTLCommandBuffer> cmd = [s->blit_queue commandBuffer];
++   if (wait_ev && wait_val)
++      [cmd encodeWaitForEvent:wait_ev value:wait_val];
++
++   bool use_blit = (s->pq_scale <= 0.0f) &&
++                   (src_tex.width == dst.width) &&
++                   (src_tex.height == dst.height) &&
++                   ((src_tex.pixelFormat == dst.pixelFormat) ||
++                    (src_tex.pixelFormat == MTLPixelFormatBGRA8Unorm &&
++                     dst.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB) ||
++                    (src_tex.pixelFormat == MTLPixelFormatRGBA8Unorm &&
++                     dst.pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB));
++
++   if (use_blit) {
++      id<MTLTexture> dst_view = mako_raw_unorm_view(dst);
++      id<MTLTexture> src_view = mako_raw_unorm_view(src_tex);
++      id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
++      [blit copyFromTexture:src_view
++                sourceSlice:0
++                sourceLevel:0
++               sourceOrigin:MTLOriginMake(0, 0, 0)
++                 sourceSize:MTLSizeMake(src_view.width, src_view.height, 1)
++                  toTexture:dst_view
++           destinationSlice:0
++           destinationLevel:0
++          destinationOrigin:MTLOriginMake(0, 0, 0)];
++      [blit endEncoding];
++      [dst_view release];
++      [src_view release];
++   } else {
++      id<MTLRenderPipelineState> pso = mako_get_present_pso(s, dst.pixelFormat);
++      if (pso) {
++         MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
++         rp.colorAttachments[0].texture = dst;
++         rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
++         rp.colorAttachments[0].storeAction = MTLStoreActionStore;
++         id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rp];
++         [enc setRenderPipelineState:pso];
++         id<MTLTexture> src_view = mako_raw_unorm_view(src_tex);
++         [enc setFragmentTexture:src_view atIndex:0];
++         float scale = s->pq_scale;
++         [enc setFragmentBytes:&scale length:sizeof(scale) atIndex:0];
++         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
++         [enc endEncoding];
++         [src_view release];
++      }
++   }
++
++   if (sig_ev)
++      [cmd encodeSignalEvent:sig_ev value:sig_val];
++
++   if (cb)
++      cb(cb_ctx, (__bridge void *)drawable);
++
++   if (min_dur_s > 0.0)
++      [cmd presentDrawable:drawable afterMinimumDuration:min_dur_s];
++   else
++      [cmd presentDrawable:drawable];
++
++   [cmd commit];
++}
++
++static void
++mako_log_maybe(struct mtl_mako_session *s)
++{
++   if (!s->log_enabled)
++      return;
++   const uint64_t now = mako_now_ns();
++   if (!s->log_start_ns) {
++      s->log_start_ns = now;
++      return;
++   }
++   const uint64_t elapsed = now - s->log_start_ns;
++   if (elapsed < 5000000000ull)
++      return;
++   const double sec = (double)elapsed * 1e-9;
++   fprintf(stderr,
++           "[kk-mako-fg] %.1f s: real %u (%.1f/s) gen %u (%.1f/s) total %.1f/s, "
++           "mako_gpu %.2f ms, fallbacks %u, drawable_nil %u\n",
++           sec, s->stat_real, s->stat_real / sec,
++           s->stat_gen, s->stat_gen / sec,
++           (s->stat_real + s->stat_gen) / sec,
++           s->stat_gen ? (s->stat_gpu_s * 1000.0 / s->stat_real) : 0.0,
++           s->stat_fallback, s->stat_drawable_nil);
++   s->log_start_ns = now;
++   s->stat_real = s->stat_gen = s->stat_fallback = s->stat_drawable_nil = 0;
++   s->stat_gpu_s = 0.0;
++}
++
++static void
++mako_process_job(struct mtl_mako_session *s, const struct mako_job *j)
++{
++   @autoreleasepool {
++      const uint32_t img = j->image_index;
++      uint64_t img_sig_val = 0;
++      pthread_mutex_lock(&s->mu);
++      img_sig_val = ++s->img_done_seq;
++      s->img_done_val[img] = img_sig_val;
++      pthread_mutex_unlock(&s->mu);
++
++      bool can_fg = j->allow_fg && mako_ensure_stream(s);
++      if (!can_fg) {
++         /* Passthrough on worker thread (preserves FIFO order, Fix #3). */
++         s->stat_fallback++;
++         s->stat_real++;
++         mako_present_one(s, j->layer, j->src_tex,
++                          s->kk_done_event, j->copy_ready_val,
++                          s->img_done_event, img_sig_val,
++                          j->real_min_dur_s,
++                          j->on_real_drawable, j->cb_ctx);
++         pthread_mutex_lock(&s->mu);
++         if (s->img_pending[img] > 0)
++            s->img_pending[img]--;
++         pthread_mutex_unlock(&s->mu);
++         mako_log_maybe(s);
++         return;
++      }
++
++      const uint64_t seq = ++s->mako_seq;
++      const unsigned slot = (unsigned)((seq - 1) % 2);
++      id<MTLTexture> dst_in = s->tex[slot];
++
++      /* Copy src_tex -> mako.in[slot] after both KK render AND prior slot read finish (Fix #1 & #2). */
++      id<MTLCommandBuffer> copy_cb = [s->blit_queue commandBuffer];
++      [copy_cb encodeWaitForEvent:s->kk_done_event value:j->copy_ready_val];
++      if (s->slot_done_val[slot] > 0)
++         [copy_cb encodeWaitForEvent:s->slot_done[slot] value:s->slot_done_val[slot]];
++
++      id<MTLTexture> src_view = mako_raw_unorm_view(j->src_tex);
++      if (src_view.pixelFormat == dst_in.pixelFormat) {
++         id<MTLBlitCommandEncoder> blit = [copy_cb blitCommandEncoder];
++         [blit copyFromTexture:src_view
++                   sourceSlice:0
++                   sourceLevel:0
++                  sourceOrigin:MTLOriginMake(0, 0, 0)
++                    sourceSize:MTLSizeMake(s->width, s->height, 1)
++                     toTexture:dst_in
++              destinationSlice:0
++              destinationLevel:0
++             destinationOrigin:MTLOriginMake(0, 0, 0)];
++         [blit endEncoding];
++      } else if (s->copy_in_pso) {
++         id<MTLComputeCommandEncoder> enc = [copy_cb computeCommandEncoder];
++         [enc setComputePipelineState:s->copy_in_pso];
++         [enc setTexture:src_view atIndex:0];
++         [enc setTexture:dst_in atIndex:1];
++         MTLSize tg = MTLSizeMake(16, 16, 1);
++         MTLSize grid = MTLSizeMake((s->width + 15) / 16, (s->height + 15) / 16, 1);
++         [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
++         [enc endEncoding];
++      }
++      [src_view release];
++
++      /* Release swapchain image for re-acquire as soon as copy into IOSurface finishes (Fix #2). */
++      [copy_cb encodeSignalEvent:s->img_done_event value:img_sig_val];
++      [copy_cb encodeSignalEvent:s->input_ready value:seq];
++      [copy_cb commit];
++
++      pthread_mutex_lock(&s->mu);
++      if (s->img_pending[img] > 0)
++         s->img_pending[img]--;
++      pthread_mutex_unlock(&s->mu);
++
++      NSMutableArray<NSNumber *> *times = [NSMutableArray array];
++      if (seq > 1) {
++         for (int p = 1; p < s->factor; p++)
++            [times addObject:@((float)p / (float)s->factor)];
++      }
++
++      dispatch_semaphore_t sem = dispatch_semaphore_create(0);
++      __block NSString *failure = nil;
++      __block double gpu_s = 0.0;
++
++      id<MAKOFGHost> proxy = [s->conn remoteObjectProxyWithErrorHandler:^(NSError *error) {
++         failure = [error.localizedDescription copy];
++         dispatch_semaphore_signal(sem);
++      }];
++      [proxy submit:seq
++              times:times
++           interval:(j->dt_s > 0.0 ? j->dt_s : 0.0)
++             period:s->period
++              reply:^(double gpuSeconds, NSString *error) {
++         gpu_s = gpuSeconds;
++         if (error)
++            failure = [error copy];
++         dispatch_semaphore_signal(sem);
++      }];
++
++      const int64_t wait_ns = (seq <= 2) ? (15ll * NSEC_PER_SEC) : (2ll * NSEC_PER_SEC);
++      long timed_out = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, wait_ns));
++      dispatch_release(sem);
++
++      const uint64_t slot_sig_val = ++s->slot_done_val[slot];
++
++      if (timed_out != 0 || failure != nil) {
++         fprintf(stderr, "[kk-mako-fg] submit seq=%llu failed: %s\n",
++                 (unsigned long long)seq,
++                 timed_out ? "timeout" : failure.UTF8String);
++         [failure release];
++         mako_close_stream(s);
++         s->last_fail_ns = mako_now_ns();
++         s->reconnect_attempts++;
++         s->stat_fallback++;
++         s->stat_real++;
++         /* Still present real frame from dst_in in order. */
++         mako_present_one(s, j->layer, dst_in,
++                          s->input_ready, seq,
++                          s->slot_done[slot], slot_sig_val,
++                          j->real_min_dur_s,
++                          j->on_real_drawable, j->cb_ctx);
++         mako_log_maybe(s);
++         return;
++      }
++
++      s->stat_gpu_s += gpu_s;
++
++      /* Sequential acquire & present: generated frame(s) first, then real frame. */
++      for (NSUInteger i = 0; i < times.count; i++) {
++         s->stat_gen++;
++         mako_present_one(s, j->layer, s->tex[2 + i],
++                          s->output_done, seq,
++                          nil, 0,
++                          (i == 0) ? 0.0 : j->slice_hold_s,
++                          j->on_gen_drawable, j->cb_ctx);
++      }
++
++      s->stat_real++;
++      mako_present_one(s, j->layer, dst_in,
++                       (times.count > 0) ? s->output_done : s->input_ready, seq,
++                       s->slot_done[slot], slot_sig_val,
++                       (times.count > 0) ? j->slice_hold_s : j->real_min_dur_s,
++                       j->on_real_drawable, j->cb_ctx);
++
++      mako_log_maybe(s);
++   }
++}
++
++static void *
++mako_worker_main(void *arg)
++{
++   struct mtl_mako_session *s = (struct mtl_mako_session *)arg;
++   while (true) {
++      pthread_mutex_lock(&s->mu);
++      while (!s->has_job && !s->stopping)
++         pthread_cond_wait(&s->cv_work, &s->mu);
++      if (!s->has_job && s->stopping) {
++         pthread_mutex_unlock(&s->mu);
++         break;
++      }
++      struct mako_job job = s->job;
++      s->has_job = false;
++      pthread_cond_signal(&s->cv_space);
++      pthread_mutex_unlock(&s->mu);
++
++      mako_process_job(s, &job);
++
++      [job.src_tex release];
++      [job.layer release];
++   }
++   return NULL;
++}
++
++bool
++mtl_mako_enabled(void)
++{
++   const char *e = getenv("MESA_KK_MAKO_FG");
++   return e && atoi(e) != 0;
++}
++
++struct mtl_mako_session *
++mtl_mako_create(mtl_device *device, uint32_t width, uint32_t height,
++                uint32_t vk_format, uint32_t vk_colorspace, float pq_scale,
++                uint32_t image_count)
++{
++   if (!device || !width || !height || image_count > MAKO_MAX_IMAGES)
++      return NULL;
++
++   MAKOFGEncoding enc;
++   uint32_t fourcc;
++   MTLPixelFormat mako_fmt;
++   unsigned bpp;
++   if (!mako_map_format(vk_format, vk_colorspace, &enc, &fourcc, &mako_fmt, &bpp)) {
++      fprintf(stderr, "[kk-mako-fg] unsupported swapchain format=%u cs=%u, falling back\n",
++              vk_format, vk_colorspace);
++      return NULL;
++   }
++
++   @autoreleasepool {
++      struct mtl_mako_session *s = calloc(1, sizeof(*s));
++      if (!s)
++         return NULL;
++
++      s->dev = [(id<MTLDevice>)device retain];
++      s->blit_queue = [s->dev newCommandQueue];
++      s->width = width;
++      s->height = height;
++      s->image_count = image_count;
++      s->pq_scale = pq_scale;
++      s->encoding = enc;
++      s->fourcc = fourcc;
++      s->mako_fmt = mako_fmt;
++      s->bpp = bpp;
++
++      const char *svc = getenv("MESA_KK_MAKO_SERVICE");
++      snprintf(s->service_name, sizeof(s->service_name), "%s",
++               (svc && svc[0]) ? svc : MAKO_DEFAULT_SERVICE);
++
++      const char *f_env = getenv("MESA_KK_MAKO_FACTOR");
++      int factor = f_env ? atoi(f_env) : 2;
++      if (factor != 2 && factor != 4)
++         factor = 2;
++      s->factor = factor;
++
++      const char *p_env = getenv("MESA_KK_MAKO_PERIOD");
++      int period = p_env ? atoi(p_env) : 2;
++      if (period < 1) period = 1;
++      if (period > 4) period = 4;
++      s->period = period;
++
++      const char *fl_env = getenv("MESA_KK_MAKO_FLOW");
++      float flow = fl_env ? (float)atof(fl_env) : ((width >= 2560) ? 0.5f : 0.8f);
++      if (!isfinite(flow) || flow < 0.25f) flow = 0.25f;
++      if (flow > 1.0f) flow = 1.0f;
++      s->flow = flow;
++
++      const char *h_env = getenv("MESA_KK_MAKO_HALF");
++      s->half_storage = (!h_env || atoi(h_env) != 0) ? YES : NO;
++
++      const char *l_env = getenv("MESA_KK_MAKO_LOG");
++      s->log_enabled = l_env && atoi(l_env) != 0;
++
++      s->kk_done_event = [s->dev newSharedEvent];
++      s->img_done_event = [s->dev newSharedEvent];
++      s->slot_done[0] = [s->dev newSharedEvent];
++      s->slot_done[1] = [s->dev newSharedEvent];
++
++      NSError *err = nil;
++      id<MTLLibrary> lib = [s->dev newLibraryWithSource:kMakoShadersMSL options:nil error:&err];
++      if (lib) {
++         id<MTLFunction> fn = [lib newFunctionWithName:@"mako_copy_in"];
++         if (fn) {
++            s->copy_in_pso = [s->dev newComputePipelineStateWithFunction:fn error:&err];
++            [fn release];
++         }
++         [lib release];
++      }
++
++      s->surface_count = (unsigned)(2 + (s->factor - 1));
++      for (unsigned i = 0; i < s->surface_count; i++) {
++         IOSurface *surf = [[IOSurface alloc] initWithProperties:@{
++            IOSurfacePropertyKeyWidth: @(width),
++            IOSurfacePropertyKeyHeight: @(height),
++            IOSurfacePropertyKeyPixelFormat: @(fourcc),
++            IOSurfacePropertyKeyBytesPerElement: @(bpp),
++         }];
++         if (!surf)
++            goto fail;
++         MTLTextureDescriptor *desc =
++            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:mako_fmt
++                                                               width:width
++                                                              height:height
++                                                           mipmapped:NO];
++         desc.storageMode = MTLStorageModeShared;
++         desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
++         id<MTLTexture> t = [s->dev newTextureWithDescriptor:desc
++                                                   iosurface:(__bridge IOSurfaceRef)surf
++                                                       plane:0];
++         if (!t) {
++            [surf release];
++            goto fail;
++         }
++         s->surfaces[i] = surf;
++         s->tex[i] = t;
++      }
++
++      pthread_mutex_init(&s->mu, NULL);
++      pthread_cond_init(&s->cv_work, NULL);
++      pthread_cond_init(&s->cv_space, NULL);
++      if (pthread_create(&s->worker, NULL, mako_worker_main, s) != 0)
++         goto fail_sync;
++      s->worker_started = true;
++      return s;
++
++   fail_sync:
++      pthread_cond_destroy(&s->cv_space);
++      pthread_cond_destroy(&s->cv_work);
++      pthread_mutex_destroy(&s->mu);
++   fail:
++      mtl_mako_destroy(s);
++      return NULL;
++   }
++}
++
++bool
++mtl_mako_image_busy(struct mtl_mako_session *s, uint32_t image_index)
++{
++   if (!s || image_index >= s->image_count)
++      return false;
++   pthread_mutex_lock(&s->mu);
++   bool pending = s->img_pending[image_index] > 0;
++   uint64_t need = s->img_done_val[image_index];
++   pthread_mutex_unlock(&s->mu);
++   if (pending)
++      return true;
++   return need > 0 && s->img_done_event.signaledValue < need;
++}
++
++void
++mtl_mako_enqueue_present(struct mtl_mako_session *s,
++                         mtl_command_queue *kk_queue,
++                         mtl_texture *src_tex,
++                         uint32_t image_index,
++                         void *ca_metal_layer,
++                         double dt_s,
++                         double slice_hold_s,
++                         double real_min_dur_s,
++                         bool allow_fg,
++                         mtl_mako_drawable_cb on_real_drawable,
++                         mtl_mako_drawable_cb on_gen_drawable,
++                         void *cb_ctx)
++{
++   if (!s || !kk_queue || !src_tex || !ca_metal_layer) {
++      if (on_real_drawable)
++         on_real_drawable(cb_ctx, NULL);
++      return;
++   }
++
++   @autoreleasepool {
++      /* Signal kk_done_event on KK's MTL4CommandQueue so blit_queue waits for game render. */
++      uint64_t ready_val = ++s->kk_done_seq;
++      id<MTL4CommandQueue> q4 = (id<MTL4CommandQueue>)kk_queue;
++      [q4 signalEvent:s->kk_done_event value:ready_val];
++
++      pthread_mutex_lock(&s->mu);
++      while (s->has_job && !s->stopping)
++         pthread_cond_wait(&s->cv_space, &s->mu);
++      if (s->stopping) {
++         pthread_mutex_unlock(&s->mu);
++         if (on_real_drawable)
++            on_real_drawable(cb_ctx, NULL);
++         return;
++      }
++
++      s->img_pending[image_index]++;
++      s->job = (struct mako_job){
++         .copy_ready_val = ready_val,
++         .src_tex = [(id<MTLTexture>)src_tex retain],
++         .layer = [(CAMetalLayer *)ca_metal_layer retain],
++         .image_index = image_index,
++         .dt_s = dt_s,
++         .slice_hold_s = slice_hold_s,
++         .real_min_dur_s = real_min_dur_s,
++         .allow_fg = allow_fg,
++         .on_real_drawable = on_real_drawable,
++         .on_gen_drawable = on_gen_drawable,
++         .cb_ctx = cb_ctx,
++      };
++      s->has_job = true;
++      pthread_cond_signal(&s->cv_work);
++      pthread_mutex_unlock(&s->mu);
++   }
++}
++
++void
++mtl_mako_destroy(struct mtl_mako_session *s)
++{
++   if (!s)
++      return;
++   @autoreleasepool {
++      if (s->worker_started) {
++         pthread_mutex_lock(&s->mu);
++         s->stopping = true;
++         pthread_cond_signal(&s->cv_work);
++         pthread_cond_broadcast(&s->cv_space);
++         pthread_mutex_unlock(&s->mu);
++         pthread_join(s->worker, NULL);
++         pthread_cond_destroy(&s->cv_space);
++         pthread_cond_destroy(&s->cv_work);
++         pthread_mutex_destroy(&s->mu);
++      }
++
++      /* Drain blit_queue before freeing IOSurfaces and shared events. */
++      if (s->blit_queue) {
++         id<MTLCommandBuffer> drain = [s->blit_queue commandBuffer];
++         [drain commit];
++         [drain waitUntilCompleted];
++      }
++
++      mako_close_stream(s);
++
++      for (unsigned i = 0; i < s->surface_count; i++) {
++         [s->tex[i] release];
++         [s->surfaces[i] release];
++      }
++      [s->slot_done[0] release];
++      [s->slot_done[1] release];
++      [s->img_done_event release];
++      [s->kk_done_event release];
++      [s->copy_in_pso release];
++      [s->present_pso release];
++      [s->blit_queue release];
++      [s->dev release];
++      free(s);
++   }
++}
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_mako_fg.c b/src/kosmickrisp/bridge/stubs/mtl_mako_fg.c
+new file mode 100644
+index 00000000000..e5d5b04a45c
+--- /dev/null
++++ b/src/kosmickrisp/bridge/stubs/mtl_mako_fg.c
+@@ -0,0 +1,51 @@
++/*
++ * Copyright 2026 Sercan Firat, Nivogli
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "mtl_mako_fg.h"
++
++#include <stddef.h>
++
++bool
++mtl_mako_enabled(void)
++{
++   return false;
++}
++
++struct mtl_mako_session *
++mtl_mako_create(mtl_device *device, uint32_t width, uint32_t height,
++                uint32_t vk_format, uint32_t vk_colorspace, float pq_scale,
++                uint32_t image_count)
++{
++   return NULL;
++}
++
++bool
++mtl_mako_image_busy(struct mtl_mako_session *session, uint32_t image_index)
++{
++   return false;
++}
++
++void
++mtl_mako_enqueue_present(struct mtl_mako_session *session,
++                         mtl_command_queue *kk_queue,
++                         mtl_texture *src_tex,
++                         uint32_t image_index,
++                         void *ca_metal_layer,
++                         double dt_s,
++                         double slice_hold_s,
++                         double real_min_dur_s,
++                         bool allow_fg,
++                         mtl_mako_drawable_cb on_real_drawable,
++                         mtl_mako_drawable_cb on_gen_drawable,
++                         void *cb_ctx)
++{
++   if (on_real_drawable)
++      on_real_drawable(cb_ctx, NULL);
++}
++
++void
++mtl_mako_destroy(struct mtl_mako_session *session)
++{
++}
+diff --git a/src/kosmickrisp/vulkan/kk_wsi.c b/src/kosmickrisp/vulkan/kk_wsi.c
+index 271617d212a..ca8b0352e09 100644
+--- a/src/kosmickrisp/vulkan/kk_wsi.c
++++ b/src/kosmickrisp/vulkan/kk_wsi.c
+@@ -16,6 +16,7 @@
+ #include "util/u_atomic.h"
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
++#include "kosmickrisp/bridge/mtl_mako_fg.h"
+ 
+ static PFN_vkVoidFunction
+ kk_instance_get_proc_addr_unchecked(const struct vk_instance *instance,
+@@ -121,6 +122,56 @@ kk_note_hdr_image(VkDevice device, VkImage vk_image, void *swapchain)
+    p_atomic_inc(&dev->interp.hdr_images);
+ }
+ 
++static bool
++kk_mako_enabled(void)
++{
++   return mtl_mako_enabled();
++}
++
++static void *
++kk_mako_create(VkDevice device, uint32_t width, uint32_t height,
++               VkFormat format, VkColorSpaceKHR colorspace,
++               float pq_scale, uint32_t image_count)
++{
++   VK_FROM_HANDLE(kk_device, dev, device);
++   if (!dev->has_queue)
++      return NULL;
++   return mtl_mako_create(dev->mtl_handle, width, height,
++                          (uint32_t)format, (uint32_t)colorspace,
++                          pq_scale, image_count);
++}
++
++static bool
++kk_mako_image_busy(void *mako, uint32_t image_index)
++{
++   return mtl_mako_image_busy((struct mtl_mako_session *)mako, image_index);
++}
++
++static void
++kk_mako_enqueue_present(void *mako, VkDevice device, VkImage vk_image,
++                        uint32_t image_index, void *ca_metal_layer,
++                        double dt_s, double slice_hold_s,
++                        double real_min_dur_s, bool allow_fg,
++                        void (*on_real_drawable)(void *ctx, void *drawable),
++                        void (*on_gen_drawable)(void *ctx, void *drawable),
++                        void *cb_ctx)
++{
++   VK_FROM_HANDLE(kk_device, dev, device);
++   VK_FROM_HANDLE(kk_image, image, vk_image);
++   mtl_mako_enqueue_present((struct mtl_mako_session *)mako,
++                            dev->queue.mtl_handle,
++                            image->planes[0].mtl_handle,
++                            image_index, ca_metal_layer,
++                            dt_s, slice_hold_s, real_min_dur_s, allow_fg,
++                            on_real_drawable, on_gen_drawable, cb_ctx);
++}
++
++static void
++kk_mako_destroy(void *mako)
++{
++   mtl_mako_destroy((struct mtl_mako_session *)mako);
++}
++
+ VkResult
+ kk_init_wsi(struct kk_physical_device *pdev)
+ {
+@@ -139,6 +190,11 @@ kk_init_wsi(struct kk_physical_device *pdev)
+    wsi->metal.encode_drawable_present = kk_encode_drawable_present;
+    wsi->metal.note_hdr_image = kk_note_hdr_image;
+    wsi->metal.cmd_blit_image = kk_wsi_cmd_blit_image;
++   wsi->metal.mako_enabled = kk_mako_enabled;
++   wsi->metal.mako_create = kk_mako_create;
++   wsi->metal.mako_image_busy = kk_mako_image_busy;
++   wsi->metal.mako_enqueue_present = kk_mako_enqueue_present;
++   wsi->metal.mako_destroy = kk_mako_destroy;
+    wsi->get_blit_queue = kk_get_blit_queue;
+ 
+    pdev->vk.wsi_device = wsi;
+diff --git a/src/vulkan/wsi/wsi_common.h b/src/vulkan/wsi/wsi_common.h
+index eb6fc19cff6..e82aedb0b8f 100644
+--- a/src/vulkan/wsi/wsi_common.h
++++ b/src/vulkan/wsi/wsi_common.h
+@@ -171,6 +171,20 @@ struct wsi_device {
+                              const VkBlitImageInfo2 *blit_info,
+                              bool opaque_alpha, float pq_scale);
+       void (*note_hdr_image)(VkDevice device, VkImage image, void *swapchain);
++      /* Optional out-of-process MAKO FG present hooks (MESA_KK_MAKO_FG=1). */
++      bool (*mako_enabled)(void);
++      void *(*mako_create)(VkDevice device, uint32_t width, uint32_t height,
++                           VkFormat format, VkColorSpaceKHR colorspace,
++                           float pq_scale, uint32_t image_count);
++      bool (*mako_image_busy)(void *mako, uint32_t image_index);
++      void (*mako_enqueue_present)(void *mako, VkDevice device, VkImage image,
++                                   uint32_t image_index, void *ca_metal_layer,
++                                   double dt_s, double slice_hold_s,
++                                   double real_min_dur_s, bool allow_fg,
++                                   void (*on_real_drawable)(void *ctx, void *drawable),
++                                   void (*on_gen_drawable)(void *ctx, void *drawable),
++                                   void *cb_ctx);
++      void (*mako_destroy)(void *mako);
+    } metal;
+ 
+ 
+diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
+index e138562a124..df4c5c857c1 100644
+--- a/src/vulkan/wsi/wsi_common_metal.c
++++ b/src/vulkan/wsi/wsi_common_metal.c
+@@ -577,6 +577,8 @@ struct wsi_metal_swapchain {
+    VkResult late_error;
+    uint64_t present_start_ns;
+    bool interp_enabled;
++   bool mako_enabled;
++   void *mako;
+ 
+    struct wsi_metal_image images[0];
+ };
+@@ -1082,6 +1084,9 @@ wsi_metal_acquire_late_image(struct wsi_metal_swapchain *chain,
+          struct wsi_metal_image *image = &chain->images[i];
+          if (image->late_acquired)
+             continue;
++         if (chain->mako && wsi->metal.mako_image_busy &&
++             wsi->metal.mako_image_busy(chain->mako, i))
++            continue;
+          VkFence fence = chain->base.fences[i];
+          result = fence == VK_NULL_HANDLE ? VK_SUCCESS :
+             wsi->GetFenceStatus(chain->base.device, fence);
+@@ -1154,6 +1159,12 @@ wsi_metal_prepare_present(struct wsi_swapchain *wsi_chain, uint32_t image_index)
+    struct wsi_metal_swapchain *chain = (struct wsi_metal_swapchain *)wsi_chain;
+    struct wsi_metal_image *image = &chain->images[image_index];
+    chain->present_start_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++   if (chain->mako_enabled) {
++      image->drawable = NULL;
++      VkResult result = wsi_cmd_blit_image_to_image(wsi_chain, &wsi_chain->image_info, &image->base);
++      image->profile_record_end_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++      return result;
++   }
+    VkResult result = wsi_metal_fetch_drawable(chain, UINT64_MAX, &image->drawable);
+    image->profile_wait1_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - chain->present_start_ns;
+    image->profile_wait2_ns = 0;
+@@ -1514,6 +1525,61 @@ wsi_metal_swapchain_hold_unshown(struct wsi_metal_swapchain *chain,
+    chain->unshown_release_ns = at;
+ }
+ 
++struct wsi_metal_mako_cb_ctx {
++   struct wsi_metal_present_info *present_info;
++   uint64_t present_id;
++   bool paced;
++   uint64_t log_seq;
++   uint64_t submit_ns;
++   uint64_t frame_ns;
++};
++
++static void
++wsi_metal_mako_on_gen_drawable(void *ctx_ptr, void *drawable)
++{
++   struct wsi_metal_mako_cb_ctx *ctx = ctx_ptr;
++   if (!ctx || !drawable)
++      return;
++   struct wsi_metal_present_info *info = ctx->present_info;
++   mtx_lock(&info->hold->mutex);
++   if (!info->hold->outstanding++)
++      info->hold->last_progress_ns = os_time_get_nano();
++   mtx_unlock(&info->hold->mutex);
++   wsi_metal_retain_present_info(info);
++   p_atomic_inc(&info->interp_submitted);
++   wsi_metal_layer_add_presented_handler((CAMetalDrawable *)drawable,
++                                         wsi_metal_generated_complete,
++                                         info, 0, false, 0, 0, 0);
++}
++
++static void
++wsi_metal_mako_on_real_drawable(void *ctx_ptr, void *drawable)
++{
++   struct wsi_metal_mako_cb_ctx *ctx = ctx_ptr;
++   if (!ctx)
++      return;
++   struct wsi_metal_present_info *info = ctx->present_info;
++   if (drawable) {
++      mtx_lock(&info->hold->mutex);
++      if (!info->hold->outstanding++)
++         info->hold->last_progress_ns = os_time_get_nano();
++      mtx_unlock(&info->hold->mutex);
++      wsi_metal_retain_present_info(info);
++      wsi_metal_layer_add_presented_handler((CAMetalDrawable *)drawable,
++                                            wsi_metal_present_complete, info,
++                                            ctx->present_id, ctx->paced,
++                                            ctx->log_seq, ctx->submit_ns,
++                                            ctx->frame_ns);
++   } else {
++      if (ctx->log_seq)
++         wsi_metal_framelog_record(ctx->log_seq, ctx->submit_ns, 0, 0.0);
++      wsi_metal_present_info_complete(info, ctx->present_id, ctx->paced,
++                                      0.0, false);
++   }
++   wsi_metal_release_present_info(info);
++   free(ctx);
++}
++
+ static VkResult
+ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+                                      uint32_t image_index,
+@@ -1580,6 +1646,53 @@ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+    if (!wsi_chain->present_wait_enabled)
+       present_id = 0;
+ 
++   if (chain->mako_enabled && chain->mako &&
++       wsi_chain->wsi->metal.mako_enqueue_present) {
++      const uint32_t hz = p_atomic_read(&chain->present_info->refresh_rate);
++      const double hz_dt = hz ? (1.0 / (double)hz) : (1.0 / 60.0);
++      const char *f_env = getenv("MESA_KK_MAKO_FACTOR");
++      int factor = (f_env && atoi(f_env) == 4) ? 4 : 2;
++      double slice_hold_s = (chain->interp_dt_ema_s > 0.0)
++                               ? (chain->interp_dt_ema_s / (double)factor)
++                               : hz_dt;
++      if (slice_hold_s < hz_dt) slice_hold_s = hz_dt;
++      if (slice_hold_s > 0.05) slice_hold_s = 0.05;
++      const double real_min_dur_s = wsi_metal_swapchain_min_present_duration(chain);
++      const bool allow_fg =
++         (wsi_chain->present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR ||
++          wsi_chain->present_mode == VK_PRESENT_MODE_MAILBOX_KHR);
++
++      struct wsi_metal_mako_cb_ctx *cb_ctx = calloc(1, sizeof(*cb_ctx));
++      if (cb_ctx) {
++         wsi_metal_retain_present_info(chain->present_info);
++         cb_ctx->present_info = chain->present_info;
++         cb_ctx->present_id = present_id;
++         cb_ctx->paced = real_min_dur_s > 0.0;
++         cb_ctx->log_seq = log_seq;
++         cb_ctx->submit_ns = submit_ns;
++         cb_ctx->frame_ns = hz ? 1000000000ull / hz : 0;
++      }
++
++      wsi_chain->wsi->metal.mako_enqueue_present(
++         chain->mako, chain->base.device, image->base.image, image_index,
++         (void *)chain->layer, chain->interp_dt_ema_s, slice_hold_s,
++         real_min_dur_s, allow_fg,
++         wsi_metal_mako_on_real_drawable, wsi_metal_mako_on_gen_drawable,
++         cb_ctx);
++
++      if (chain->late_drawable) {
++         mtx_lock(&chain->present_info->mutex);
++         image->late_acquired = false;
++         u_cnd_monotonic_broadcast(&chain->present_info->present_id_cond);
++         mtx_unlock(&chain->present_info->mutex);
++      }
++
++      uint32_t width = 0u, height = 0u;
++      wsi_metal_layer_size(chain->layer, &width, &height);
++      bool is_optimal = (width == chain->extent.width && height == chain->extent.height);
++      return is_optimal ? VK_SUCCESS : VK_SUBOPTIMAL_KHR;
++   }
++
+    if (image->drawable) {
+       /* Every present gets a handler: it says whether the present was shown,
+        * and a window whose handlers stop coming shows nothing. */
+@@ -1796,6 +1909,11 @@ wsi_metal_swapchain_destroy(struct wsi_swapchain *wsi_chain,
+    struct wsi_metal_swapchain *chain =
+       (struct wsi_metal_swapchain *)wsi_chain;
+ 
++   if (chain->mako && chain->base.wsi->metal.mako_destroy) {
++      chain->base.wsi->metal.mako_destroy(chain->mako);
++      chain->mako = NULL;
++   }
++
+    for (uint32_t i = 0; i < chain->base.image_count; i++) {
+       struct wsi_metal_image *image = &chain->images[i];
+       if (image->drawable) {
+@@ -1932,11 +2050,23 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+    const char *late = getenv("MESA_KK_LATE_DRAWABLE");
+    const char *interp = getenv("MESA_KK_MFX_INTERP");
+    const char *mfx = getenv("MESA_KK_MFX");
+-   chain->interp_enabled = interp && atoi(interp) && mfx && atoi(mfx) &&
+-      wsi_device->metal.note_hdr_image;
+-   chain->late_drawable = ((late && atoi(late)) || chain->interp_enabled) && hdr_linear &&
++   const bool want_mako = !is_sw_driver && wsi_device->metal.mako_enabled &&
++      wsi_device->metal.mako_enabled() && wsi_device->metal.mako_create &&
+       !(pCreateInfo->flags & VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT) &&
+       !vk_dev->enabled_extensions.GOOGLE_display_timing;
++   if (want_mako) {
++      chain->mako = wsi_device->metal.mako_create(
++         device, pCreateInfo->imageExtent.width, pCreateInfo->imageExtent.height,
++         pCreateInfo->imageFormat, pCreateInfo->imageColorSpace, pq_scale,
++         num_images);
++      chain->mako_enabled = chain->mako != NULL;
++   }
++   chain->interp_enabled = !chain->mako_enabled && interp && atoi(interp) && mfx && atoi(mfx) &&
++      wsi_device->metal.note_hdr_image;
++   chain->late_drawable = chain->mako_enabled ||
++      (((late && atoi(late)) || chain->interp_enabled) && hdr_linear &&
++       !(pCreateInfo->flags & VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT) &&
++       !vk_dev->enabled_extensions.GOOGLE_display_timing);
+    chain->interp_enabled &= chain->late_drawable;
+    if (chain->late_drawable) {
+       chain->base.prepare_present = wsi_metal_prepare_present;
+@@ -2030,6 +2160,10 @@ fail_init_images:
+    wsi_metal_release_present_info(chain->present_info);
+ 
+ fail_present_info:
++   if (chain->mako && wsi_device->metal.mako_destroy) {
++      wsi_device->metal.mako_destroy(chain->mako);
++      chain->mako = NULL;
++   }
+    wsi_metal_layer_release(chain->layer);
+    wsi_swapchain_finish(&chain->base);
+ 
+-- 
+2.52.0
+

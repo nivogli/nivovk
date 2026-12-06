@@ -56,6 +56,34 @@ static NSString *const kFsr4ReleaseUrl =
 static NSString *const kFsr4ReleaseSha = @"95e2acaed1a6f7dd1faa2ccd1c063dddf54ccb05d44c8c06256dfd9544dc54c0";
 static NSString *const kFsr4ReleaseDir = @"fsr4-mac-v4.2-crossover";
 
+// Optional MAKO FG by Eugenio Segala (macOS Apple Silicon runtime). Downloaded on the user's
+// click directly from Eugenio's Hugging Face release under the MAKO FG terms, never bundled
+// by NivoVK, and accepted only if it matches this pinned SHA-256.
+static NSString *const kMakoReleaseUrl =
+  @"https://huggingface.co/eugeniosegala/MAKO-FG/resolve/main/runtime/macos-arm64/MAKO-FG-macos-arm64.zip";
+static NSString *const kMakoReleaseSha = @"c6eafb466badf1b88a58bd0409460853175972bb5ac2e40f9f8f6092f883db5e";
+static NSString *const kMakoServiceName = @"io.nivovk.mako-fg";
+
+static NSString *nivoMakoDir(void) {
+  return [nivoSupportDir() stringByAppendingPathComponent:@"mako-fg"];
+}
+
+static NSString *nivoMakoXpcPath(void) {
+  return [nivoMakoDir() stringByAppendingPathComponent:@"MAKOFGHost.xpc"];
+}
+
+static NSString *nivoMakoHostPath(void) {
+  const char *env = getenv("NIVOVK_MAKO_HOST");
+  if (env && env[0] && [[NSFileManager defaultManager] isExecutableFileAtPath:@(env)])
+    return @(env);
+  NSString *p = [nivoMakoXpcPath() stringByAppendingPathComponent:@"Contents/MacOS/mako-fg-host"];
+  return [[NSFileManager defaultManager] isExecutableFileAtPath:p] ? p : nil;
+}
+
+static NSString *nivoMakoPlistPath(void) {
+  return [nivoMakoDir() stringByAppendingPathComponent:@"io.nivovk.mako-fg.plist"];
+}
+
 static NSString *nivoFsr4DownloadedRoot(void) {
   return [[nivoSupportDir() stringByAppendingPathComponent:@"fsr4"] stringByAppendingPathComponent:kFsr4ReleaseDir];
 }
@@ -931,6 +959,81 @@ static BOOL nivoDownloadFsr4(NSString * __autoreleasing *outMsg) {
   return YES;
 }
 
+static BOOL nivoDownloadMako(NSString * __autoreleasing *outMsg) {
+  nivoEnsureDirs();
+  NSFileManager *fm = [NSFileManager defaultManager];
+  NSString *dir = nivoMakoDir();
+  [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+  NSString *zip = [dir stringByAppendingPathComponent:@"download.zip.part"];
+  NSString *stage = [dir stringByAppendingPathComponent:@"staging"];
+  NSString *dest = nivoMakoXpcPath();
+  [fm removeItemAtPath:zip error:nil];
+  [fm removeItemAtPath:stage error:nil];
+
+  int rc = nivoRunTask(@"/usr/bin/curl", @[@"-fsSL", @"--proto", @"=https", @"--proto-redir", @"=https",
+                                           @"--retry", @"2", @"-o", zip, kMakoReleaseUrl], nil, nil);
+  if (rc != 0) {
+    [fm removeItemAtPath:zip error:nil];
+    if (outMsg) *outMsg = [NSString stringWithFormat:@"MAKO FG download failed (curl %d).", rc];
+    return NO;
+  }
+  NSString *sha = nivoSha256File(zip);
+  if (![sha isEqualToString:kMakoReleaseSha]) {
+    [fm removeItemAtPath:zip error:nil];
+    if (outMsg) *outMsg = [NSString stringWithFormat:@"MAKO FG SHA-256 mismatch (got %@). Nothing installed.", sha ?: @"none"];
+    return NO;
+  }
+  rc = nivoRunTask(@"/usr/bin/ditto", @[@"-x", @"-k", zip, stage], nil, nil);
+  [fm removeItemAtPath:zip error:nil];
+  NSString *xpcSrc = [stage stringByAppendingPathComponent:@"MAKOFGSample.app/Contents/XPCServices/MAKOFGHost.xpc"];
+  NSString *binSrc = [xpcSrc stringByAppendingPathComponent:@"Contents/MacOS/mako-fg-host"];
+  BOOL ok = (rc == 0) && [fm isExecutableFileAtPath:binSrc];
+  if (ok) {
+    NSDirectoryEnumerator *en = [fm enumeratorAtPath:xpcSrc];
+    for (NSString *rel in en) {
+      if ([en.fileAttributes[NSFileType] isEqualToString:NSFileTypeSymbolicLink]) { ok = NO; break; }
+      (void)rel;
+    }
+  }
+  if (!ok) {
+    [fm removeItemAtPath:stage error:nil];
+    if (outMsg) *outMsg = @"Downloaded archive is not the expected MAKO FG macOS package.";
+    return NO;
+  }
+  [fm removeItemAtPath:dest error:nil];
+  NSError *err = nil;
+  if (![fm moveItemAtPath:xpcSrc toPath:dest error:&err]) {
+    [fm removeItemAtPath:stage error:nil];
+    if (outMsg) *outMsg = [NSString stringWithFormat:@"Could not install MAKO FG: %@", err.localizedDescription];
+    return NO;
+  }
+  [fm removeItemAtPath:stage error:nil];
+  if (outMsg) *outMsg = @"MAKO FG by Eugenio Segala installed ✓";
+  return YES;
+}
+
+static BOOL nivoEnsureMakoAgent(NSString *hostPath) {
+  if (!hostPath.length) return NO;
+  NSString *dir = nivoMakoDir();
+  [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+  NSString *plist = nivoMakoPlistPath();
+  NSDictionary *dict = @{
+    @"Label": kMakoServiceName,
+    @"ProgramArguments": @[hostPath, @"--mach-service", kMakoServiceName],
+    @"MachServices": @{kMakoServiceName: @YES},
+    @"StandardOutPath": [dir stringByAppendingPathComponent:@"mako-host-stdout.log"],
+    @"StandardErrorPath": [dir stringByAppendingPathComponent:@"mako-host-stderr.log"],
+  };
+  NSData *xml = [NSPropertyListSerialization dataWithPropertyList:dict format:NSPropertyListXMLFormat_v1_0 options:0 error:nil];
+  if (!xml || ![xml writeToFile:plist atomically:YES]) return NO;
+
+  NSString *domain = [NSString stringWithFormat:@"gui/%u", (unsigned)getuid()];
+  NSString *target = [NSString stringWithFormat:@"%@/%@", domain, kMakoServiceName];
+  if (nivoRunTask(@"/bin/launchctl", @[@"print", target], nil, nil) == 0)
+    return YES;
+  return nivoRunTask(@"/bin/launchctl", @[@"bootstrap", domain, plist], nil, nil) == 0;
+}
+
 static BOOL nivoHasMetalToolchain(void) {
   return nivoRunTask(@"/usr/bin/xcrun", @[@"metal", @"--version"], nil, nil) == 0;
 }
@@ -1171,6 +1274,8 @@ static BOOL nivoLaunchPanel(void) {
   env[@"NIVOVK_HOME"] = nivoSupportDir();
   env[@"MESA_KK_NR_CTRL"] = nivoCtrlPath();
   env[@"NIVOVK_LUTS_DIR"] = nivoLutsDir();
+  NSString *makoHost = nivoMakoHostPath();
+  if (makoHost) env[@"NIVOVK_MAKO_HOST"] = makoHost;
   t.environment = env;
   return [t launchAndReturnError:nil];
 }
@@ -1438,6 +1543,15 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
     env[@"MTL_HUD_ENABLED"] = @"1";
   }
   if ([profile[@"hdr_linear"] boolValue]) env[@"MESA_KK_HDR_LINEAR"] = @"1";
+  NSString *makoHost = nivoMakoHostPath();
+  if ([profile[@"mako_fg"] boolValue] && makoHost) {
+    if (nivoEnsureMakoAgent(makoHost)) {
+      env[@"MESA_KK_MAKO_FG"] = @"1";
+      env[@"MESA_KK_MAKO_SERVICE"] = kMakoServiceName;
+      env[@"MESA_KK_MAKO_LOG"] = @"1";
+      env[@"NIVOVK_MAKO_HOST"] = makoHost;
+    }
+  }
   BOOL dlssOn = [profile[@"dlss_hook"] boolValue];
   nivoSyncNgxInPrefix(wine, dlssOn);
   if (dlssOn) {
@@ -1613,7 +1727,7 @@ static int nivoRunDoctor(void) {
   NSTableView *tblGames;
   NSArray<NSDictionary *> *games;
   NSMutableDictionary *cfg;
-  NSSegmentedControl *segHud, *segRetina, *segHdr, *segDlss;
+  NSSegmentedControl *segHud, *segRetina, *segHdr, *segDlss, *segMako;
   NSTextField *tfArgs, *lbFsrStatus, *lbFooter;
   NSButton *btnPlay, *btnSteam;
 }
@@ -1631,15 +1745,18 @@ static int nivoRunDoctor(void) {
 
 - (void)refreshFsrBadge {
   NSDictionary *meta = nivoLoadFsr4Meta();
-  if (meta) {
-    lbFsrStatus.stringValue = [meta[@"source"] isEqualToString:@"download"]
-      ? @"FSR 4.1.2 ✓ (fsr4-native-macos)"
-      : [NSString stringWithFormat:@"FSR 4.1.2 (v%@) ✓", meta[@"dll_version"]];
-    lbFsrStatus.textColor = [NSColor colorWithRed:0.35 green:0.88 blue:0.50 alpha:1.0];
-  } else {
-    lbFsrStatus.stringValue = @"FSR 4.1.2: Not installed (MetalFX active)";
-    lbFsrStatus.textColor = [NSColor colorWithWhite:0.62 alpha:1.0];
-  }
+  BOOL hasMako = (nivoMakoHostPath() != nil);
+  NSString *fsrStr = meta
+    ? ([meta[@"source"] isEqualToString:@"download"]
+         ? @"FSR 4.1.2 ✓"
+         : [NSString stringWithFormat:@"FSR 4.1.2 (v%@) ✓", meta[@"dll_version"]])
+    : @"FSR 4: Off (MetalFX)";
+  NSString *makoStr = hasMako ? @"MAKO FG ✓ (by Eugenio Segala)" : @"MAKO FG: Not installed";
+  lbFsrStatus.stringValue = [NSString stringWithFormat:@"%@  ·  %@", fsrStr, makoStr];
+  lbFsrStatus.textColor = (meta || hasMako)
+    ? [NSColor colorWithRed:0.35 green:0.88 blue:0.50 alpha:1.0]
+    : [NSColor colorWithWhite:0.62 alpha:1.0];
+  if (segMako) segMako.enabled = hasMako;
 }
 
 - (void)refreshGames {
@@ -1671,6 +1788,7 @@ static int nivoRunDoctor(void) {
   segRetina.selectedSegment = [p[@"retina"] boolValue] ? 1 : 0;
   segHdr.selectedSegment = [p[@"hdr_linear"] boolValue] ? 1 : 0;
   segDlss.selectedSegment = [p[@"dlss_hook"] boolValue] ? 1 : 0;
+  segMako.selectedSegment = ([p[@"mako_fg"] boolValue] && nivoMakoHostPath() != nil) ? 1 : 0;
   tfArgs.stringValue = p[@"extra_args"] ?: @"";
 }
 
@@ -1683,6 +1801,7 @@ static int nivoRunDoctor(void) {
   p[@"retina"] = @(segRetina.selectedSegment == 1);
   p[@"hdr_linear"] = @(segHdr.selectedSegment == 1);
   p[@"dlss_hook"] = @(segDlss.selectedSegment == 1);
+  p[@"mako_fg"] = @(segMako.selectedSegment == 1);
   p[@"extra_args"] = tfArgs.stringValue ?: @"";
   nivoSaveConfig(cfg);
 }
@@ -1702,6 +1821,27 @@ static int nivoRunDoctor(void) {
   if (!nivoLaunchPanel()) {
     lbFooter.stringValue = @"nivovk-panel binary not found.";
   }
+}
+
+- (void)onGetMako:(id)sender {
+  (void)sender;
+  NSAlert *al = [[NSAlert alloc] init];
+  al.messageText = @"Download MAKO FG (by Eugenio Segala)";
+  al.informativeText = @"Downloads the unmodified Apple Silicon MAKO FG runtime (~1.9 MB) directly from Eugenio Segala's Hugging Face release under the MAKO FG terms (verified by SHA-256).";
+  [al addButtonWithTitle:@"Download"];
+  [al addButtonWithTitle:@"Cancel"];
+  if ([al runModal] != NSAlertFirstButtonReturn) return;
+
+  lbFooter.stringValue = @"Downloading MAKO FG runtime…";
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    NSString *msg = nil;
+    BOOL ok = nivoDownloadMako(&msg);
+    dispatch_async(dispatch_get_main_queue(), ^{
+      self->lbFooter.stringValue = msg ?: (ok ? @"MAKO FG installed." : @"MAKO FG download failed.");
+      [self refreshFsrBadge];
+      [self loadSelectedGameProfile];
+    });
+  });
 }
 
 - (void)onOpenSupport:(id)sender {
@@ -1873,28 +2013,34 @@ static int nivoRunDoctor(void) {
   [v addSubview:sub];
 
   // Top action bar
-  btnSteam = [[NSButton alloc] initWithFrame:NSMakeRect(16, 396, 108, 28)];
+  btnSteam = [[NSButton alloc] initWithFrame:NSMakeRect(16, 396, 102, 28)];
   btnSteam.title = nivoSteamInstalled() ? @"Launch Steam" : @"Install Steam";
   btnSteam.bezelStyle = NSBezelStyleRounded;
   btnSteam.target = self; btnSteam.action = @selector(onLaunchSteam:);
   [v addSubview:btnSteam];
 
-  NSButton *btnPanel = [[NSButton alloc] initWithFrame:NSMakeRect(130, 396, 94, 28)];
-  btnPanel.title = @"Open Panel"; btnPanel.bezelStyle = NSBezelStyleRounded;
+  NSButton *btnPanel = [[NSButton alloc] initWithFrame:NSMakeRect(124, 396, 68, 28)];
+  btnPanel.title = @"Panel"; btnPanel.bezelStyle = NSBezelStyleRounded;
   btnPanel.target = self; btnPanel.action = @selector(onOpenPanel:);
   [v addSubview:btnPanel];
 
-  NSButton *btnImpGame = [[NSButton alloc] initWithFrame:NSMakeRect(230, 396, 114, 28)];
-  btnImpGame.title = @"Import Game…"; btnImpGame.bezelStyle = NSBezelStyleRounded;
+  NSButton *btnImpGame = [[NSButton alloc] initWithFrame:NSMakeRect(198, 396, 94, 28)];
+  btnImpGame.title = @"Import…"; btnImpGame.bezelStyle = NSBezelStyleRounded;
   btnImpGame.target = self; btnImpGame.action = @selector(onImportGame:);
   [v addSubview:btnImpGame];
 
-  NSButton *btnFsr = [[NSButton alloc] initWithFrame:NSMakeRect(350, 396, 134, 28)];
+  NSButton *btnFsr = [[NSButton alloc] initWithFrame:NSMakeRect(298, 396, 98, 28)];
   btnFsr.title = @"Get FSR 4…"; btnFsr.bezelStyle = NSBezelStyleRounded;
   btnFsr.target = self; btnFsr.action = @selector(onGetFsr4:);
   [v addSubview:btnFsr];
 
-  NSButton *btnRef = [[NSButton alloc] initWithFrame:NSMakeRect(490, 396, 54, 28)];
+  NSButton *btnMako = [[NSButton alloc] initWithFrame:NSMakeRect(402, 396, 100, 28)];
+  btnMako.title = @"Get MAKO…"; btnMako.bezelStyle = NSBezelStyleRounded;
+  btnMako.toolTip = @"Download MAKO FG by Eugenio Segala (optional macOS runtime)";
+  btnMako.target = self; btnMako.action = @selector(onGetMako:);
+  [v addSubview:btnMako];
+
+  NSButton *btnRef = [[NSButton alloc] initWithFrame:NSMakeRect(508, 396, 36, 28)];
   btnRef.title = @"↻"; btnRef.toolTip = @"Refresh Steam Games"; btnRef.bezelStyle = NSBezelStyleRounded;
   btnRef.target = self; btnRef.action = @selector(refreshGames);
   [v addSubview:btnRef];
@@ -1957,15 +2103,24 @@ static int nivoRunDoctor(void) {
   segDlss.frame = NSMakeRect(rx + 130, 187, 124, 22); segDlss.controlSize = NSControlSizeSmall;
   [v addSubview:segDlss];
 
-  [v addSubview:[self label:@"Extra Launch Args" frame:NSMakeRect(rx, 154, 150, 16) size:11 bold:NO]];
-  tfArgs = [[NSTextField alloc] initWithFrame:NSMakeRect(rx, 126, 254, 22)];
+  [v addSubview:[self label:@"MAKO FG (Universal)" frame:NSMakeRect(rx, 158, 130, 16) size:11 bold:NO]];
+  segMako = [NSSegmentedControl segmentedControlWithLabels:@[@"Off", @"On"]
+                                              trackingMode:NSSegmentSwitchTrackingSelectOne
+                                                    target:self action:@selector(onOptionChanged:)];
+  segMako.frame = NSMakeRect(rx + 130, 155, 124, 22); segMako.controlSize = NSControlSizeSmall;
+  segMako.enabled = (nivoMakoHostPath() != nil);
+  segMako.toolTip = @"MAKO FG by Eugenio Segala (WSI present-time 2×/4× frame gen). Click Get MAKO… to install.";
+  [v addSubview:segMako];
+
+  [v addSubview:[self label:@"Extra Launch Args" frame:NSMakeRect(rx, 128, 150, 16) size:11 bold:NO]];
+  tfArgs = [[NSTextField alloc] initWithFrame:NSMakeRect(rx, 102, 254, 22)];
   tfArgs.placeholderString = @"e.g. -vulkan";
   tfArgs.font = [NSFont systemFontOfSize:11];
   tfArgs.target = self; tfArgs.action = @selector(onOptionChanged:);
   [v addSubview:tfArgs];
 
-  NSTextField *note = [self label:@"Model: Open NivoANE v1.0 (CC0 1.0)\nDriver: KosmicKrisp (Metal 4)"
-                            frame:NSMakeRect(rx, 76, 254, 34) size:10 bold:NO];
+  NSTextField *note = [self label:@"Model: Open NivoANE v1.0 (CC0 1.0)\nDriver: KosmicKrisp · MAKO FG by Eugenio Segala"
+                            frame:NSMakeRect(rx, 58, 254, 34) size:10 bold:NO];
   note.textColor = [NSColor colorWithWhite:0.55 alpha:1.0];
   [v addSubview:note];
 
@@ -2052,6 +2207,12 @@ int main(int argc, const char *argv[]) {
         printf("%s\n", msg ? msg.UTF8String : (ok ? "OK" : "FAILED"));
         NSString *missing = ok ? nivoFsr4MissingTools() : nil;
         if (missing) printf("Before FSR 4 can run:\n%s\n", missing.UTF8String);
+        return ok ? 0 : 1;
+      } else if ([cmd isEqualToString:@"get-mako"]) {
+        printf("Downloading MAKO FG by Eugenio Segala…\n");
+        NSString *msg = nil;
+        BOOL ok = nivoDownloadMako(&msg);
+        printf("%s\n", msg ? msg.UTF8String : (ok ? "OK" : "FAILED"));
         return ok ? 0 : 1;
       } else if ([cmd isEqualToString:@"import-fsr4"] && argc >= 3) {
         NSString *msg = nil;

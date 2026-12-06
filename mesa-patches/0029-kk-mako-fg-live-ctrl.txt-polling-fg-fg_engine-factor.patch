@@ -1,0 +1,219 @@
+From de680e8259e111fb8059736ab25ea81f2fde8582 Mon Sep 17 00:00:00 2001
+From: nivogli <224451320+nivogli@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 22:34:01 +0300
+Subject: [PATCH 29/29] kk/mako-fg: live ctrl.txt polling
+ (fg/fg_engine/factor/flow/period) + 2x/4x live switch
+
+---
+ src/kosmickrisp/bridge/mtl_mako_fg.m | 130 +++++++++++++++++++++++++--
+ 1 file changed, 124 insertions(+), 6 deletions(-)
+
+diff --git a/src/kosmickrisp/bridge/mtl_mako_fg.m b/src/kosmickrisp/bridge/mtl_mako_fg.m
+index 74a96a1a918..77804c7c39d 100644
+--- a/src/kosmickrisp/bridge/mtl_mako_fg.m
++++ b/src/kosmickrisp/bridge/mtl_mako_fg.m
+@@ -21,6 +21,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <sys/stat.h>
+ #include <time.h>
+ 
+ #define MAKO_DEFAULT_SERVICE "io.nivovk.mako-fg"
+@@ -156,6 +157,15 @@ struct mtl_mako_session {
+    char service_name[128];
+    bool log_enabled;
+ 
++   /* Live ~/nr-local/ctrl.txt polling */
++   char ctrl_path[512];
++   bool ctrl_active;
++   bool ctrl_force;
++   ino_t ctrl_ino;
++   time_t ctrl_mtime_sec;
++   long ctrl_mtime_nsec;
++   uint64_t ctrl_last_poll_ns;
++
+    NSXPCConnection *conn;
+    bool stream_open;
+    int reconnect_attempts;
+@@ -330,8 +340,9 @@ mako_ensure_stream(struct mtl_mako_session *s)
+       return false;
+    }
+ 
+-   NSMutableArray<IOSurface *> *arr = [NSMutableArray arrayWithCapacity:s->surface_count];
+-   for (unsigned i = 0; i < s->surface_count; i++)
++   const unsigned need_surfaces = (unsigned)(2 + (s->factor - 1));
++   NSMutableArray<IOSurface *> *arr = [NSMutableArray arrayWithCapacity:need_surfaces];
++   for (unsigned i = 0; i < need_surfaces; i++)
+       [arr addObject:s->surfaces[i]];
+ 
+    NSString *svc = [NSString stringWithUTF8String:s->service_name];
+@@ -504,10 +515,97 @@ mako_log_maybe(struct mtl_mako_session *s)
+    s->stat_gpu_s = 0.0;
+ }
+ 
++static void
++mako_poll_ctrl(struct mtl_mako_session *s)
++{
++   if (s->ctrl_force || !s->ctrl_path[0])
++      return;
++   const uint64_t now = mako_now_ns();
++   if (s->ctrl_last_poll_ns && (now - s->ctrl_last_poll_ns) < 100000000ull)
++      return;
++   s->ctrl_last_poll_ns = now;
++
++   struct stat st;
++   if (stat(s->ctrl_path, &st) != 0)
++      return;
++   if (st.st_ino == s->ctrl_ino &&
++       st.st_mtimespec.tv_sec == s->ctrl_mtime_sec &&
++       st.st_mtimespec.tv_nsec == s->ctrl_mtime_nsec)
++      return;
++
++   s->ctrl_ino = st.st_ino;
++   s->ctrl_mtime_sec = st.st_mtimespec.tv_sec;
++   s->ctrl_mtime_nsec = st.st_mtimespec.tv_nsec;
++
++   FILE *fp = fopen(s->ctrl_path, "r");
++   if (!fp)
++      return;
++
++   bool fg_on = true;
++   bool eng_mako = true;
++   int new_factor = s->factor;
++   int new_period = s->period;
++   float new_flow = s->flow;
++
++   char line[256];
++   while (fgets(line, sizeof(line), fp)) {
++      char *eq = strchr(line, '=');
++      if (!eq)
++         continue;
++      *eq = '\0';
++      char *k = line;
++      char *v = eq + 1;
++      while (*k == ' ' || *k == '\t') k++;
++      char *ke = k + strlen(k);
++      while (ke > k && (ke[-1] == ' ' || ke[-1] == '\t')) *--ke = '\0';
++      while (*v == ' ' || *v == '\t') v++;
++      char *ve = v + strlen(v);
++      while (ve > v && (ve[-1] == '\n' || ve[-1] == '\r' || ve[-1] == ' ' || ve[-1] == '\t'))
++         *--ve = '\0';
++
++      if (strcmp(k, "fg") == 0)
++         fg_on = !(strcmp(v, "off") == 0 || strcmp(v, "0") == 0);
++      else if (strcmp(k, "fg_engine") == 0)
++         eng_mako = (strcmp(v, "mako") == 0);
++      else if (strcmp(k, "mako_factor") == 0) {
++         int f = atoi(v);
++         if (f == 2 || f == 4)
++            new_factor = f;
++      } else if (strcmp(k, "mako_period") == 0) {
++         int p = atoi(v);
++         if (p >= 1 && p <= 4)
++            new_period = p;
++      } else if (strcmp(k, "mako_flow") == 0) {
++         float fl = (float)atof(v);
++         if (isfinite(fl) && fl >= 0.25f && fl <= 1.0f)
++            new_flow = fl;
++      }
++   }
++   fclose(fp);
++
++   bool want_active = fg_on && eng_mako;
++   bool need_reopen = (new_factor != s->factor) || (fabsf(new_flow - s->flow) > 0.005f);
++   if (want_active != s->ctrl_active || need_reopen || new_period != s->period) {
++      fprintf(stderr, "[kk-mako-fg] ctrl.txt: active=%d factor=%d flow=%.2f period=%d\n",
++              (int)want_active, new_factor, new_flow, new_period);
++   }
++   s->ctrl_active = want_active;
++   s->factor = new_factor;
++   s->period = new_period;
++   s->flow = new_flow;
++   if (need_reopen && s->stream_open) {
++      mako_close_stream(s);
++      s->reconnect_attempts = 0;
++      s->last_fail_ns = 0;
++   }
++}
++
+ static void
+ mako_process_job(struct mtl_mako_session *s, const struct mako_job *j)
+ {
+    @autoreleasepool {
++      mako_poll_ctrl(s);
++
+       const uint32_t img = j->image_index;
+       uint64_t img_sig_val = 0;
+       pthread_mutex_lock(&s->mu);
+@@ -515,7 +613,7 @@ mako_process_job(struct mtl_mako_session *s, const struct mako_job *j)
+       s->img_done_val[img] = img_sig_val;
+       pthread_mutex_unlock(&s->mu);
+ 
+-      bool can_fg = j->allow_fg && mako_ensure_stream(s);
++      bool can_fg = j->allow_fg && s->ctrl_active && mako_ensure_stream(s);
+       if (!can_fg) {
+          /* Passthrough on worker thread (preserves FIFO order, Fix #3). */
+          s->stat_fallback++;
+@@ -632,12 +730,19 @@ mako_process_job(struct mtl_mako_session *s, const struct mako_job *j)
+       s->stat_gpu_s += gpu_s;
+ 
+       /* Sequential acquire & present: generated frame(s) first, then real frame. */
++      double slice_hold_s = j->slice_hold_s;
++      if (j->dt_s > 0.0 && s->factor > 1) {
++         double h = j->dt_s / (double)s->factor;
++         if (h < 0.004) h = 0.004;
++         if (h > 0.05) h = 0.05;
++         slice_hold_s = h;
++      }
+       for (NSUInteger i = 0; i < times.count; i++) {
+          s->stat_gen++;
+          mako_present_one(s, j->layer, s->tex[2 + i],
+                           s->output_done, seq,
+                           nil, 0,
+-                          (i == 0) ? 0.0 : j->slice_hold_s,
++                          (i == 0) ? 0.0 : slice_hold_s,
+                           j->on_gen_drawable, j->cb_ctx);
+       }
+ 
+@@ -645,7 +750,7 @@ mako_process_job(struct mtl_mako_session *s, const struct mako_job *j)
+       mako_present_one(s, j->layer, dst_in,
+                        (times.count > 0) ? s->output_done : s->input_ready, seq,
+                        s->slot_done[slot], slot_sig_val,
+-                       (times.count > 0) ? j->slice_hold_s : j->real_min_dur_s,
++                       (times.count > 0) ? slice_hold_s : j->real_min_dur_s,
+                        j->on_real_drawable, j->cb_ctx);
+ 
+       mako_log_maybe(s);
+@@ -746,6 +851,18 @@ mtl_mako_create(mtl_device *device, uint32_t width, uint32_t height,
+       const char *l_env = getenv("MESA_KK_MAKO_LOG");
+       s->log_enabled = l_env && atoi(l_env) != 0;
+ 
++      s->ctrl_active = true;
++      const char *force_env = getenv("MESA_KK_MAKO_FORCE");
++      s->ctrl_force = force_env && atoi(force_env) != 0;
++      const char *ctrl_env = getenv("MESA_KK_NR_CTRL");
++      if (ctrl_env && ctrl_env[0]) {
++         snprintf(s->ctrl_path, sizeof(s->ctrl_path), "%s", ctrl_env);
++      } else {
++         const char *home = getenv("HOME");
++         if (home && home[0])
++            snprintf(s->ctrl_path, sizeof(s->ctrl_path), "%s/nr-local/ctrl.txt", home);
++      }
++
+       s->kk_done_event = [s->dev newSharedEvent];
+       s->img_done_event = [s->dev newSharedEvent];
+       s->slot_done[0] = [s->dev newSharedEvent];
+@@ -762,7 +879,8 @@ mtl_mako_create(mtl_device *device, uint32_t width, uint32_t height,
+          [lib release];
+       }
+ 
+-      s->surface_count = (unsigned)(2 + (s->factor - 1));
++      /* Pre-allocate all 5 surfaces (2 inputs + 3 outputs) for instant live 2x<->4x switching. */
++      s->surface_count = MAKO_MAX_SURFACES;
+       for (unsigned i = 0; i < s->surface_count; i++) {
+          IOSurface *surf = [[IOSurface alloc] initWithProperties:@{
+             IOSurfacePropertyKeyWidth: @(width),
+-- 
+2.52.0
+
