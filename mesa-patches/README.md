@@ -39,6 +39,10 @@ checkout.
   drawable acquire (`MESA_KK_LATE_DRAWABLE`), and MetalFX/ANR 2× frame generation.
 - **0025–0026: timestamp query pools.** 0025 is Alexander Theißen's change from his open Mesa
   merge request; 0026 sub-allocates pools from shared Metal counter heaps on top of it.
+- **0028–0031: optional MAKO FG WSI present hook.** Out-of-process Mach service XPC client
+  (`MESA_KK_MAKO_FG=1`, default off) connecting to an unmodified external `MAKOFGHost.xpc`
+  runtime, with live `ctrl.txt` polling, 2×/4× VSync-margin pacing, `framebufferOnly`-safe
+  render-pass presentation (incl. ST.2084 PQ→linear), and `fg_engine=mako` gating.
 
 ## Licence
 

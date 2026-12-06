@@ -6,4 +6,9 @@ The Open NivoANE v1.0 model and the .cube LUTs are dedicated to the public domai
 
 Optional third-party frame generation:
 MAKO FG by Eugenio Segala (https://huggingface.co/eugeniosegala/MAKO-FG).
-NivoVK does not bundle MAKO FG; if enabled by the user, NivoVK downloads the unmodified macOS runtime directly from Eugenio Segala's release under the MAKO FG terms.
+NivoVK does not bundle MAKO FG, its weights, or its shaders. If enabled by the user,
+NivoVK downloads the unmodified macOS runtime directly from Eugenio Segala's pinned
+release. MAKO FG is NOT covered by NivoVK's Apache-2.0 licence: the model weights and
+shaders are licensed under CC BY-NC 4.0 (https://creativecommons.org/licenses/by-nc/4.0/)
+and the runtime is governed by the MAKO FG non-commercial-only terms
+(https://huggingface.co/eugeniosegala/MAKO-FG#licence-and-terms), unmodified.

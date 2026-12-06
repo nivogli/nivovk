@@ -358,7 +358,9 @@
   segFg.selectedSegment = 0;
   [segFg setEnabled:hasAnr forSegment:2];
   [segFg setEnabled:hasMako forSegment:3];
-  if (!hasMako) segFg.toolTip = @"Click Get MAKO FG… in the NivoVK Launcher (MAKO FG by Eugenio Segala)";
+  segFg.toolTip = hasMako
+    ? @"MAKO FG by Eugenio Segala (enable MAKO FG in the NivoVK Launcher before Play)"
+    : @"Click Get MAKO… in the NivoVK Launcher (MAKO FG by Eugenio Segala, non-commercial terms)";
   [v addSubview:segFg];
 
   y -= 24;

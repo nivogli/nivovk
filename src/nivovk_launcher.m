@@ -56,12 +56,15 @@ static NSString *const kFsr4ReleaseUrl =
 static NSString *const kFsr4ReleaseSha = @"95e2acaed1a6f7dd1faa2ccd1c063dddf54ccb05d44c8c06256dfd9544dc54c0";
 static NSString *const kFsr4ReleaseDir = @"fsr4-mac-v4.2-crossover";
 
-// Optional MAKO FG by Eugenio Segala (macOS Apple Silicon runtime). Downloaded on the user's
-// click directly from Eugenio's Hugging Face release under the MAKO FG terms, never bundled
-// by NivoVK, and accepted only if it matches this pinned SHA-256.
+// Optional MAKO FG by Eugenio Segala (macOS Apple Silicon runtime, V1.30). Downloaded on the
+// user's click directly from Eugenio's pinned Hugging Face commit under the MAKO FG
+// non-commercial terms (not covered by Apache-2.0), never bundled by NivoVK, and accepted
+// only if both the archive SHA-256 and host binary SHA-256 match these pins.
+static NSString *const kMakoReleaseCommit = @"54e08490e19b3dab3eb3391f7d28617a0b01d300";
 static NSString *const kMakoReleaseUrl =
-  @"https://huggingface.co/eugeniosegala/MAKO-FG/resolve/main/runtime/macos-arm64/MAKO-FG-macos-arm64.zip";
+  @"https://huggingface.co/eugeniosegala/MAKO-FG/resolve/54e08490e19b3dab3eb3391f7d28617a0b01d300/runtime/macos-arm64/MAKO-FG-macos-arm64.zip";
 static NSString *const kMakoReleaseSha = @"c6eafb466badf1b88a58bd0409460853175972bb5ac2e40f9f8f6092f883db5e";
+static NSString *const kMakoHostBinSha = @"394b03da9383c7d4143d6cbb33b90e3ac0271a0ee90778fb6d3746e92652389c";
 static NSString *const kMakoServiceName = @"io.nivovk.mako-fg";
 
 static NSString *nivoMakoDir(void) {
@@ -72,12 +75,16 @@ static NSString *nivoMakoXpcPath(void) {
   return [nivoMakoDir() stringByAppendingPathComponent:@"MAKOFGHost.xpc"];
 }
 
+static NSString *nivoSha256File(NSString *path);
+
 static NSString *nivoMakoHostPath(void) {
-  const char *env = getenv("NIVOVK_MAKO_HOST");
-  if (env && env[0] && [[NSFileManager defaultManager] isExecutableFileAtPath:@(env)])
-    return @(env);
   NSString *p = [nivoMakoXpcPath() stringByAppendingPathComponent:@"Contents/MacOS/mako-fg-host"];
-  return [[NSFileManager defaultManager] isExecutableFileAtPath:p] ? p : nil;
+  if (![[NSFileManager defaultManager] isExecutableFileAtPath:p])
+    return nil;
+  NSString *sha = nivoSha256File(p);
+  if (![sha isEqualToString:kMakoHostBinSha])
+    return nil;
+  return p;
 }
 
 static NSString *nivoMakoPlistPath(void) {
@@ -964,14 +971,18 @@ static BOOL nivoDownloadMako(NSString * __autoreleasing *outMsg) {
   NSFileManager *fm = [NSFileManager defaultManager];
   NSString *dir = nivoMakoDir();
   [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-  NSString *zip = [dir stringByAppendingPathComponent:@"download.zip.part"];
-  NSString *stage = [dir stringByAppendingPathComponent:@"staging"];
+  NSString *tag = [NSString stringWithFormat:@"%d", (int)getpid()];
+  NSString *zip = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"download-%@.zip.part", tag]];
+  NSString *stage = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"staging-%@", tag]];
   NSString *dest = nivoMakoXpcPath();
+  NSString *bak = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"MAKOFGHost.xpc.old-%@", tag]];
   [fm removeItemAtPath:zip error:nil];
   [fm removeItemAtPath:stage error:nil];
 
   int rc = nivoRunTask(@"/usr/bin/curl", @[@"-fsSL", @"--proto", @"=https", @"--proto-redir", @"=https",
-                                           @"--retry", @"2", @"-o", zip, kMakoReleaseUrl], nil, nil);
+                                           @"--connect-timeout", @"15", @"--max-time", @"120",
+                                           @"--max-filesize", @"20971520", @"--retry", @"2",
+                                           @"-o", zip, kMakoReleaseUrl], nil, nil);
   if (rc != 0) {
     [fm removeItemAtPath:zip error:nil];
     if (outMsg) *outMsg = [NSString stringWithFormat:@"MAKO FG download failed (curl %d).", rc];
@@ -987,7 +998,8 @@ static BOOL nivoDownloadMako(NSString * __autoreleasing *outMsg) {
   [fm removeItemAtPath:zip error:nil];
   NSString *xpcSrc = [stage stringByAppendingPathComponent:@"MAKOFGSample.app/Contents/XPCServices/MAKOFGHost.xpc"];
   NSString *binSrc = [xpcSrc stringByAppendingPathComponent:@"Contents/MacOS/mako-fg-host"];
-  BOOL ok = (rc == 0) && [fm isExecutableFileAtPath:binSrc];
+  BOOL ok = (rc == 0) && [fm isExecutableFileAtPath:binSrc] &&
+            [[nivoSha256File(binSrc) lowercaseString] isEqualToString:kMakoHostBinSha];
   if (ok) {
     NSDirectoryEnumerator *en = [fm enumeratorAtPath:xpcSrc];
     for (NSString *rel in en) {
@@ -1000,20 +1012,30 @@ static BOOL nivoDownloadMako(NSString * __autoreleasing *outMsg) {
     if (outMsg) *outMsg = @"Downloaded archive is not the expected MAKO FG macOS package.";
     return NO;
   }
-  [fm removeItemAtPath:dest error:nil];
+
+  /* Stop any running LaunchAgent before swapping the bundle atomically. */
+  NSString *domain = [NSString stringWithFormat:@"gui/%u", (unsigned)getuid()];
+  nivoRunTask(@"/bin/launchctl", @[@"bootout", [NSString stringWithFormat:@"%@/%@", domain, kMakoServiceName]], nil, nil);
+
+  BOOL hadOld = [fm fileExistsAtPath:dest];
+  if (hadOld) [fm moveItemAtPath:dest toPath:bak error:nil];
   NSError *err = nil;
   if (![fm moveItemAtPath:xpcSrc toPath:dest error:&err]) {
+    if (hadOld) [fm moveItemAtPath:bak toPath:dest error:nil];
     [fm removeItemAtPath:stage error:nil];
     if (outMsg) *outMsg = [NSString stringWithFormat:@"Could not install MAKO FG: %@", err.localizedDescription];
     return NO;
   }
+  if (hadOld) [fm removeItemAtPath:bak error:nil];
   [fm removeItemAtPath:stage error:nil];
-  if (outMsg) *outMsg = @"MAKO FG by Eugenio Segala installed ✓";
+  if (outMsg) *outMsg = [NSString stringWithFormat:@"MAKO FG by Eugenio Segala installed (commit %.8s) ✓", kMakoReleaseCommit.UTF8String];
   return YES;
 }
 
 static BOOL nivoEnsureMakoAgent(NSString *hostPath) {
   if (!hostPath.length) return NO;
+  if (![[nivoSha256File(hostPath) lowercaseString] isEqualToString:kMakoHostBinSha])
+    return NO;
   NSString *dir = nivoMakoDir();
   [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
   NSString *plist = nivoMakoPlistPath();
@@ -1025,13 +1047,36 @@ static BOOL nivoEnsureMakoAgent(NSString *hostPath) {
     @"StandardErrorPath": [dir stringByAppendingPathComponent:@"mako-host-stderr.log"],
   };
   NSData *xml = [NSPropertyListSerialization dataWithPropertyList:dict format:NSPropertyListXMLFormat_v1_0 options:0 error:nil];
-  if (!xml || ![xml writeToFile:plist atomically:YES]) return NO;
+  if (!xml) return NO;
+  NSData *prev = [NSData dataWithContentsOfFile:plist];
+  BOOL changed = (!prev || ![prev isEqualToData:xml]);
+  if (changed && ![xml writeToFile:plist atomically:YES]) return NO;
 
   NSString *domain = [NSString stringWithFormat:@"gui/%u", (unsigned)getuid()];
   NSString *target = [NSString stringWithFormat:@"%@/%@", domain, kMakoServiceName];
+  if (changed) {
+    nivoRunTask(@"/bin/launchctl", @[@"bootout", target], nil, nil);
+    return nivoRunTask(@"/bin/launchctl", @[@"bootstrap", domain, plist], nil, nil) == 0;
+  }
   if (nivoRunTask(@"/bin/launchctl", @[@"print", target], nil, nil) == 0)
     return YES;
   return nivoRunTask(@"/bin/launchctl", @[@"bootstrap", domain, plist], nil, nil) == 0;
+}
+
+static BOOL nivoRemoveMako(NSString * __autoreleasing *outMsg) {
+  NSString *domain = [NSString stringWithFormat:@"gui/%u", (unsigned)getuid()];
+  NSString *target = [NSString stringWithFormat:@"%@/%@", domain, kMakoServiceName];
+  nivoRunTask(@"/bin/launchctl", @[@"bootout", target], nil, nil);
+  NSError *err = nil;
+  NSString *dir = nivoMakoDir();
+  if ([[NSFileManager defaultManager] fileExistsAtPath:dir]) {
+    if (![[NSFileManager defaultManager] removeItemAtPath:dir error:&err]) {
+      if (outMsg) *outMsg = [NSString stringWithFormat:@"Could not remove MAKO FG: %@", err.localizedDescription];
+      return NO;
+    }
+  }
+  if (outMsg) *outMsg = @"MAKO FG removed and LaunchAgent unloaded.";
+  return YES;
 }
 
 static BOOL nivoHasMetalToolchain(void) {
@@ -1544,21 +1589,25 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
   }
   if ([profile[@"hdr_linear"] boolValue]) env[@"MESA_KK_HDR_LINEAR"] = @"1";
   NSString *makoHost = nivoMakoHostPath();
+  BOOL makoActive = NO;
   if ([profile[@"mako_fg"] boolValue] && makoHost) {
     if (nivoEnsureMakoAgent(makoHost)) {
       env[@"MESA_KK_MAKO_FG"] = @"1";
       env[@"MESA_KK_MAKO_SERVICE"] = kMakoServiceName;
-      env[@"MESA_KK_MAKO_LOG"] = @"1";
+      if (getenv("NIVOVK_DEBUG")) env[@"MESA_KK_MAKO_LOG"] = @"1";
       env[@"NIVOVK_MAKO_HOST"] = makoHost;
+      makoActive = YES;
     }
   }
   BOOL dlssOn = [profile[@"dlss_hook"] boolValue];
   nivoSyncNgxInPrefix(wine, dlssOn);
   if (dlssOn) {
     env[@"MESA_KK_MFX"] = @"1";
-    env[@"MESA_KK_MFX_INTERP"] = @"1";
-    env[@"MESA_KK_LATE_DRAWABLE"] = @"1";
-    env[@"MESA_KK_INTERP_HOLD"] = @"1";
+    if (!makoActive) {
+      env[@"MESA_KK_MFX_INTERP"] = @"1";
+      env[@"MESA_KK_LATE_DRAWABLE"] = @"1";
+      env[@"MESA_KK_INTERP_HOLD"] = @"1";
+    }
     env[@"MESA_KK_NR"] = @"1";
     env[@"MESA_KK_NR_DS"] = @"1";
     env[@"MESA_KK_NR_PRE_MFX"] = @"0";
@@ -1708,6 +1757,12 @@ static int nivoRunDoctor(void) {
   } else {
     printf("  FSR 4.1.2:      not installed (optional — run `nivovk get-fsr4`)\n");
   }
+  NSString *makoHost = nivoMakoHostPath();
+  if (makoHost) {
+    printf("  MAKO FG:        installed (MAKO FG by Eugenio Segala, SHA-256 verified) — %s\n", makoHost.UTF8String);
+  } else {
+    printf("  MAKO FG:        not installed (optional — run `nivovk get-mako`)\n");
+  }
   NSString *osc = nivoFindTool(@"osslsigncode");
   BOOL ngxReady = [[NSFileManager defaultManager] fileExistsAtPath:nivoNgxStampPath()];
   printf("  DLSS stand-in:  %s%s\n", ngxReady ? "installed in prefix (locally signed, NGXPath set)" : "not installed (set on first DLSS-enabled launch)",
@@ -1827,7 +1882,7 @@ static int nivoRunDoctor(void) {
   (void)sender;
   NSAlert *al = [[NSAlert alloc] init];
   al.messageText = @"Download MAKO FG (by Eugenio Segala)";
-  al.informativeText = @"Downloads the unmodified Apple Silicon MAKO FG runtime (~1.9 MB) directly from Eugenio Segala's Hugging Face release under the MAKO FG terms (verified by SHA-256).";
+  al.informativeText = @"Downloads the unmodified Apple Silicon MAKO FG runtime (~1.9 MB) directly from Eugenio Segala's pinned Hugging Face commit (verified by SHA-256).\n\nNot covered by NivoVK's Apache-2.0 licence: weights/shaders are CC BY-NC 4.0 (creativecommons.org/licenses/by-nc/4.0) and the runtime is non-commercial use only (huggingface.co/eugeniosegala/MAKO-FG#licence-and-terms).";
   [al addButtonWithTitle:@"Download"];
   [al addButtonWithTitle:@"Cancel"];
   if ([al runModal] != NSAlertFirstButtonReturn) return;
@@ -2209,9 +2264,14 @@ int main(int argc, const char *argv[]) {
         if (missing) printf("Before FSR 4 can run:\n%s\n", missing.UTF8String);
         return ok ? 0 : 1;
       } else if ([cmd isEqualToString:@"get-mako"]) {
-        printf("Downloading MAKO FG by Eugenio Segala…\n");
+        printf("Downloading MAKO FG by Eugenio Segala (commit %.8s)…\n", kMakoReleaseCommit.UTF8String);
         NSString *msg = nil;
         BOOL ok = nivoDownloadMako(&msg);
+        printf("%s\n", msg ? msg.UTF8String : (ok ? "OK" : "FAILED"));
+        return ok ? 0 : 1;
+      } else if ([cmd isEqualToString:@"remove-mako"]) {
+        NSString *msg = nil;
+        BOOL ok = nivoRemoveMako(&msg);
         printf("%s\n", msg ? msg.UTF8String : (ok ? "OK" : "FAILED"));
         return ok ? 0 : 1;
       } else if ([cmd isEqualToString:@"import-fsr4"] && argc >= 3) {
@@ -2235,7 +2295,7 @@ int main(int argc, const char *argv[]) {
         return 0;
       } else if (![cmd isEqualToString:@"ui"]) {
         fprintf(stderr,
-                "Usage: nivovk [ui | setup | doctor | steam | play <appid> | get-fsr4 | build-fsr4 | import-fsr4 <amdvkffx64.dll> | panel | dlss <on|off> | --version]\n");
+                "Usage: nivovk [ui | setup | doctor | steam | play <appid> | get-fsr4 | build-fsr4 | import-fsr4 <amdvkffx64.dll> | get-mako | remove-mako | panel | dlss <on|off> | --version]\n");
         return 1;
       }
     }
