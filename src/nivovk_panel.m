@@ -376,7 +376,7 @@
                                                   trackingMode:NSSegmentSwitchTrackingSelectOne
                                                         target:self action:@selector(onChanged:)];
   segMakoFlow.frame = NSMakeRect(118, y + 1, 228, 20); segMakoFlow.controlSize = NSControlSizeSmall;
-  segMakoFlow.selectedSegment = 0;
+  segMakoFlow.selectedSegment = 2;
   [v addSubview:segMakoFlow];
 
   y -= 24;
@@ -385,7 +385,7 @@
                                                     trackingMode:NSSegmentSwitchTrackingSelectOne
                                                           target:self action:@selector(onChanged:)];
   segMakoPeriod.frame = NSMakeRect(118, y + 1, 228, 20); segMakoPeriod.controlSize = NSControlSizeSmall;
-  segMakoPeriod.selectedSegment = 1;
+  segMakoPeriod.selectedSegment = 0;
   [v addSubview:segMakoPeriod];
 
   // Open NivoANE v1.0
