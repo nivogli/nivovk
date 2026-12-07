@@ -170,8 +170,7 @@ Where the data comes from: fsr4-native-macos is MIT-licensed code. The FSR 4.1.2
 
 | Game | API | Status | Notes |
 |---|---|---|---|
-| **Enshrouded** | Vulkan | Verified | Full KosmicKrisp + MetalFX / FSR 4.1.2 + ANR 2× + Open NivoANE v1.0 |
-| **Path of Exile 2** | Vulkan / DX12 | Testing | Auto-detected in NivoVK prefix; testing Vulkan + generic NR hook |
+| **Enshrouded** | Vulkan | Verified | Full KosmicKrisp + MetalFX / FSR 4.1.2 + ANR 2× / MAKO FG 2×/4× + Open NivoANE v1.0 |
 
 *Tested another Vulkan game on NivoVK? Open an issue or discussion to add it to the table.*
 
