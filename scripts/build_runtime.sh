@@ -17,7 +17,7 @@ set -euo pipefail
 
 KK="${1:?usage: build_runtime.sh <kk-build-dir> <tools-dir> [version]}"
 TOOLS="${2:?usage: build_runtime.sh <kk-build-dir> <tools-dir> [version]}"
-VER="${3:-0.1.0}"
+VER="${3:-0.2.0}"
 MESA_SRC="${MESA_SRC:-$TOOLS/../src/mesa}"
 [ -d "$MESA_SRC/licenses" ] || { echo "no Mesa licences at $MESA_SRC/licenses (set MESA_SRC)" >&2; exit 1; }
 HERE="$(cd "$(dirname "$0")/.." && pwd)"

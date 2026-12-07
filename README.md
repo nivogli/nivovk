@@ -4,10 +4,15 @@
 
 # NivoVK — Vulkan Gaming on Apple Silicon (Metal 4)
 
-**NivoVK** is an open-source, Homebrew-distributed launcher and live control panel for running Windows Vulkan (and DX12/DX11 via Vulkan) games on Apple Silicon Macs using **KosmicKrisp**, **Mach9 + FEX**, **MetalFX**, **Open NivoANE v1.0**, and optional **FSR 4.1.2** (1-click download) and **ANR 2×**.
+**NivoVK** is an open-source, Homebrew-distributed launcher and live control panel for running Windows Vulkan (and DX12/DX11 via Vulkan) games on Apple Silicon Macs using **KosmicKrisp**, **Mach9 + FEX**, **MetalFX**, **Open NivoANE v1.0**, and optional **FSR 4.1.2**, **ANR 2×**, and **MAKO FG** (1-click downloads).
 
-> **Status: first release (`v0.1.0`)**
-> Homebrew installs the launcher, the live panel, the KosmicKrisp driver, the Open NivoANE runtime and model, and the CC0 `.cube` LUTs. `nivovk setup` then downloads Mach9 Wine (with FEX) from Mach9's own GitHub release at a pinned SHA-256. FSR 4.1.2 is an optional download that is built on your Mac.
+> **Status: `v0.2.0`**
+> **What’s new in `v0.2.0`:**
+> - **Universal MAKO FG (by Eugenio Segala):** Optional 1-click download (`Get MAKO…` / `nivovk get-mako`) of the unmodified Apple Silicon MAKO FG runtime (pinned commit + SHA-256), supporting **2× and 4×** frame generation across **SDR and HDR10** for Vulkan games via an out-of-process Mach service (`io.nivovk.mako-fg`) — no DLSS hook required.
+> - **Live MAKO FG Panel Controls:** Switch `MAKO FG` on/off and adjust **Factor (`2×`/`4×`)**, **Flow (`0.5`/`0.8`/`1.0`)**, and **Period (`Qual`/`Bal`/`Perf`/`Extra`)** live in-game (defaults to **`2× · Flow 1.0 · Qual`**).
+> - **Clean uninstall & diagnostics:** Added `nivovk remove-mako` and MAKO FG SHA-256 verification in `nivovk doctor`.
+>
+> **Updating from `v0.1.0`:** Run `brew update && brew upgrade nivovk`. Your Wine prefix, Steam games, saves, settings, FSR 4, and LUTs in `~/Library/Application Support/NivoVK/` stay untouched. Then click **Get MAKO…** in the Launcher (or run `nivovk get-mako`) to enable MAKO FG.
 
 > **Why Homebrew (no `.app` bundle)?**
 > Unsigned macOS `.app` downloads trigger Gatekeeper warnings and ask users to run `xattr -cr`. NivoVK is designed to ship as a readable Homebrew formula with pinned SHA-256 checksums, zero `sudo`, zero quarantine workarounds, and zero proprietary DLLs.
@@ -68,7 +73,7 @@ Do not use sudo and do not modify any existing CrossOver bottles or Steam instal
 ## What’s Included
 
 ### 1. Launcher (`nivovk`)
-Lightweight native macOS dark window + CLI (`nivovk setup | doctor | steam | play <appid> | get-fsr4 | import-fsr4 <dll> | panel | dlss <on|off>`):
+Lightweight native macOS dark window + CLI (`nivovk setup | doctor | steam | play <appid> | get-fsr4 | import-fsr4 <dll> | get-mako | remove-mako | panel | dlss <on|off>`):
 - **Isolated Steam Prefix:** Creates a clean Wine prefix at `~/Library/Application Support/NivoVK/prefix/` (never touches CrossOver bottles or existing Steam installs).
 - **Auto-Detected Game Library:** Scans `steamapps/appmanifest_*.acf` and `libraryfolders.vdf` (automatically finds games on external SSDs too).
 - **Per-Game Launch Options:**
@@ -76,12 +81,13 @@ Lightweight native macOS dark window + CLI (`nivovk setup | doctor | steam | pla
   - **Retina Mode:** `On` | `Off`
   - **HDR Linear (FP16):** `On` | `Off`
   - **DLSS → MetalFX / FSR 4 / ANR Hook:** `Off` (default) | `On` *(opt-in: enables NVIDIA GPU ID spoofing + NGX stub for DLSS Vulkan games like Enshrouded; leave **Off** on games with kernel/online anti-cheat)*
+  - **MAKO FG (Universal):** `Off` (default) | `On` *(opt-in: enables out-of-process MAKO FG at WSI present time for SDR & HDR10 Vulkan games)*
   - **Extra Launch Args**
 
 ### 2. Live Control Panel (`nivovk-panel`)
 Slim floating dark HUD with zero preset bloat or debug clutter:
 - **Upscaler:** `MetalFX` | `FSR 4.1.2`
-- **Frame Gen:** `Off` | `MetalFX 2×` | `ANR 2×`
+- **Frame Gen:** `Off` | `MFX 2×` | `ANR 2×` | **`MAKO FG`** *(plus live `MAKO Factor` `2×`/`4×`, `MAKO Flow` `0.5`/`0.8`/`1.0`, `MAKO Period` `Qual`/`Bal`/`Perf`/`Extra`; default `2× · 1.0 · Qual`)*
 - **Open NivoANE v1.0:** `Off` | `On` + `Strength`, `Tone`, `GI / AO`, `Specular` — runs **100% on the idle Apple Neural Engine** at near-zero GPU cost ([read how it works & how to build on it →](docs/OPEN_NIVOANE_ARCHITECTURE.md))
 - **Color & Clarity:** `Saturation`, `Contrast`, `Detail` (+ `Reset`)
 - **LUTs (`.cube`):** Dropdown picker + `LUT Strength` + `Open Folder` (`~/Library/Application Support/NivoVK/luts/`)
@@ -133,6 +139,15 @@ Tested on an M5 Pro MacBook Pro with NivoVK's DLSS option `On` and Open NivoANE 
 
 VSync and automatic render scale matter most: with VSync on, frame rates that miss the display rate fall to half of it (for example a 30 fps lock), and automatic render scale hides how much headroom you really have.
 
+## Optional: MAKO FG by Eugenio Segala (1-click download)
+Click **Get MAKO…** in the Launcher (or run `nivovk get-mako`).
+1. NivoVK downloads the unmodified Apple Silicon MAKO FG runtime (~1.9 MB) directly from Eugenio Segala's pinned Hugging Face commit (`54e08490`, `MAKO-FG-macos-arm64.zip`).
+2. Both the archive SHA-256 (`c6eafb46…83db5e`) and the extracted `mako-fg-host` binary SHA-256 (`394b03da…52389c`) are verified before installation into `~/Library/Application Support/NivoVK/mako-fg/MAKOFGHost.xpc` (keeping all notices intact).
+3. Toggle **MAKO FG (Universal) → On** for a game in the Launcher before clicking **Play**, then choose **`MAKO FG`** in `nivovk-panel` (live `2×`/`4×`, `Flow`, `Period`; requires VSync **Off** / `IMMEDIATE` or `MAILBOX` present mode).
+4. Run `nivovk remove-mako` anytime to unload the Mach service LaunchAgent and remove the downloaded runtime.
+
+> **Licence note (MAKO FG):** NivoVK stays Apache-2.0 and does not bundle MAKO FG, its weights, or its shaders. The optional MAKO FG download is **not** covered by Apache-2.0: the model weights and shaders are licensed under [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/) and the runtime is governed by the [MAKO FG non-commercial-only terms](https://huggingface.co/eugeniosegala/MAKO-FG#licence-and-terms), unmodified.
+
 ## Optional: FSR 4.1.2 (1-click download)
 Click **Get FSR 4…** in the Launcher (or run `nivovk get-fsr4`).
 1. NivoVK downloads the FSR 4.1.2 runtime and model from the GitHub release of [fsr4-native-macos](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos) (release `crossover-v4.2`, `fsr4-mac-v4.2-crossover.zip`, 29 MB).
@@ -182,6 +197,7 @@ Where the data comes from: fsr4-native-macos is MIT-licensed code. The FSR 4.1.2
 - **KosmicKrisp:** built from Mesa (upstream `main` plus open merge requests and NivoVK patches). The patches and the base commit are in [`mesa-patches/`](mesa-patches/). Mostly MIT; the licence texts ship in `share/nivovk/runtime/licenses/`.
 - **Mach9 Wine & FEX:** not shipped by NivoVK. `nivovk setup` downloads Mach9's own release, pinned by SHA-256. Wine is LGPL-2.1-or-later and FEX is MIT; the other parts bundled in Mach9's release carry their own licences (see Mach9's repository).
 - **FSR 4.1.2:** not shipped by NivoVK; downloaded on request from fsr4-native-macos (see "FSR 4.1.2" above).
+- **MAKO FG by Eugenio Segala:** not shipped by NivoVK; downloaded unmodified on request from [eugeniosegala/MAKO-FG](https://huggingface.co/eugeniosegala/MAKO-FG) under [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/) and MAKO FG's non-commercial runtime terms (not covered by Apache-2.0). NivoVK's own XPC client protocol declarations are published with Eugenio Segala's permission.
 - **Zero proprietary binaries:** No AMD, NVIDIA, or CrossOver files are included.
 
 ---

@@ -1,6 +1,6 @@
 # KosmicKrisp patches for NivoVK
 
-These 27 patches are the source of the KosmicKrisp Vulkan driver that ships in the NivoVK
+These 28 patches are the source of the KosmicKrisp Vulkan driver that ships in the NivoVK
 runtime (`share/nivovk/runtime/kk/lib/libvulkan_kosmickrisp.dylib`). They go on top of
 upstream Mesa:
 
@@ -8,11 +8,10 @@ upstream Mesa:
 |---|---|
 | Mesa base commit | `6faf5977d56fb4d7b859a6047590e30b2573f811` (upstream `main`) |
 | Build recipe | `bin/build-mesa.sh` from [Mach9](https://github.com/allquixotic/mach9), tag `arm64-11.20-4` |
-| NivoVK runtime | 0.1.0 (`runtime/kk/BUILD-INFO.txt` names the commit and driver SHA-256) |
+| NivoVK runtime | 0.2.0 (`runtime/kk/BUILD-INFO.txt` names the commit and driver SHA-256) |
 
-`BUILD-INFO.txt` in runtime 0.1.0 names our local commit `edb45e79f04`. Applying these patches
-to the base commit gives that commit's code exactly, except for three comment lines: two
-copyright lines and one reference to an internal design note.
+`BUILD-INFO.txt` in runtime 0.2.0 names our local commit `6bec6d3ffbb`. Applying these 28 patches
+to the base commit gives that commit's code.
 
 ## Apply
 
@@ -39,10 +38,11 @@ checkout.
   drawable acquire (`MESA_KK_LATE_DRAWABLE`), and MetalFX/ANR 2× frame generation.
 - **0025–0026: timestamp query pools.** 0025 is Alexander Theißen's change from his open Mesa
   merge request; 0026 sub-allocates pools from shared Metal counter heaps on top of it.
-- **0028–0031: optional MAKO FG WSI present hook.** Out-of-process Mach service XPC client
+- **0028: optional MAKO FG WSI present hook.** Out-of-process Mach service XPC client
   (`MESA_KK_MAKO_FG=1`, default off) connecting to an unmodified external `MAKOFGHost.xpc`
-  runtime, with live `ctrl.txt` polling, 2×/4× VSync-margin pacing, `framebufferOnly`-safe
-  render-pass presentation (incl. ST.2084 PQ→linear), and `fg_engine=mako` gating.
+  runtime, with async open, live `ctrl.txt` polling, 2×/4× VSync-margin pacing,
+  `framebufferOnly`-safe render-pass presentation (incl. ST.2084 PQ→linear), fresh surfaces
+  after timeout, and `fg_engine=mako` gating.
 
 ## Licence
 

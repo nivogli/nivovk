@@ -23,7 +23,7 @@
 #include <libproc.h>
 #include <unistd.h>
 
-static NSString *const kNivoVKVersion = @"0.1.0";
+static NSString *const kNivoVKVersion = @"0.2.0";
 
 // --- Paths & Config Helpers ---
 
@@ -514,7 +514,7 @@ static void nivoCreateSpotlightShortcut(void) {
     @"  <key>CFBundleName</key><string>NivoVK</string>\n"
     @"  <key>CFBundleDisplayName</key><string>NivoVK</string>\n"
     @"  <key>CFBundleIdentifier</key><string>com.nivogli.nivovk.launcher</string>\n"
-    @"  <key>CFBundleVersion</key><string>0.1.0</string>\n"
+    @"  <key>CFBundleVersion</key><string>0.2.0</string>\n"
     @"  <key>CFBundleExecutable</key><string>nivovk-launch</string>\n"
     @"  <key>CFBundleIconFile</key><string>NivoVK</string>\n"
     @"  <key>CFBundlePackageType</key><string>APPL</string>\n"
