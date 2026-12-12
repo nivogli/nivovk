@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From d2a6dd661632139314c173b8ce595a7e2b469f25 Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Thu, 19 Nov 2026 22:50:50 +0300
-Subject: [PATCH 09/27] kk: Add opt-in MetalFX temporal upscaling command
+Subject: [PATCH 06/24] kk: Add opt-in MetalFX temporal upscaling command
 
 Assisted-by: LLM
 (cherry picked from commit 3f8b9977f468f740479f49810a355c89853663f8)
@@ -11,8 +11,8 @@ Assisted-by: LLM
  src/kosmickrisp/bridge/mtl_metalfx.m       | 298 +++++++++++++++++++++
  src/kosmickrisp/bridge/stubs/mtl_metalfx.c |  21 ++
  src/kosmickrisp/vulkan/kk_cmd_metalfx.c    | 217 +++++++++++++++
- src/kosmickrisp/vulkan/kk_device.c         |   3 +
- src/kosmickrisp/vulkan/kk_device.h         |  16 ++
+ src/kosmickrisp/vulkan/kk_device.c         |   2 +
+ src/kosmickrisp/vulkan/kk_device.h         |  17 ++
  src/kosmickrisp/vulkan/meson.build         |   1 +
  8 files changed, 600 insertions(+)
  create mode 100644 src/kosmickrisp/bridge/mtl_metalfx.h
@@ -21,26 +21,26 @@ Assisted-by: LLM
  create mode 100644 src/kosmickrisp/vulkan/kk_cmd_metalfx.c
 
 diff --git a/src/kosmickrisp/bridge/meson.build b/src/kosmickrisp/bridge/meson.build
-index 7241ac818bb..782df2891c5 100644
+index 03ba43b4248..4a2fd36aa59 100644
 --- a/src/kosmickrisp/bridge/meson.build
 +++ b/src/kosmickrisp/bridge/meson.build
-@@ -20,6 +20,7 @@ if host_machine.system() == 'darwin'
+@@ -19,6 +19,7 @@ if host_machine.system() == 'darwin'
+     'mtl_device.m',
      'mtl_encoder.m',
      'mtl_heap.m',
-     'mtl_icb.m',
 +    'mtl_metalfx.m',
      'mtl_render_state.m',
      'mtl_residency_set.m',
      'mtl_sampler.m',
-@@ -39,6 +40,7 @@ else
+@@ -37,6 +38,7 @@ else
+     'stubs/mtl_device.c',
      'stubs/mtl_encoder.c',
      'stubs/mtl_heap.c',
-     'stubs/mtl_icb.c',
 +    'stubs/mtl_metalfx.c',
      'stubs/mtl_render_state.c',
      'stubs/mtl_residency_set.c',
      'stubs/mtl_sampler.c',
-@@ -49,6 +51,7 @@ else
+@@ -47,6 +49,7 @@ else
  endif
  
  mtl_bridge_dependencies = [
@@ -650,31 +650,30 @@ index 00000000000..d30b0583073
 +   simple_mtx_destroy(&dev->mfx.lock);
 +}
 diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
-index 356c748711c..0e9f3dce0d4 100644
+index f541f01580a..9074e799a4f 100644
 --- a/src/kosmickrisp/vulkan/kk_device.c
 +++ b/src/kosmickrisp/vulkan/kk_device.c
-@@ -331,6 +331,7 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
-    if (result != VK_SUCCESS)
-       goto fail_sampler_heap;
+@@ -439,6 +439,7 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+ 
+    kk_device_init_icbs(dev);
  
 +   kk_device_metalfx_init(dev);
     if (pdev->settings.gpu_capture_immediately) {
-       mtl_start_gpu_capture(dev->mtl_handle, pdev->settings.gpu_capture_dir);
-       dev->gpu_capture_active = true;
-@@ -392,6 +393,8 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
-       dev->has_queue = false;
-    }
- 
+       mtl_start_gpu_capture(dev->mtl_handle, pdev->settings.gpu_capture_dir,
+                             kk_next_gpu_capture());
+@@ -518,6 +519,7 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+     * and indirect command buffers */
+    kk_device_finish_timestamps(dev);
+    kk_device_finish_icbs(dev);
 +   kk_device_metalfx_finish(dev);
-+
+ 
     /* Release the residency set last once all BOs are released. */
     mtl_release(dev->residency_set.handle);
-    simple_mtx_destroy(&dev->residency_set.mutex);
 diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
-index aa5f5088dc2..962284797cd 100644
+index 439333814f6..0737968cbbd 100644
 --- a/src/kosmickrisp/vulkan/kk_device.h
 +++ b/src/kosmickrisp/vulkan/kk_device.h
-@@ -26,6 +26,7 @@
+@@ -28,6 +28,7 @@
  
  struct kk_bo;
  struct kk_physical_device;
@@ -682,10 +681,11 @@ index aa5f5088dc2..962284797cd 100644
  struct vk_pipeline_cache;
  
  struct kk_residency_set {
-@@ -114,6 +115,19 @@ struct kk_device {
-       bool enabled;
-       mtl_render_pipeline_state *gen_vs;
-    } icb;
+@@ -158,6 +159,20 @@ struct kk_device {
+        * was bound and said so (kk_descriptor_set.c) */
+       uint32_t warned_no_atomic_usage;
+    } atomic64;
++
 +   struct {
 +      bool enabled;
 +      bool log;
@@ -701,8 +701,8 @@ index aa5f5088dc2..962284797cd 100644
 +   } mfx;
  };
  
- /* Arguments of the ICB generator.  The layout must match
-@@ -155,6 +169,8 @@ VkResult kk_device_init_meta(struct kk_device *dev);
+ void kk_device_lock_atomic64(struct kk_device *dev, uint32_t classes);
+@@ -183,6 +198,8 @@ VkResult kk_device_init_meta(struct kk_device *dev);
  void kk_device_finish_meta(struct kk_device *dev);
  VkResult kk_device_init_lib(struct kk_device *dev);
  void kk_device_finish_lib(struct kk_device *dev);
@@ -712,10 +712,10 @@ index aa5f5088dc2..962284797cd 100644
  void kk_device_remove_heap_from_residency_set(struct kk_device *dev,
                                                mtl_heap *heap);
 diff --git a/src/kosmickrisp/vulkan/meson.build b/src/kosmickrisp/vulkan/meson.build
-index 6f848f902c8..cbce996fb22 100644
+index 3c551e48538..9d679cfd92f 100644
 --- a/src/kosmickrisp/vulkan/meson.build
 +++ b/src/kosmickrisp/vulkan/meson.build
-@@ -63,6 +63,7 @@ kk_files = files(
+@@ -65,6 +65,7 @@ kk_files = files(
    'kk_cmd_dispatch.c',
    'kk_cmd_draw.c',
    'kk_cmd_meta.c',
@@ -723,3 +723,6 @@ index 6f848f902c8..cbce996fb22 100644
    'kk_cmd_pool.h',
    'kk_cmd_pool.c',
    'kk_debug.h',
+-- 
+2.52.0
+

@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From a40a3d91763480bc4628aea1e2424387825d3978 Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Fri, 20 Nov 2026 09:21:44 +0300
-Subject: [PATCH 11/27] kk: Work around zero-extended 32-bit shift miscompile
+Subject: [PATCH 08/24] kk: Work around zero-extended 32-bit shift miscompile
 
 Metal's compiler miscompiles a 64-bit address whose offset is the
 zero-extension of a 32-bit left shift (or of a multiplication by a
@@ -133,7 +133,7 @@ index 91cb3f9d618..c9487e33ddd 100644
 +  )
 +endif
 diff --git a/src/kosmickrisp/compiler/msl_nir_lower_common.c b/src/kosmickrisp/compiler/msl_nir_lower_common.c
-index 757af5c73d0..d195b3228e5 100644
+index f217bb94c9c..4059a216df7 100644
 --- a/src/kosmickrisp/compiler/msl_nir_lower_common.c
 +++ b/src/kosmickrisp/compiler/msl_nir_lower_common.c
 @@ -11,6 +11,7 @@
@@ -144,7 +144,7 @@ index 757af5c73d0..d195b3228e5 100644
  
  bool
  msl_nir_vs_remove_point_size_write(nir_builder *b, nir_intrinsic_instr *intrin,
-@@ -992,3 +993,201 @@ msl_nir_lower_multisample_alpha(nir_shader *s, bool alpha_to_coverage,
+@@ -1038,3 +1039,201 @@ msl_nir_lower_multisample_alpha(nir_shader *s, bool alpha_to_coverage,
  
     return progress;
  }
@@ -347,10 +347,10 @@ index 757af5c73d0..d195b3228e5 100644
 +   return progress;
 +}
 diff --git a/src/kosmickrisp/compiler/msl_private.h b/src/kosmickrisp/compiler/msl_private.h
-index 9143440c19c..7946039a8a2 100644
+index dd4ee53615f..d59bc2b3741 100644
 --- a/src/kosmickrisp/compiler/msl_private.h
 +++ b/src/kosmickrisp/compiler/msl_private.h
-@@ -86,3 +86,7 @@ bool msl_def_is_texture(struct nir_to_msl_ctx *ctx, nir_def *def);
+@@ -101,3 +101,7 @@ bool msl_def_is_texture(struct nir_to_msl_ctx *ctx, nir_def *def);
  void msl_nir_lower_subgroups(nir_shader *nir);
  
  bool msl_nir_lower_algebraic_late(nir_shader *shader);
@@ -359,10 +359,10 @@ index 9143440c19c..7946039a8a2 100644
 +bool msl_nir_widen_u2u64_shifts(nir_shader *nir,
 +                                int32_t opaque_zero_root_offset);
 diff --git a/src/kosmickrisp/compiler/nir_to_msl.c b/src/kosmickrisp/compiler/nir_to_msl.c
-index 77ceb6a846e..6cdf22a60dc 100644
+index 29a0b4ffc98..40cb946890c 100644
 --- a/src/kosmickrisp/compiler/nir_to_msl.c
 +++ b/src/kosmickrisp/compiler/nir_to_msl.c
-@@ -2308,7 +2308,8 @@ msl_preprocess_nir(struct nir_shader *nir)
+@@ -2464,7 +2464,8 @@ msl_preprocess_nir(struct nir_shader *nir)
  }
  
  bool
@@ -372,7 +372,7 @@ index 77ceb6a846e..6cdf22a60dc 100644
  {
     bool progress;
     NIR_PASS(_, nir, nir_lower_int64);
-@@ -2348,6 +2349,19 @@ msl_optimize_nir(struct nir_shader *nir)
+@@ -2504,6 +2505,19 @@ msl_optimize_nir(struct nir_shader *nir)
      * the store. */
     NIR_PASS(_, nir, nir_opt_shrink_stores, false);
     NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
@@ -393,7 +393,7 @@ index 77ceb6a846e..6cdf22a60dc 100644
     NIR_PASS(_, nir, nir_convert_from_ssa, true, false);
     NIR_PASS(_, nir, nir_trivialize_registers);
 diff --git a/src/kosmickrisp/compiler/nir_to_msl.h b/src/kosmickrisp/compiler/nir_to_msl.h
-index b41c75e5094..24aab463e20 100644
+index bdb4d1de19d..573bfa82fd2 100644
 --- a/src/kosmickrisp/compiler/nir_to_msl.h
 +++ b/src/kosmickrisp/compiler/nir_to_msl.h
 @@ -34,7 +34,12 @@ char *nir_to_msl(nir_shader *shader, struct nir_to_msl_options *options);
@@ -745,10 +745,10 @@ index 911b289f6db..1ac1db56587 100644
  
  static mesa_shader_stage
 diff --git a/src/kosmickrisp/vulkan/kk_cmd_dispatch.c b/src/kosmickrisp/vulkan/kk_cmd_dispatch.c
-index 21f8bccdda1..c3f5e1040ff 100644
+index eefcb57e04f..583240da9fc 100644
 --- a/src/kosmickrisp/vulkan/kk_cmd_dispatch.c
 +++ b/src/kosmickrisp/vulkan/kk_cmd_dispatch.c
-@@ -27,7 +27,10 @@ kk_flush_compute_state(struct kk_cmd_buffer *cmd)
+@@ -28,7 +28,10 @@ kk_flush_compute_state(struct kk_cmd_buffer *cmd)
  
     if (desc->push_dirty)
        kk_cmd_buffer_flush_push_descriptors(cmd, desc);
@@ -761,10 +761,10 @@ index 21f8bccdda1..c3f5e1040ff 100644
  
     if (desc->root.addr)
 diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
-index d37dec92b46..a99b1626d01 100644
+index 736c0c8ece9..f92b33d55c6 100644
 --- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
 +++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
-@@ -1568,7 +1568,10 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
+@@ -1763,7 +1763,10 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
        desc->root_dirty = true;
     }
  
@@ -777,10 +777,10 @@ index d37dec92b46..a99b1626d01 100644
  
     if (desc->root.addr) {
 diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
-index a6e4a1ca726..a20fae3b08c 100644
+index 0122718bd1f..ada79b097f4 100644
 --- a/src/kosmickrisp/vulkan/kk_physical_device.c
 +++ b/src/kosmickrisp/vulkan/kk_physical_device.c
-@@ -976,6 +976,11 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
+@@ -1038,6 +1038,11 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
  
     _mesa_blake3_update(&blake3_ctx, instance->driver_build_sha,
                         sizeof(instance->driver_build_sha));
@@ -792,7 +792,7 @@ index a6e4a1ca726..a20fae3b08c 100644
  
     _mesa_blake3_update(&blake3_ctx,
                         &instance->drirc.misc.position_always_invariant,
-@@ -1109,6 +1114,9 @@ kk_parse_environment_options(struct kk_physical_device *pdev)
+@@ -1171,6 +1176,9 @@ kk_parse_environment_options(struct kk_physical_device *pdev)
           debug_get_bool_option("MESA_KK_GPU_CAPTURE_IMMEDIATELY", false);
     }
  
@@ -803,7 +803,7 @@ index a6e4a1ca726..a20fae3b08c 100644
     const char *all_workarounds = "all";
     const size_t all_len = strlen(all_workarounds);
 diff --git a/src/kosmickrisp/vulkan/kk_physical_device.h b/src/kosmickrisp/vulkan/kk_physical_device.h
-index 1c05ffcdb63..9e32f822218 100644
+index 4c4f59ab9cd..9162903db46 100644
 --- a/src/kosmickrisp/vulkan/kk_physical_device.h
 +++ b/src/kosmickrisp/vulkan/kk_physical_device.h
 @@ -56,6 +56,8 @@ struct kk_env_settings {
@@ -816,10 +816,10 @@ index 1c05ffcdb63..9e32f822218 100644
  
  struct kk_physical_device {
 diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
-index eb501b95dbd..efaafd13d31 100644
+index cbd98cd086b..aaaa91ff9d4 100644
 --- a/src/kosmickrisp/vulkan/kk_shader.c
 +++ b/src/kosmickrisp/vulkan/kk_shader.c
-@@ -1076,7 +1076,12 @@ kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
+@@ -1825,7 +1825,12 @@ kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
     if (single_sample)
        NIR_PASS(_, nir, kk_nir_lower_single_sample);
  
@@ -830,6 +830,9 @@ index eb501b95dbd..efaafd13d31 100644
 +                       ? -1
 +                       : (int32_t)offsetof(struct kk_root_descriptor_table,
 +                                           dynamic_buffers[0].zero));
-    modify_nir_info(nir);
- 
-    /* No later pass may bring the sample ID back. */
+    bool canonicalized = false;
+    NIR_PASS(canonicalized, nir, kk_nir_lower_fcanonicalize);
+    if (canonicalized) {
+-- 
+2.52.0
+

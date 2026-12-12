@@ -1,10 +1,10 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+From ba327fa9351d2eeb3ab3909e7bb9d59727dd702f Mon Sep 17 00:00:00 2001
+From: Sercan Firat <nivogli@users.noreply.github.com>
 Date: Mon, 23 Nov 2026 02:59:54 +0300
-Subject: [PATCH 15/27] kk: NR hook allocates once for a maximum size, size
+Subject: [PATCH 11/24] kk: NR hook allocates once for a maximum size, size
  taken per frame (fixes crash on resolution change)
 
-Assisted-by: LLM
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
 ---
  src/kosmickrisp/bridge/mtl_nr.m | 12 ++++++------
  1 file changed, 6 insertions(+), 6 deletions(-)
@@ -48,3 +48,6 @@ index e64817a5f9d..bdd2d24a28d 100644
        return false;
     }
     if (verbose && (++nr->encodes % 120) == 1)
+-- 
+2.52.0
+

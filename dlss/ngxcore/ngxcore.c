@@ -130,7 +130,7 @@ static res_t optimal_settings(param *p)
 	char v[16]; DWORD n = GetEnvironmentVariableA("NGXSTUB_RATIO", v, sizeof v);
 	if (n && n < sizeof v && atof(v) >= 1.0) r = atof(v);
 	unsigned ow = (unsigned)(W / r + 0.5), oh = (unsigned)(H / r + 0.5);
-	logm("OptimalSettings %ux%u quality %u -> %ux%u", W, H, Q, ow, oh);
+	if (evals < 3) logm("OptimalSettings %ux%u quality %u -> %ux%u", W, H, Q, ow, oh);
 	put(p, "OutWidth", T_UI)->v.ui = ow; put(p, "OutHeight", T_UI)->v.ui = oh;
 	put(p, "DLSS.Get.Dynamic.Max.Render.Width", T_UI)->v.ui = W; put(p, "DLSS.Get.Dynamic.Max.Render.Height", T_UI)->v.ui = H;
 	put(p, "DLSS.Get.Dynamic.Min.Render.Width", T_UI)->v.ui = W / 3; put(p, "DLSS.Get.Dynamic.Min.Render.Height", T_UI)->v.ui = H / 3;

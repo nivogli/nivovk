@@ -23,7 +23,7 @@
 #include <libproc.h>
 #include <unistd.h>
 
-static NSString *const kNivoVKVersion = @"0.2.0";
+static NSString *const kNivoVKVersion = @"0.3.0";
 
 // --- Paths & Config Helpers ---
 
@@ -91,6 +91,26 @@ static NSString *nivoMakoPlistPath(void) {
   return [nivoMakoDir() stringByAppendingPathComponent:@"io.nivovk.mako-fg.plist"];
 }
 
+static NSString *nivoGptk4Dir(void) {
+  return [nivoSupportDir() stringByAppendingPathComponent:@"gptk4"];
+}
+
+static BOOL nivoHasGptk4CrossArch(void) {
+  NSFileManager *fm = [NSFileManager defaultManager];
+  NSString *d = nivoGptk4Dir();
+  return [fm fileExistsAtPath:[d stringByAppendingPathComponent:@"external/CrossArchitecture.framework/CrossArchitecture"]] &&
+         [fm fileExistsAtPath:[d stringByAppendingPathComponent:@"crossarch/libcrossarchitecture.dll"]] &&
+         [fm fileExistsAtPath:[d stringByAppendingPathComponent:@"crossarch/libcrossarchitecture.so"]];
+}
+
+static BOOL nivoHasGptk4D3DMetal(void) {
+  NSFileManager *fm = [NSFileManager defaultManager];
+  NSString *d = nivoGptk4Dir();
+  return [fm fileExistsAtPath:[d stringByAppendingPathComponent:@"external/D3DMetal.framework/D3DMetal"]] &&
+         [fm fileExistsAtPath:[d stringByAppendingPathComponent:@"external/libd3dshared.dylib"]] &&
+         [fm fileExistsAtPath:[d stringByAppendingPathComponent:@"d3dmetal/aarch64-windows/d3d12.dll"]];
+}
+
 static NSString *nivoFsr4DownloadedRoot(void) {
   return [[nivoSupportDir() stringByAppendingPathComponent:@"fsr4"] stringByAppendingPathComponent:kFsr4ReleaseDir];
 }
@@ -137,6 +157,12 @@ static NSString *nivoFindTool(NSString *name) {
     if ([[NSFileManager defaultManager] isExecutableFileAtPath:p]) return p;
   }
   return nil;
+}
+
+static NSString *nivoFindMach9KKIcd(void) {
+  NSString *p = [[nivoSupportDir() stringByAppendingPathComponent:@"runtime/wine"]
+                 stringByAppendingPathComponent:@"share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json"];
+  return [[NSFileManager defaultManager] fileExistsAtPath:p] ? p : nil;
 }
 
 static NSString *nivoFindKKIcd(void) {
@@ -205,6 +231,21 @@ static NSString *nivoFindNvLayerDir(void) {
   for (NSString *p in cands) {
     if ([[NSFileManager defaultManager] fileExistsAtPath:[p stringByAppendingPathComponent:@"VkLayer_enshrouded_nvidia_id.json"]])
       return p;
+  }
+  return nil;
+}
+
+static NSString *nivoFindNvapiDll(void) {
+  NSString *exeDir = [[NSBundle mainBundle].executablePath stringByDeletingLastPathComponent];
+  NSString *repoDir = [exeDir stringByDeletingLastPathComponent];
+  NSString *share = nivoShareDir();
+  NSArray<NSString *> *cands = @[
+    share ? [share stringByAppendingPathComponent:@"dlss/nvapi/nvapi64.dll"] : @"",
+    [repoDir stringByAppendingPathComponent:@"dlss/nvapi/nvapi64.dll"],
+    [nivoSupportDir() stringByAppendingPathComponent:@"dlss/nvapi/nvapi64.dll"],
+  ];
+  for (NSString *p in cands) {
+    if ([[NSFileManager defaultManager] fileExistsAtPath:p]) return p;
   }
   return nil;
 }
@@ -410,7 +451,12 @@ static void nivoSyncNgxInPrefix(NSString *wine, BOOL enable) {
   NSString *trustExe = nivoFindNgxTrustExe();
   NSString *const regKey = @"HKLM\\System\\CurrentControlSet\\Services\\nvlddmkm\\NGXCore";
 
+  NSString *nvapiSrc = nivoFindNvapiDll();
+  NSString *nvapiDst = [driveC stringByAppendingPathComponent:@"windows/system32/nvapi64.dll"];
+
   if (!enable) {
+    if (nvapiSrc && [nivoSha256File(nvapiSrc) isEqualToString:nivoSha256File(nvapiDst)])
+      [fm removeItemAtPath:nvapiDst error:nil];
     if (!stamp) return;  // never installed (or already removed): no wine calls
     if (trustExe && [fm fileExistsAtPath:caInPrefix])
       nivoRunWine(wine, @[trustExe, @"remove", @"C:\\ngxcore\\nivovk-local-ca.der"]);
@@ -442,6 +488,8 @@ static void nivoSyncNgxInPrefix(NSString *wine, BOOL enable) {
   if ([fm fileExistsAtPath:[ngxDir stringByAppendingPathComponent:@"_nvngx.dll"]])
     fprintf(stderr, "nivovk: DLSS: C:\\ngxcore\\_nvngx.dll exists and is loaded before nvngx.dll; "
                     "remove it if DLSS does not appear\n");
+
+  if (nvapiSrc) nivoCopyIfDifferent(nvapiSrc, nvapiDst);
 
   NSString *want = [NSString stringWithFormat:@"ca=%@\ndll=%@\n", nivoSha256File(caDer), nivoSha256File(dll)];
   if ([stamp isEqualToString:want]) return;  // already trusted + registered: no wine calls
@@ -514,7 +562,7 @@ static void nivoCreateSpotlightShortcut(void) {
     @"  <key>CFBundleName</key><string>NivoVK</string>\n"
     @"  <key>CFBundleDisplayName</key><string>NivoVK</string>\n"
     @"  <key>CFBundleIdentifier</key><string>com.nivogli.nivovk.launcher</string>\n"
-    @"  <key>CFBundleVersion</key><string>0.2.0</string>\n"
+    @"  <key>CFBundleVersion</key><string>0.3.0</string>\n"
     @"  <key>CFBundleExecutable</key><string>nivovk-launch</string>\n"
     @"  <key>CFBundleIconFile</key><string>NivoVK</string>\n"
     @"  <key>CFBundlePackageType</key><string>APPL</string>\n"
@@ -595,6 +643,8 @@ static NSMutableDictionary *nivoGameProfile(NSMutableDictionary *cfg, NSString *
       @"retina": @YES,
       @"hdr_linear": @YES,
       @"dlss_hook": @NO,     // opt-in: NVIDIA spoof + NGX stub (avoid on anti-cheat games)
+      @"gfx_backend": @"auto", // auto | d3dmetal | mach9_kk | wined3d
+      @"cpu_emu": @"fex",      // fex | crossarch
       @"extra_args": @""
     } mutableCopy];
     games[appid] = p;
@@ -618,12 +668,27 @@ static NSString *nivoSha256File(NSString *path) {
 
 // --- Mach9 Wine ---
 // `nivovk setup` downloads Mach9's own Wine build once from the project's GitHub release into
-// <support>/runtime/wine (never re-hosted by NivoVK) and accepts it only if it matches this
-// pinned SHA-256. Mach9 0.4.0 = athei/wine@arm64-patched 501796b0ed1 (wine-11.21-54).
-static NSString *const kWineTag = @"mach9-v0.4.0";
-static NSString *const kWineUrl =
+// <support>/runtime/wine (never re-hosted by NivoVK) and accepts it only if it matches the
+// pinned SHA-256.
+// - macOS 27+: Mach9 0.7.0 = athei/wine@arm64-patched af7a71d3524 (wine-12.0-rc1-76), newer FEX/DXMT/vkd3d-proton.
+// - macOS 26:  Mach9 0.4.0 = athei/wine@arm64-patched 501796b0ed1 (wine-11.21-54).
+static NSString *const kWine26Tag = @"mach9-v0.4.0";
+static NSString *const kWine26Url =
   @"https://github.com/athei/mach9/releases/download/v0.4.0/wine-v0.4.0-macos-arm64.tar.xz";
-static NSString *const kWineSha = @"3b81aac9b93d5652872673b400769ec525f3bc2f1f7e2ec82c9f851d0a0db05d";
+static NSString *const kWine26Sha = @"3b81aac9b93d5652872673b400769ec525f3bc2f1f7e2ec82c9f851d0a0db05d";
+
+static NSString *const kWine27Tag = @"mach9-v0.7.0";
+static NSString *const kWine27Url =
+  @"https://github.com/athei/mach9/releases/download/v0.7.0/wine-v0.7.0-macos-arm64.tar.xz";
+static NSString *const kWine27Sha = @"b161147e6e01605fc6245657f7b8875d249e3a03c0676191186a72c6a51a5fe9";
+
+static BOOL nivoUseMacOS27Wine(void) {
+  return [NSProcessInfo processInfo].operatingSystemVersion.majorVersion >= 27;
+}
+
+static NSString *nivoWineTag(void) { return nivoUseMacOS27Wine() ? kWine27Tag : kWine26Tag; }
+static NSString *nivoWineUrl(void) { return nivoUseMacOS27Wine() ? kWine27Url : kWine26Url; }
+static NSString *nivoWineSha(void) { return nivoUseMacOS27Wine() ? kWine27Sha : kWine26Sha; }
 
 static NSString *nivoInstalledWineDir(void) {
   return [nivoSupportDir() stringByAppendingPathComponent:@"runtime/wine"];
@@ -641,13 +706,17 @@ static BOOL nivoDownloadWine(NSString * __autoreleasing *outMsg) {
   [fm removeItemAtPath:part error:nil];
   [fm removeItemAtPath:stage error:nil];
 
+  NSString *wineTag = nivoWineTag();
+  NSString *wineUrl = nivoWineUrl();
+  NSString *wineSha = nivoWineSha();
+
   const char *local = getenv("NIVOVK_WINE_TARBALL");
   NSString *tarball = part;
   if (local && local[0]) {
     tarball = @(local);
   } else {
     int rc = nivoRunTask(@"/usr/bin/curl", @[@"-fsSL", @"--proto", @"=https", @"--proto-redir", @"=https",
-                                             @"--retry", @"2", @"-o", part, kWineUrl], nil, nil);
+                                             @"--retry", @"2", @"-o", part, wineUrl], nil, nil);
     if (rc != 0) {
       [fm removeItemAtPath:part error:nil];
       if (outMsg) *outMsg = [NSString stringWithFormat:@"Wine download failed (curl %d). Check the internet connection.", rc];
@@ -655,7 +724,7 @@ static BOOL nivoDownloadWine(NSString * __autoreleasing *outMsg) {
     }
   }
   NSString *sha = nivoSha256File(tarball);
-  if (![sha isEqualToString:kWineSha]) {
+  if (![sha isEqualToString:wineSha]) {
     [fm removeItemAtPath:part error:nil];
     if (outMsg) *outMsg = [NSString stringWithFormat:@"Wine archive does not match the pinned SHA-256 (got %@). Nothing installed.", sha ?: @"none"];
     return NO;
@@ -679,19 +748,19 @@ static BOOL nivoDownloadWine(NSString * __autoreleasing *outMsg) {
     if (outMsg) *outMsg = [NSString stringWithFormat:@"Could not install Wine: %@", err.localizedDescription];
     return NO;
   }
-  [[NSString stringWithFormat:@"%@\n%@\n%@\n", kWineTag, kWineUrl, kWineSha]
+  [[NSString stringWithFormat:@"%@\n%@\n%@\n", wineTag, wineUrl, wineSha]
     writeToFile:[dest stringByAppendingPathComponent:@"NIVOVK-SOURCE.txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
-  if (outMsg) *outMsg = [NSString stringWithFormat:@"Mach9 Wine %@ installed ✓", kWineTag];
+  if (outMsg) *outMsg = [NSString stringWithFormat:@"Mach9 Wine %@ installed ✓", wineTag];
   return YES;
 }
 
-// YES when <support>/runtime/wine holds the pinned build.
+// YES when <support>/runtime/wine holds the pinned build for this macOS version.
 static BOOL nivoInstalledWineIsCurrent(void) {
   NSString *dir = nivoInstalledWineDir();
   if (![[NSFileManager defaultManager] isExecutableFileAtPath:[dir stringByAppendingPathComponent:@"bin/wine"]]) return NO;
   NSString *r = [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:@"NIVOVK-SOURCE.txt"]
                                           encoding:NSUTF8StringEncoding error:nil];
-  return [r containsString:kWineSha];
+  return [r containsString:nivoWineSha()];
 }
 
 static BOOL nivoCheckPEDll(NSString *path, NSString * __autoreleasing *outVersion) {
@@ -1077,6 +1146,188 @@ static BOOL nivoRemoveMako(NSString * __autoreleasing *outMsg) {
   }
   if (outMsg) *outMsg = @"MAKO FG removed and LaunchAgent unloaded.";
   return YES;
+}
+
+// --- Optional BYO Apple GPTK 4 DMG Importer (CrossArchitecture + ARM64EC D3DMetal 4) ---
+// Zero Apple binaries are shipped or downloaded by NivoVK: the user supplies their own
+// Apple-downloaded Game Porting Toolkit 4 DMG, which is mounted read-only and extracted locally.
+static BOOL nivoImportGptk4Dmg(NSString *dmgPath, NSString * __autoreleasing *outMsg) {
+  nivoEnsureDirs();
+  NSFileManager *fm = [NSFileManager defaultManager];
+  if (![fm fileExistsAtPath:dmgPath]) {
+    if (outMsg) *outMsg = @"Selected DMG file does not exist.";
+    return NO;
+  }
+  NSString *tag = [NSString stringWithFormat:@"%d", (int)getpid()];
+  NSString *mnt1 = [NSString stringWithFormat:@"/tmp/nivovk-gptk4-%@", tag];
+  NSString *mnt2 = [NSString stringWithFormat:@"/tmp/nivovk-gptk4-eval-%@", tag];
+  BOOL mounted1 = NO, mounted2 = NO;
+  [fm removeItemAtPath:mnt1 error:nil];
+  [fm removeItemAtPath:mnt2 error:nil];
+
+  int rc = nivoRunTask(@"/usr/bin/hdiutil", @[@"attach", @"-readonly", @"-nobrowse", @"-mountpoint", mnt1, dmgPath], nil, nil);
+  if (rc != 0) {
+    if (outMsg) *outMsg = @"Could not mount DMG (expected Apple Game Porting Toolkit 4 DMG).";
+    return NO;
+  }
+  mounted1 = YES;
+
+  NSString *evalRoot = mnt1;
+  if (![fm fileExistsAtPath:[evalRoot stringByAppendingPathComponent:@"redist/lib/external"]]) {
+    // Outer GPTK 4 DMG wraps an inner "Evaluation environment for Windows games*.dmg"
+    NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:mnt1 error:nil];
+    NSString *innerDmg = nil;
+    for (NSString *it in items) {
+      if ([[it.pathExtension lowercaseString] isEqualToString:@"dmg"] &&
+          [[it lowercaseString] containsString:@"evaluation"]) {
+        innerDmg = [mnt1 stringByAppendingPathComponent:it];
+        break;
+      }
+    }
+    if (innerDmg) {
+      if (nivoRunTask(@"/usr/bin/hdiutil", @[@"attach", @"-readonly", @"-nobrowse", @"-mountpoint", mnt2, innerDmg], nil, nil) == 0) {
+        mounted2 = YES;
+        evalRoot = mnt2;
+      }
+    }
+  }
+
+  NSString *extSrc = [evalRoot stringByAppendingPathComponent:@"redist/lib/external"];
+  NSString *winSrc = [evalRoot stringByAppendingPathComponent:@"redist/lib/wine/aarch64-windows"];
+  NSString *unxSrc = [evalRoot stringByAppendingPathComponent:@"redist/lib/wine/aarch64-unix"];
+  BOOL hasCA = [fm fileExistsAtPath:[extSrc stringByAppendingPathComponent:@"CrossArchitecture.framework/CrossArchitecture"]] &&
+               [fm fileExistsAtPath:[winSrc stringByAppendingPathComponent:@"libcrossarchitecture.dll"]] &&
+               [fm fileExistsAtPath:[unxSrc stringByAppendingPathComponent:@"libcrossarchitecture.so"]];
+  BOOL hasDM = [fm fileExistsAtPath:[extSrc stringByAppendingPathComponent:@"D3DMetal.framework/D3DMetal"]] &&
+               [fm fileExistsAtPath:[extSrc stringByAppendingPathComponent:@"libd3dshared.dylib"]] &&
+               [fm fileExistsAtPath:[winSrc stringByAppendingPathComponent:@"d3d12.dll"]];
+
+  BOOL ok = NO;
+  if (!hasCA && !hasDM) {
+    if (outMsg) *outMsg = @"No ARM64EC CrossArchitecture or D3DMetal 4 libraries found in this DMG (requires GPTK 4.0 beta 4+).";
+  } else {
+    NSString *stage = [nivoSupportDir() stringByAppendingPathComponent:[NSString stringWithFormat:@"gptk4-stage-%@", tag]];
+    [fm removeItemAtPath:stage error:nil];
+    NSString *extDst = [stage stringByAppendingPathComponent:@"external"];
+    NSString *caDst = [stage stringByAppendingPathComponent:@"crossarch"];
+    NSString *dmWin = [stage stringByAppendingPathComponent:@"d3dmetal/aarch64-windows"];
+    NSString *dmUnx = [stage stringByAppendingPathComponent:@"d3dmetal/aarch64-unix"];
+    [fm createDirectoryAtPath:extDst withIntermediateDirectories:YES attributes:nil error:nil];
+    [fm createDirectoryAtPath:caDst withIntermediateDirectories:YES attributes:nil error:nil];
+    [fm createDirectoryAtPath:dmWin withIntermediateDirectories:YES attributes:nil error:nil];
+    [fm createDirectoryAtPath:dmUnx withIntermediateDirectories:YES attributes:nil error:nil];
+
+    ok = (nivoRunTask(@"/usr/bin/ditto", @[extSrc, extDst], nil, nil) == 0);
+    if (ok && hasCA) {
+      ok = [fm copyItemAtPath:[winSrc stringByAppendingPathComponent:@"libcrossarchitecture.dll"]
+                       toPath:[caDst stringByAppendingPathComponent:@"libcrossarchitecture.dll"] error:nil] &&
+           [fm copyItemAtPath:[unxSrc stringByAppendingPathComponent:@"libcrossarchitecture.so"]
+                       toPath:[caDst stringByAppendingPathComponent:@"libcrossarchitecture.so"] error:nil];
+    }
+    if (ok && hasDM) {
+      for (NSString *dll in @[@"d3d10.dll", @"d3d11.dll", @"d3d12.dll", @"d3d12core.dll", @"dxgi.dll",
+                              @"nvapi64.dll", @"nvngx-on-metalfx.dll"]) {
+        NSString *s = [winSrc stringByAppendingPathComponent:dll];
+        if ([fm fileExistsAtPath:s])
+          [fm copyItemAtPath:s toPath:[dmWin stringByAppendingPathComponent:dll] error:nil];
+      }
+      for (NSString *mod in @[@"d3d10", @"d3d11", @"d3d12", @"d3d12core", @"dxgi", @"nvapi64", @"nvngx-on-metalfx"]) {
+        NSString *lnk = [dmUnx stringByAppendingPathComponent:[mod stringByAppendingString:@".so"]];
+        [fm createSymbolicLinkAtPath:lnk withDestinationPath:@"../../external/libd3dshared.dylib" error:nil];
+      }
+    }
+    if (ok) {
+      NSDictionary *meta = @{
+        @"source_dmg": dmgPath.lastPathComponent,
+        @"has_crossarch": @(hasCA),
+        @"has_d3dmetal": @(hasDM),
+        @"imported_at": @((long long)[[NSDate date] timeIntervalSince1970]),
+      };
+      NSData *md = [NSJSONSerialization dataWithJSONObject:meta options:NSJSONWritingPrettyPrinted error:nil];
+      [md writeToFile:[stage stringByAppendingPathComponent:@"gptk4_meta.json"] atomically:YES];
+      NSString *dest = nivoGptk4Dir();
+      [fm removeItemAtPath:dest error:nil];
+      ok = [fm moveItemAtPath:stage toPath:dest error:nil];
+    }
+    [fm removeItemAtPath:stage error:nil];
+    if (outMsg) {
+      *outMsg = ok
+        ? [NSString stringWithFormat:@"Imported GPTK 4 (%@%@) ✓",
+           hasCA ? @"CrossArchitecture" : @"",
+           (hasCA && hasDM) ? @" + D3DMetal 4" : (hasDM ? @"D3DMetal 4" : @"")]
+        : @"Failed to extract GPTK 4 libraries.";
+    }
+  }
+
+  if (mounted2) nivoRunTask(@"/usr/bin/hdiutil", @[@"detach", mnt2], nil, nil);
+  if (mounted1) nivoRunTask(@"/usr/bin/hdiutil", @[@"detach", mnt1], nil, nil);
+  return ok;
+}
+
+static void nivoSyncCpuEmuInPrefix(NSString *wine, BOOL useCrossArch) {
+  NSFileManager *fm = [NSFileManager defaultManager];
+  NSString *wineDir = nivoInstalledWineDir();
+  if (!wine || ![fm fileExistsAtPath:[nivoPrefixDir() stringByAppendingPathComponent:@"system.reg"]]) return;
+
+  BOOL caAvail = nivoHasGptk4CrossArch();
+  BOOL wantCA = useCrossArch && caAvail;
+  if (wantCA) {
+    NSString *extDir = [wineDir stringByAppendingPathComponent:@"lib/external"];
+    [fm createDirectoryAtPath:extDir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *fwDst = [extDir stringByAppendingPathComponent:@"CrossArchitecture.framework"];
+    NSString *fwSrc = [nivoGptk4Dir() stringByAppendingPathComponent:@"external/CrossArchitecture.framework"];
+    if (![fm fileExistsAtPath:fwDst]) [fm createSymbolicLinkAtPath:fwDst withDestinationPath:fwSrc error:nil];
+
+    NSString *dllDst = [wineDir stringByAppendingPathComponent:@"lib/wine/aarch64-windows/libcrossarchitecture.dll"];
+    NSString *dllSrc = [nivoGptk4Dir() stringByAppendingPathComponent:@"crossarch/libcrossarchitecture.dll"];
+    if (![fm fileExistsAtPath:dllDst]) [fm createSymbolicLinkAtPath:dllDst withDestinationPath:dllSrc error:nil];
+
+    // Copy libcrossarchitecture.so as a real file (not a symlink) so dyld resolves its
+    // @loader_path/../../external rpath against wine/lib/external/CrossArchitecture.framework.
+    NSString *soDst = [wineDir stringByAppendingPathComponent:@"lib/wine/aarch64-unix/libcrossarchitecture.so"];
+    NSString *soSrc = [nivoGptk4Dir() stringByAppendingPathComponent:@"crossarch/libcrossarchitecture.so"];
+    NSDictionary *soAttr = [fm attributesOfItemAtPath:soDst error:nil];
+    if (!soAttr || [soAttr[NSFileType] isEqualToString:NSFileTypeSymbolicLink]) {
+      [fm removeItemAtPath:soDst error:nil];
+      [fm copyItemAtPath:soSrc toPath:soDst error:nil];
+    }
+
+    // Existing prefixes don't auto-populate newly added DLLs into system32 without wineboot -u.
+    NSString *sys32Dll = [nivoPrefixDir() stringByAppendingPathComponent:@"drive_c/windows/system32/libcrossarchitecture.dll"];
+    if (![fm fileExistsAtPath:sys32Dll]) [fm copyItemAtPath:dllSrc toPath:sys32Dll error:nil];
+  }
+
+  NSString *wantDll = wantCA ? @"libcrossarchitecture.dll" : @"libarm64ecfex.dll";
+  NSString *stampPath = [nivoPrefixDir() stringByAppendingPathComponent:@".nivovk-cpu-emu"];
+  NSString *prev = [NSString stringWithContentsOfFile:stampPath encoding:NSUTF8StringEncoding error:nil];
+  if ([prev isEqualToString:wantDll]) return;
+  if (nivoRunWine(wine, @[@"reg", @"add", @"HKLM\\Software\\Microsoft\\Wow64\\amd64",
+                          @"/ve", @"/t", @"REG_SZ", @"/d", wantDll, @"/f"]) == 0) {
+    [wantDll writeToFile:stampPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+  }
+}
+
+// Mach9's compatdb supports two dxgi trees: `dxmt` (used by Steam/steamwebhelper and Auto)
+// and `wined3d`. Swapping the `wined3d` slot to our imported gptk4/d3dmetal directory lets
+// `exe=steam:<appid>;dxgi=wined3d` give ONLY the launched game Apple's D3DMetal 4 while
+// keeping Steam.exe and steamwebhelper.exe on Mach9's built-in DXMT.
+static void nivoSyncD3dMetalSlot(BOOL useD3dMetal) {
+  NSString *wineDir = nivoInstalledWineDir();
+  if (!wineDir) return;
+  NSFileManager *fm = [NSFileManager defaultManager];
+  NSString *dxgiDir = [wineDir stringByAppendingPathComponent:@"lib/wine/dxgi"];
+  NSString *slot = [dxgiDir stringByAppendingPathComponent:@"wined3d"];
+  NSString *orig = [dxgiDir stringByAppendingPathComponent:@"wined3d.orig"];
+  NSDictionary *attr = [fm attributesOfItemAtPath:slot error:nil];
+  if (attr && ![attr[NSFileType] isEqualToString:NSFileTypeSymbolicLink] && ![fm fileExistsAtPath:orig]) {
+    [fm moveItemAtPath:slot toPath:orig error:nil];
+  }
+  if (![fm fileExistsAtPath:orig]) return;
+  NSString *target = (useD3dMetal && nivoHasGptk4D3DMetal())
+    ? [nivoGptk4Dir() stringByAppendingPathComponent:@"d3dmetal"]
+    : orig;
+  [fm removeItemAtPath:slot error:nil];
+  [fm createSymbolicLinkAtPath:slot withDestinationPath:target error:nil];
 }
 
 static BOOL nivoHasMetalToolchain(void) {
@@ -1499,7 +1750,8 @@ static pid_t nivoFindGame(NSString *installdir) {
 static BOOL nivoIsManagedEnvKey(NSString *k) {
   for (NSString *pre in @[@"MESA_KK_", @"FSR4_", @"NVLAYER_", @"NGXSTUB_", @"MTL_HUD_", @"NIVOVK_"])
     if ([k hasPrefix:pre]) return YES;
-  return [@[@"VK_DRIVER_FILES", @"VK_LAYER_PATH", @"VK_INSTANCE_LAYERS"] containsObject:k];
+  return [@[@"VK_DRIVER_FILES", @"VK_LAYER_PATH", @"VK_INSTANCE_LAYERS", @"WINE_COMPATDB",
+            @"DXMT_CONFIG", @"WINEDLLOVERRIDES", @"WINEDLLPATH", @"D3DM_MTL4", @"D3DM_ENABLE_METALFX"] containsObject:k];
 }
 
 static NSArray<NSString *> *nivoManagedEnvDiff(NSDictionary *running, NSDictionary *wanted) {
@@ -1552,10 +1804,33 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
 
   BOOL retina = (profile[@"retina"] == nil) ? YES : [profile[@"retina"] boolValue];
   nivoSetRetinaMode(wine, retina);
+  BOOL useCrossArch = [[profile[@"cpu_emu"] ?: @"fex" lowercaseString] isEqualToString:@"crossarch"];
+  nivoSyncCpuEmuInPrefix(wine, useCrossArch);
+
+  NSString *gfx = profile[@"gfx_backend"] ?: @"auto";
+  NSString *activeIcd = icd;
+  if ([gfx isEqualToString:@"mach9_kk"]) {
+    NSString *mach9Icd = nivoFindMach9KKIcd();
+    if (mach9Icd) activeIcd = mach9Icd;
+  }
 
   NSMutableDictionary *env = [NSProcessInfo.processInfo.environment mutableCopy];
   env[@"WINEPREFIX"] = nivoPrefixDir();
-  env[@"VK_DRIVER_FILES"] = icd;
+  env[@"VK_DRIVER_FILES"] = activeIcd;
+  [env removeObjectForKey:@"WINE_COMPATDB"];
+  [env removeObjectForKey:@"WINEDLLPATH"];
+  [env removeObjectForKey:@"D3DM_MTL4"];
+  [env removeObjectForKey:@"D3DM_ENABLE_METALFX"];
+  BOOL wantD3dMetal = ([gfx isEqualToString:@"d3dmetal"] && nivoHasGptk4D3DMetal() && appid.length > 0);
+  nivoSyncD3dMetalSlot(wantD3dMetal);
+  if ([gfx isEqualToString:@"wined3d"] && appid.length > 0) {
+    env[@"WINE_COMPATDB"] = [NSString stringWithFormat:@"exe=steam:%@;dxgi=wined3d;d3d9=wined3d", appid];
+  } else if (wantD3dMetal) {
+    NSMutableString *rule = [NSMutableString stringWithFormat:
+      @"exe=steam:%@;dxgi=wined3d;dll_overrides=nvapi64=b;env=D3DM_MTL4=1", appid];
+    if ([profile[@"dlss_hook"] boolValue]) [rule appendString:@";env=D3DM_ENABLE_METALFX=1"];
+    env[@"WINE_COMPATDB"] = rule;
+  }
   env[@"NIVOVK_HOME"] = nivoSupportDir();
   env[@"NIVOVK_LUTS_DIR"] = nivoLutsDir();
   env[@"MESA_KK_NR_CTRL"] = nivoCtrlPath();
@@ -1614,12 +1889,15 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
     env[@"MESA_KK_NR_PAPER_X100"] = @"100";
 
     NSString *nvLayer = nivoFindNvLayerDir();
-    if (nvLayer) {
+    if (nvLayer && ![gfx isEqualToString:@"d3dmetal"]) {
       env[@"VK_LAYER_PATH"] = nvLayer;
       env[@"VK_INSTANCE_LAYERS"] = @"VK_LAYER_ENSHROUDED_nvidia_id";
       env[@"NVLAYER_NVX"] = @"1";
+      env[@"NVLAYER_LUID"] = @"3f4:0";
       env[@"NGXSTUB_MFX"] = @"1";
       env[@"NGXSTUB_RATIO"] = @"0";
+      env[@"DXMT_CONFIG"] = @"dxgi.customVendorId=10de;dxgi.customDeviceId=2704;dxgi.customDeviceDesc=NVIDIA GeForce RTX 4080";
+      env[@"WINEDLLOVERRIDES"] = @"nvapi64=n";
     }
 
     NSString *fsrRoot = nivoFindFsr4Root();
@@ -1670,7 +1948,11 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
       steamRunning = NO;
     }
   }
-  if (appid.length > 0) nivoLaunchPanel();
+  if (appid.length > 0) {
+    NSString *bePath = [nivoSupportDir() stringByAppendingPathComponent:@"active_backend"];
+    [gfx writeToFile:bePath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    nivoLaunchPanel();
+  }
 
   NSTask *t = [[NSTask alloc] init];
   t.executableURL = [NSURL fileURLWithPath:wine];
@@ -1740,7 +2022,16 @@ static int nivoRunDoctor(void) {
   NSString *icd = nivoFindKKIcd();
   printf("  KosmicKrisp:    %s\n", icd ? icd.UTF8String : "MISSING");
   NSString *wine = nivoFindWine();
-  printf("  Mach9 Wine:     %s\n", wine ? wine.UTF8String : "NOT INSTALLED (run `nivovk setup`)");
+  if (wine) {
+    NSString *srcTxt = [NSString stringWithContentsOfFile:[nivoInstalledWineDir() stringByAppendingPathComponent:@"NIVOVK-SOURCE.txt"]
+                                                 encoding:NSUTF8StringEncoding error:nil];
+    NSString *installedTag = srcTxt ? [[srcTxt componentsSeparatedByString:@"\n"] firstObject] : @"custom";
+    printf("  Mach9 Wine:     %s (%s%s)\n", wine.UTF8String, installedTag.UTF8String,
+           nivoInstalledWineIsCurrent() ? " ✓" :
+           [NSString stringWithFormat:@" — update available: %@, run `nivovk setup`", nivoWineTag()].UTF8String);
+  } else {
+    printf("  Mach9 Wine:     NOT INSTALLED (run `nivovk setup` for %s)\n", nivoWineTag().UTF8String);
+  }
   NSString *model = nivoFindModelDir();
   printf("  Open NivoANE:   %s\n", model ? model.UTF8String : "MISSING");
   NSDictionary *fsr = nivoLoadFsr4Meta();
@@ -1763,6 +2054,14 @@ static int nivoRunDoctor(void) {
   } else {
     printf("  MAKO FG:        not installed (optional — run `nivovk get-mako`)\n");
   }
+  BOOL hasCA = nivoHasGptk4CrossArch(), hasDM = nivoHasGptk4D3DMetal();
+  if (hasCA || hasDM) {
+    printf("  GPTK 4 (BYO):   imported (%s%s)\n",
+           hasCA ? "CrossArchitecture" : "",
+           (hasCA && hasDM) ? " + D3DMetal 4" : (hasDM ? "D3DMetal 4" : ""));
+  } else {
+    printf("  GPTK 4 (BYO):   not imported (optional — run `nivovk import-gptk4 <dmg>`)\n");
+  }
   NSString *osc = nivoFindTool(@"osslsigncode");
   BOOL ngxReady = [[NSFileManager defaultManager] fileExistsAtPath:nivoNgxStampPath()];
   printf("  DLSS stand-in:  %s%s\n", ngxReady ? "installed in prefix (locally signed, NGXPath set)" : "not installed (set on first DLSS-enabled launch)",
@@ -1775,6 +2074,108 @@ static int nivoRunDoctor(void) {
   return (icd && model) ? 0 : 1;
 }
 
+// --- Update Check & 1-Click Homebrew Upgrade ---
+// Read-only GitHub Releases API check (zero telemetry, no user data). Respects auto_check_updates
+// in config.json (throttled to once per 24h on launch; manual Check Updates always runs live).
+static NSString *const kUpdateApiUrl = @"https://api.github.com/repos/nivogli/nivovk/releases/latest";
+static NSString *const kUpdateReleasesUrl = @"https://github.com/nivogli/nivovk/releases";
+
+static NSComparisonResult nivoCompareSemver(NSString *a, NSString *b) {
+  NSString *sa = [a hasPrefix:@"v"] || [a hasPrefix:@"V"] ? [a substringFromIndex:1] : a;
+  NSString *sb = [b hasPrefix:@"v"] || [b hasPrefix:@"V"] ? [b substringFromIndex:1] : b;
+  NSArray<NSString *> *pa = [sa componentsSeparatedByString:@"."];
+  NSArray<NSString *> *pb = [sb componentsSeparatedByString:@"."];
+  NSUInteger n = MAX(pa.count, pb.count);
+  for (NSUInteger i = 0; i < n; i++) {
+    NSInteger va = (i < pa.count) ? pa[i].integerValue : 0;
+    NSInteger vb = (i < pb.count) ? pb[i].integerValue : 0;
+    if (va < vb) return NSOrderedAscending;
+    if (va > vb) return NSOrderedDescending;
+  }
+  return NSOrderedSame;
+}
+
+static BOOL nivoFetchLatestRelease(NSString * __autoreleasing *outTag,
+                                   NSString * __autoreleasing *outUrl,
+                                   NSString * __autoreleasing *outErr) {
+  NSTask *t = [[NSTask alloc] init];
+  t.executableURL = [NSURL fileURLWithPath:@"/usr/bin/curl"];
+  t.arguments = @[@"-fsSL", @"--proto", @"=https", @"--proto-redir", @"=https",
+                  @"--connect-timeout", @"8", @"--max-time", @"15",
+                  @"-H", @"Accept: application/vnd.github+json",
+                  @"-H", @"User-Agent: NivoVK",
+                  kUpdateApiUrl];
+  NSPipe *outP = [NSPipe pipe];
+  t.standardOutput = outP;
+  t.standardError = [NSFileHandle fileHandleWithNullDevice];
+  if (![t launchAndReturnError:nil]) {
+    if (outErr) *outErr = @"Could not run curl.";
+    return NO;
+  }
+  NSData *data = [outP.fileHandleForReading readDataToEndOfFile];
+  [t waitUntilExit];
+  if (t.terminationStatus != 0 || data.length == 0) {
+    if (outErr) *outErr = @"Could not reach GitHub Releases.";
+    return NO;
+  }
+  id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+  if (![obj isKindOfClass:[NSDictionary class]]) {
+    if (outErr) *outErr = @"Unexpected response from GitHub.";
+    return NO;
+  }
+  NSString *tag = [obj[@"tag_name"] isKindOfClass:[NSString class]] ? obj[@"tag_name"] : nil;
+  NSString *url = [obj[@"html_url"] isKindOfClass:[NSString class]] ? obj[@"html_url"] : kUpdateReleasesUrl;
+  if (![url hasPrefix:@"https://github.com/nivogli/nivovk/"]) url = kUpdateReleasesUrl;
+  if (!tag.length) {
+    if (outErr) *outErr = @"No release tag found.";
+    return NO;
+  }
+  if (outTag) *outTag = tag;
+  if (outUrl) *outUrl = url;
+  return YES;
+}
+
+static NSString *nivoFindBrew(void) {
+  for (NSString *p in @[@"/opt/homebrew/bin/brew", @"/usr/local/bin/brew"]) {
+    if ([[NSFileManager defaultManager] isExecutableFileAtPath:p]) return p;
+  }
+  return nil;
+}
+
+static BOOL nivoRunUpdateNow(BOOL appUpdate, BOOL wineUpdate, NSString * __autoreleasing *outMsg) {
+  if (nivoFindGame(@"") != 0) {
+    if (outMsg) *outMsg = @"A game is currently running. Quit it first, then update.";
+    return NO;
+  }
+  if (appUpdate) {
+    NSString *brew = nivoFindBrew();
+    if (!brew) {
+      if (outMsg) *outMsg = @"Homebrew not found. Update from GitHub Releases or install via Homebrew.";
+      return NO;
+    }
+    NSMutableDictionary *env = [NSProcessInfo.processInfo.environment mutableCopy];
+    env[@"HOMEBREW_NO_AUTO_UPDATE"] = @"1";
+    if (nivoRunTask(brew, @[@"update"], env, nil) != 0) {
+      if (outMsg) *outMsg = @"`brew update` failed. Try running `brew update && brew upgrade nivovk` in Terminal.";
+      return NO;
+    }
+    if (nivoRunTask(brew, @[@"upgrade", @"nivovk"], env, nil) != 0) {
+      if (outMsg) *outMsg = @"`brew upgrade nivovk` failed. Try running it in Terminal to see details.";
+      return NO;
+    }
+    // Run the newly installed nivovk's setup in case Mach9 Wine also bumped.
+    NSString *newBin = nivoFindTool(@"nivovk");
+    if (newBin) nivoRunTask(newBin, @[@"setup"], nil, nil);
+    if (outMsg) *outMsg = @"NivoVK updated via Homebrew ✓ — relaunch NivoVK to use the new version.";
+    return YES;
+  }
+  if (wineUpdate) {
+    return nivoDownloadWine(outMsg);
+  }
+  if (outMsg) *outMsg = @"Already up to date.";
+  return YES;
+}
+
 // --- Lightweight Native Cocoa Launcher Window ---
 
 @interface NivoLauncherApp : NSObject <NSApplicationDelegate, NSTableViewDataSource, NSTableViewDelegate> {
@@ -1782,9 +2183,12 @@ static int nivoRunDoctor(void) {
   NSTableView *tblGames;
   NSArray<NSDictionary *> *games;
   NSMutableDictionary *cfg;
-  NSSegmentedControl *segHud, *segRetina, *segHdr, *segDlss, *segMako;
+  NSSegmentedControl *segHud, *segRetina, *segHdr, *segDlss, *segMako, *segCpu;
+  NSPopUpButton *popGfx;
   NSTextField *tfArgs, *lbFsrStatus, *lbFooter;
-  NSButton *btnPlay, *btnSteam;
+  NSButton *btnPlay, *btnSteam, *btnUpdate, *chkAutoUpdate;
+  NSString *availReleaseTag, *availReleaseUrl;
+  BOOL checkingUpdates;
 }
 @end
 
@@ -1801,17 +2205,23 @@ static int nivoRunDoctor(void) {
 - (void)refreshFsrBadge {
   NSDictionary *meta = nivoLoadFsr4Meta();
   BOOL hasMako = (nivoMakoHostPath() != nil);
+  BOOL hasGptk = (nivoHasGptk4CrossArch() || nivoHasGptk4D3DMetal());
   NSString *fsrStr = meta
     ? ([meta[@"source"] isEqualToString:@"download"]
          ? @"FSR 4.1.2 ✓"
          : [NSString stringWithFormat:@"FSR 4.1.2 (v%@) ✓", meta[@"dll_version"]])
-    : @"FSR 4: Off (MetalFX)";
-  NSString *makoStr = hasMako ? @"MAKO FG ✓ (by Eugenio Segala)" : @"MAKO FG: Not installed";
-  lbFsrStatus.stringValue = [NSString stringWithFormat:@"%@  ·  %@", fsrStr, makoStr];
-  lbFsrStatus.textColor = (meta || hasMako)
+    : @"FSR 4: Off";
+  NSString *makoStr = hasMako ? @"MAKO FG ✓" : @"MAKO FG: Off";
+  NSString *gptkStr = hasGptk ? @"GPTK 4 ✓" : @"GPTK 4: Not imported";
+  lbFsrStatus.stringValue = [NSString stringWithFormat:@"%@  ·  %@  ·  %@", fsrStr, makoStr, gptkStr];
+  lbFsrStatus.textColor = (meta || hasMako || hasGptk)
     ? [NSColor colorWithRed:0.35 green:0.88 blue:0.50 alpha:1.0]
     : [NSColor colorWithWhite:0.62 alpha:1.0];
   if (segMako) segMako.enabled = hasMako;
+  if (segCpu) [segCpu setEnabled:nivoHasGptk4CrossArch() forSegment:1];
+  if (popGfx && popGfx.numberOfItems > 1) {
+    [popGfx itemAtIndex:1].enabled = nivoHasGptk4D3DMetal();
+  }
 }
 
 - (void)refreshGames {
@@ -1844,7 +2254,39 @@ static int nivoRunDoctor(void) {
   segHdr.selectedSegment = [p[@"hdr_linear"] boolValue] ? 1 : 0;
   segDlss.selectedSegment = [p[@"dlss_hook"] boolValue] ? 1 : 0;
   segMako.selectedSegment = ([p[@"mako_fg"] boolValue] && nivoMakoHostPath() != nil) ? 1 : 0;
+  NSString *gfx = p[@"gfx_backend"] ?: @"auto";
+  NSInteger gfxIdx = 0;
+  if ([gfx isEqualToString:@"d3dmetal"] && nivoHasGptk4D3DMetal()) gfxIdx = 1;
+  else if ([gfx isEqualToString:@"mach9_kk"]) gfxIdx = 2;
+  else if ([gfx isEqualToString:@"wined3d"]) gfxIdx = 3;
+  [popGfx selectItemAtIndex:gfxIdx];
+  BOOL wantCA = [[p[@"cpu_emu"] ?: @"fex" lowercaseString] isEqualToString:@"crossarch"] && nivoHasGptk4CrossArch();
+  segCpu.selectedSegment = wantCA ? 1 : 0;
   tfArgs.stringValue = p[@"extra_args"] ?: @"";
+  [self syncGfxBackendUiState];
+}
+
+- (void)syncGfxBackendUiState {
+  NSInteger gfxIdx = popGfx.indexOfSelectedItem;
+  BOOL isStockKK = (gfxIdx == 2);
+  BOOL isD3dMetal = (gfxIdx == 1);
+  // D3DMetal 4 and WineD3D only override DirectX; Vulkan games (and dual-API games in Vulkan mode)
+  // still run through NivoVK KosmicKrisp, so keep KK toggles enabled except on Mach9 Stock KK.
+  segHdr.enabled = !isStockKK;
+  segHdr.toolTip = isStockKK
+    ? @"Requires NivoVK KosmicKrisp (not Mach9 Stock KK)"
+    : (isD3dMetal ? @"Linear HDR10 swapchain path (applies when game renders with Vulkan)"
+                  : @"Linear HDR10 swapchain path in NivoVK KosmicKrisp");
+  segMako.enabled = !isStockKK && (nivoMakoHostPath() != nil);
+  segMako.toolTip = isStockKK
+    ? @"MAKO FG requires NivoVK KosmicKrisp (not Mach9 Stock KK)"
+    : (isD3dMetal ? @"MAKO FG frame generation (applies when game renders with Vulkan; inactive under DX12 D3DMetal)"
+                  : @"MAKO FG frame generation hook in NivoVK KosmicKrisp");
+  segDlss.enabled = !isStockKK;
+  segDlss.toolTip = isD3dMetal
+    ? @"Enables Apple D3DMetal 4 MetalFX for DX12 (D3DM_ENABLE_METALFX=1) and MetalFX/FSR4 for Vulkan"
+    : (!isStockKK ? @"Routes DLSS calls to MetalFX / FSR 4.1.2 in NivoVK KosmicKrisp"
+                  : @"Not supported on Mach9 Stock KK");
 }
 
 - (void)onOptionChanged:(id)sender {
@@ -1857,8 +2299,12 @@ static int nivoRunDoctor(void) {
   p[@"hdr_linear"] = @(segHdr.selectedSegment == 1);
   p[@"dlss_hook"] = @(segDlss.selectedSegment == 1);
   p[@"mako_fg"] = @(segMako.selectedSegment == 1);
+  NSInteger gfxIdx = popGfx.indexOfSelectedItem;
+  p[@"gfx_backend"] = gfxIdx == 1 ? @"d3dmetal" : (gfxIdx == 2 ? @"mach9_kk" : (gfxIdx == 3 ? @"wined3d" : @"auto"));
+  p[@"cpu_emu"] = segCpu.selectedSegment == 1 ? @"crossarch" : @"fex";
   p[@"extra_args"] = tfArgs.stringValue ?: @"";
   nivoSaveConfig(cfg);
+  [self syncGfxBackendUiState];
 }
 
 - (void)onLaunchSteam:(id)sender {
@@ -1897,6 +2343,174 @@ static int nivoRunDoctor(void) {
       [self loadSelectedGameProfile];
     });
   });
+}
+
+- (void)onGfxInfo:(id)sender {
+  (void)sender;
+  NSAlert *al = [[NSAlert alloc] init];
+  al.messageText = @"Graphics Backend Options";
+  al.informativeText =
+    @"Applied per game at launch (restart the game to switch):\n\n"
+    @"• Auto (Recommended): Uses NivoVK KosmicKrisp (with D3D12, Open NivoANE & MAKO FG) for Vulkan and DX12 (via vkd3d-proton), DXMT for DX10/11, and mtld3d for DX9.\n\n"
+    @"• D3DMetal 4 (GPTK 4): Uses Apple's ARM64EC D3DMetal 4 (Metal 4) for DX12/DX11 games (requires importing your own Apple GPTK 4 DMG via GPTK 4…). Great for heavy UE5 DX12 games.\n\n"
+    @"• Mach9 Stock KK: Uses Mach9's bundled KosmicKrisp driver without NivoVK's custom patches (Open NivoANE & MAKO FG off). Useful for troubleshooting or A/B checks.\n\n"
+    @"• WineD3D (Compat): Routes DirectX through WineD3D instead of DXMT/mtld3d. Useful fallback for older DX9/10/11 games with rendering glitches.\n\n"
+    @"Tip: To switch between Vulkan and DirectX 12 inside a game (such as Path of Exile 2), change the renderer in the game's own Graphics settings or config file.";
+  [al addButtonWithTitle:@"OK"];
+  [al runModal];
+}
+
+- (void)onCpuInfo:(id)sender {
+  (void)sender;
+  NSAlert *al = [[NSAlert alloc] init];
+  al.messageText = @"CPU Translator (ARM64EC)";
+  al.informativeText =
+    @"Selects the x86-64 → ARM64 CPU translator used inside Mach9 ARM64EC Wine:\n\n"
+    @"• FEX (Default): Open-source x86-64 JIT bundled with Mach9 Wine.\n\n"
+    @"• CrossArch (BYO GPTK 4): Apple's CrossArchitecture.framework from your own Game Porting Toolkit 4.0 beta 4+ DMG (click GPTK 4… to import). Zero Apple binaries are shipped by NivoVK.";
+  [al addButtonWithTitle:@"OK"];
+  [al runModal];
+}
+
+- (void)onImportGptk4:(id)sender {
+  (void)sender;
+  NSOpenPanel *op = [NSOpenPanel openPanel];
+  op.title = @"Import Apple Game Porting Toolkit 4 DMG";
+  op.message = @"Select your legally obtained Game_Porting_Toolkit_4.0_beta_4.dmg (or Evaluation Environment DMG). CrossArchitecture & ARM64EC D3DMetal 4 are extracted locally and never uploaded.";
+  op.canChooseFiles = YES;
+  op.canChooseDirectories = NO;
+  op.allowsMultipleSelection = NO;
+  if ([op runModal] == NSModalResponseOK && op.URL) {
+    NSString *path = op.URL.path;
+    lbFooter.stringValue = @"Importing GPTK 4 libraries from DMG…";
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      NSString *msg = nil;
+      BOOL ok = nivoImportGptk4Dmg(path, &msg);
+      dispatch_async(dispatch_get_main_queue(), ^{
+        [self refreshFsrBadge];
+        [self loadSelectedGameProfile];
+        self->lbFooter.stringValue = msg ?: (ok ? @"Imported GPTK 4 ✓" : @"GPTK 4 import failed.");
+      });
+    });
+  }
+}
+
+- (void)refreshUpdateButton {
+  BOOL hasApp = (availReleaseTag.length > 0 && nivoCompareSemver(availReleaseTag, kNivoVKVersion) == NSOrderedDescending);
+  BOOL hasWine = (nivoFindWine() != nil && !nivoInstalledWineIsCurrent());
+  if (hasApp) {
+    btnUpdate.title = [NSString stringWithFormat:@"Update %@", availReleaseTag];
+    btnUpdate.contentTintColor = [NSColor colorWithRed:0.35 green:0.88 blue:0.50 alpha:1.0];
+  } else if (hasWine) {
+    btnUpdate.title = @"Update Wine";
+    btnUpdate.contentTintColor = [NSColor colorWithRed:0.45 green:0.80 blue:0.90 alpha:1.0];
+  } else {
+    btnUpdate.title = @"Check Updates";
+    btnUpdate.contentTintColor = nil;
+  }
+}
+
+- (void)onToggleAutoUpdate:(id)sender {
+  (void)sender;
+  cfg[@"auto_check_updates"] = @(chkAutoUpdate.state == NSControlStateValueOn);
+  nivoSaveConfig(cfg);
+}
+
+- (void)showUpdateDialog {
+  BOOL hasApp = (availReleaseTag.length > 0 && nivoCompareSemver(availReleaseTag, kNivoVKVersion) == NSOrderedDescending);
+  BOOL hasWine = (nivoFindWine() != nil && !nivoInstalledWineIsCurrent());
+  NSAlert *al = [[NSAlert alloc] init];
+  if (hasApp) {
+    al.messageText = [NSString stringWithFormat:@"NivoVK %@ is available", availReleaseTag];
+    al.informativeText = [NSString stringWithFormat:
+      @"You are running NivoVK %@.\n\n"
+       "Click Update Now to run `brew update && brew upgrade nivovk` (and update Mach9 Wine if needed). "
+       "Your Wine prefix, Steam games, saves, settings, FSR 4, MAKO FG and LUTs stay untouched.",
+      kNivoVKVersion];
+  } else if (hasWine) {
+    al.messageText = [NSString stringWithFormat:@"Mach9 Wine %@ is available", nivoWineTag()];
+    al.informativeText = [NSString stringWithFormat:
+      @"Your macOS version supports Mach9 Wine %@ (newer Wine, FEX, DXMT & vkd3d-proton).\n\n"
+       "Click Update Now to download and verify it (SHA-256 pinned). Your prefix and games stay untouched.",
+      nivoWineTag()];
+  } else {
+    return;
+  }
+  [al addButtonWithTitle:@"Update Now"];
+  [al addButtonWithTitle:@"Release Notes"];
+  [al addButtonWithTitle:@"Later"];
+  NSModalResponse r = [al runModal];
+  if (r == NSAlertSecondButtonReturn) {
+    NSString *u = availReleaseUrl ?: kUpdateReleasesUrl;
+    [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:u]];
+    return;
+  }
+  if (r != NSAlertFirstButtonReturn) return;
+
+  btnUpdate.enabled = NO;
+  lbFooter.stringValue = hasApp ? @"Updating NivoVK via Homebrew…" : [NSString stringWithFormat:@"Downloading Mach9 Wine %@…", nivoWineTag()];
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    NSString *msg = nil;
+    BOOL ok = nivoRunUpdateNow(hasApp, hasWine, &msg);
+    dispatch_async(dispatch_get_main_queue(), ^{
+      self->btnUpdate.enabled = YES;
+      self->lbFooter.stringValue = msg ?: (ok ? @"Update complete ✓" : @"Update failed.");
+      if (ok && !hasApp) {
+        [self refreshUpdateButton];
+      }
+      if (ok && hasApp) {
+        NSAlert *done = [[NSAlert alloc] init];
+        done.messageText = @"Update Complete";
+        done.informativeText = msg ?: @"NivoVK was updated via Homebrew. Quit and reopen NivoVK to run the new version.";
+        [done addButtonWithTitle:@"OK"];
+        [done runModal];
+      }
+    });
+  });
+}
+
+- (void)runUpdateCheckInteractive:(BOOL)interactive {
+  if (checkingUpdates) return;
+  checkingUpdates = YES;
+  if (interactive) lbFooter.stringValue = @"Checking GitHub Releases for updates…";
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    NSString *tag = nil, *url = nil, *err = nil;
+    BOOL ok = nivoFetchLatestRelease(&tag, &url, &err);
+    dispatch_async(dispatch_get_main_queue(), ^{
+      self->checkingUpdates = NO;
+      if (ok) {
+        self->cfg[@"last_update_check"] = @([[NSDate date] timeIntervalSince1970]);
+        nivoSaveConfig(self->cfg);
+        self->availReleaseTag = tag;
+        self->availReleaseUrl = url;
+        [self refreshUpdateButton];
+        BOOL newer = (nivoCompareSemver(tag, kNivoVKVersion) == NSOrderedDescending);
+        BOOL hasWine = (nivoFindWine() != nil && !nivoInstalledWineIsCurrent());
+        if (newer) {
+          self->lbFooter.stringValue = [NSString stringWithFormat:@"Update available: %@ (current %@) — click Update.", tag, kNivoVKVersion];
+          if (interactive) [self showUpdateDialog];
+        } else if (hasWine) {
+          self->lbFooter.stringValue = [NSString stringWithFormat:@"Mach9 Wine %@ available — click Update Wine.", nivoWineTag()];
+          if (interactive) [self showUpdateDialog];
+        } else if (interactive) {
+          self->lbFooter.stringValue = [NSString stringWithFormat:@"NivoVK %@ is up to date ✓", kNivoVKVersion];
+        }
+      } else if (interactive) {
+        self->lbFooter.stringValue = err ?: @"Update check failed.";
+      }
+    });
+  });
+}
+
+- (void)onCheckUpdates:(id)sender {
+  (void)sender;
+  BOOL hasApp = (availReleaseTag.length > 0 && nivoCompareSemver(availReleaseTag, kNivoVKVersion) == NSOrderedDescending);
+  BOOL hasWine = (nivoFindWine() != nil && !nivoInstalledWineIsCurrent());
+  if (hasApp || hasWine) {
+    [self showUpdateDialog];
+  } else {
+    [self runUpdateCheckInteractive:YES];
+  }
 }
 
 - (void)onOpenSupport:(id)sender {
@@ -2038,7 +2652,7 @@ static int nivoRunDoctor(void) {
   nivoEnsureDirs();
   cfg = nivoLoadConfig();
 
-  win = [[NSWindow alloc] initWithContentRect:NSMakeRect(220, 240, 560, 480)
+  win = [[NSWindow alloc] initWithContentRect:NSMakeRect(220, 220, 560, 546)
                                     styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable)
                                       backing:NSBackingStoreBuffered defer:NO];
   win.title = [NSString stringWithFormat:@"NivoVK %@ — Vulkan on Mac", kNivoVKVersion];
@@ -2053,7 +2667,7 @@ static int nivoRunDoctor(void) {
 
   // Brand Header with NivoVK Icon
   if (appIcon) {
-    NSImageView *iv = [[NSImageView alloc] initWithFrame:NSMakeRect(16, 434, 34, 34)];
+    NSImageView *iv = [[NSImageView alloc] initWithFrame:NSMakeRect(16, 500, 34, 34)];
     iv.image = appIcon;
     iv.imageScaling = NSImageScaleProportionallyUpOrDown;
     iv.wantsLayer = YES;
@@ -2061,52 +2675,79 @@ static int nivoRunDoctor(void) {
     iv.layer.masksToBounds = YES;
     [v addSubview:iv];
   }
-  [v addSubview:[self label:@"NivoVK" frame:NSMakeRect(appIcon ? 58 : 16, 448, 120, 20) size:16 bold:YES]];
-  NSTextField *sub = [self label:@"Vulkan on Apple Silicon · Open NivoANE v1.0"
-                           frame:NSMakeRect(appIcon ? 58 : 16, 433, 340, 14) size:10 bold:NO];
+  [v addSubview:[self label:@"NivoVK" frame:NSMakeRect(appIcon ? 58 : 16, 514, 120, 20) size:16 bold:YES]];
+  NSTextField *sub = [self label:@"Vulkan & DX12 on Apple Silicon · Open NivoANE v1.0"
+                           frame:NSMakeRect(appIcon ? 58 : 16, 499, 295, 14) size:10 bold:NO];
   sub.textColor = [NSColor colorWithRed:0.45 green:0.80 blue:0.90 alpha:1.0];
   [v addSubview:sub];
 
+  // Update controls in header (top-right)
+  chkAutoUpdate = [NSButton checkboxWithTitle:@"Auto-check" target:self action:@selector(onToggleAutoUpdate:)];
+  chkAutoUpdate.frame = NSMakeRect(356, 508, 88, 18);
+  chkAutoUpdate.controlSize = NSControlSizeSmall;
+  chkAutoUpdate.font = [NSFont systemFontOfSize:10];
+  BOOL autoChk = (cfg[@"auto_check_updates"] == nil) ? YES : [cfg[@"auto_check_updates"] boolValue];
+  chkAutoUpdate.state = autoChk ? NSControlStateValueOn : NSControlStateValueOff;
+  chkAutoUpdate.toolTip = @"Automatically check GitHub Releases for NivoVK updates once per day (read-only, zero telemetry).";
+  [v addSubview:chkAutoUpdate];
+
+  btnUpdate = [[NSButton alloc] initWithFrame:NSMakeRect(446, 506, 98, 22)];
+  btnUpdate.title = @"Check Updates";
+  btnUpdate.bezelStyle = NSBezelStyleRounded;
+  btnUpdate.controlSize = NSControlSizeSmall;
+  btnUpdate.font = [NSFont systemFontOfSize:10];
+  btnUpdate.toolTip = @"Check for NivoVK and Mach9 Wine updates";
+  btnUpdate.target = self;
+  btnUpdate.action = @selector(onCheckUpdates:);
+  [v addSubview:btnUpdate];
+  [self refreshUpdateButton];
+
   // Top action bar
-  btnSteam = [[NSButton alloc] initWithFrame:NSMakeRect(16, 396, 102, 28)];
+  btnSteam = [[NSButton alloc] initWithFrame:NSMakeRect(16, 462, 96, 28)];
   btnSteam.title = nivoSteamInstalled() ? @"Launch Steam" : @"Install Steam";
   btnSteam.bezelStyle = NSBezelStyleRounded;
   btnSteam.target = self; btnSteam.action = @selector(onLaunchSteam:);
   [v addSubview:btnSteam];
 
-  NSButton *btnPanel = [[NSButton alloc] initWithFrame:NSMakeRect(124, 396, 68, 28)];
+  NSButton *btnPanel = [[NSButton alloc] initWithFrame:NSMakeRect(116, 462, 58, 28)];
   btnPanel.title = @"Panel"; btnPanel.bezelStyle = NSBezelStyleRounded;
   btnPanel.target = self; btnPanel.action = @selector(onOpenPanel:);
   [v addSubview:btnPanel];
 
-  NSButton *btnImpGame = [[NSButton alloc] initWithFrame:NSMakeRect(198, 396, 94, 28)];
+  NSButton *btnImpGame = [[NSButton alloc] initWithFrame:NSMakeRect(178, 462, 72, 28)];
   btnImpGame.title = @"Import…"; btnImpGame.bezelStyle = NSBezelStyleRounded;
   btnImpGame.target = self; btnImpGame.action = @selector(onImportGame:);
   [v addSubview:btnImpGame];
 
-  NSButton *btnFsr = [[NSButton alloc] initWithFrame:NSMakeRect(298, 396, 98, 28)];
-  btnFsr.title = @"Get FSR 4…"; btnFsr.bezelStyle = NSBezelStyleRounded;
+  NSButton *btnFsr = [[NSButton alloc] initWithFrame:NSMakeRect(254, 462, 82, 28)];
+  btnFsr.title = @"FSR 4…"; btnFsr.bezelStyle = NSBezelStyleRounded;
   btnFsr.target = self; btnFsr.action = @selector(onGetFsr4:);
   [v addSubview:btnFsr];
 
-  NSButton *btnMako = [[NSButton alloc] initWithFrame:NSMakeRect(402, 396, 100, 28)];
-  btnMako.title = @"Get MAKO…"; btnMako.bezelStyle = NSBezelStyleRounded;
+  NSButton *btnMako = [[NSButton alloc] initWithFrame:NSMakeRect(340, 462, 82, 28)];
+  btnMako.title = @"MAKO…"; btnMako.bezelStyle = NSBezelStyleRounded;
   btnMako.toolTip = @"Download MAKO FG by Eugenio Segala (optional macOS runtime)";
   btnMako.target = self; btnMako.action = @selector(onGetMako:);
   [v addSubview:btnMako];
 
-  NSButton *btnRef = [[NSButton alloc] initWithFrame:NSMakeRect(508, 396, 36, 28)];
+  NSButton *btnGptk = [[NSButton alloc] initWithFrame:NSMakeRect(426, 462, 78, 28)];
+  btnGptk.title = @"GPTK 4…"; btnGptk.bezelStyle = NSBezelStyleRounded;
+  btnGptk.toolTip = @"Import your own Apple GPTK 4.0 beta 4+ DMG for CrossArchitecture & ARM64EC D3DMetal 4";
+  btnGptk.target = self; btnGptk.action = @selector(onImportGptk4:);
+  [v addSubview:btnGptk];
+
+  NSButton *btnRef = [[NSButton alloc] initWithFrame:NSMakeRect(508, 462, 36, 28)];
   btnRef.title = @"↻"; btnRef.toolTip = @"Refresh Steam Games"; btnRef.bezelStyle = NSBezelStyleRounded;
   btnRef.target = self; btnRef.action = @selector(refreshGames);
   [v addSubview:btnRef];
 
-  lbFsrStatus = [self label:@"" frame:NSMakeRect(18, 372, 524, 16) size:11 bold:NO];
+  lbFsrStatus = [self label:@"" frame:NSMakeRect(18, 438, 524, 16) size:11 bold:NO];
   [v addSubview:lbFsrStatus];
   [self refreshFsrBadge];
 
   // Left: Steam Games list
-  [v addSubview:[self label:@"Installed Steam Games" frame:NSMakeRect(16, 344, 240, 16) size:11 bold:YES]];
-  NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(16, 76, 256, 262)];
+  [v addSubview:[self label:@"Installed Steam Games" frame:NSMakeRect(16, 410, 240, 16) size:11 bold:YES]];
+  NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(16, 76, 256, 328)];
   scroll.hasVerticalScroller = YES;
   scroll.borderType = NSBezelBorder;
   tblGames = [[NSTableView alloc] initWithFrame:scroll.bounds];
@@ -2128,44 +2769,95 @@ static int nivoRunDoctor(void) {
 
   // Right: Per-game launch options
   CGFloat rx = 290;
-  [v addSubview:[self label:@"Launch Options (Selected Game)" frame:NSMakeRect(rx, 344, 254, 16) size:11 bold:YES]];
+  [v addSubview:[self label:@"Launch Options (Selected Game)" frame:NSMakeRect(rx, 410, 254, 16) size:11 bold:YES]];
 
-  [v addSubview:[self label:@"Metal HUD  (Shift+F9 toggles in-game)" frame:NSMakeRect(rx, 314, 254, 16) size:11 bold:NO]];
+  [v addSubview:[self label:@"Metal HUD  (Shift+F9 toggles in-game)" frame:NSMakeRect(rx, 380, 254, 16) size:11 bold:NO]];
   segHud = [NSSegmentedControl segmentedControlWithLabels:@[@"Off", @"Slim FPS", @"Full"]
                                              trackingMode:NSSegmentSwitchTrackingSelectOne
                                                    target:self action:@selector(onOptionChanged:)];
-  segHud.frame = NSMakeRect(rx, 288, 254, 22); segHud.controlSize = NSControlSizeSmall;
+  segHud.frame = NSMakeRect(rx, 354, 254, 22); segHud.controlSize = NSControlSizeSmall;
   [v addSubview:segHud];
 
-  [v addSubview:[self label:@"Retina Mode" frame:NSMakeRect(rx, 258, 120, 16) size:11 bold:NO]];
+  [v addSubview:[self label:@"Retina Mode" frame:NSMakeRect(rx, 324, 120, 16) size:11 bold:NO]];
   segRetina = [NSSegmentedControl segmentedControlWithLabels:@[@"Off", @"On"]
                                                 trackingMode:NSSegmentSwitchTrackingSelectOne
                                                       target:self action:@selector(onOptionChanged:)];
-  segRetina.frame = NSMakeRect(rx + 130, 255, 124, 22); segRetina.controlSize = NSControlSizeSmall;
+  segRetina.frame = NSMakeRect(rx + 130, 321, 124, 22); segRetina.controlSize = NSControlSizeSmall;
   [v addSubview:segRetina];
 
-  [v addSubview:[self label:@"HDR Linear (FP16)" frame:NSMakeRect(rx, 224, 125, 16) size:11 bold:NO]];
+  [v addSubview:[self label:@"HDR Linear (FP16)" frame:NSMakeRect(rx, 290, 125, 16) size:11 bold:NO]];
   segHdr = [NSSegmentedControl segmentedControlWithLabels:@[@"Off", @"On"]
                                              trackingMode:NSSegmentSwitchTrackingSelectOne
                                                    target:self action:@selector(onOptionChanged:)];
-  segHdr.frame = NSMakeRect(rx + 130, 221, 124, 22); segHdr.controlSize = NSControlSizeSmall;
+  segHdr.frame = NSMakeRect(rx + 130, 287, 124, 22); segHdr.controlSize = NSControlSizeSmall;
   [v addSubview:segHdr];
 
-  [v addSubview:[self label:@"DLSS → MetalFX/FSR4" frame:NSMakeRect(rx, 190, 130, 16) size:11 bold:NO]];
+  [v addSubview:[self label:@"DLSS → MetalFX/FSR4" frame:NSMakeRect(rx, 256, 130, 16) size:11 bold:NO]];
   segDlss = [NSSegmentedControl segmentedControlWithLabels:@[@"Off", @"On"]
                                               trackingMode:NSSegmentSwitchTrackingSelectOne
                                                     target:self action:@selector(onOptionChanged:)];
-  segDlss.frame = NSMakeRect(rx + 130, 187, 124, 22); segDlss.controlSize = NSControlSizeSmall;
+  segDlss.frame = NSMakeRect(rx + 130, 253, 124, 22); segDlss.controlSize = NSControlSizeSmall;
   [v addSubview:segDlss];
 
-  [v addSubview:[self label:@"MAKO FG (Universal)" frame:NSMakeRect(rx, 158, 130, 16) size:11 bold:NO]];
+  [v addSubview:[self label:@"MAKO FG (Universal)" frame:NSMakeRect(rx, 224, 130, 16) size:11 bold:NO]];
   segMako = [NSSegmentedControl segmentedControlWithLabels:@[@"Off", @"On"]
                                               trackingMode:NSSegmentSwitchTrackingSelectOne
                                                     target:self action:@selector(onOptionChanged:)];
-  segMako.frame = NSMakeRect(rx + 130, 155, 124, 22); segMako.controlSize = NSControlSizeSmall;
+  segMako.frame = NSMakeRect(rx + 130, 221, 124, 22); segMako.controlSize = NSControlSizeSmall;
   segMako.enabled = (nivoMakoHostPath() != nil);
-  segMako.toolTip = @"MAKO FG by Eugenio Segala (WSI present-time 2×/4× frame gen). Click Get MAKO… to install.";
+  segMako.toolTip = @"MAKO FG by Eugenio Segala (WSI present-time 2×/4× frame gen). Click MAKO… to install.";
   [v addSubview:segMako];
+
+  NSString *gfxTip =
+    @"Graphics Backend (per-game, applied on launch):\n\n"
+    @"• Auto (Recommended): NivoVK KosmicKrisp (with D3D12, Open NivoANE & MAKO FG) for Vulkan & DX12 (via vkd3d-proton), DXMT for DX10/11, mtld3d for DX9.\n\n"
+    @"• D3DMetal 4 (GPTK 4): Apple's ARM64EC D3DMetal 4 (Metal 4) for DX12/DX11 games (BYO — import your own GPTK 4 DMG via GPTK 4…).\n\n"
+    @"• Mach9 Stock KK: Mach9's bundled KosmicKrisp without NivoVK's custom patches (Open NivoANE & MAKO FG off). Useful for troubleshooting.\n\n"
+    @"• WineD3D (Compat): Routes DirectX through WineD3D instead of DXMT/mtld3d for older DX9/10/11 games with glitches.";
+  [v addSubview:[self label:@"Graphics Backend" frame:NSMakeRect(rx, 190, 98, 16) size:11 bold:NO]];
+  NSButton *btnGfxInfo = [[NSButton alloc] initWithFrame:NSMakeRect(rx + 98, 189, 18, 18)];
+  btnGfxInfo.title = @"ⓘ";
+  btnGfxInfo.bordered = NO;
+  btnGfxInfo.font = [NSFont systemFontOfSize:12];
+  btnGfxInfo.contentTintColor = [NSColor colorWithRed:0.45 green:0.80 blue:0.90 alpha:1.0];
+  btnGfxInfo.toolTip = gfxTip;
+  btnGfxInfo.target = self;
+  btnGfxInfo.action = @selector(onGfxInfo:);
+  [v addSubview:btnGfxInfo];
+
+  popGfx = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(rx + 120, 186, 134, 22) pullsDown:NO];
+  popGfx.controlSize = NSControlSizeSmall;
+  popGfx.font = [NSFont systemFontOfSize:11];
+  popGfx.autoenablesItems = NO;
+  [popGfx addItemsWithTitles:@[@"Auto (Recommended)", @"D3DMetal 4 (GPTK 4)", @"Mach9 Stock KK", @"WineD3D (Compat)"]];
+  [popGfx itemAtIndex:1].enabled = nivoHasGptk4D3DMetal();
+  popGfx.toolTip = gfxTip;
+  popGfx.target = self;
+  popGfx.action = @selector(onOptionChanged:);
+  [v addSubview:popGfx];
+
+  NSString *cpuTip =
+    @"CPU Translator (x86-64 → ARM64EC inside Mach9 Wine):\n\n"
+    @"• FEX (Default): Open-source x86-64 JIT bundled with Mach9.\n\n"
+    @"• CrossArch (BYO GPTK 4): Apple's CrossArchitecture.framework from your own GPTK 4.0 beta 4+ DMG (click GPTK 4… to import).";
+  [v addSubview:[self label:@"CPU Translator" frame:NSMakeRect(rx, 158, 88, 16) size:11 bold:NO]];
+  NSButton *btnCpuInfo = [[NSButton alloc] initWithFrame:NSMakeRect(rx + 88, 157, 18, 18)];
+  btnCpuInfo.title = @"ⓘ";
+  btnCpuInfo.bordered = NO;
+  btnCpuInfo.font = [NSFont systemFontOfSize:12];
+  btnCpuInfo.contentTintColor = [NSColor colorWithRed:0.45 green:0.80 blue:0.90 alpha:1.0];
+  btnCpuInfo.toolTip = cpuTip;
+  btnCpuInfo.target = self;
+  btnCpuInfo.action = @selector(onCpuInfo:);
+  [v addSubview:btnCpuInfo];
+
+  segCpu = [NSSegmentedControl segmentedControlWithLabels:@[@"FEX", @"CrossArch"]
+                                             trackingMode:NSSegmentSwitchTrackingSelectOne
+                                                   target:self action:@selector(onOptionChanged:)];
+  segCpu.frame = NSMakeRect(rx + 130, 155, 124, 22); segCpu.controlSize = NSControlSizeSmall;
+  [segCpu setEnabled:nivoHasGptk4CrossArch() forSegment:1];
+  segCpu.toolTip = cpuTip;
+  [v addSubview:segCpu];
 
   [v addSubview:[self label:@"Extra Launch Args" frame:NSMakeRect(rx, 128, 150, 16) size:11 bold:NO]];
   tfArgs = [[NSTextField alloc] initWithFrame:NSMakeRect(rx, 102, 254, 22)];
@@ -2190,6 +2882,14 @@ static int nivoRunDoctor(void) {
   [v addSubview:btnSupport];
 
   [self refreshGames];
+  if (nivoFindWine() != nil && !nivoInstalledWineIsCurrent()) {
+    lbFooter.stringValue = [NSString stringWithFormat:@"Mach9 Wine %@ available — click Update Wine.", nivoWineTag()];
+  }
+  double lastChk = [cfg[@"last_update_check"] doubleValue];
+  double now = [[NSDate date] timeIntervalSince1970];
+  if (autoChk && (now - lastChk >= 86400.0)) {
+    [self runUpdateCheckInteractive:NO];
+  }
   [win makeKeyAndOrderFront:nil];
   [NSApp activateIgnoringOtherApps:YES];
 }
@@ -2219,7 +2919,7 @@ int main(int argc, const char *argv[]) {
       } else if ([cmd isEqualToString:@"setup"]) {
         nivoEnsureDirs();
         if (!nivoInstalledWineIsCurrent()) {
-          printf("Downloading Mach9 Wine %s (about 130 MB)…\n", kWineTag.UTF8String);
+          printf("Downloading Mach9 Wine %s (about 130 MB)…\n", nivoWineTag().UTF8String);
           fflush(stdout);
           NSString *msg = nil;
           BOOL ok = nivoDownloadWine(&msg);
@@ -2279,6 +2979,11 @@ int main(int argc, const char *argv[]) {
         BOOL ok = nivoImportFsr4Dll(@(argv[2]), &msg);
         printf("%s\n", msg ? msg.UTF8String : (ok ? "OK" : "FAILED"));
         return ok ? 0 : 1;
+      } else if ([cmd isEqualToString:@"import-gptk4"] && argc >= 3) {
+        NSString *msg = nil;
+        BOOL ok = nivoImportGptk4Dmg(@(argv[2]), &msg);
+        printf("%s\n", msg ? msg.UTF8String : (ok ? "OK" : "FAILED"));
+        return ok ? 0 : 1;
       } else if ([cmd isEqualToString:@"panel"]) {
         return nivoLaunchPanel() ? 0 : 1;
       } else if ([cmd isEqualToString:@"dlss"] && argc >= 3 &&
@@ -2290,12 +2995,28 @@ int main(int argc, const char *argv[]) {
         BOOL ready = [[NSFileManager defaultManager] fileExistsAtPath:nivoNgxStampPath()];
         printf("DLSS NGX stand-in: %s\n", ready ? "installed" : "not installed");
         return (ready == on) ? 0 : 1;
+      } else if ([cmd isEqualToString:@"check-update"]) {
+        NSString *tag = nil, *url = nil, *err = nil;
+        if (!nivoFetchLatestRelease(&tag, &url, &err)) {
+          fprintf(stderr, "nivovk check-update: %s\n", (err ?: @"failed").UTF8String);
+          return 1;
+        }
+        if (nivoCompareSemver(tag, kNivoVKVersion) == NSOrderedDescending) {
+          printf("Update available: %s (installed: %s)\n%s\nRun `brew update && brew upgrade nivovk`\n",
+                 tag.UTF8String, kNivoVKVersion.UTF8String, url.UTF8String);
+        } else {
+          printf("NivoVK %s is up to date (latest: %s)\n", kNivoVKVersion.UTF8String, tag.UTF8String);
+        }
+        if (nivoFindWine() != nil && !nivoInstalledWineIsCurrent()) {
+          printf("Mach9 Wine update available: %s — run `nivovk setup`\n", nivoWineTag().UTF8String);
+        }
+        return 0;
       } else if ([cmd isEqualToString:@"--version"] || [cmd isEqualToString:@"-v"]) {
         printf("nivovk %s\n", kNivoVKVersion.UTF8String);
         return 0;
       } else if (![cmd isEqualToString:@"ui"]) {
         fprintf(stderr,
-                "Usage: nivovk [ui | setup | doctor | steam | play <appid> | get-fsr4 | build-fsr4 | import-fsr4 <amdvkffx64.dll> | get-mako | remove-mako | panel | dlss <on|off> | --version]\n");
+                "Usage: nivovk [ui | setup | doctor | check-update | steam | play <appid> | get-fsr4 | build-fsr4 | import-fsr4 <amdvkffx64.dll> | get-mako | remove-mako | panel | dlss <on|off> | --version]\n");
         return 1;
       }
     }

@@ -160,6 +160,7 @@ patch_props(VkPhysicalDeviceProperties *p)
       p->vendorID = NV_VENDOR;
       p->deviceID = NV_DEVICE;
       p->driverVersion = NV_DRIVER;
+      p->deviceType = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
    }
 }
 
@@ -220,6 +221,8 @@ fake_nvx(void)
 static const VkExtensionProperties nvx_exts[] = {
    { VK_NVX_BINARY_IMPORT_EXTENSION_NAME, VK_NVX_BINARY_IMPORT_SPEC_VERSION },
    { VK_NVX_IMAGE_VIEW_HANDLE_EXTENSION_NAME, VK_NVX_IMAGE_VIEW_HANDLE_SPEC_VERSION },
+   { VK_NV_LOW_LATENCY_EXTENSION_NAME, VK_NV_LOW_LATENCY_SPEC_VERSION },
+   { VK_NV_LOW_LATENCY_2_EXTENSION_NAME, VK_NV_LOW_LATENCY_2_SPEC_VERSION },
 };
 #define NVX_COUNT (sizeof(nvx_exts) / sizeof(nvx_exts[0]))
 
@@ -382,6 +385,39 @@ nv_GetDeviceCombinedImageSamplerIndexNVX(VkDevice dev, uint64_t view, uint64_t s
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL
+nv_SetLatencySleepModeNV(VkDevice dev, VkSwapchainKHR sc, const VkLatencySleepModeInfoNV *info)
+{
+   (void)dev; (void)sc; (void)info;
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+nv_LatencySleepNV(VkDevice dev, VkSwapchainKHR sc, const VkLatencySleepInfoNV *info)
+{
+   (void)dev; (void)sc; (void)info;
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+nv_SetLatencyMarkerNV(VkDevice dev, VkSwapchainKHR sc, const VkSetLatencyMarkerInfoNV *info)
+{
+   (void)dev; (void)sc; (void)info;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+nv_GetLatencyTimingsNV(VkDevice dev, VkSwapchainKHR sc, VkGetLatencyMarkerInfoNV *info)
+{
+   (void)dev; (void)sc;
+   if (info) info->timingCount = 0;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+nv_QueueNotifyOutOfBandNV(VkQueue q, const VkOutOfBandQueueTypeInfoNV *info)
+{
+   (void)q; (void)info;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
 nv_CreateDevice(VkPhysicalDevice pd, const VkDeviceCreateInfo *ci, const VkAllocationCallbacks *a, VkDevice *dev)
 {
    VkLayerDeviceCreateInfo *li = (VkLayerDeviceCreateInfo *)ci->pNext;
@@ -469,6 +505,11 @@ nv_GetDeviceProcAddr(VkDevice dev, const char *name)
       NVX(GetImageViewHandle64NVX);
       NVX(GetImageViewAddressNVX);
       NVX(GetDeviceCombinedImageSamplerIndexNVX);
+      NVX(SetLatencySleepModeNV);
+      NVX(LatencySleepNV);
+      NVX(SetLatencyMarkerNV);
+      NVX(GetLatencyTimingsNV);
+      NVX(QueueNotifyOutOfBandNV);
 #undef NVX
    }
    struct entry *e = find(KEY(dev));

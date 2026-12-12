@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+From 08e87adaed56fa976b9f863bff36c52cbd9772df Mon Sep 17 00:00:00 2001
+From: nivogli <224451320+nivogli@users.noreply.github.com>
 Date: Fri, 27 Nov 2026 02:00:01 +0300
-Subject: [PATCH 23/27] wsi/metal: port opt-in MESA_KK_LATE_DRAWABLE=1 to
+Subject: [PATCH 19/24] wsi/metal: port opt-in MESA_KK_LATE_DRAWABLE=1 to
  eliminate acquire-side CAMetalLayer stalls
 
 ---
@@ -11,10 +11,10 @@ Subject: [PATCH 23/27] wsi/metal: port opt-in MESA_KK_LATE_DRAWABLE=1 to
  3 files changed, 178 insertions(+), 2 deletions(-)
 
 diff --git a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
-index 0a261f2a87d..7c9c55dd2ab 100644
+index bf392e33f07..322b48ad94b 100644
 --- a/src/vulkan/wsi/wsi_common.c
 +++ b/src/vulkan/wsi/wsi_common.c
-@@ -2471,14 +2471,24 @@ wsi_common_queue_present(const struct wsi_device *wsi,
+@@ -2477,14 +2477,24 @@ wsi_common_queue_present(const struct wsi_device *wsi,
     VkResult final_result = handle_trace(queue, dev, current_frame);
  
     STACK_ARRAY(VkResult, results, pPresentInfo->swapchainCount);
@@ -39,7 +39,7 @@ index 0a261f2a87d..7c9c55dd2ab 100644
        if (swapchain->fences[image_index] == VK_NULL_HANDLE) {
           const VkFenceCreateInfo fence_info = {
              .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
-@@ -2636,6 +2646,20 @@ wsi_common_queue_present(const struct wsi_device *wsi,
+@@ -2642,6 +2652,20 @@ wsi_common_queue_present(const struct wsi_device *wsi,
        }
     }
  
@@ -60,7 +60,7 @@ index 0a261f2a87d..7c9c55dd2ab 100644
     /* Gather up all the semaphores and fences we need to signal per-image */
     STACK_ARRAY(struct wsi_image_signal_info, image_signal_infos,
                 pPresentInfo->swapchainCount);
-@@ -2648,7 +2672,8 @@ wsi_common_queue_present(const struct wsi_device *wsi,
+@@ -2654,7 +2678,8 @@ wsi_common_queue_present(const struct wsi_device *wsi,
        wsi_image_signal_info_init(&image_signal_infos[i]);
  
        wsi_image_signal_info_add_fence(&image_signal_infos[i],
@@ -70,7 +70,7 @@ index 0a261f2a87d..7c9c55dd2ab 100644
  
        if (swapchain->image_info.explicit_sync) {
           /* We will signal this acquire value ourselves when GPU work is done. */
-@@ -2867,6 +2892,18 @@ wsi_common_queue_present(const struct wsi_device *wsi,
+@@ -2873,6 +2898,18 @@ wsi_common_queue_present(const struct wsi_device *wsi,
                                                 image_signal_infos[i].fences);
     }
  
@@ -89,7 +89,7 @@ index 0a261f2a87d..7c9c55dd2ab 100644
     /* Finally, we can present */
     const VkPresentRegionsKHR *regions =
        vk_find_struct_const(pPresentInfo->pNext, PRESENT_REGIONS_KHR);
-@@ -2943,6 +2980,7 @@ wsi_common_queue_present(const struct wsi_device *wsi,
+@@ -2962,6 +2999,7 @@ wsi_common_queue_present(const struct wsi_device *wsi,
  
     STACK_ARRAY_FINISH(image_signal_infos);
     STACK_ARRAY_FINISH(semaphore_wait_infos);
@@ -98,7 +98,7 @@ index 0a261f2a87d..7c9c55dd2ab 100644
  
     return final_result;
 diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
-index 0acf0222b28..9eeb7769eda 100644
+index 7e79a6692b1..3a9d98c03bf 100644
 --- a/src/vulkan/wsi/wsi_common_metal.c
 +++ b/src/vulkan/wsi/wsi_common_metal.c
 @@ -4,6 +4,7 @@
@@ -109,15 +109,15 @@ index 0acf0222b28..9eeb7769eda 100644
  #include "vk_instance.h"
  #include "vk_physical_device.h"
  #include "vk_util.h"
-@@ -408,6 +409,7 @@ wsi_metal_surface_get_present_rectangles(VkIcdSurfaceBase *surface,
+@@ -410,6 +411,7 @@ wsi_metal_surface_get_present_rectangles(VkIcdSurfaceBase *surface,
  struct wsi_metal_image {
     struct wsi_image base;
     CAMetalDrawable *drawable;
 +   bool late_acquired;
  };
  
- struct wsi_metal_present_info {
-@@ -442,6 +444,10 @@ struct wsi_metal_swapchain {
+ /* The presents of a layer whose presented handler has not run yet. While a
+@@ -556,6 +558,10 @@ struct wsi_metal_swapchain {
      * wsi_device::metal::hdr10_linear_scale. */
     float pq_scale;
  
@@ -128,8 +128,8 @@ index 0acf0222b28..9eeb7769eda 100644
     struct wsi_metal_image images[0];
  };
  VK_DEFINE_NONDISP_HANDLE_CASTS(wsi_metal_swapchain, base.base, VkSwapchainKHR,
-@@ -664,6 +670,104 @@ wsi_cmd_blit_image_to_image(const struct wsi_swapchain *chain,
-    return result;
+@@ -938,6 +944,104 @@ wsi_metal_fetch_complete(void *present_info_ptr, CAMetalDrawable *drawable)
+    wsi_metal_release_present_info(present_info);
  }
  
 +static VkResult
@@ -191,7 +191,7 @@ index 0acf0222b28..9eeb7769eda 100644
 +
 +   CAMetalDrawable *drawable = NULL;
 +   for (int tries = 0; tries < 5 && !drawable; tries++)
-+      drawable = wsi_metal_layer_acquire_drawable(chain->surface->pLayer);
++      drawable = wsi_metal_layer_acquire_drawable(chain->layer);
 +   if (!drawable)
 +      return VK_ERROR_OUT_OF_DATE_KHR;
 +
@@ -233,17 +233,17 @@ index 0acf0222b28..9eeb7769eda 100644
  static VkResult
  wsi_metal_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
                                         const VkAcquireNextImageInfoKHR *info,
-@@ -671,6 +775,9 @@ wsi_metal_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
+@@ -945,6 +1049,9 @@ wsi_metal_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
  {
     struct wsi_metal_swapchain *chain =
        (struct wsi_metal_swapchain *)wsi_chain;
 +   if (chain->late_drawable)
 +      return wsi_metal_acquire_late_image(chain, info->timeout, image_index);
 +
-    struct timespec start_time, end_time;
-    struct timespec rel_timeout;
- 
-@@ -715,6 +822,8 @@ wsi_metal_swapchain_release_images(struct wsi_swapchain *wsi_chain,
+    struct wsi_metal_present_info *present_info = chain->present_info;
+    const uint64_t abs_timeout = os_time_get_absolute_timeout(info->timeout);
+    const uint64_t start = os_time_get_nano();
+@@ -1046,6 +1153,8 @@ wsi_metal_swapchain_release_images(struct wsi_swapchain *wsi_chain,
     const uint32_t queue_count = chain->base.blit.queue != NULL ? 1 :
                                  wsi->queue_family_count;
  
@@ -252,7 +252,7 @@ index 0acf0222b28..9eeb7769eda 100644
     for (uint32_t idx = 0; idx < count; idx++) {
        struct wsi_metal_image *image = &chain->images[indices[idx]];
  
-@@ -733,6 +842,11 @@ wsi_metal_swapchain_release_images(struct wsi_swapchain *wsi_chain,
+@@ -1064,6 +1173,11 @@ wsi_metal_swapchain_release_images(struct wsi_swapchain *wsi_chain,
           wsi_metal_release_drawable(image->drawable);
           image->drawable = NULL;
        }
@@ -264,19 +264,19 @@ index 0acf0222b28..9eeb7769eda 100644
     }
  
     return VK_SUCCESS;
-@@ -778,7 +892,9 @@ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
-    const uint64_t log_seq = wsi_metal_framelog_next();
-    if (log_seq)
-       wsi_metal_layer_add_framelog_handler(
--         image->drawable, log_seq, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
-+         image->drawable, log_seq,
-+         chain->late_drawable ? chain->present_start_ns
-+                              : clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+@@ -1246,7 +1360,9 @@ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+       const uint64_t log_seq = wsi_metal_framelog_next();
+       if (log_seq)
+          wsi_metal_layer_add_framelog_handler(
+-            image->drawable, log_seq, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
++            image->drawable, log_seq,
++            chain->late_drawable ? chain->present_start_ns
++                                 : clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
  
-    if (present_id && wsi_chain->present_wait_enabled) {
-       wsi_metal_retain_present_info(chain->present_info);
-@@ -798,6 +914,13 @@ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
-       wsi_metal_layer_present(&image->drawable);
+       /* Every present gets a handler: it says whether the present was shown,
+        * and a window whose handlers stop coming shows nothing. */
+@@ -1283,6 +1399,13 @@ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+       wsi_metal_layer_present(&image->drawable, min_duration);
     }
  
 +   if (chain->late_drawable) {
@@ -287,11 +287,11 @@ index 0acf0222b28..9eeb7769eda 100644
 +   }
 +
     uint32_t width = 0u, height = 0u;
-    wsi_metal_layer_size(chain->surface->pLayer, &width, &height);
+    wsi_metal_layer_size(chain->layer, &width, &height);
     bool is_optimal = (width == chain->extent.width && height == chain->extent.height);
-@@ -1087,6 +1210,15 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
-    chain->current_image_index = 0;
+@@ -1650,6 +1773,15 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
     chain->opaque_composition = opaque_composition;
+    chain->present_interval = 1;
     chain->pq_scale = pq_scale;
 +   VK_FROM_HANDLE(vk_device, vk_dev, device);
 +   const char *late = getenv("MESA_KK_LATE_DRAWABLE");
@@ -303,10 +303,10 @@ index 0acf0222b28..9eeb7769eda 100644
 +      chain->base.finish_present_blit = wsi_metal_finish_present_blit;
 +   }
  
-    chain->present_info = wsi_metal_create_present_info();
-    if (chain->present_info == NULL) {
+    /* The swapchain this one replaces on the same layer may still have
+     * drawables of the layer held by the compositor; both count them in one
 diff --git a/src/vulkan/wsi/wsi_common_private.h b/src/vulkan/wsi/wsi_common_private.h
-index 58b592a481c..f320c0f7dbe 100644
+index d7cb437fdb6..52be998b2eb 100644
 --- a/src/vulkan/wsi/wsi_common_private.h
 +++ b/src/vulkan/wsi/wsi_common_private.h
 @@ -307,6 +307,12 @@ struct wsi_swapchain {
@@ -322,3 +322,6 @@ index 58b592a481c..f320c0f7dbe 100644
     VkResult (*queue_present)(struct wsi_swapchain *swap_chain,
                               uint32_t image_index,
                               uint64_t present_id,
+-- 
+2.52.0
+

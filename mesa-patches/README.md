@@ -1,24 +1,26 @@
 # KosmicKrisp patches for NivoVK
 
-These 28 patches are the source of the KosmicKrisp Vulkan driver that ships in the NivoVK
+These 24 patches are the source of the KosmicKrisp Vulkan driver that ships in the NivoVK
 runtime (`share/nivovk/runtime/kk/lib/libvulkan_kosmickrisp.dylib`). They go on top of
-upstream Mesa:
+`athei/mesa` (`macos-patched`), which adds D3D12/`vkd3d-proton` support (sparse resources,
+64-bit atomics, custom border colors, device-generated commands, transform feedback) and
+macOS 27 fixes on top of upstream Mesa:
 
 | | |
 |---|---|
-| Mesa base commit | `6faf5977d56fb4d7b859a6047590e30b2573f811` (upstream `main`) |
+| Mesa base commit | `9931d345cf3` (`athei/mesa@macos-patched`) |
 | Build recipe | `bin/build-mesa.sh` from [Mach9](https://github.com/allquixotic/mach9), tag `arm64-11.20-4` |
-| NivoVK runtime | 0.2.0 (`runtime/kk/BUILD-INFO.txt` names the commit and driver SHA-256) |
+| NivoVK runtime | 0.3.0 (`runtime/kk/BUILD-INFO.txt` names the commit and driver SHA-256) |
 
-`BUILD-INFO.txt` in runtime 0.2.0 names our local commit `6bec6d3ffbb`. Applying these 28 patches
+`BUILD-INFO.txt` in runtime 0.3.0 names our local commit `521dfb99b9c`. Applying these 24 patches
 to the base commit gives that commit's code.
 
 ## Apply
 
 ```sh
-git clone https://gitlab.freedesktop.org/mesa/mesa.git
+git clone https://github.com/athei/mesa.git
 cd mesa
-git checkout 6faf5977d56fb4d7b859a6047590e30b2573f811
+git checkout 9931d345cf3
 git am /path/to/nivovk/mesa-patches/*.patch
 ```
 

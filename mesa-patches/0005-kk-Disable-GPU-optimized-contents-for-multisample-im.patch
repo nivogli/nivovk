@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From bff02b7e1b0de0547a2308e839d4d2c3d567f5ed Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Fri, 20 Nov 2026 14:58:05 +0300
-Subject: [PATCH 06/27] kk: Disable GPU-optimized contents for multisample
+Subject: [PATCH 05/24] kk: Disable GPU-optimized contents for multisample
  images
 
 Multisample attachments created with allowGPUOptimizedContents can come
@@ -34,11 +34,11 @@ Assisted-by: LLM
  5 files changed, 26 insertions(+), 4 deletions(-)
 
 diff --git a/src/kosmickrisp/vulkan/kk_debug.c b/src/kosmickrisp/vulkan/kk_debug.c
-index 9c6733070e9..baf036a49ed 100644
+index d062e771f58..2ef7422b8ce 100644
 --- a/src/kosmickrisp/vulkan/kk_debug.c
 +++ b/src/kosmickrisp/vulkan/kk_debug.c
-@@ -24,6 +24,7 @@ const struct debug_named_value experimental_flags[] = {
-    {"custom_border", KK_EXPERIMENTAL_CUSTOM_BORDER},
+@@ -23,6 +23,7 @@ const struct debug_named_value experimental_flags[] = {
+    {"all", UINT64_MAX},
     {"image_view_min_lod", KK_EXPERIMENTAL_IMAGE_VIEW_MIN_LOD},
     {"optimize_e5b9g9r9", KK_EXPERIMENTAL_OPTIMIZE_E5B9G9R9},
 +   {"optimize_multisample", KK_EXPERIMENTAL_OPTIMIZE_MULTISAMPLE},
@@ -46,10 +46,10 @@ index 9c6733070e9..baf036a49ed 100644
  };
  
 diff --git a/src/kosmickrisp/vulkan/kk_debug.h b/src/kosmickrisp/vulkan/kk_debug.h
-index 7ae416b15c3..c091740f2a8 100644
+index f1ed5bc672b..ab222aab0a5 100644
 --- a/src/kosmickrisp/vulkan/kk_debug.h
 +++ b/src/kosmickrisp/vulkan/kk_debug.h
-@@ -28,6 +28,9 @@ enum kk_experimental {
+@@ -27,6 +27,9 @@ enum kk_experimental {
     /* Using allowGPUOptimizedContents for this format causes
      * vkCmdCopyImage() tests in CTS to fail, but it is otherwise usable */
     KK_EXPERIMENTAL_OPTIMIZE_E5B9G9R9 = 1ull << 2,
@@ -60,10 +60,10 @@ index 7ae416b15c3..c091740f2a8 100644
  
  extern enum kk_experimental kk_mesa_experimental_flags;
 diff --git a/src/kosmickrisp/vulkan/kk_image.c b/src/kosmickrisp/vulkan/kk_image.c
-index dd4ad75a911..f03ba7a39ac 100644
+index d685c68c558..232b5226758 100644
 --- a/src/kosmickrisp/vulkan/kk_image.c
 +++ b/src/kosmickrisp/vulkan/kk_image.c
-@@ -544,10 +544,11 @@ kk_GetPhysicalDeviceImageFormatProperties2(
+@@ -616,10 +616,11 @@ kk_GetPhysicalDeviceImageFormatProperties2(
            * is the same both with and without host transfer usage */
           bool with_host_transfer = kk_image_layout_can_optimize(
              pdev, all_usage, pImageFormatInfo->tiling, pImageFormatInfo->flags,
@@ -78,7 +78,7 @@ index dd4ad75a911..f03ba7a39ac 100644
              with_host_transfer == without_host_transfer;
           host_props->identicalMemoryLayout = host_props->optimalDeviceAccess;
 diff --git a/src/kosmickrisp/vulkan/kk_image_layout.c b/src/kosmickrisp/vulkan/kk_image_layout.c
-index e31bd928c12..e8659d80dd1 100644
+index d4543ff2b7e..ad018584c0e 100644
 --- a/src/kosmickrisp/vulkan/kk_image_layout.c
 +++ b/src/kosmickrisp/vulkan/kk_image_layout.c
 @@ -78,7 +78,9 @@ vk_image_usage_flags_to_mtl_texture_usage(VkImageUsageFlags usage_flags,
@@ -119,9 +119,9 @@ index e31bd928c12..e8659d80dd1 100644
     layout->optimized_layout = kk_image_layout_can_optimize(
 -      pdev, usage, image->tiling, image->create_flags, format);
 +      pdev, usage, image->tiling, image->create_flags, image->samples, format);
-    layout->usage = vk_image_usage_flags_to_mtl_texture_usage(
-       usage, image->create_flags, supported_format->atomic);
-    layout->create_flags = image->create_flags;
+    const bool int64_views =
+       supported_format->mtl_pixel_format == MTL_PIXEL_FORMAT_R32G32_UINT &&
+       (usage & VK_IMAGE_USAGE_STORAGE_BIT) && image->samples == 1u &&
 diff --git a/src/kosmickrisp/vulkan/kk_image_layout.h b/src/kosmickrisp/vulkan/kk_image_layout.h
 index d997f97c15f..0578dc32f94 100644
 --- a/src/kosmickrisp/vulkan/kk_image_layout.h
@@ -134,3 +134,6 @@ index d997f97c15f..0578dc32f94 100644
                                    enum pipe_format format);
  
  void kk_image_layout_init(const struct kk_device *dev,
+-- 
+2.52.0
+

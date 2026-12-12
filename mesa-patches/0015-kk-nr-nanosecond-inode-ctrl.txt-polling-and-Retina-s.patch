@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+From 60d6bb4fce8b11ca68e9e20dbe15cc33bcb47a4c Mon Sep 17 00:00:00 2001
+From: nivogli <224451320+nivogli@users.noreply.github.com>
 Date: Mon, 23 Nov 2026 18:13:40 +0300
-Subject: [PATCH 19/27] kk/nr: nanosecond+inode ctrl.txt polling and
+Subject: [PATCH 15/24] kk/nr: nanosecond+inode ctrl.txt polling and
  Retina-sized default max W/H
 
 ---
@@ -60,3 +60,6 @@ index e4502749174..401a1e9a366 100644
           bool cur = env_default;
           FILE *f = fopen(path, "r");
           if (f) {
+-- 
+2.52.0
+

@@ -24,6 +24,8 @@
   NSPanel *win;
   NSString *ctrlPath;
   NSString *lutDir;
+  NSString *backendPath;
+  NSString *activeBackend;
   BOOL hasFsr4;
   BOOL hasAnr;   // ANR 2x needs the AMD ANR add-on runtime (build/anr_runtime_v20 in the FSR 4 root)
   BOOL hasMako;  // MAKO FG by Eugenio Segala (optional macOS runtime in Application Support/NivoVK/mako-fg)
@@ -124,14 +126,49 @@
   lbDet.stringValue    = [NSString stringWithFormat:@"%.2f", slDet.doubleValue];
   lbLutStr.stringValue = [NSString stringWithFormat:@"%.2f", slLutStr.doubleValue];
 
-  BOOL aneOn = (segAneMode.selectedSegment == 1);
+  // Only Mach9 Stock KK swaps out NivoVK's KosmicKrisp; D3DMetal 4 / WineD3D only override DirectX,
+  // so Vulkan games (and dual-API games running Vulkan) still use NivoVK KosmicKrisp live controls.
+  BOOL kkActive = ![activeBackend isEqualToString:@"mach9_kk"];
+  BOOL isD3dMetal = [activeBackend isEqualToString:@"d3dmetal"];
+  segUpscaler.enabled = kkActive;
+  segFg.enabled = kkActive;
+  segAneMode.enabled = kkActive;
+  popLut.enabled = kkActive;
+  slSat.enabled = kkActive;
+  slCon.enabled = kkActive;
+  slDet.enabled = kkActive;
+
+  BOOL aneOn = kkActive && (segAneMode.selectedSegment == 1);
   slStr.enabled = aneOn; slTone.enabled = aneOn; slGi.enabled = aneOn; slSpec.enabled = aneOn;
-  BOOL makoOn = (segFg.selectedSegment == 3 && hasMako);
+  BOOL makoOn = kkActive && (segFg.selectedSegment == 3 && hasMako);
   segMakoFactor.enabled = makoOn;
   segMakoFlow.enabled   = makoOn;
   segMakoPeriod.enabled = makoOn;
-  BOOL lutOn = (popLut.indexOfSelectedItem > 0);
+  BOOL lutOn = kkActive && (popLut.indexOfSelectedItem > 0);
   slLutStr.enabled = lutOn;
+
+  if (!kkActive) {
+    win.title = @"NivoVK Panel — Mach9 Stock KK (Inactive)";
+    lbStatus.stringValue = @"Mach9 Stock KK — NivoVK hooks disabled";
+    lbStatus.textColor = [NSColor colorWithRed:0.95 green:0.72 blue:0.35 alpha:1.0];
+  } else if (isD3dMetal) {
+    win.title = @"NivoVK Panel (Vulkan / KK)";
+    lbStatus.stringValue = @"D3DMetal 4 (DX12) · Panel applies to Vulkan";
+    lbStatus.textColor = [NSColor colorWithRed:0.95 green:0.78 blue:0.42 alpha:1.0];
+  } else {
+    win.title = @"NivoVK Panel";
+    lbStatus.textColor = [NSColor colorWithWhite:0.58 alpha:1.0];
+  }
+}
+
+- (void)loadBackendIfChanged {
+  NSString *raw = [NSString stringWithContentsOfFile:backendPath encoding:NSUTF8StringEncoding error:nil];
+  NSString *be = raw ? [[raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString] : @"auto";
+  if (!be.length) be = @"auto";
+  if (![be isEqualToString:activeBackend ?: @""]) {
+    activeBackend = be;
+    [self updateLabels];
+  }
 }
 
 - (void)loadCtrlIfChanged {
@@ -285,6 +322,8 @@
   ctrlPath = (envCtrl && envCtrl[0]) ? @(envCtrl) : [support stringByAppendingPathComponent:@"ctrl.txt"];
   const char *envLut = getenv("NIVOVK_LUTS_DIR");
   lutDir = (envLut && envLut[0]) ? @(envLut) : [support stringByAppendingPathComponent:@"luts"];
+  backendPath = [support stringByAppendingPathComponent:@"active_backend"];
+  activeBackend = @"auto";
 
   NSString *fsrMeta = [support stringByAppendingPathComponent:@"fsr4/fsr4_meta.json"];
   const char *fsrLibEnv = getenv("MESA_KK_FSR4_LIB");
@@ -450,11 +489,13 @@
   } else {
     [self writeCtrl];
   }
+  [self loadBackendIfChanged];
   [self updateLabels];
 
   syncTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t) {
     (void)t;
     [self loadCtrlIfChanged];
+    [self loadBackendIfChanged];
   }];
 
   [win makeKeyAndOrderFront:nil];

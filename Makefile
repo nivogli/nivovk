@@ -24,7 +24,7 @@ $(BUILD_DIR)/nivovk-panel: src/nivovk_panel.m | $(BUILD_DIR)
 	codesign --force --sign - $@
 
 install: all
-	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/share/nivovk/assets $(DESTDIR)$(PREFIX)/share/nivovk/luts $(DESTDIR)$(PREFIX)/share/nivovk/dlss/nvlayer $(DESTDIR)$(PREFIX)/share/nivovk/dlss/ngxcore
+	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/share/nivovk/assets $(DESTDIR)$(PREFIX)/share/nivovk/luts $(DESTDIR)$(PREFIX)/share/nivovk/dlss/nvlayer $(DESTDIR)$(PREFIX)/share/nivovk/dlss/ngxcore $(DESTDIR)$(PREFIX)/share/nivovk/dlss/nvapi
 	install -m 755 $(BUILD_DIR)/nivovk $(DESTDIR)$(PREFIX)/bin/nivovk
 	install -m 755 $(BUILD_DIR)/nivovk-panel $(DESTDIR)$(PREFIX)/bin/nivovk-panel
 	install -m 644 assets/nivovk-icon.png $(DESTDIR)$(PREFIX)/share/nivovk/assets/nivovk-icon.png
@@ -34,6 +34,7 @@ install: all
 	install -m 755 dlss/nvlayer/libVkLayer_enshrouded_nvidia_id.dylib $(DESTDIR)$(PREFIX)/share/nivovk/dlss/nvlayer/
 	install -m 644 dlss/ngxcore/_nvngx.dll $(DESTDIR)$(PREFIX)/share/nivovk/dlss/ngxcore/
 	install -m 644 dlss/ngxcore/ngxtrust.exe $(DESTDIR)$(PREFIX)/share/nivovk/dlss/ngxcore/
+	install -m 644 dlss/nvapi/nvapi64.dll $(DESTDIR)$(PREFIX)/share/nivovk/dlss/nvapi/
 
 clean:
 	rm -rf $(BUILD_DIR)

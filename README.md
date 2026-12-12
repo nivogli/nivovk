@@ -6,13 +6,16 @@
 
 **NivoVK** is an open-source, Homebrew-distributed launcher and live control panel for running Windows Vulkan (and DX12/DX11 via Vulkan) games on Apple Silicon Macs using **KosmicKrisp**, **Mach9 + FEX**, **MetalFX**, **Open NivoANE v1.0**, and optional **FSR 4.1.2**, **ANR 2×**, and **MAKO FG** (1-click downloads).
 
-> **Status: `v0.2.0`**
-> **What’s new in `v0.2.0`:**
-> - **Universal MAKO FG (by Eugenio Segala):** Optional 1-click download (`Get MAKO…` / `nivovk get-mako`) of the unmodified Apple Silicon MAKO FG runtime (pinned commit + SHA-256), supporting **2× and 4×** frame generation across **SDR and HDR10** for Vulkan games via an out-of-process Mach service (`io.nivovk.mako-fg`) — no DLSS hook required.
-> - **Live MAKO FG Panel Controls:** Switch `MAKO FG` on/off and adjust **Factor (`2×`/`4×`)**, **Flow (`0.5`/`0.8`/`1.0`)**, and **Period (`Qual`/`Bal`/`Perf`/`Extra`)** live in-game (defaults to **`2× · Flow 1.0 · Qual`**).
-> - **Clean uninstall & diagnostics:** Added `nivovk remove-mako` and MAKO FG SHA-256 verification in `nivovk doctor`.
+> **Status: `v0.3.0`**
+> **What’s new in `v0.3.0`:**
+> - **KosmicKrisp rebased onto `athei/mesa@macos-patched`:** Adds sparse resource support (`sparseBinding`, unlocking DX12 Feature Level `12_0` via `vkd3d-proton`) alongside all NivoVK performance patches, Open NivoANE v1.0, FSR 4.1.2, and MAKO FG.
+> - **Mach9 `v0.7.0` (Wine 12.0-rc1 ARM64EC):** Automatically selected on macOS 27+ (macOS 26 stays on `v0.4.0`).
+> - **Optional BYO Apple GPTK 4 DMG importer (`GPTK 4…` / `nivovk import-gptk4 <dmg>`):** Import your own Apple-downloaded Game Porting Toolkit 4.0 beta 4+ DMG locally (zero Apple binaries shipped) to unlock **D3DMetal 4** (per-game DX12/DX11 backend, scoped cleanly so Steam stays on DXMT) and Apple's **CrossArchitecture** ARM64EC CPU translator (`FEX` | `CrossArch`).
+> - **Per-Game Backend & CPU selectors + `ⓘ` info:** Choose `Auto`, `D3DMetal 4 (GPTK 4)`, `Mach9 Stock KK`, or `WineD3D` and `FEX` or `CrossArch` per game, with live backend awareness in `nivovk-panel`.
+> - **Built-in Update Checker:** Optional 24-hour auto-check plus a single **Check Updates / Update / Update Wine** button (`nivovk check-update`).
+> - **Streamline DLSS support:** Clean-room Apache-2.0 `nvapi64.dll` and Vulkan `VK_NV_low_latency`/`VK_NV_low_latency2` stubs for Streamline DLSS games (verified in Path of Exile 2).
 >
-> **Updating from `v0.1.0`:** Run `brew update && brew upgrade nivovk`. Your Wine prefix, Steam games, saves, settings, FSR 4, and LUTs in `~/Library/Application Support/NivoVK/` stay untouched. Then click **Get MAKO…** in the Launcher (or run `nivovk get-mako`) to enable MAKO FG.
+> **Updating from `v0.2.0`:** Run `brew update && brew upgrade nivovk` (or click **Check Updates → Update** in the Launcher). Your Wine prefix, Steam games, saves, settings, FSR 4, MAKO FG, and LUTs in `~/Library/Application Support/NivoVK/` stay untouched.
 
 > **Why Homebrew (no `.app` bundle)?**
 > Unsigned macOS `.app` downloads trigger Gatekeeper warnings and ask users to run `xattr -cr`. NivoVK is designed to ship as a readable Homebrew formula with pinned SHA-256 checksums, zero `sudo`, zero quarantine workarounds, and zero proprietary DLLs.
@@ -73,16 +76,19 @@ Do not use sudo and do not modify any existing CrossOver bottles or Steam instal
 ## What’s Included
 
 ### 1. Launcher (`nivovk`)
-Lightweight native macOS dark window + CLI (`nivovk setup | doctor | steam | play <appid> | get-fsr4 | import-fsr4 <dll> | get-mako | remove-mako | panel | dlss <on|off>`):
+Lightweight native macOS dark window + CLI (`nivovk setup | doctor | steam | play <appid> | check-update | get-fsr4 | import-fsr4 <dll> | get-mako | remove-mako | import-gptk4 <dmg> | panel | dlss <on|off>`):
 - **Isolated Steam Prefix:** Creates a clean Wine prefix at `~/Library/Application Support/NivoVK/prefix/` (never touches CrossOver bottles or existing Steam installs).
 - **Auto-Detected Game Library:** Scans `steamapps/appmanifest_*.acf` and `libraryfolders.vdf` (automatically finds games on external SSDs too).
 - **Per-Game Launch Options:**
+  - **Graphics Backend (`ⓘ`):** `Auto` (NivoVK KosmicKrisp + vkd3d-proton + DXMT) | `D3DMetal 4 (GPTK 4)` *(after BYO DMG import)* | `Mach9 Stock KK` | `WineD3D`
+  - **CPU Translator (`ⓘ`):** `FEX` (default) | `CrossArch` *(Apple CrossArchitecture.framework, after BYO GPTK 4 DMG import)*
   - **Metal HUD:** `Off` | `Slim FPS` | `Full` *(toggle in-game anytime with `Shift+F9`)*
   - **Retina Mode:** `On` | `Off`
   - **HDR Linear (FP16):** `On` | `Off`
-  - **DLSS → MetalFX / FSR 4 / ANR Hook:** `Off` (default) | `On` *(opt-in: enables NVIDIA GPU ID spoofing + NGX stub for DLSS Vulkan games like Enshrouded; leave **Off** on games with kernel/online anti-cheat)*
+  - **DLSS → MetalFX / FSR 4 / ANR Hook:** `Off` (default) | `On` *(opt-in: enables NVIDIA GPU ID spoofing + clean-room NGX/NVAPI stand-in for DLSS Vulkan games, or Apple `D3DM_ENABLE_METALFX=1` under D3DMetal 4; leave **Off** on games with kernel/online anti-cheat)*
   - **MAKO FG (Universal):** `Off` (default) | `On` *(opt-in: enables out-of-process MAKO FG at WSI present time for SDR & HDR10 Vulkan games)*
   - **Extra Launch Args**
+- **Built-in Update Checker:** Optional 24-hour auto-check + 1-click **Update / Update Wine** button.
 
 ### 2. Live Control Panel (`nivovk-panel`)
 Slim floating dark HUD with zero preset bloat or debug clutter:
@@ -139,6 +145,12 @@ Tested on an M5 Pro MacBook Pro with NivoVK's DLSS option `On` and Open NivoANE 
 
 VSync and automatic render scale matter most: with VSync on, frame rates that miss the display rate fall to half of it (for example a 30 fps lock), and automatic render scale hides how much headroom you really have.
 
+## Optional: Apple GPTK 4 (BYO DMG — D3DMetal 4 & CrossArchitecture)
+If you have downloaded Apple's **Game Porting Toolkit 4.0 beta 4+** DMG from Apple Developer, click **GPTK 4…** in the Launcher (or run `nivovk import-gptk4 /path/to/Game_Porting_Toolkit_4.0_beta_4.dmg`).
+1. NivoVK mounts your local DMG read-only, extracts the ARM64EC **D3DMetal 4** and **CrossArchitecture** libraries into `~/Library/Application Support/NivoVK/gptk4/`, and unmounts the DMG. Zero Apple binaries are shipped or downloaded by NivoVK.
+2. **D3DMetal 4 (GPTK 4)** unlocks in the per-game **Backend** dropdown — ideal for heavy DX12 / UE5 games (scoped strictly to the launched game via Mach9 `compatdb`, so Steam stays on DXMT). Note: KosmicKrisp hooks (Open NivoANE, FSR 4, MAKO FG) apply to Vulkan rendering; DX12 under D3DMetal 4 uses Apple's native MetalFX (`D3DM_ENABLE_METALFX=1` when DLSS Hook is On).
+3. **CrossArch** unlocks in the per-game **CPU** selector (`FEX` | `CrossArch`) — Apple's native ARM64EC x86-64 translator, usable with both KosmicKrisp Vulkan and D3DMetal 4 games.
+
 ## Optional: MAKO FG by Eugenio Segala (1-click download)
 Click **Get MAKO…** in the Launcher (or run `nivovk get-mako`).
 1. NivoVK downloads the unmodified Apple Silicon MAKO FG runtime (~1.9 MB) directly from Eugenio Segala's pinned Hugging Face commit (`54e08490`, `MAKO-FG-macos-arm64.zip`).
@@ -170,7 +182,8 @@ Where the data comes from: fsr4-native-macos is MIT-licensed code. The FSR 4.1.2
 
 | Game | API | Status | Notes |
 |---|---|---|---|
-| **Enshrouded** | Vulkan | Verified | Full KosmicKrisp + MetalFX / FSR 4.1.2 + ANR 2× / MAKO FG 2×/4× + Open NivoANE v1.0 |
+| **Enshrouded** | Vulkan | Verified | Full KosmicKrisp + MetalFX / FSR 4.1.2 + ANR 2× / MAKO FG 2×/4× + Open NivoANE v1.0 (FEX & CrossArch) |
+| **Path of Exile 2** | Vulkan & DX12 | Verified | Vulkan: DLSS (Streamline) → MetalFX + HDR + MAKO FG. DX12: D3DMetal 4 + CrossArch (BYO GPTK 4) |
 
 *Tested another Vulkan game on NivoVK? Open an issue or discussion to add it to the table.*
 
@@ -197,7 +210,8 @@ Where the data comes from: fsr4-native-macos is MIT-licensed code. The FSR 4.1.2
 - **Mach9 Wine & FEX:** not shipped by NivoVK. `nivovk setup` downloads Mach9's own release, pinned by SHA-256. Wine is LGPL-2.1-or-later and FEX is MIT; the other parts bundled in Mach9's release carry their own licences (see Mach9's repository).
 - **FSR 4.1.2:** not shipped by NivoVK; downloaded on request from fsr4-native-macos (see "FSR 4.1.2" above).
 - **MAKO FG by Eugenio Segala:** not shipped by NivoVK; downloaded unmodified on request from [eugeniosegala/MAKO-FG](https://huggingface.co/eugeniosegala/MAKO-FG) under [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/) and MAKO FG's non-commercial runtime terms (not covered by Apache-2.0). NivoVK's own XPC client protocol declarations are published with Eugenio Segala's permission.
-- **Zero proprietary binaries:** No AMD, NVIDIA, or CrossOver files are included.
+- **Apple GPTK 4 (`D3DMetal.framework` & `CrossArchitecture.framework`):** not shipped or downloaded by NivoVK; strictly user-supplied local DMG import (`nivovk import-gptk4`) under Apple's Game Porting Toolkit licence.
+- **Zero proprietary binaries:** No Apple, AMD, NVIDIA, or CrossOver files are included.
 
 ---
 

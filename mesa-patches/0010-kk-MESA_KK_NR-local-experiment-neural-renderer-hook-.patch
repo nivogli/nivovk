@@ -1,10 +1,10 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+From dc4b07ad5ca51833ad7ee5d3104f8a59d42f8e95 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <nivogli@users.noreply.github.com>
 Date: Mon, 23 Nov 2026 02:50:04 +0300
-Subject: [PATCH 14/27] kk: MESA_KK_NR local experiment, neural renderer hook
+Subject: [PATCH 10/24] kk: MESA_KK_NR local experiment, neural renderer hook
  after MetalFX (dlopen, off by default)
 
-Assisted-by: LLM
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
 ---
  src/kosmickrisp/bridge/meson.build      |   2 +
  src/kosmickrisp/bridge/mtl_nr.h         |  35 +++++++
@@ -18,20 +18,20 @@ Assisted-by: LLM
  create mode 100644 src/kosmickrisp/bridge/stubs/mtl_nr.c
 
 diff --git a/src/kosmickrisp/bridge/meson.build b/src/kosmickrisp/bridge/meson.build
-index 782df2891c5..afd2aae80e6 100644
+index 4a2fd36aa59..e98cd6df480 100644
 --- a/src/kosmickrisp/bridge/meson.build
 +++ b/src/kosmickrisp/bridge/meson.build
-@@ -21,6 +21,7 @@ if host_machine.system() == 'darwin'
+@@ -20,6 +20,7 @@ if host_machine.system() == 'darwin'
+     'mtl_encoder.m',
      'mtl_heap.m',
-     'mtl_icb.m',
      'mtl_metalfx.m',
 +    'mtl_nr.m',
      'mtl_render_state.m',
      'mtl_residency_set.m',
      'mtl_sampler.m',
-@@ -41,6 +42,7 @@ else
+@@ -39,6 +40,7 @@ else
+     'stubs/mtl_encoder.c',
      'stubs/mtl_heap.c',
-     'stubs/mtl_icb.c',
      'stubs/mtl_metalfx.c',
 +    'stubs/mtl_nr.c',
      'stubs/mtl_render_state.c',
@@ -279,10 +279,10 @@ index d30b0583073..1744d371e05 100644
     if (dev->mfx.fence)
        mtl_release(dev->mfx.fence);
 diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
-index cfe3084b601..9d4575e904b 100644
+index 77f5f9afd6c..ed916516699 100644
 --- a/src/kosmickrisp/vulkan/kk_device.h
 +++ b/src/kosmickrisp/vulkan/kk_device.h
-@@ -136,6 +136,9 @@ struct kk_device {
+@@ -181,6 +181,9 @@ struct kk_device {
        uint64_t push_v2_calls;
        PFN_vkCmdPushConstants next_push_constants;
        PFN_vkCmdPushConstants2KHR next_push_constants2;
@@ -292,3 +292,6 @@ index cfe3084b601..9d4575e904b 100644
     } mfx;
  };
  
+-- 
+2.52.0
+

@@ -1,7 +1,7 @@
-From 6bec6d3ffbbf795f0b865cdee88055985205af79 Mon Sep 17 00:00:00 2001
+From b9d43667961b84cdedf4d94625421dc37cc2a5da Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 17:37:32 +0300
-Subject: [PATCH 28/28] kk/wsi: add opt-in out-of-process MAKO FG present hook
+Subject: [PATCH 22/24] kk/wsi: add opt-in out-of-process MAKO FG present hook
  (MESA_KK_MAKO_FG=1)
 
 ---
@@ -13,33 +13,33 @@ Subject: [PATCH 28/28] kk/wsi: add opt-in out-of-process MAKO FG present hook
  src/kosmickrisp/vulkan/kk_cmd_interp.c     |    4 +-
  src/kosmickrisp/vulkan/kk_wsi.c            |   56 +
  src/vulkan/wsi/wsi_common.h                |   14 +
- src/vulkan/wsi/wsi_common_metal.c          |  127 +-
- 9 files changed, 1551 insertions(+), 9 deletions(-)
+ src/vulkan/wsi/wsi_common_metal.c          |  133 ++-
+ 9 files changed, 1556 insertions(+), 10 deletions(-)
  create mode 100644 src/kosmickrisp/bridge/mtl_mako_fg.h
  create mode 100644 src/kosmickrisp/bridge/mtl_mako_fg.m
  create mode 100644 src/kosmickrisp/bridge/stubs/mtl_mako_fg.c
 
 diff --git a/src/kosmickrisp/bridge/meson.build b/src/kosmickrisp/bridge/meson.build
-index afd2aae80e6..58f9b4846a5 100644
+index e98cd6df480..a30858d58fd 100644
 --- a/src/kosmickrisp/bridge/meson.build
 +++ b/src/kosmickrisp/bridge/meson.build
-@@ -20,6 +20,7 @@ if host_machine.system() == 'darwin'
+@@ -19,6 +19,7 @@ if host_machine.system() == 'darwin'
+     'mtl_device.m',
      'mtl_encoder.m',
      'mtl_heap.m',
-     'mtl_icb.m',
 +    'mtl_mako_fg.m',
      'mtl_metalfx.m',
      'mtl_nr.m',
      'mtl_render_state.m',
-@@ -41,6 +42,7 @@ else
+@@ -39,6 +40,7 @@ else
+     'stubs/mtl_device.c',
      'stubs/mtl_encoder.c',
      'stubs/mtl_heap.c',
-     'stubs/mtl_icb.c',
 +    'stubs/mtl_mako_fg.c',
      'stubs/mtl_metalfx.c',
      'stubs/mtl_nr.c',
      'stubs/mtl_render_state.c',
-@@ -61,7 +63,7 @@ mtl_bridge_dependencies = [
+@@ -59,7 +61,7 @@ mtl_bridge_dependencies = [
  if host_machine.system() == 'darwin'
    mtl_bridge_dependencies += dependency(
      'appleframeworks',
@@ -1468,7 +1468,7 @@ index 0492cc007a5..fa8a952639c 100644
        it->enabled = it->images != NULL;
        it->reset_pending = true;
 diff --git a/src/kosmickrisp/vulkan/kk_wsi.c b/src/kosmickrisp/vulkan/kk_wsi.c
-index 6e927f7b603..0d7f350fb94 100644
+index bae915f22e5..3bbf34081b3 100644
 --- a/src/kosmickrisp/vulkan/kk_wsi.c
 +++ b/src/kosmickrisp/vulkan/kk_wsi.c
 @@ -19,6 +19,7 @@
@@ -1479,7 +1479,7 @@ index 6e927f7b603..0d7f350fb94 100644
  #include "kosmickrisp/bridge/mtl_nr.h"
  
  static PFN_vkVoidFunction
-@@ -285,6 +286,56 @@ kk_note_hdr_image(VkDevice device, VkImage vk_image, void *swapchain)
+@@ -279,6 +280,56 @@ kk_note_hdr_image(VkDevice device, VkImage vk_image, void *swapchain)
     p_atomic_inc(&dev->interp.hdr_images);
  }
  
@@ -1536,10 +1536,10 @@ index 6e927f7b603..0d7f350fb94 100644
  VkResult
  kk_init_wsi(struct kk_physical_device *pdev)
  {
-@@ -304,6 +355,11 @@ kk_init_wsi(struct kk_physical_device *pdev)
+@@ -297,6 +348,11 @@ kk_init_wsi(struct kk_physical_device *pdev)
+    wsi->metal.encode_drawable_present = kk_encode_drawable_present;
     wsi->metal.note_hdr_image = kk_note_hdr_image;
     wsi->metal.cmd_blit_image = kk_wsi_cmd_blit_image;
-    wsi->metal.get_mtl4_command_queue = kk_get_mtl4_command_queue;
 +   wsi->metal.mako_enabled = kk_mako_enabled;
 +   wsi->metal.mako_create = kk_mako_create;
 +   wsi->metal.mako_image_busy = kk_mako_image_busy;
@@ -1549,7 +1549,7 @@ index 6e927f7b603..0d7f350fb94 100644
        /* Reference white in nits, the level that maps to 1.0 on the layer. */
        const int64_t white_nits =
 diff --git a/src/vulkan/wsi/wsi_common.h b/src/vulkan/wsi/wsi_common.h
-index 459c64b179c..8060251710f 100644
+index 079e024fbcc..7f054ee531f 100644
 --- a/src/vulkan/wsi/wsi_common.h
 +++ b/src/vulkan/wsi/wsi_common.h
 @@ -179,6 +179,20 @@ struct wsi_device {
@@ -1574,10 +1574,10 @@ index 459c64b179c..8060251710f 100644
  
  
 diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
-index 1b1a5b46237..c78c84857fd 100644
+index a0cb3f3d697..2fbda9af7d4 100644
 --- a/src/vulkan/wsi/wsi_common_metal.c
 +++ b/src/vulkan/wsi/wsi_common_metal.c
-@@ -450,7 +450,10 @@ struct wsi_metal_swapchain {
+@@ -564,7 +564,10 @@ struct wsi_metal_swapchain {
     bool late_drawable;
     VkResult late_error;
     uint64_t present_start_ns;
@@ -1588,7 +1588,7 @@ index 1b1a5b46237..c78c84857fd 100644
  
     struct wsi_metal_image images[0];
  };
-@@ -564,6 +567,12 @@ wsi_cmd_blit_image_to_image(const struct wsi_swapchain *chain,
+@@ -739,6 +742,12 @@ wsi_cmd_blit_image_to_image(const struct wsi_swapchain *chain,
           .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
        };
        wsi->BeginCommandBuffer(image->blit.cmd_buffers[i], &begin_info);
@@ -1599,9 +1599,9 @@ index 1b1a5b46237..c78c84857fd 100644
 +         continue;
 +      }
  
-       VkImageMemoryBarrier img_mem_barriers[] = {
-          {
-@@ -693,6 +702,9 @@ wsi_metal_acquire_late_image(struct wsi_metal_swapchain *chain,
+       /* An image acquired without a drawable is presented to nothing, and
+        * the present still submits this command buffer. */
+@@ -967,6 +976,9 @@ wsi_metal_acquire_late_image(struct wsi_metal_swapchain *chain,
           struct wsi_metal_image *image = &chain->images[i];
           if (image->late_acquired)
              continue;
@@ -1611,7 +1611,7 @@ index 1b1a5b46237..c78c84857fd 100644
           VkFence fence = chain->base.fences[i];
           result = fence == VK_NULL_HANDLE ? VK_SUCCESS :
              wsi->GetFenceStatus(chain->base.device, fence);
-@@ -732,6 +744,10 @@ wsi_metal_prepare_present(struct wsi_swapchain *wsi_chain, uint32_t image_index)
+@@ -1006,6 +1018,10 @@ wsi_metal_prepare_present(struct wsi_swapchain *wsi_chain, uint32_t image_index)
     struct wsi_metal_swapchain *chain = (struct wsi_metal_swapchain *)wsi_chain;
     struct wsi_metal_image *image = &chain->images[image_index];
     chain->present_start_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -1622,8 +1622,8 @@ index 1b1a5b46237..c78c84857fd 100644
  
     CAMetalDrawable *drawable = NULL;
     for (int tries = 0; tries < 5 && !drawable; tries++)
-@@ -955,6 +971,38 @@ wsi_metal_present_complete(void *present_info_ptr, uint64_t present_id)
-    wsi_metal_release_present_info(present_info);
+@@ -1411,6 +1427,43 @@ wsi_metal_swapchain_hold_unshown(struct wsi_metal_swapchain *chain,
+    chain->unshown_release_ns = at;
  }
  
 +struct wsi_metal_mako_cb_ctx {
@@ -1644,15 +1644,20 @@ index 1b1a5b46237..c78c84857fd 100644
 +         wsi_metal_layer_add_framelog_handler((CAMetalDrawable *)drawable,
 +                                              ctx->log_seq, ctx->submit_ns);
 +      if (ctx->present_id) {
-+         wsi_metal_retain_present_info(ctx->present_info);
++         struct wsi_metal_present_info *present_info = ctx->present_info;
++         mtx_lock(&present_info->hold->mutex);
++         if (!present_info->hold->outstanding++)
++            present_info->hold->last_progress_ns = os_time_get_nano();
++         mtx_unlock(&present_info->hold->mutex);
++         wsi_metal_retain_present_info(present_info);
 +         wsi_metal_layer_add_presented_handler((CAMetalDrawable *)drawable,
 +                                               wsi_metal_present_complete,
-+                                               ctx->present_info,
-+                                               ctx->present_id);
++                                               present_info,
++                                               ctx->present_id, false);
 +      }
 +   } else if (ctx->present_id) {
-+      wsi_metal_retain_present_info(ctx->present_info);
-+      wsi_metal_present_complete(ctx->present_info, ctx->present_id);
++      wsi_metal_present_info_complete(ctx->present_info, ctx->present_id,
++                                      false, 0.0, false);
 +   }
 +   wsi_metal_release_present_info(ctx->present_info);
 +   free(ctx);
@@ -1661,10 +1666,11 @@ index 1b1a5b46237..c78c84857fd 100644
  static VkResult
  wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
                                       uint32_t image_index,
-@@ -969,11 +1017,58 @@ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
-    struct wsi_metal_image *image = &chain->images[image_index];
+@@ -1432,16 +1485,62 @@ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+    const double min_duration = wsi_metal_swapchain_min_present_duration(chain);
+    const bool paced = min_duration > 0.0;
  
-    const uint64_t log_seq = wsi_metal_framelog_next();
++   const uint64_t log_seq = wsi_metal_framelog_next();
 +   const uint64_t submit_ns = chain->late_drawable ? chain->present_start_ns
 +                                                   : clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 +
@@ -1693,13 +1699,12 @@ index 1b1a5b46237..c78c84857fd 100644
 +         cb_ctx->log_seq = log_seq;
 +         cb_ctx->submit_ns = submit_ns;
 +      } else if (pid) {
-+         wsi_metal_retain_present_info(chain->present_info);
-+         wsi_metal_present_complete(chain->present_info, pid);
++         wsi_metal_present_info_complete(chain->present_info, pid, false, 0.0, false);
 +      }
 +
 +      wsi_chain->wsi->metal.mako_enqueue_present(
 +         chain->mako, chain->base.device, image->base.image, image_index,
-+         (void *)chain->surface->pLayer, raw_pdt_s, hz_dt,
++         (void *)chain->layer, raw_pdt_s, hz_dt,
 +         0.0, allow_fg, wsi_metal_mako_on_real_drawable, NULL, cb_ctx);
 +
 +      if (chain->late_drawable) {
@@ -1710,21 +1715,26 @@ index 1b1a5b46237..c78c84857fd 100644
 +      }
 +
 +      uint32_t width = 0u, height = 0u;
-+      wsi_metal_layer_size(chain->surface->pLayer, &width, &height);
++      wsi_metal_layer_size(chain->layer, &width, &height);
 +      bool is_optimal = (width == chain->extent.width && height == chain->extent.height);
 +      return is_optimal ? VK_SUCCESS : VK_SUBOPTIMAL_KHR;
 +   }
 +
-    if (log_seq)
--      wsi_metal_layer_add_framelog_handler(
--         image->drawable, log_seq,
--         chain->late_drawable ? chain->present_start_ns
--                              : clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
-+      wsi_metal_layer_add_framelog_handler(image->drawable, log_seq, submit_ns);
+    if (!wsi_chain->present_wait_enabled)
+       present_id = 0;
  
-    if (present_id && wsi_chain->present_wait_enabled) {
-       wsi_metal_retain_present_info(chain->present_info);
-@@ -1164,6 +1259,11 @@ wsi_metal_swapchain_destroy(struct wsi_swapchain *wsi_chain,
+    if (image->drawable) {
+-      const uint64_t log_seq = wsi_metal_framelog_next();
+       if (log_seq)
+-         wsi_metal_layer_add_framelog_handler(
+-            image->drawable, log_seq,
+-            chain->late_drawable ? chain->present_start_ns
+-                                 : clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
++         wsi_metal_layer_add_framelog_handler(image->drawable, log_seq, submit_ns);
+ 
+       /* Every present gets a handler: it says whether the present was shown,
+        * and a window whose handlers stop coming shows nothing. */
+@@ -1718,6 +1817,11 @@ wsi_metal_swapchain_destroy(struct wsi_swapchain *wsi_chain,
     struct wsi_metal_swapchain *chain =
        (struct wsi_metal_swapchain *)wsi_chain;
  
@@ -1733,10 +1743,10 @@ index 1b1a5b46237..c78c84857fd 100644
 +      chain->mako = NULL;
 +   }
 +
+    wsi_metal_swapchain_wait_for_presents(chain);
+ 
     for (uint32_t i = 0; i < chain->base.image_count; i++) {
-       struct wsi_metal_image *image = &chain->images[i];
-       if (image->drawable) {
-@@ -1305,10 +1405,21 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+@@ -1868,10 +1972,21 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
     const char *interp = getenv("MESA_KK_MFX_INTERP");
     const char *mfx = getenv("MESA_KK_MFX");
     const char *nr_gen = getenv("MESA_KK_NR_GENERIC");
@@ -1760,7 +1770,7 @@ index 1b1a5b46237..c78c84857fd 100644
        !(pCreateInfo->flags & VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT) &&
        !vk_dev->enabled_extensions.GOOGLE_display_timing;
     chain->interp_enabled &= chain->late_drawable;
-@@ -1368,6 +1479,10 @@ fail_init_images:
+@@ -1964,6 +2079,10 @@ fail_init_images:
     wsi_metal_release_present_info(chain->present_info);
  
  fail_present_info:
@@ -1768,9 +1778,9 @@ index 1b1a5b46237..c78c84857fd 100644
 +      wsi_device->metal.mako_destroy(chain->mako);
 +      chain->mako = NULL;
 +   }
+    wsi_metal_layer_release(chain->layer);
     wsi_swapchain_finish(&chain->base);
  
- fail_chain_alloc:
 -- 
 2.52.0
 

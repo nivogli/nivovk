@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 7d1f2b31e510330c493c1daf06bd2ddd5ae9b8de Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Wed, 18 Nov 2026 07:51:11 +0300
-Subject: [PATCH 12/27] [local] frame logger and pipeline-cache identity (KKb3)
+Subject: [PATCH 09/24] [local] frame logger and pipeline-cache identity (KKb3)
 
 (cherry picked from commit 36c282b0957a540b5cb115ec5efb5d240ec49137)
 ---
@@ -14,7 +14,7 @@ Subject: [PATCH 12/27] [local] frame logger and pipeline-cache identity (KKb3)
  create mode 100644 src/vulkan/wsi/kk_perf_variant.h
 
 diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
-index a20fae3b08c..83109ee5b6c 100644
+index ada79b097f4..00cc0a508f0 100644
 --- a/src/kosmickrisp/vulkan/kk_physical_device.c
 +++ b/src/kosmickrisp/vulkan/kk_physical_device.c
 @@ -6,6 +6,7 @@
@@ -25,7 +25,7 @@ index a20fae3b08c..83109ee5b6c 100644
  
  #include "kk_debug.h"
  #include "kk_entrypoints.h"
-@@ -981,6 +982,9 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
+@@ -1043,6 +1044,9 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
                         sizeof(pdev->settings.disabled_workarounds));
     _mesa_blake3_update(&blake3_ctx, &pdev->settings.wa21_widen_form,
                         sizeof(pdev->settings.wa21_widen_form));
@@ -45,10 +45,10 @@ index 00000000000..7cc03b05fe2
 +#pragma once
 +#define KK_PERF_VARIANT_NAME "KKb3"
 diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
-index 0797beba42c..0acf0222b28 100644
+index eb7c396acb5..7e79a6692b1 100644
 --- a/src/vulkan/wsi/wsi_common_metal.c
 +++ b/src/vulkan/wsi/wsi_common_metal.c
-@@ -15,6 +15,77 @@
+@@ -17,6 +17,77 @@
  #include "wsi_common_entrypoints.h"
  #include "wsi_common_private.h"
  #include "wsi_common_metal_layer.h"
@@ -126,25 +126,25 @@ index 0797beba42c..0acf0222b28 100644
  
  #include "vulkan/vulkan_core.h"
  
-@@ -704,6 +775,11 @@ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+@@ -1172,6 +1243,11 @@ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+       present_id = 0;
  
-    struct wsi_metal_image *image = &chain->images[image_index];
- 
-+   const uint64_t log_seq = wsi_metal_framelog_next();
-+   if (log_seq)
-+      wsi_metal_layer_add_framelog_handler(
-+         image->drawable, log_seq, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+    if (image->drawable) {
++      const uint64_t log_seq = wsi_metal_framelog_next();
++      if (log_seq)
++         wsi_metal_layer_add_framelog_handler(
++            image->drawable, log_seq, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
 +
-    if (present_id && wsi_chain->present_wait_enabled) {
-       wsi_metal_retain_present_info(chain->present_info);
-       wsi_metal_layer_add_presented_handler(
+       /* Every present gets a handler: it says whether the present was shown,
+        * and a window whose handlers stop coming shows nothing. */
+       struct wsi_metal_present_info *present_info = chain->present_info;
 diff --git a/src/vulkan/wsi/wsi_common_metal_layer.h b/src/vulkan/wsi/wsi_common_metal_layer.h
-index d8a7ff349c2..035eec00e33 100644
+index 021660c8573..3a3ef980817 100644
 --- a/src/vulkan/wsi/wsi_common_metal_layer.h
 +++ b/src/vulkan/wsi/wsi_common_metal_layer.h
-@@ -40,6 +40,15 @@ wsi_metal_layer_acquire_drawable(const CAMetalLayer *metal_layer);
- void
- wsi_metal_release_drawable(CAMetalDrawable *drawable_ptr);
+@@ -74,6 +74,15 @@ wsi_metal_layer_fetch_drawable(void *queue, const CAMetalLayer *metal_layer,
+                                void (*done)(void *, CAMetalDrawable *),
+                                void *data);
  
 +/* Frame logger (KK_FRAMELOG_DIR), in wsi_common_metal.c. */
 +void
@@ -155,16 +155,16 @@ index d8a7ff349c2..035eec00e33 100644
 +wsi_metal_layer_add_framelog_handler(CAMetalDrawable *drawable_ptr,
 +                                     uint64_t log_seq, uint64_t submit_ns);
 +
- void
- wsi_metal_layer_add_presented_handler(CAMetalDrawable *drawable_ptr,
-                                       void (*presented_handler)(void *, uint64_t),
+ /* Calls presented_handler(data, present_id, paced, presented_time) once
+  * Metal has shown the drawable, with the time it was shown, or has let it go
+  * without showing it, with 0, or, with -1, when Metal releases the handler
 diff --git a/src/vulkan/wsi/wsi_common_metal_layer.m b/src/vulkan/wsi/wsi_common_metal_layer.m
-index 551d30e8011..ed7df095ecf 100644
+index f5030efb508..72a9d8846cc 100644
 --- a/src/vulkan/wsi/wsi_common_metal_layer.m
 +++ b/src/vulkan/wsi/wsi_common_metal_layer.m
-@@ -292,6 +292,18 @@ wsi_metal_release_drawable(CAMetalDrawable *drawable_ptr)
-    [(id<CAMetalDrawable>)drawable_ptr release];
+@@ -434,6 +434,18 @@ wsi_metal_layer_fetch_drawable(void *queue, const CAMetalLayer *metal_layer,
  }
+ @end
  
 +void
 +wsi_metal_layer_add_framelog_handler(CAMetalDrawable *drawable_ptr,
@@ -180,4 +180,7 @@ index 551d30e8011..ed7df095ecf 100644
 +
  void
  wsi_metal_layer_add_presented_handler(CAMetalDrawable *drawable_ptr,
-                                       void (*presented_handler)(void *, uint64_t),
+                                       void (*presented_handler)(void *, uint64_t,
+-- 
+2.52.0
+

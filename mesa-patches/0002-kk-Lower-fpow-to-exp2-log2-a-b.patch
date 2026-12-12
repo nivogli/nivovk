@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 67aeec9a5506f7005e5e179848076006d3244ead Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Tue, 17 Nov 2026 19:34:59 +0300
-Subject: [PATCH 03/27] kk: Lower fpow to exp2(log2(a) * b)
+Subject: [PATCH 02/24] kk: Lower fpow to exp2(log2(a) * b)
 
 Shaders that preserve inf and NaN get pow as Metal's precise::pow, which
 is several times slower than the precise::exp2 and precise::log2 it can
@@ -19,10 +19,10 @@ Assisted-by: LLM
  2 files changed, 9 insertions(+)
 
 diff --git a/src/kosmickrisp/compiler/nir_to_msl.c b/src/kosmickrisp/compiler/nir_to_msl.c
-index e16a899d946..7e8e533d773 100644
+index 7b0c37758ad..bb0e9406315 100644
 --- a/src/kosmickrisp/compiler/nir_to_msl.c
 +++ b/src/kosmickrisp/compiler/nir_to_msl.c
-@@ -530,6 +530,8 @@ alu_to_msl(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr)
+@@ -570,6 +570,8 @@ alu_to_msl(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr)
        alu_funclike_precise(ctx, instr, "fmod");
        break;
     case nir_op_fpow:
@@ -32,7 +32,7 @@ index e16a899d946..7e8e533d773 100644
        break;
     case nir_op_fround_even:
 diff --git a/src/kosmickrisp/compiler/nir_to_msl.h b/src/kosmickrisp/compiler/nir_to_msl.h
-index 3b330cf68bc..b41c75e5094 100644
+index 54e4146a40b..bdb4d1de19d 100644
 --- a/src/kosmickrisp/compiler/nir_to_msl.h
 +++ b/src/kosmickrisp/compiler/nir_to_msl.h
 @@ -113,6 +113,13 @@ static const nir_shader_compiler_options kk_nir_options = {
@@ -49,3 +49,6 @@ index 3b330cf68bc..b41c75e5094 100644
     .discard_is_demote = true,
     .lower_device_index_to_zero = true,
     .lower_pack_64_2x32_split = true,
+-- 
+2.52.0
+

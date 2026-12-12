@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+From 2f60577c670bfa33e1b824824ec198ed9c9b4c3a Mon Sep 17 00:00:00 2001
+From: nivogli <224451320+nivogli@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 12:19:23 +0300
-Subject: [PATCH 24/27] kk-interp+anr: port MetalFX/ANR 2x FG + FSR4 latch
+Subject: [PATCH 20/24] kk-interp+anr: port MetalFX/ANR 2x FG + FSR4 latch
  reset + KKb6 variant onto upstream main
 
 ---
@@ -17,7 +17,7 @@ Subject: [PATCH 24/27] kk-interp+anr: port MetalFX/ANR 2x FG + FSR4 latch
  src/kosmickrisp/vulkan/kk_cmd_interp.c     | 646 +++++++++++++++++++++
  src/kosmickrisp/vulkan/kk_cmd_interp.h     |  97 ++++
  src/kosmickrisp/vulkan/kk_cmd_metalfx.c    |  18 +-
- src/kosmickrisp/vulkan/kk_device.c         |   4 +
+ src/kosmickrisp/vulkan/kk_device.c         |   3 +
  src/kosmickrisp/vulkan/kk_device.h         |   2 +
  src/kosmickrisp/vulkan/kk_image.c          |   3 +
  src/kosmickrisp/vulkan/kk_image.h          |   3 +
@@ -32,7 +32,7 @@ Subject: [PATCH 24/27] kk-interp+anr: port MetalFX/ANR 2x FG + FSR4 latch
  src/vulkan/wsi/wsi_common.h                |   7 +
  src/vulkan/wsi/wsi_common_metal.c          | 111 +++-
  src/vulkan/wsi/wsi_common_private.h        |   2 +
- 27 files changed, 1594 insertions(+), 21 deletions(-)
+ 27 files changed, 1593 insertions(+), 21 deletions(-)
  create mode 100644 src/kosmickrisp/vulkan/kk_cmd_interp.c
  create mode 100644 src/kosmickrisp/vulkan/kk_cmd_interp.h
 
@@ -765,10 +765,10 @@ index 55fb4f28e45..ee2362991b4 100644
  mtl_nr_destroy(struct mtl_nr **nr)
  {
 diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
-index bb7ba434dcc..851f506855c 100644
+index e8105e92d3a..70af07cd9da 100644
 --- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
 +++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
-@@ -115,6 +115,7 @@ kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
+@@ -118,6 +118,7 @@ kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
  {
     struct kk_cmd_buffer *cmd =
        container_of(vk_cmd_buffer, struct kk_cmd_buffer, vk);
@@ -776,7 +776,7 @@ index bb7ba434dcc..851f506855c 100644
     struct kk_cmd_pool *pool = kk_cmd_buffer_pool(cmd);
  
     if (cmd->drawable)
-@@ -200,6 +201,7 @@ alloc_fail:
+@@ -209,6 +210,7 @@ alloc_fail:
  static void
  kk_reset_cmd_buffer_internal(struct kk_cmd_buffer *cmd)
  {
@@ -785,11 +785,11 @@ index bb7ba434dcc..851f506855c 100644
  
     /* Ensure closed command buffer so we can start it again */
 diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
-index 28baaa9fc1f..c46410c01fb 100644
+index 8a9742e1b3a..1a8edf3cd57 100644
 --- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
 +++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
-@@ -265,6 +265,13 @@ struct kk_cmd_buffer {
-    struct util_dynarray post_render_writes;
+@@ -360,6 +360,13 @@ struct kk_cmd_buffer {
+    struct util_dynarray post_render_stats;
  
     void *drawable;
 +   void *interp_chain;
@@ -803,10 +803,10 @@ index 28baaa9fc1f..c46410c01fb 100644
  
     struct {
 diff --git a/src/kosmickrisp/vulkan/kk_cmd_dispatch.c b/src/kosmickrisp/vulkan/kk_cmd_dispatch.c
-index c3f5e1040ff..340919e56c0 100644
+index 583240da9fc..5b54d09f7e3 100644
 --- a/src/kosmickrisp/vulkan/kk_cmd_dispatch.c
 +++ b/src/kosmickrisp/vulkan/kk_cmd_dispatch.c
-@@ -18,7 +18,8 @@
+@@ -19,7 +19,8 @@
  #include "vk_common_entrypoints.h"
  
  static void
@@ -816,7 +816,7 @@ index c3f5e1040ff..340919e56c0 100644
  {
     mtl_compute_encoder *encoder = cs_get_compute(cmd);
  
-@@ -36,8 +37,24 @@ kk_flush_compute_state(struct kk_cmd_buffer *cmd)
+@@ -37,8 +38,24 @@ kk_flush_compute_state(struct kk_cmd_buffer *cmd)
     if (desc->root.addr)
        kk_cmd_bind_root_to_argument_table(cmd, desc->root.addr);
  
@@ -843,9 +843,9 @@ index c3f5e1040ff..340919e56c0 100644
  }
  
  static void
-@@ -115,6 +132,18 @@ kk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX,
-          .z = groupCountZ * local_size.z,
-       };
+@@ -136,6 +153,18 @@ kk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX,
+       cmd->state.stats.pending[KK_STAT_CS_INVOCATIONS] +=
+          (uint64_t)grid_size.x * grid_size.y * grid_size.z;
  
 +      struct kk_device *dev = kk_cmd_buffer_device(cmd);
 +      if (unlikely(dev->interp.enabled) && p_atomic_read(&dev->interp.active)) {
@@ -869,7 +869,7 @@ index 00000000000..0492cc007a5
 +++ b/src/kosmickrisp/vulkan/kk_cmd_interp.c
 @@ -0,0 +1,646 @@
 +/*
-+ * Copyright 2026 Sercan Firat, Nivogli
++ * Copyright 2026 enshrouded-kk
 + * SPDX-License-Identifier: MIT
 + */
 +
@@ -890,8 +890,8 @@ index 00000000000..0492cc007a5
 + * record is paired with its swapchain image's acquire generation. A Metal 4
 + * compute encoder can run its copies and dispatches
 + * concurrently, so each step that depends on the one before has its own
-+ * encoder: the end-of-encoder barrier orders them.
-+ */
++ * encoder: the end-of-encoder barrier orders them. See
++ * reports/kk-interp-design.md in the project. */
 +
 +#include "kk_cmd_buffer.h"
 +#include "kk_cmd_interp.h"
@@ -1521,7 +1521,7 @@ index 00000000000..2ee462665e3
 +++ b/src/kosmickrisp/vulkan/kk_cmd_interp.h
 @@ -0,0 +1,97 @@
 +/*
-+ * Copyright 2026 Sercan Firat, Nivogli
++ * Copyright 2026 enshrouded-kk
 + * SPDX-License-Identifier: MIT
 + */
 +
@@ -1654,7 +1654,7 @@ index d2586c458ef..256f3685454 100644
     return true;
  }
 diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
-index 7e09b8c7d18..cc5f7d4f79f 100644
+index a476c540806..4be7c1b9b3d 100644
 --- a/src/kosmickrisp/vulkan/kk_device.c
 +++ b/src/kosmickrisp/vulkan/kk_device.c
 @@ -10,6 +10,7 @@
@@ -1663,27 +1663,26 @@ index 7e09b8c7d18..cc5f7d4f79f 100644
  #include "kk_cmd_buffer.h"
 +#include "kk_debug.h"
  #include "kk_entrypoints.h"
+ #include "kk_icb.h"
  #include "kk_image.h"
- #include "kk_image_view.h"
-@@ -495,6 +496,7 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
-       goto fail_null_textures;
+@@ -603,6 +604,7 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+    kk_device_init_icbs(dev);
  
     kk_device_metalfx_init(dev);
 +   kk_device_interp_init(dev);
     if (pdev->settings.gpu_capture_immediately) {
-       mtl_start_gpu_capture(dev->mtl_handle, pdev->settings.gpu_capture_dir);
-       dev->gpu_capture_active = true;
-@@ -543,6 +545,8 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
-       mtl_stop_gpu_capture();
-    }
+       mtl_start_gpu_capture(dev->mtl_handle, pdev->settings.gpu_capture_dir,
+                             kk_next_gpu_capture());
+@@ -661,6 +663,7 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+    if (dev->has_queue)
+       kk_queue_wait_for_idle(&dev->queue);
  
 +   kk_device_interp_finish(dev);
-+   kk_device_metalfx_finish(dev);
     /* Meta first since it may destroy Vulkan objects */
     kk_device_finish_meta(dev);
     kk_device_finish_lib(dev);
 diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
-index 9d4575e904b..6104db16e57 100644
+index ed916516699..472f2b381e7 100644
 --- a/src/kosmickrisp/vulkan/kk_device.h
 +++ b/src/kosmickrisp/vulkan/kk_device.h
 @@ -10,6 +10,7 @@
@@ -1694,7 +1693,7 @@ index 9d4575e904b..6104db16e57 100644
  #include "kk_query_table.h"
  #include "kk_queue.h"
  
-@@ -97,6 +98,7 @@ struct kk_device {
+@@ -124,6 +125,7 @@ struct kk_device {
  
     struct kk_precompiled_cache precompiled_cache;
  
@@ -1703,10 +1702,10 @@ index 9d4575e904b..6104db16e57 100644
     struct kk_queue queue;
  
 diff --git a/src/kosmickrisp/vulkan/kk_image.c b/src/kosmickrisp/vulkan/kk_image.c
-index f03ba7a39ac..2c391571b48 100644
+index 232b5226758..296790f5f6e 100644
 --- a/src/kosmickrisp/vulkan/kk_image.c
 +++ b/src/kosmickrisp/vulkan/kk_image.c
-@@ -20,6 +20,7 @@
+@@ -21,6 +21,7 @@
  #include "vk_enum_to_str.h"
  #include "vk_format.h"
  #include "wsi_common_private.h"
@@ -1714,9 +1713,9 @@ index f03ba7a39ac..2c391571b48 100644
  
  static bool
  vk_format_is_bc(VkFormat format)
-@@ -690,6 +691,8 @@ kk_DestroyImage(VkDevice device, VkImage _image,
-    if (!image)
-       return;
+@@ -890,6 +891,8 @@ kk_DestroyImage(VkDevice device, VkImage _image,
+       kk_device_remove_buffer_from_residency_set(
+          dev, image->planes[0].mtl_handle_residency);
  
 +   if (image->wsi_interp_chain)
 +      p_atomic_dec(&dev->interp.hdr_images);
@@ -1724,12 +1723,12 @@ index f03ba7a39ac..2c391571b48 100644
     vk_free2(&dev->vk.alloc, pAllocator, image);
  }
 diff --git a/src/kosmickrisp/vulkan/kk_image.h b/src/kosmickrisp/vulkan/kk_image.h
-index 40e75a2bd6c..43bbf2383da 100644
+index d21ea32edf7..0dc222ae7e4 100644
 --- a/src/kosmickrisp/vulkan/kk_image.h
 +++ b/src/kosmickrisp/vulkan/kk_image.h
-@@ -53,6 +53,9 @@ struct kk_image {
-    /* Forces alpha value to be one when creating views. Needed for WSI */
-    bool wsi_opaque_alpha;
+@@ -67,6 +67,9 @@ struct kk_image {
+ 
+    bool sparse;
  
 +   /* The HDR-linear swapchain the game writes this image for, with
 +    * MESA_KK_MFX_INTERP=1. */
@@ -1738,10 +1737,10 @@ index 40e75a2bd6c..43bbf2383da 100644
     struct kk_image_plane planes[3];
  };
 diff --git a/src/kosmickrisp/vulkan/kk_image_view.c b/src/kosmickrisp/vulkan/kk_image_view.c
-index d87825821f2..dbf3cfcff36 100644
+index 40835d95b2f..0804c2a81c6 100644
 --- a/src/kosmickrisp/vulkan/kk_image_view.c
 +++ b/src/kosmickrisp/vulkan/kk_image_view.c
-@@ -254,12 +254,16 @@ kk_image_view_init(struct kk_device *dev, struct kk_image_view *view,
+@@ -309,12 +309,16 @@ kk_image_view_init(struct kk_device *dev, struct kk_image_view *view,
        }
     }
  
@@ -1759,18 +1758,18 @@ index d87825821f2..dbf3cfcff36 100644
        if (view->planes[plane].mtl_handle_sampled)
           mtl_release(view->planes[plane].mtl_handle_sampled);
 diff --git a/src/kosmickrisp/vulkan/kk_queue.c b/src/kosmickrisp/vulkan/kk_queue.c
-index 5509318ffa0..b4041ad4e71 100644
+index ad2010507aa..ae1ea627904 100644
 --- a/src/kosmickrisp/vulkan/kk_queue.c
 +++ b/src/kosmickrisp/vulkan/kk_queue.c
-@@ -137,6 +137,7 @@ rerecord_and_commit_cmd_buffer(struct kk_queue *queue,
-    if (result != VK_SUCCESS)
-       goto release;
- 
+@@ -184,6 +184,7 @@ rerecord_and_commit_cmd_buffer(struct kk_queue *queue,
+    if (cmd->drawable)
+       mtl_command_buffer_use_drawable_residency(rerecord->metal.cmd_buf,
+                                                 cmd->drawable);
 +   rerecord->interp_replay = true;
     vk_cmd_queue_execute(&cmd->vk.cmd_queue, rerecord_handle,
                          &dev->vk.dispatch_table);
  
-@@ -213,6 +214,8 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+@@ -541,6 +542,8 @@ kk_queue_submit_locked(struct kk_queue *queue, struct vk_queue_submit *submit)
           kk_queue_commit(queue, cmd_buffer, commit_callback, dev);
        }
  
@@ -1780,10 +1779,10 @@ index 5509318ffa0..b4041ad4e71 100644
  
        if (cmd_buffer->drawable) {
 diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
-index efaafd13d31..d26901e9773 100644
+index aaaa91ff9d4..4e4eaad916b 100644
 --- a/src/kosmickrisp/vulkan/kk_shader.c
 +++ b/src/kosmickrisp/vulkan/kk_shader.c
-@@ -1884,6 +1884,9 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+@@ -3247,6 +3247,9 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
  
           return result;
        }
@@ -1792,12 +1791,12 @@ index efaafd13d31..d26901e9773 100644
 +         shaders[i]->info.cs.set_layout_count = infos[i].set_layout_count;
     }
  
-    /* Compile pipeline:
+    /* The line stipple start alone does not need the provoking vertex
 diff --git a/src/kosmickrisp/vulkan/kk_shader.h b/src/kosmickrisp/vulkan/kk_shader.h
-index f1e796def5e..fc37b3fdb5e 100644
+index ba0fe6f66f1..d91b8ccd58c 100644
 --- a/src/kosmickrisp/vulkan/kk_shader.h
 +++ b/src/kosmickrisp/vulkan/kk_shader.h
-@@ -129,6 +129,7 @@ struct kk_shader_info {
+@@ -125,6 +125,7 @@ struct kk_shader_info {
  
        struct {
           struct mtl_size local_size;
@@ -1806,7 +1805,7 @@ index f1e796def5e..fc37b3fdb5e 100644
     };
  };
 diff --git a/src/kosmickrisp/vulkan/kk_wsi.c b/src/kosmickrisp/vulkan/kk_wsi.c
-index 621324d7d77..625a2639ac0 100644
+index ea9d8b04e37..285c18ff96e 100644
 --- a/src/kosmickrisp/vulkan/kk_wsi.c
 +++ b/src/kosmickrisp/vulkan/kk_wsi.c
 @@ -13,6 +13,7 @@
@@ -1817,7 +1816,7 @@ index 621324d7d77..625a2639ac0 100644
  
  #include "util/macros.h"
  #include "util/u_debug.h"
-@@ -120,6 +121,15 @@ kk_get_blit_queue(VkDevice device)
+@@ -114,6 +115,15 @@ kk_get_blit_queue(VkDevice device)
     return &dev->queue.vk;
  }
  
@@ -1833,22 +1832,22 @@ index 621324d7d77..625a2639ac0 100644
  VkResult
  kk_init_wsi(struct kk_physical_device *pdev)
  {
-@@ -136,6 +146,7 @@ kk_init_wsi(struct kk_physical_device *pdev)
+@@ -130,6 +140,7 @@ kk_init_wsi(struct kk_physical_device *pdev)
  
     wsi->metal.bind_drawable_to_vkimage = kk_bind_drawable_to_vkimage;
     wsi->metal.encode_drawable_present = kk_encode_drawable_present;
 +   wsi->metal.note_hdr_image = kk_note_hdr_image;
     wsi->metal.cmd_blit_image = kk_wsi_cmd_blit_image;
-    wsi->metal.get_mtl4_command_queue = kk_get_mtl4_command_queue;
     if (debug_get_bool_option("MESA_KK_HDR_LINEAR", false)) {
+       /* Reference white in nits, the level that maps to 1.0 on the layer. */
 diff --git a/src/kosmickrisp/vulkan/meson.build b/src/kosmickrisp/vulkan/meson.build
-index cbce996fb22..5b8a88218f6 100644
+index 9d679cfd92f..ce0658494fa 100644
 --- a/src/kosmickrisp/vulkan/meson.build
 +++ b/src/kosmickrisp/vulkan/meson.build
-@@ -60,6 +60,7 @@ kk_files = files(
-   'kk_cmd_buffer.c',
-   'kk_cmd_clear.c',
+@@ -62,6 +62,7 @@ kk_files = files(
    'kk_cmd_copy.c',
+   'kk_cmd_dgc.c',
+   'kk_cmd_xfb.c',
 +  'kk_cmd_interp.c',
    'kk_cmd_dispatch.c',
    'kk_cmd_draw.c',
@@ -1863,10 +1862,10 @@ index 7cc03b05fe2..c372a786abb 100644
 -#define KK_PERF_VARIANT_NAME "KKb3"
 +#define KK_PERF_VARIANT_NAME "KKb6"
 diff --git a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
-index 7c9c55dd2ab..9b2326d7a5c 100644
+index 322b48ad94b..47d1a8c2b98 100644
 --- a/src/vulkan/wsi/wsi_common.c
 +++ b/src/vulkan/wsi/wsi_common.c
-@@ -2650,6 +2650,11 @@ wsi_common_queue_present(const struct wsi_device *wsi,
+@@ -2656,6 +2656,11 @@ wsi_common_queue_present(const struct wsi_device *wsi,
        VK_FROM_HANDLE(wsi_swapchain, swapchain, pPresentInfo->pSwapchains[i]);
        if (!swapchain->prepare_present || results[i] != VK_SUCCESS)
           continue;
@@ -1878,7 +1877,7 @@ index 7c9c55dd2ab..9b2326d7a5c 100644
        const VkFenceCreateInfo fence_info = {
           .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
        };
-@@ -2740,7 +2745,7 @@ wsi_common_queue_present(const struct wsi_device *wsi,
+@@ -2746,7 +2751,7 @@ wsi_common_queue_present(const struct wsi_device *wsi,
      */
     {
        STACK_ARRAY(VkCommandBufferSubmitInfo, command_buffer_infos,
@@ -1887,7 +1886,7 @@ index 7c9c55dd2ab..9b2326d7a5c 100644
        STACK_ARRAY(VkSemaphoreSubmitInfo, signal_semaphore_infos,
                    pPresentInfo->swapchainCount *
                    ARRAY_SIZE(image_signal_infos[0].semaphore_infos));
-@@ -2801,6 +2806,13 @@ wsi_common_queue_present(const struct wsi_device *wsi,
+@@ -2807,6 +2812,13 @@ wsi_common_queue_present(const struct wsi_device *wsi,
           }
  
           if (swapchain->blit.type != WSI_SWAPCHAIN_NO_BLIT) {
@@ -1901,7 +1900,7 @@ index 7c9c55dd2ab..9b2326d7a5c 100644
              command_buffer_infos[command_buffer_count++] = (VkCommandBufferSubmitInfo) {
                 .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
                 .commandBuffer =
-@@ -2862,9 +2874,16 @@ wsi_common_queue_present(const struct wsi_device *wsi,
+@@ -2868,9 +2880,16 @@ wsi_common_queue_present(const struct wsi_device *wsi,
           .semaphore = swapchain->blit.semaphores[image_index],
        };
  
@@ -1920,7 +1919,7 @@ index 7c9c55dd2ab..9b2326d7a5c 100644
           .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
           .commandBuffer = image->blit.cmd_buffers[0],
 diff --git a/src/vulkan/wsi/wsi_common.h b/src/vulkan/wsi/wsi_common.h
-index f15d3d516b3..459c64b179c 100644
+index 252ced29e01..079e024fbcc 100644
 --- a/src/vulkan/wsi/wsi_common.h
 +++ b/src/vulkan/wsi/wsi_common.h
 @@ -38,6 +38,12 @@
@@ -1945,10 +1944,10 @@ index f15d3d516b3..459c64b179c 100644
  
  
 diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
-index 9eeb7769eda..65de65c0176 100644
+index 3a9d98c03bf..1222d89b103 100644
 --- a/src/vulkan/wsi/wsi_common_metal.c
 +++ b/src/vulkan/wsi/wsi_common_metal.c
-@@ -410,6 +410,9 @@ struct wsi_metal_image {
+@@ -412,6 +412,9 @@ struct wsi_metal_image {
     struct wsi_image base;
     CAMetalDrawable *drawable;
     bool late_acquired;
@@ -1957,8 +1956,8 @@ index 9eeb7769eda..65de65c0176 100644
 +   struct wsi_metal_image *generated;
  };
  
- struct wsi_metal_present_info {
-@@ -447,6 +450,7 @@ struct wsi_metal_swapchain {
+ /* The presents of a layer whose presented handler has not run yet. While a
+@@ -561,6 +564,7 @@ struct wsi_metal_swapchain {
     bool late_drawable;
     VkResult late_error;
     uint64_t present_start_ns;
@@ -1966,7 +1965,7 @@ index 9eeb7769eda..65de65c0176 100644
  
     struct wsi_metal_image images[0];
  };
-@@ -697,6 +701,8 @@ wsi_metal_acquire_late_image(struct wsi_metal_swapchain *chain,
+@@ -971,6 +975,8 @@ wsi_metal_acquire_late_image(struct wsi_metal_swapchain *chain,
           if (result != VK_SUCCESS)
              goto done;
           image->late_acquired = true;
@@ -1975,7 +1974,7 @@ index 9eeb7769eda..65de65c0176 100644
           chain->current_image_index = (i + 1) % chain->base.image_count;
           *image_index = i;
           goto done;
-@@ -739,11 +745,84 @@ wsi_metal_prepare_present(struct wsi_swapchain *wsi_chain, uint32_t image_index)
+@@ -1013,11 +1019,84 @@ wsi_metal_prepare_present(struct wsi_swapchain *wsi_chain, uint32_t image_index)
           image->base.blit.image, image->drawable);
        if (res != VK_SUCCESS)
           return res;
@@ -1987,7 +1986,7 @@ index 9eeb7769eda..65de65c0176 100644
 +      if (ready && image->generated && image->drawable &&
 +          wsi_chain->present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR) {
 +         CAMetalDrawable *second =
-+            wsi_metal_layer_acquire_drawable(chain->surface->pLayer);
++            wsi_metal_layer_acquire_drawable(chain->layer);
 +         if (second) {
 +            struct wsi_metal_image *gen = image->generated;
 +            gen->drawable = image->drawable;
@@ -2060,16 +2059,16 @@ index 9eeb7769eda..65de65c0176 100644
  static void
  wsi_metal_finish_present_blit(struct wsi_swapchain *wsi_chain, uint32_t image_index,
                                VkFence fence, VkResult result)
-@@ -911,6 +990,8 @@ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
-          image->base.row_pitches[0]);
+@@ -1396,6 +1475,8 @@ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+          image->base.row_pitches[0], min_duration);
     } else {
        /* Blit is already recorded, just present now */
 +      if (image->generated && image->generated->drawable)
-+         wsi_metal_layer_present(&image->generated->drawable);
-       wsi_metal_layer_present(&image->drawable);
++         wsi_metal_layer_present(&image->generated->drawable, min_duration);
+       wsi_metal_layer_present(&image->drawable, min_duration);
     }
  
-@@ -986,6 +1067,15 @@ static void
+@@ -1490,6 +1571,15 @@ static void
  wsi_metal_destroy_image(const struct wsi_metal_swapchain *metal_chain,
                          struct wsi_metal_image *metal_image)
  {
@@ -2085,7 +2084,7 @@ index 9eeb7769eda..65de65c0176 100644
     const struct wsi_swapchain *chain = &metal_chain->base;
     const struct wsi_device *wsi = chain->wsi;
     struct wsi_image *image = &metal_image->base;
-@@ -1212,12 +1302,18 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+@@ -1775,12 +1865,18 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
     chain->pq_scale = pq_scale;
     VK_FROM_HANDLE(vk_device, vk_dev, device);
     const char *late = getenv("MESA_KK_LATE_DRAWABLE");
@@ -2104,8 +2103,8 @@ index 9eeb7769eda..65de65c0176 100644
 +      chain->base.extra_present_blit = wsi_metal_extra_present_blit;
     }
  
-    chain->present_info = wsi_metal_create_present_info();
-@@ -1241,6 +1337,19 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+    /* The swapchain this one replaces on the same layer may still have
+@@ -1837,6 +1933,19 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
  
        chain->images[i].drawable = NULL;
        created_image_count++;
@@ -2126,7 +2125,7 @@ index 9eeb7769eda..65de65c0176 100644
  
     if (is_sw_driver)
 diff --git a/src/vulkan/wsi/wsi_common_private.h b/src/vulkan/wsi/wsi_common_private.h
-index f320c0f7dbe..b42a3f11dc3 100644
+index 52be998b2eb..5ea027a9d3a 100644
 --- a/src/vulkan/wsi/wsi_common_private.h
 +++ b/src/vulkan/wsi/wsi_common_private.h
 @@ -317,6 +317,8 @@ struct wsi_swapchain {
@@ -2138,3 +2137,6 @@ index f320c0f7dbe..b42a3f11dc3 100644
     VkResult (*wait_for_present)(struct wsi_swapchain *swap_chain,
                                  uint64_t present_id,
                                  uint64_t timeout);
+-- 
+2.52.0
+
