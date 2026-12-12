@@ -6,7 +6,10 @@
 
 **NivoVK** is an open-source, Homebrew-distributed launcher and live control panel for running Windows Vulkan (and DX12/DX11 via Vulkan) games on Apple Silicon Macs using **KosmicKrisp**, **Mach9 + FEX**, **MetalFX**, **Open NivoANE v1.0**, and optional **FSR 4.1.2**, **ANR 2×**, and **MAKO FG** (1-click downloads).
 
-> **Status: `v0.3.0`**
+> **Status: `v0.3.1`**
+> **What’s new in `v0.3.1`:**
+> - **Bluetooth Xbox / PlayStation controller fix:** Automatically sets `winebus` `DisableHidraw=1` + `Enable SDL=1` once per prefix so Wine uses its clean SDL GameController → XInput mapping instead of raw macOS IOHID (fixes inverted left-stick Y-axis and shifted RB/LB on Bluetooth Xbox Series X and similar controllers).
+>
 > **What’s new in `v0.3.0`:**
 > - **KosmicKrisp rebased onto `athei/mesa@macos-patched`:** Adds sparse resource support (`sparseBinding`, unlocking DX12 Feature Level `12_0` via `vkd3d-proton`) alongside all NivoVK performance patches, Open NivoANE v1.0, FSR 4.1.2, and MAKO FG.
 > - **Mach9 `v0.7.0` (Wine 12.0-rc1 ARM64EC):** Automatically selected on macOS 27+ (macOS 26 stays on `v0.4.0`).

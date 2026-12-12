@@ -23,7 +23,7 @@
 #include <libproc.h>
 #include <unistd.h>
 
-static NSString *const kNivoVKVersion = @"0.3.0";
+static NSString *const kNivoVKVersion = @"0.3.1";
 
 // --- Paths & Config Helpers ---
 
@@ -1307,6 +1307,24 @@ static void nivoSyncCpuEmuInPrefix(NSString *wine, BOOL useCrossArch) {
   }
 }
 
+// On macOS, Wine's winebus drops clean SDL controllers in favour of raw macOS IOHID hidraw
+// ("ignoring non-hidraw device"), which inverts the left stick Y-axis and shifts RB/LB on
+// Bluetooth Xbox Series X / PlayStation controllers. Disabling hidraw once per prefix keeps
+// Wine on the properly mapped SDL GameController -> XInput path.
+static void nivoSyncControllerFixInPrefix(NSString *wine) {
+  NSFileManager *fm = [NSFileManager defaultManager];
+  if (!wine || ![fm fileExistsAtPath:[nivoPrefixDir() stringByAppendingPathComponent:@"system.reg"]]) return;
+  NSString *stampPath = [nivoPrefixDir() stringByAppendingPathComponent:@".nivovk-hidraw-fix"];
+  if ([fm fileExistsAtPath:stampPath]) return;
+  int r1 = nivoRunWine(wine, @[@"reg", @"add", @"HKLM\\System\\CurrentControlSet\\Services\\winebus",
+                               @"/v", @"DisableHidraw", @"/t", @"REG_DWORD", @"/d", @"1", @"/f"]);
+  int r2 = nivoRunWine(wine, @[@"reg", @"add", @"HKLM\\System\\CurrentControlSet\\Services\\winebus",
+                               @"/v", @"Enable SDL", @"/t", @"REG_DWORD", @"/d", @"1", @"/f"]);
+  if (r1 == 0 && r2 == 0) {
+    [@"1" writeToFile:stampPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+  }
+}
+
 // Mach9's compatdb supports two dxgi trees: `dxmt` (used by Steam/steamwebhelper and Auto)
 // and `wined3d`. Swapping the `wined3d` slot to our imported gptk4/d3dmetal directory lets
 // `exe=steam:<appid>;dxgi=wined3d` give ONLY the launched game Apple's D3DMetal 4 while
@@ -1806,6 +1824,7 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
   nivoSetRetinaMode(wine, retina);
   BOOL useCrossArch = [[profile[@"cpu_emu"] ?: @"fex" lowercaseString] isEqualToString:@"crossarch"];
   nivoSyncCpuEmuInPrefix(wine, useCrossArch);
+  nivoSyncControllerFixInPrefix(wine);
 
   NSString *gfx = profile[@"gfx_backend"] ?: @"auto";
   NSString *activeIcd = icd;
