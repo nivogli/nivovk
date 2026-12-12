@@ -146,10 +146,11 @@ Tested on an M5 Pro MacBook Pro with NivoVK's DLSS option `On` and Open NivoANE 
 VSync and automatic render scale matter most: with VSync on, frame rates that miss the display rate fall to half of it (for example a 30 fps lock), and automatic render scale hides how much headroom you really have.
 
 ## Optional: Apple GPTK 4 (BYO DMG — D3DMetal 4 & CrossArchitecture)
-If you have downloaded Apple's **Game Porting Toolkit 4.0 beta 4+** DMG from Apple Developer, click **GPTK 4…** in the Launcher (or run `nivovk import-gptk4 /path/to/Game_Porting_Toolkit_4.0_beta_4.dmg`).
-1. NivoVK mounts your local DMG read-only, extracts the ARM64EC **D3DMetal 4** and **CrossArchitecture** libraries into `~/Library/Application Support/NivoVK/gptk4/`, and unmounts the DMG. Zero Apple binaries are shipped or downloaded by NivoVK.
-2. **D3DMetal 4 (GPTK 4)** unlocks in the per-game **Backend** dropdown — ideal for heavy DX12 / UE5 games (scoped strictly to the launched game via Mach9 `compatdb`, so Steam stays on DXMT). Note: KosmicKrisp hooks (Open NivoANE, FSR 4, MAKO FG) apply to Vulkan rendering; DX12 under D3DMetal 4 uses Apple's native MetalFX (`D3DM_ENABLE_METALFX=1` when DLSS Hook is On).
-3. **CrossArch** unlocks in the per-game **CPU** selector (`FEX` | `CrossArch`) — Apple's native ARM64EC x86-64 translator, usable with both KosmicKrisp Vulkan and D3DMetal 4 games.
+1. Go to [Apple Developer Downloads (Game Porting Toolkit)](https://developer.apple.com/download/all/?q=Game%20Porting%20Toolkit) and sign in with a free Apple ID / Apple Developer account.
+2. Download **Game Porting Toolkit 4.0 beta 4** (or newer `.dmg`), then click **GPTK 4…** in the Launcher (or run `nivovk import-gptk4 ~/Downloads/Game_Porting_Toolkit_4.0_beta_4.dmg`).
+3. NivoVK mounts your local DMG read-only, extracts the ARM64EC **D3DMetal 4** and **CrossArchitecture** libraries into `~/Library/Application Support/NivoVK/gptk4/`, and unmounts the DMG. Zero Apple binaries are shipped or downloaded by NivoVK.
+4. **D3DMetal 4 (GPTK 4)** unlocks in the per-game **Backend** dropdown — ideal for heavy DX12 / UE5 games (scoped strictly to the launched game via Mach9 `compatdb`, so Steam stays on DXMT). Note: KosmicKrisp hooks (Open NivoANE, FSR 4, MAKO FG) apply to Vulkan rendering; DX12 under D3DMetal 4 uses Apple's native MetalFX (`D3DM_ENABLE_METALFX=1` when DLSS Hook is On).
+5. **CrossArch** unlocks in the per-game **CPU** selector (`FEX` | `CrossArch`) — Apple's native ARM64EC x86-64 translator, usable with both KosmicKrisp Vulkan and D3DMetal 4 games.
 
 ## Optional: MAKO FG by Eugenio Segala (1-click download)
 Click **Get MAKO…** in the Launcher (or run `nivovk get-mako`).
