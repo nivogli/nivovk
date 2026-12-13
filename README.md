@@ -4,7 +4,7 @@
 
 # NivoVK — Vulkan Gaming on Apple Silicon (Metal 4)
 
-**NivoVK** is an open-source, Homebrew-distributed launcher and live control panel for running Windows Vulkan (and DX12/DX11 via Vulkan) games on Apple Silicon Macs using **KosmicKrisp**, **Mach9 + FEX**, **MetalFX**, **Open NivoANE v1.0**, and optional **FSR 4.1.2**, **ANR 2×**, and **MAKO FG** (1-click downloads).
+**NivoVK** is an open-source, Homebrew-distributed launcher and live control panel for running Windows **Vulkan and DX12/DX11** games on Apple Silicon Macs using **KosmicKrisp**, **Mach9 Wine** (**FEX** or optional Apple **CrossArchitecture**), **MetalFX**, **Open NivoANE v1.0**, optional **D3DMetal 4** (via Apple's newest **GPTK 4** BYO DMG), and optional **FSR 4.1.2**, **ANR 2×**, and **MAKO FG** (1-click downloads).
 
 > **Status: `v0.3.1`**
 > **What’s new in `v0.3.1`:**
