@@ -23,7 +23,7 @@
 #include <libproc.h>
 #include <unistd.h>
 
-static NSString *const kNivoVKVersion = @"0.3.1";
+static NSString *const kNivoVKVersion = @"0.3.2";
 
 // --- Paths & Config Helpers ---
 
@@ -1325,6 +1325,174 @@ static void nivoSyncControllerFixInPrefix(NSString *wine) {
   }
 }
 
+static NSString *nivoFindD3dmMakoLib(void) {
+  NSString *selfDir = [[[[NSBundle mainBundle] executablePath] stringByResolvingSymlinksInPath] stringByDeletingLastPathComponent];
+  NSFileManager *fm = [NSFileManager defaultManager];
+  for (NSString *p in @[
+    [[selfDir stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"share/nivovk/lib/libnivovk_d3dm_mako.dylib"],
+    [[selfDir stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"lib/libnivovk_d3dm_mako.dylib"],
+    [selfDir stringByAppendingPathComponent:@"libnivovk_d3dm_mako.dylib"],
+  ]) {
+    if ([fm fileExistsAtPath:p]) return p;
+  }
+  return nil;
+}
+
+// Replace the plain dxgi.so symlink inside gptk4/d3dmetal/aarch64-unix/ with a tiny local
+// re-exporting wrapper so D3DMetal 4 games can opt-in load libnivovk_d3dm_mako.dylib
+// when MESA_KK_MAKO_FG=1 (zero Apple binaries modified or shipped; works across GPTK updates).
+static void nivoEnsureD3dmDxgiWrapper(void) {
+  NSFileManager *fm = [NSFileManager defaultManager];
+  NSString *gptk4 = nivoGptk4Dir();
+  NSString *shared = [gptk4 stringByAppendingPathComponent:@"external/libd3dshared.dylib"];
+  NSString *dxgiSo = [gptk4 stringByAppendingPathComponent:@"d3dmetal/aarch64-unix/dxgi.so"];
+  NSString *stamp = [gptk4 stringByAppendingPathComponent:@"d3dmetal/aarch64-unix/.dxgi-wrap-v3"];
+  if (![fm fileExistsAtPath:shared]) return;
+
+  // Expose Apple's nvngx-on-metalfx.dll as builtin nvngx.dll / _nvngx.dll inside d3dmetal/ so
+  // D3DM_ENABLE_METALFX=1 unlocks NVIDIA DLSS -> MetalFX (and our FSR 4 hook) in DX12 games.
+  NSString *nvngxSrc = [gptk4 stringByAppendingPathComponent:@"d3dmetal/aarch64-windows/nvngx-on-metalfx.dll"];
+  if ([fm fileExistsAtPath:nvngxSrc]) {
+    for (NSString *n in @[@"nvngx.dll", @"_nvngx.dll"]) {
+      NSString *dst = [gptk4 stringByAppendingPathComponent:[@"d3dmetal/aarch64-windows/" stringByAppendingString:n]];
+      if (![fm fileExistsAtPath:dst])
+        [fm createSymbolicLinkAtPath:dst withDestinationPath:@"nvngx-on-metalfx.dll" error:nil];
+    }
+    for (NSString *n in @[@"nvngx.so", @"_nvngx.so"]) {
+      NSString *dst = [gptk4 stringByAppendingPathComponent:[@"d3dmetal/aarch64-unix/" stringByAppendingString:n]];
+      if (![fm fileExistsAtPath:dst])
+        [fm createSymbolicLinkAtPath:dst withDestinationPath:@"../../external/libd3dshared.dylib" error:nil];
+    }
+  }
+  NSDictionary *attr = [fm attributesOfItemAtPath:dxgiSo error:nil];
+  if (attr && ![attr[NSFileType] isEqualToString:NSFileTypeSymbolicLink] && [fm fileExistsAtPath:stamp]) return;
+
+  NSString *srcPath = [gptk4 stringByAppendingPathComponent:
+    [NSString stringWithFormat:@"d3dmetal/aarch64-unix/.dxgi-wrap-%d.c", (int)getpid()]];
+  NSString *tmpSo = [dxgiSo stringByAppendingString:@".new"];
+  NSString *src =
+    @"#include <dlfcn.h>\n#include <stdlib.h>\n#include <string.h>\n"
+     "__attribute__((constructor)) static void nivovk_d3dm_wrap_ctor(void) {\n"
+     "  const char *m = getenv(\"MESA_KK_MAKO_FG\");\n"
+     "  const char *n = getenv(\"MESA_KK_NR_GENERIC\");\n"
+     "  const char *f = getenv(\"MESA_KK_FSR4\");\n"
+     "  const char *p = getenv(\"NIVOVK_D3DM_MAKO_LIB\");\n"
+     "  if (((m && atoi(m) != 0) || (n && atoi(n) != 0) || (f && f[0] && strcmp(f, \"0\") != 0)) && p && p[0])\n"
+     "    dlopen(p, RTLD_NOW | RTLD_GLOBAL);\n"
+     "}\n";
+  if (![src writeToFile:srcPath atomically:YES encoding:NSUTF8StringEncoding error:nil]) return;
+  int rc = nivoRunTask(@"/usr/bin/clang", @[
+    @"-arch", @"arm64", @"-dynamiclib", @"-O2",
+    [NSString stringWithFormat:@"-Wl,-reexport_library,%@", shared],
+    @"-Wl,-rpath,@loader_path/../../external",
+    @"-install_name", @"@rpath/dxgi.so",
+    @"-o", tmpSo, srcPath
+  ], nil, nil);
+  [fm removeItemAtPath:srcPath error:nil];
+  if (rc == 0 && nivoRunTask(@"/usr/bin/codesign", @[@"-f", @"-s", @"-", tmpSo], nil, nil) == 0) {
+    [fm removeItemAtPath:dxgiSo error:nil];
+    if ([fm moveItemAtPath:tmpSo toPath:dxgiSo error:nil]) {
+      [@"2" writeToFile:stamp atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    }
+  } else {
+    [fm removeItemAtPath:tmpSo error:nil];
+  }
+}
+
+// Replace Mach9 DXMT's winemetal.so symlink with a tiny local re-exporting wrapper so
+// DX10/11 (DXMT) games can also use libnivovk_d3dm_mako.dylib for MAKO FG / Open NivoANE.
+// Guarded by SteamAppId (skips Steam/steamwebhelper) and NIVOVK_DXMT_HOOK (skips Vulkan/KK).
+static void nivoEnsureDxmtWrapper(void) {
+  NSString *wineDir = nivoInstalledWineDir();
+  if (!wineDir) return;
+  NSFileManager *fm = [NSFileManager defaultManager];
+  NSString *origLib = [wineDir stringByAppendingPathComponent:@"lib/wine/aarch64-unix/winemetal.so"];
+  NSString *dxmtDir = [wineDir stringByAppendingPathComponent:@"lib/wine/dxgi/dxmt/aarch64-unix"];
+  NSString *wrapSo = [dxmtDir stringByAppendingPathComponent:@"winemetal.so"];
+  NSString *stamp = [dxmtDir stringByAppendingPathComponent:@".winemetal-wrap-v1"];
+  if (![fm fileExistsAtPath:origLib]) return;
+  NSDictionary *attr = [fm attributesOfItemAtPath:wrapSo error:nil];
+  if (attr && ![attr[NSFileType] isEqualToString:NSFileTypeSymbolicLink] && [fm fileExistsAtPath:stamp]) return;
+
+  NSString *srcPath = [dxmtDir stringByAppendingPathComponent:
+    [NSString stringWithFormat:@".winemetal-wrap-%d.c", (int)getpid()]];
+  NSString *tmpSo = [wrapSo stringByAppendingString:@".new"];
+  NSString *src =
+    @"#include <dlfcn.h>\n#include <stdlib.h>\n"
+     "__attribute__((constructor)) static void nivovk_dxmt_wrap_ctor(void) {\n"
+     "  const char *app = getenv(\"SteamAppId\");\n"
+     "  if (!app || !app[0]) return;\n"
+     "  const char *m = getenv(\"MESA_KK_MAKO_FG\");\n"
+     "  const char *n = getenv(\"MESA_KK_NR_GENERIC\");\n"
+     "  const char *p = getenv(\"NIVOVK_D3DM_MAKO_LIB\");\n"
+     "  if (((m && atoi(m) != 0) || (n && atoi(n) != 0)) && p && p[0]) {\n"
+     "    setenv(\"NIVOVK_DXMT_HOOK\", \"1\", 1);\n"
+     "    dlopen(p, RTLD_NOW | RTLD_GLOBAL);\n"
+     "  }\n"
+     "}\n";
+  if (![src writeToFile:srcPath atomically:YES encoding:NSUTF8StringEncoding error:nil]) return;
+  int rc = nivoRunTask(@"/usr/bin/clang", @[
+    @"-arch", @"arm64", @"-dynamiclib", @"-O2",
+    [NSString stringWithFormat:@"-Wl,-reexport_library,%@", origLib],
+    @"-Wl,-rpath,@loader_path/../../../aarch64-unix",
+    @"-install_name", @"@rpath/winemetal.so",
+    @"-o", tmpSo, srcPath
+  ], nil, nil);
+  [fm removeItemAtPath:srcPath error:nil];
+  if (rc == 0 && nivoRunTask(@"/usr/bin/codesign", @[@"-f", @"-s", @"-", tmpSo], nil, nil) == 0) {
+    [fm removeItemAtPath:wrapSo error:nil];
+    if ([fm moveItemAtPath:tmpSo toPath:wrapSo error:nil]) {
+      [@"1" writeToFile:stamp atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    }
+  } else {
+    [fm removeItemAtPath:tmpSo error:nil];
+  }
+}
+
+static void nivoSwitchGamePreset(NSString *appid) {
+  if (!appid.length) return;
+  NSFileManager *fm = [NSFileManager defaultManager];
+  NSString *presetsDir = [nivoSupportDir() stringByAppendingPathComponent:@"presets"];
+  [fm createDirectoryAtPath:presetsDir withIntermediateDirectories:YES attributes:nil error:nil];
+  NSString *activePath = [nivoSupportDir() stringByAppendingPathComponent:@"active_appid"];
+  NSString *ctrlPath = nivoCtrlPath();
+
+  NSString *prevApp = [[NSString stringWithContentsOfFile:activePath encoding:NSUTF8StringEncoding error:nil]
+                        stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+  if (prevApp.length > 0 && ![prevApp isEqualToString:appid] && [fm fileExistsAtPath:ctrlPath]) {
+    NSString *prevDst = [presetsDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.txt", prevApp]];
+    NSData *cur = [NSData dataWithContentsOfFile:ctrlPath];
+    if (cur.length > 0) [cur writeToFile:prevDst atomically:YES];
+  }
+
+  NSString *nextSrc = [presetsDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.txt", appid]];
+  if ([fm fileExistsAtPath:nextSrc]) {
+    NSData *saved = [NSData dataWithContentsOfFile:nextSrc];
+    if (saved.length > 0) [saved writeToFile:ctrlPath atomically:YES];
+  }
+  [appid writeToFile:activePath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
+
+static pid_t nivoFindSteam(NSDictionary * __autoreleasing *outEnv);
+static BOOL nivoShutdownSteam(NSString *wine);
+
+static BOOL nivoQuitWine(NSString * __autoreleasing *outMsg) {
+  NSString *wine = nivoFindWine();
+  if (!wine) {
+    if (outMsg) *outMsg = @"Mach9 Wine not installed.";
+    return NO;
+  }
+  if (nivoFindSteam(NULL) != 0) {
+    nivoShutdownSteam(wine);
+  }
+  NSString *ws = [[wine stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"wineserver"];
+  NSMutableDictionary *env = [NSProcessInfo.processInfo.environment mutableCopy];
+  env[@"WINEPREFIX"] = nivoPrefixDir();
+  nivoRunTask(ws, @[@"-k"], env, nil);
+  if (outMsg) *outMsg = @"Steam & Wine stopped cleanly ✓";
+  return YES;
+}
+
 // Mach9's compatdb supports two dxgi trees: `dxmt` (used by Steam/steamwebhelper and Auto)
 // and `wined3d`. Swapping the `wined3d` slot to our imported gptk4/d3dmetal directory lets
 // `exe=steam:<appid>;dxgi=wined3d` give ONLY the launched game Apple's D3DMetal 4 while
@@ -1341,6 +1509,7 @@ static void nivoSyncD3dMetalSlot(BOOL useD3dMetal) {
     [fm moveItemAtPath:slot toPath:orig error:nil];
   }
   if (![fm fileExistsAtPath:orig]) return;
+  if (useD3dMetal && nivoHasGptk4D3DMetal()) nivoEnsureD3dmDxgiWrapper();
   NSString *target = (useD3dMetal && nivoHasGptk4D3DMetal())
     ? [nivoGptk4Dir() stringByAppendingPathComponent:@"d3dmetal"]
     : orig;
@@ -1631,6 +1800,7 @@ static BOOL nivoInstallSteamInPrefix(NSString * __autoreleasing *outErr) {
     return NO;
   }
   nivoInitPrefixIfNeeded(wine);
+  nivoSyncControllerFixInPrefix(wine);
   NSString *installer = [nivoSupportDir() stringByAppendingPathComponent:@"SteamSetup.exe"];
   NSString *part = [installer stringByAppendingString:@".part"];
   if (![[NSFileManager defaultManager] fileExistsAtPath:installer] || !nivoCheckPEDll(installer, NULL)) {
@@ -1769,7 +1939,8 @@ static BOOL nivoIsManagedEnvKey(NSString *k) {
   for (NSString *pre in @[@"MESA_KK_", @"FSR4_", @"NVLAYER_", @"NGXSTUB_", @"MTL_HUD_", @"NIVOVK_"])
     if ([k hasPrefix:pre]) return YES;
   return [@[@"VK_DRIVER_FILES", @"VK_LAYER_PATH", @"VK_INSTANCE_LAYERS", @"WINE_COMPATDB",
-            @"DXMT_CONFIG", @"WINEDLLOVERRIDES", @"WINEDLLPATH", @"D3DM_MTL4", @"D3DM_ENABLE_METALFX"] containsObject:k];
+            @"DXMT_CONFIG", @"WINEDLLOVERRIDES", @"WINEDLLPATH", @"D3DM_MTL4", @"D3DM_ENABLE_METALFX",
+            @"NIVOVK_D3DM_MAKO_LIB"] containsObject:k];
 }
 
 static NSArray<NSString *> *nivoManagedEnvDiff(NSDictionary *running, NSDictionary *wanted) {
@@ -1842,13 +2013,19 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
   [env removeObjectForKey:@"D3DM_ENABLE_METALFX"];
   BOOL wantD3dMetal = ([gfx isEqualToString:@"d3dmetal"] && nivoHasGptk4D3DMetal() && appid.length > 0);
   nivoSyncD3dMetalSlot(wantD3dMetal);
+  if ([gfx isEqualToString:@"auto"] && appid.length > 0) nivoEnsureDxmtWrapper();
   if ([gfx isEqualToString:@"wined3d"] && appid.length > 0) {
     env[@"WINE_COMPATDB"] = [NSString stringWithFormat:@"exe=steam:%@;dxgi=wined3d;d3d9=wined3d", appid];
   } else if (wantD3dMetal) {
-    NSMutableString *rule = [NSMutableString stringWithFormat:
-      @"exe=steam:%@;dxgi=wined3d;dll_overrides=nvapi64=b;env=D3DM_MTL4=1", appid];
-    if ([profile[@"dlss_hook"] boolValue]) [rule appendString:@";env=D3DM_ENABLE_METALFX=1"];
-    env[@"WINE_COMPATDB"] = rule;
+    BOOL wantMfx = [profile[@"dlss_hook"] boolValue];
+    // D3DMetal.framework is a native macOS framework that reads D3DM_* via Unix getenv(),
+    // whereas WINE_COMPATDB's env= only writes to the Windows PEB environment block.
+    // Setting D3DM_* in Unix env is safe for Steam/steamwebhelper because they stay on DXMT.
+    env[@"D3DM_MTL4"] = @"1";
+    if (wantMfx) env[@"D3DM_ENABLE_METALFX"] = @"1";
+    env[@"WINE_COMPATDB"] = wantMfx
+      ? [NSString stringWithFormat:@"exe=steam:%@;dxgi=wined3d;dll_overrides=nvapi64,nvngx,_nvngx=b", appid]
+      : [NSString stringWithFormat:@"exe=steam:%@;dxgi=wined3d;dll_overrides=nvapi64=b", appid];
   }
   env[@"NIVOVK_HOME"] = nivoSupportDir();
   env[@"NIVOVK_LUTS_DIR"] = nivoLutsDir();
@@ -1864,6 +2041,8 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
   if (nrLib && modelDir) {
     env[@"MESA_KK_NR_GENERIC"] = @"1";
     env[@"MESA_KK_NR_PAPER_X100"] = @"100";
+    NSString *d3dmHook = nivoFindD3dmMakoLib();
+    if (d3dmHook) env[@"NIVOVK_D3DM_MAKO_LIB"] = d3dmHook;
   }
   NSString *fsrLib = nivoFindFsr4Lib();
   if (!fsrLib && [nivoLoadFsr4Meta()[@"source"] isEqualToString:@"download"] &&
@@ -1890,11 +2069,45 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
       env[@"MESA_KK_MAKO_SERVICE"] = kMakoServiceName;
       if (getenv("NIVOVK_DEBUG")) env[@"MESA_KK_MAKO_LOG"] = @"1";
       env[@"NIVOVK_MAKO_HOST"] = makoHost;
+      NSString *d3dmMako = nivoFindD3dmMakoLib();
+      if (d3dmMako) env[@"NIVOVK_D3DM_MAKO_LIB"] = d3dmMako;
       makoActive = YES;
     }
   }
   BOOL dlssOn = [profile[@"dlss_hook"] boolValue];
-  nivoSyncNgxInPrefix(wine, dlssOn);
+  // Apple D3DMetal's Read Me + DXGIAdapter::nvngxDLLLocation() require BOTH nvngx.dll
+  // (renamed from nvngx-on-metalfx.dll) and Apple's nvapi64.dll in drive_c/windows/system32/
+  // before switching from AMD Compatibility Mode to NVIDIA and enabling DLSS -> MetalFX.
+  // Remove Apple's copies first when switching away so nivoSyncNgxInPrefix can install ours cleanly.
+  NSFileManager *d3dmFm = [NSFileManager defaultManager];
+  NSString *d3dmWinDir = [nivoGptk4Dir() stringByAppendingPathComponent:@"d3dmetal/aarch64-windows"];
+  NSString *sys32Dir = [nivoPrefixDir() stringByAppendingPathComponent:@"drive_c/windows/system32"];
+  NSDictionary<NSString *, NSString *> *d3dmNgxFiles = @{
+    @"nvngx.dll": [d3dmWinDir stringByAppendingPathComponent:@"nvngx-on-metalfx.dll"],
+    @"nvapi64.dll": [d3dmWinDir stringByAppendingPathComponent:@"nvapi64.dll"],
+  };
+  if (!(wantD3dMetal && dlssOn)) {
+    for (NSString *dstName in d3dmNgxFiles) {
+      NSString *src = d3dmNgxFiles[dstName];
+      NSString *dst = [sys32Dir stringByAppendingPathComponent:dstName];
+      NSString *srcSha = [d3dmFm fileExistsAtPath:src] ? nivoSha256File(src) : nil;
+      if (srcSha && [srcSha isEqualToString:nivoSha256File(dst)]) {
+        [d3dmFm removeItemAtPath:dst error:nil];
+      }
+    }
+  }
+  nivoSyncNgxInPrefix(wine, dlssOn && !wantD3dMetal);
+  if (wantD3dMetal && dlssOn) {
+    for (NSString *dstName in d3dmNgxFiles) {
+      NSString *src = d3dmNgxFiles[dstName];
+      NSString *dst = [sys32Dir stringByAppendingPathComponent:dstName];
+      NSString *srcSha = [d3dmFm fileExistsAtPath:src] ? nivoSha256File(src) : nil;
+      if (srcSha && ![srcSha isEqualToString:nivoSha256File(dst)]) {
+        [d3dmFm removeItemAtPath:dst error:nil];
+        [d3dmFm copyItemAtPath:src toPath:dst error:nil];
+      }
+    }
+  }
   if (dlssOn) {
     env[@"MESA_KK_MFX"] = @"1";
     if (!makoActive) {
@@ -1968,6 +2181,7 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
     }
   }
   if (appid.length > 0) {
+    nivoSwitchGamePreset(appid);
     NSString *bePath = [nivoSupportDir() stringByAppendingPathComponent:@"active_backend"];
     [gfx writeToFile:bePath atomically:YES encoding:NSUTF8StringEncoding error:nil];
     nivoLaunchPanel();
@@ -2166,6 +2380,13 @@ static BOOL nivoRunUpdateNow(BOOL appUpdate, BOOL wineUpdate, NSString * __autor
     if (outMsg) *outMsg = @"A game is currently running. Quit it first, then update.";
     return NO;
   }
+  if (wineUpdate && nivoFindSteam(NULL) != 0) {
+    NSString *wine = nivoFindWine();
+    if (!wine || !nivoShutdownSteam(wine)) {
+      if (outMsg) *outMsg = @"Steam is still running. Quit Steam (Steam ▸ Exit), then update Wine.";
+      return NO;
+    }
+  }
   if (appUpdate) {
     NSString *brew = nivoFindBrew();
     if (!brew) {
@@ -2174,6 +2395,7 @@ static BOOL nivoRunUpdateNow(BOOL appUpdate, BOOL wineUpdate, NSString * __autor
     }
     NSMutableDictionary *env = [NSProcessInfo.processInfo.environment mutableCopy];
     env[@"HOMEBREW_NO_AUTO_UPDATE"] = @"1";
+    env[@"NONINTERACTIVE"] = @"1";
     if (nivoRunTask(brew, @[@"update"], env, nil) != 0) {
       if (outMsg) *outMsg = @"`brew update` failed. Try running `brew update && brew upgrade nivovk` in Terminal.";
       return NO;
@@ -2298,8 +2520,8 @@ static BOOL nivoRunUpdateNow(BOOL appUpdate, BOOL wineUpdate, NSString * __autor
                   : @"Linear HDR10 swapchain path in NivoVK KosmicKrisp");
   segMako.enabled = !isStockKK && (nivoMakoHostPath() != nil);
   segMako.toolTip = isStockKK
-    ? @"MAKO FG requires NivoVK KosmicKrisp (not Mach9 Stock KK)"
-    : (isD3dMetal ? @"MAKO FG frame generation (applies when game renders with Vulkan; inactive under DX12 D3DMetal)"
+    ? @"MAKO FG requires NivoVK KosmicKrisp or D3DMetal 4 (not Mach9 Stock KK)"
+    : (isD3dMetal ? @"MAKO FG 2×/4× frame generation (works on both D3DMetal 4 DX12/DX11 and Vulkan)"
                   : @"MAKO FG frame generation hook in NivoVK KosmicKrisp");
   segDlss.enabled = !isStockKK;
   segDlss.toolTip = isD3dMetal
@@ -2341,6 +2563,18 @@ static BOOL nivoRunUpdateNow(BOOL appUpdate, BOOL wineUpdate, NSString * __autor
   if (!nivoLaunchPanel()) {
     lbFooter.stringValue = @"nivovk-panel binary not found.";
   }
+}
+
+- (void)onQuitWine:(id)sender {
+  (void)sender;
+  lbFooter.stringValue = @"Stopping Steam & Wine…";
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    NSString *msg = nil;
+    nivoQuitWine(&msg);
+    dispatch_async(dispatch_get_main_queue(), ^{
+      self->lbFooter.stringValue = msg ?: @"Stopped.";
+    });
+  });
 }
 
 - (void)onGetMako:(id)sender {
@@ -2780,11 +3014,18 @@ static BOOL nivoRunUpdateNow(BOOL appUpdate, BOOL wineUpdate, NSString * __autor
   scroll.documentView = tblGames;
   [v addSubview:scroll];
 
-  btnPlay = [[NSButton alloc] initWithFrame:NSMakeRect(16, 38, 256, 30)];
-  btnPlay.title = @"▶  Play Selected Game"; btnPlay.bezelStyle = NSBezelStyleRounded;
+  btnPlay = [[NSButton alloc] initWithFrame:NSMakeRect(16, 38, 178, 30)];
+  btnPlay.title = @"▶  Play Game"; btnPlay.bezelStyle = NSBezelStyleRounded;
   btnPlay.keyEquivalent = @"\r";
   btnPlay.target = self; btnPlay.action = @selector(onPlayGame:);
   [v addSubview:btnPlay];
+
+  NSButton *btnQuitWine = [[NSButton alloc] initWithFrame:NSMakeRect(198, 38, 74, 30)];
+  btnQuitWine.title = @"Quit Wine"; btnQuitWine.bezelStyle = NSBezelStyleRounded;
+  btnQuitWine.controlSize = NSControlSizeSmall;
+  btnQuitWine.toolTip = @"Cleanly stop Steam and all Wine processes in the NivoVK prefix";
+  btnQuitWine.target = self; btnQuitWine.action = @selector(onQuitWine:);
+  [v addSubview:btnQuitWine];
 
   // Right: Per-game launch options
   CGFloat rx = 290;

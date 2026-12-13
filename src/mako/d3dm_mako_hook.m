@@ -1,0 +1,1012 @@
+/*
+ * NivoVK D3DMetal 4 / Metal Offscreen-Proxy MAKO FG Interposer
+ * Copyright 2026 Sercan Firat (Nivogli) · SPDX-License-Identifier: Apache-2.0
+ *
+ * Loaded inside the game process by NivoVK's local D3DMetal dxgi.so wrapper
+ * ONLY when MESA_KK_MAKO_FG=1. When MAKO FG is active in ctrl.txt, returns
+ * offscreen-backed NivoProxyDrawable objects from -[CAMetalLayer nextDrawable]
+ * so D3DMetal never contends with MAKO FG over CAMetalLayer's 3-drawable pool.
+ * Intercepts MTL4CommandQueue waitForDrawable:/signalDrawable: and
+ * MTLCommandBuffer presentDrawable: for proxy drawables, handing the offscreen
+ * texture to our proven mtl_mako_fg.m worker (identical architecture to
+ * KosmicKrisp Vulkan MAKO FG). Zero Apple binaries are linked or bundled.
+ */
+
+#import <Cocoa/Cocoa.h>
+#import <Metal/MTL4CommandAllocator.h>
+#import <Metal/MTL4CommandBuffer.h>
+#import <Metal/Metal.h>
+#import <MetalFX/MetalFX.h>
+#import <QuartzCore/CAMetalLayer.h>
+#import <dlfcn.h>
+#import <math.h>
+#import <objc/runtime.h>
+#import <pthread.h>
+#import <stddef.h>
+#import <stdio.h>
+#import <stdlib.h>
+#import <string.h>
+#import <time.h>
+#import <unistd.h>
+
+#include "mtl_mako_fg.h"
+
+/* Frozen FSR 4.1.2 live-frame ABI v2 (matches KosmicKrisp mtl_metalfx.m & libfsr4_kk.dylib). */
+#define D3DM_FSR4_ABI_V2 2u
+
+struct d3dm_fsr4_surface {
+  uint32_t width, height;
+  uint32_t offset_x, offset_y;
+};
+
+struct d3dm_fsr4_geometry {
+  struct d3dm_fsr4_surface color, depth, motion, output;
+  uint32_t max_input_width, max_input_height;
+};
+
+struct d3dm_fsr4_live_frame {
+  void *device;
+  void *command_buffer;
+  void *owner;
+  void *color, *depth, *motion, *output, *exposure;
+  uint32_t rw, rh, uw, uh;
+  float jitter_x, jitter_y;
+  float mv_scale_x, mv_scale_y;
+  float pre_exposure;
+  int reset;
+  int depth_reversed;
+  int jittered_mv;
+  int output_res_mv;
+  int auto_exposure;
+  uint32_t mv_off_x, mv_off_y;
+};
+
+struct d3dm_fsr4_live_frame_v2 {
+  uint32_t struct_size;
+  uint32_t abi_version;
+  struct d3dm_fsr4_live_frame frame;
+  struct d3dm_fsr4_geometry geometry;
+  int input_content_properties;
+  uint32_t reserved;
+};
+_Static_assert(sizeof(struct d3dm_fsr4_live_frame_v2) == 216, "fsr4 live frame v2 ABI");
+
+typedef int (*d3dm_fsr4_encode_v2_fn)(const struct d3dm_fsr4_live_frame_v2 *);
+typedef void (*d3dm_fsr4_invalidate_fn)(void *, void *);
+
+static d3dm_fsr4_encode_v2_fn g_fsr4_encode_v2 = NULL;
+static d3dm_fsr4_invalidate_fn g_fsr4_invalidate = NULL;
+static bool g_fsr4_loaded = false;
+static IMP g_orig_fx_new_mtl4 = NULL;
+static IMP g_orig_fx4_encode = NULL;
+static bool g_fx4_class_hooked = false;
+static const void *kFsr4WasActiveKey = &kFsr4WasActiveKey;
+
+/* Frozen Open NivoANE v1.0 ABI (matches KosmicKrisp mtl_nr.m & libnrmetal). */
+struct d3dm_nr_params_abi {
+  float paper_white, style, tone, structure, skin, intensity, strength;
+  unsigned seed;
+  int auto_mask;
+  float blend, mvsign;
+  int reset;
+  float pre_exposure;
+  float mv_to_uv_x, mv_to_uv_y;
+  float mv_uv_scale_x, mv_uv_scale_y;
+};
+
+struct d3dm_nr_params_abi_v2 {
+  uint32_t size;
+  uint32_t version;
+  uint32_t flags;
+  uint32_t content_width, content_height;
+  float jitter_x, jitter_y;
+  float depth_uv_scale_x, depth_uv_scale_y;
+  struct d3dm_nr_params_abi base;
+};
+_Static_assert(sizeof(struct d3dm_nr_params_abi) == 68, "nr_params_abi size");
+_Static_assert(sizeof(struct d3dm_nr_params_abi_v2) == 104, "nr_params_abi_v2 size");
+
+typedef void *(*d3dm_nr_create_fn)(id<MTLDevice>, const char *, int, int, char *, int);
+typedef int (*d3dm_nr_encode_fn)(void *, id<MTL4CommandBuffer>, id<MTLTexture>,
+                                 id<MTLTexture>, const struct d3dm_nr_params_abi *);
+typedef int (*d3dm_nr_encode_v2_fn)(void *, id<MTL4CommandBuffer>, id<MTLTexture>,
+                                    id<MTLTexture>, id<MTLTexture>,
+                                    const struct d3dm_nr_params_abi_v2 *);
+typedef void (*d3dm_nr_destroy_fn)(void *);
+
+struct d3dm_nr_state {
+  void *lib;
+  d3dm_nr_create_fn create;
+  d3dm_nr_encode_fn encode;
+  d3dm_nr_encode_v2_fn encode_v2;
+  d3dm_nr_destroy_fn destroy;
+  void *ctx;
+  id<MTL4CommandAllocator> alloc[4];
+  id<MTL4CommandBuffer> cb[4];
+  id<MTLTexture> fp16_tex;
+  id<MTLComputePipelineState> to_fp16_pso;
+  id<MTLComputePipelineState> from_fp16_pso;
+  id<MTLComputePipelineState> pq_to_fp16_pso;
+  id<MTLComputePipelineState> fp16_to_pq_pso;
+  id<MTL4ArgumentTable> arg_tbl;
+  id<MTLResidencySet> conv_rs;
+  unsigned seed;
+  bool tried;
+  bool failed;
+};
+
+static NSString *const kNrConvMSL = @""
+  "#include <metal_stdlib>\n"
+  "using namespace metal;\n"
+  "static inline float3 srgb_to_lin(float3 c) {\n"
+  "  return select(pow((c + 0.055f) / 1.055f, 2.4f), c / 12.92f, c <= 0.04045f);\n"
+  "}\n"
+  "static inline float3 lin_to_srgb(float3 c) {\n"
+  "  c = clamp(c, 0.0f, 1.0f);\n"
+  "  return select(1.055f * pow(c, 1.0f / 2.4f) - 0.055f, 12.92f * c, c <= 0.0031308f);\n"
+  "}\n"
+  "static inline float3 pq_to_nits(float3 v) {\n"
+  "  v = clamp(v, 0.0f, 1.0f);\n"
+  "  const float m1 = 0.1593017578125f, m2 = 78.84375f;\n"
+  "  const float c1 = 0.8359375f, c2 = 18.8515625f, c3 = 18.6875f;\n"
+  "  float3 p = pow(v, 1.0f / m2);\n"
+  "  float3 num = max(p - c1, 0.0f);\n"
+  "  float3 den = max(c2 - c3 * p, 1e-6f);\n"
+  "  return 10000.0f * pow(num / den, 1.0f / m1);\n"
+  "}\n"
+  "static inline float3 nits_to_pq(float3 nits) {\n"
+  "  float3 y = clamp(nits / 10000.0f, 0.0f, 1.0f);\n"
+  "  const float m1 = 0.1593017578125f, m2 = 78.84375f;\n"
+  "  const float c1 = 0.8359375f, c2 = 18.8515625f, c3 = 18.6875f;\n"
+  "  float3 ym = pow(y, m1);\n"
+  "  return pow((c1 + c2 * ym) / (1.0f + c3 * ym), m2);\n"
+  "}\n"
+  "static inline float3 bt2020_to_709(float3 c) {\n"
+  "  return float3(\n"
+  "     1.6604910f * c.r - 0.5876411f * c.g - 0.0728499f * c.b,\n"
+  "    -0.1245505f * c.r + 1.1328999f * c.g - 0.0083494f * c.b,\n"
+  "    -0.0181508f * c.r - 0.1005789f * c.g + 1.1187297f * c.b);\n"
+  "}\n"
+  "static inline float3 bt709_to_2020(float3 c) {\n"
+  "  return float3(\n"
+  "    0.6274040f * c.r + 0.3292820f * c.g + 0.0433136f * c.b,\n"
+  "    0.0690970f * c.r + 0.9195400f * c.g + 0.0113612f * c.b,\n"
+  "    0.0163916f * c.r + 0.0880132f * c.g + 0.8955950f * c.b);\n"
+  "}\n"
+  "kernel void d3dm_to_fp16(texture2d<float, access::read> src [[texture(0)]],\n"
+  "                         texture2d<float, access::write> dst [[texture(1)]],\n"
+  "                         uint2 gid [[thread_position_in_grid]]) {\n"
+  "  if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;\n"
+  "  float4 v = src.read(gid);\n"
+  "  dst.write(float4(srgb_to_lin(clamp(v.rgb, 0.0f, 1.0f)), v.a), gid);\n"
+  "}\n"
+  "kernel void d3dm_from_fp16(texture2d<float, access::read> src [[texture(0)]],\n"
+  "                           texture2d<float, access::write> dst [[texture(1)]],\n"
+  "                           uint2 gid [[thread_position_in_grid]]) {\n"
+  "  if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;\n"
+  "  float4 v = src.read(gid);\n"
+  "  dst.write(float4(lin_to_srgb(v.rgb), 1.0f), gid);\n"
+  "}\n"
+  "kernel void d3dm_pq_to_fp16(texture2d<float, access::read> src [[texture(0)]],\n"
+  "                            texture2d<float, access::write> dst [[texture(1)]],\n"
+  "                            uint2 gid [[thread_position_in_grid]]) {\n"
+  "  if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;\n"
+  "  float4 v = src.read(gid);\n"
+  "  float3 lin709 = bt2020_to_709(pq_to_nits(v.rgb) * (1.0f / 80.0f));\n"
+  "  dst.write(float4(lin709, v.a), gid);\n"
+  "}\n"
+  "kernel void d3dm_fp16_to_pq(texture2d<float, access::read> src [[texture(0)]],\n"
+  "                            texture2d<float, access::write> dst [[texture(1)]],\n"
+  "                            uint2 gid [[thread_position_in_grid]]) {\n"
+  "  if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;\n"
+  "  float4 v = src.read(gid);\n"
+  "  float3 nits2020 = max(bt709_to_2020(v.rgb) * 80.0f, 0.0f);\n"
+  "  dst.write(float4(nits_to_pq(nits2020), 1.0f), gid);\n"
+  "}\n";
+
+extern __thread bool g_nivovk_mako_internal_thread;
+
+#define D3DM_MAX_LAYERS 4
+#define D3DM_RING_COUNT 4
+
+/* Numeric VkFormat / VkColorSpaceKHR constants expected by mtl_mako_create(). */
+#define D3DM_VK_FORMAT_R8G8B8A8_UNORM           37u
+#define D3DM_VK_FORMAT_B8G8R8A8_UNORM           44u
+#define D3DM_VK_FORMAT_A2B10G10R10_UNORM_PACK32 64u
+#define D3DM_VK_FORMAT_R16G16B16A16_SFLOAT      97u
+#define D3DM_VK_COLOR_SPACE_EXTENDED_SRGB_LIN   1000104002u
+#define D3DM_VK_COLOR_SPACE_HDR10_ST2084        1000104008u
+
+@interface NivoProxyDrawable : NSObject <CAMetalDrawable> {
+  id<MTLTexture> _tex;
+  CAMetalLayer *_layer;
+  NSUInteger _drawableID;
+  CFTimeInterval _presentedTime;
+  uint32_t _imgIdx;
+  NSMutableArray *_handlers;
+  pthread_mutex_t _hMu;
+}
+@property (nonatomic, readonly) uint32_t imgIdx;
+- (instancetype)initWithTexture:(id<MTLTexture>)tex
+                          layer:(CAMetalLayer *)layer
+                     drawableID:(NSUInteger)did
+                         imgIdx:(uint32_t)idx;
+- (void)firePresentedWithRealDrawable:(id<CAMetalDrawable>)realDrw;
+@end
+
+@implementation NivoProxyDrawable
+
+- (instancetype)initWithTexture:(id<MTLTexture>)tex
+                          layer:(CAMetalLayer *)layer
+                     drawableID:(NSUInteger)did
+                         imgIdx:(uint32_t)idx {
+  self = [super init];
+  if (self) {
+    _tex = [tex retain];
+    _layer = [layer retain];
+    _drawableID = did;
+    _presentedTime = 0.0;
+    _imgIdx = idx;
+    _handlers = [[NSMutableArray alloc] init];
+    pthread_mutex_init(&_hMu, NULL);
+  }
+  return self;
+}
+
+- (void)dealloc {
+  pthread_mutex_destroy(&_hMu);
+  [_handlers release];
+  [_layer release];
+  [_tex release];
+  [super dealloc];
+}
+
+- (id<MTLTexture>)texture { return _tex; }
+- (CAMetalLayer *)layer { return _layer; }
+- (NSUInteger)drawableID { return _drawableID; }
+- (CFTimeInterval)presentedTime { return _presentedTime; }
+- (uint32_t)imgIdx { return _imgIdx; }
+
+- (void)present { /* handled on worker thread after signalDrawable:/presentDrawable: */ }
+- (void)presentAtTime:(CFTimeInterval)presentationTime { (void)presentationTime; }
+- (void)presentAfterMinimumDuration:(CFTimeInterval)duration { (void)duration; }
+
+- (void)addPresentedHandler:(MTLDrawablePresentedHandler)block {
+  if (!block) return;
+  id copy = [block copy];
+  pthread_mutex_lock(&_hMu);
+  [_handlers addObject:copy];
+  pthread_mutex_unlock(&_hMu);
+  [copy release];
+}
+
+- (void)firePresentedWithRealDrawable:(id<CAMetalDrawable>)realDrw {
+  pthread_mutex_lock(&_hMu);
+  NSArray *list = [_handlers copy];
+  [_handlers removeAllObjects];
+  pthread_mutex_unlock(&_hMu);
+
+  if (list.count == 0) {
+    [list release];
+    return;
+  }
+  if (realDrw) {
+    NivoProxyDrawable *proxy = [self retain];
+    [realDrw addPresentedHandler:^(id<MTLDrawable> d) {
+      proxy->_presentedTime = d.presentedTime > 0.0 ? d.presentedTime : CACurrentMediaTime();
+      for (MTLDrawablePresentedHandler h in list) h(proxy);
+      [list release];
+      [proxy release];
+    }];
+  } else {
+    _presentedTime = CACurrentMediaTime();
+    for (MTLDrawablePresentedHandler h in list) h(self);
+    [list release];
+  }
+}
+
+@end
+
+struct d3dm_layer_slot {
+  void *layer_key;
+  struct mtl_mako_session *session;
+  struct d3dm_nr_state nr;
+  id<MTLTexture> offscreen[D3DM_RING_COUNT];
+  uint32_t width;
+  uint32_t height;
+  MTLPixelFormat pixfmt;
+  bool hdr;
+  uint64_t last_ns;
+  uint32_t next_idx;
+};
+
+static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct d3dm_layer_slot g_slots[D3DM_MAX_LAYERS];
+static NSUInteger g_next_drawable_id = 1;
+static bool g_hooked = false;
+
+static IMP g_orig_layer_next_drawable = NULL;
+static IMP g_orig_q4_wait_drawable = NULL;
+static IMP g_orig_q4_signal_drawable = NULL;
+static IMP g_orig_cb3_present = NULL;
+static IMP g_orig_cb3_present_min_dur = NULL;
+
+static uint64_t now_ns(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static bool map_pixel_format(MTLPixelFormat pf, bool edr,
+                             uint32_t *out_vk_fmt, uint32_t *out_vk_cs) {
+  switch (pf) {
+    case MTLPixelFormatBGRA8Unorm:
+    case MTLPixelFormatBGRA8Unorm_sRGB:
+      *out_vk_fmt = D3DM_VK_FORMAT_B8G8R8A8_UNORM;
+      *out_vk_cs = 0;
+      return true;
+    case MTLPixelFormatRGBA8Unorm:
+    case MTLPixelFormatRGBA8Unorm_sRGB:
+      *out_vk_fmt = D3DM_VK_FORMAT_R8G8B8A8_UNORM;
+      *out_vk_cs = 0;
+      return true;
+    case MTLPixelFormatRGB10A2Unorm:
+    case MTLPixelFormatBGR10A2Unorm:
+      *out_vk_fmt = D3DM_VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+      *out_vk_cs = edr ? D3DM_VK_COLOR_SPACE_HDR10_ST2084 : 0;
+      return true;
+    case MTLPixelFormatRGBA16Float:
+      *out_vk_fmt = D3DM_VK_FORMAT_R16G16B16A16_SFLOAT;
+      *out_vk_cs = edr ? D3DM_VK_COLOR_SPACE_EXTENDED_SRGB_LIN : 0;
+      return true;
+    default:
+      return false;
+  }
+}
+
+static double display_refresh_period_s(void) {
+  static double cached = 0.0;
+  static uint64_t cached_at_ns = 0;
+  uint64_t t = now_ns();
+  if (cached > 0.0 && (t - cached_at_ns) < 5000000000ull) return cached;
+  double hz = 120.0;
+  CGDisplayModeRef mode = CGDisplayCopyDisplayMode(CGMainDisplayID());
+  if (mode) {
+    double r = CGDisplayModeGetRefreshRate(mode);
+    if (r >= 24.0 && r <= 480.0) hz = r;
+    CGDisplayModeRelease(mode);
+  }
+  cached = 1.0 / hz;
+  cached_at_ns = t;
+  return cached;
+}
+
+static void d3dm_poll_ctrl_flags(bool *out_mako, bool *out_nr, bool *out_fsr4) {
+  static bool c_mako = false, c_nr = false, c_fsr4 = false;
+  static uint64_t last_ns = 0;
+  uint64_t t = now_ns();
+  if (last_ns > 0 && (t - last_ns) < 500000000ull) {
+    if (out_mako) *out_mako = c_mako;
+    if (out_nr) *out_nr = c_nr;
+    if (out_fsr4) *out_fsr4 = c_fsr4;
+    return;
+  }
+  last_ns = t;
+  const char *p = getenv("MESA_KK_NR_CTRL");
+  if (!p || !p[0]) {
+    c_mako = mtl_mako_enabled();
+    c_nr = false;
+    c_fsr4 = false;
+    if (out_mako) *out_mako = c_mako;
+    if (out_nr) *out_nr = c_nr;
+    if (out_fsr4) *out_fsr4 = c_fsr4;
+    return;
+  }
+  FILE *fp = fopen(p, "r");
+  if (!fp) {
+    c_mako = false; c_nr = false; c_fsr4 = false;
+    if (out_mako) *out_mako = false;
+    if (out_nr) *out_nr = false;
+    if (out_fsr4) *out_fsr4 = false;
+    return;
+  }
+  bool fg_on = false, eng_mako = false, ane_on = false, color_mod = false, want_fsr4 = false;
+  char line[256];
+  while (fgets(line, sizeof(line), fp)) {
+    char *eq = strchr(line, '=');
+    if (!eq) continue;
+    *eq = '\0';
+    char *v = eq + 1;
+    char *nl = strpbrk(v, "\r\n");
+    if (nl) *nl = '\0';
+    if (strcmp(line, "fg") == 0) fg_on = (strcmp(v, "on") == 0 || atoi(v) != 0);
+    else if (strcmp(line, "fg_engine") == 0) eng_mako = (strcmp(v, "mako") == 0);
+    else if (strcmp(line, "mode") == 0) ane_on = (strcmp(v, "on") == 0);
+    else if (strcmp(line, "upscaler") == 0) want_fsr4 = (strcmp(v, "fsr4") == 0);
+    else if (strcmp(line, "lut") == 0 && strcmp(v, "off") != 0 && v[0] != '\0') color_mod = true;
+    else if ((strcmp(line, "sat") == 0 || strcmp(line, "contrast") == 0) && fabs(atof(v) - 1.0) > 0.01) color_mod = true;
+    else if (strcmp(line, "detail") == 0 && fabs(atof(v) - 1.0) > 0.01) color_mod = true;
+  }
+  fclose(fp);
+  c_mako = mtl_mako_enabled() && fg_on && eng_mako;
+  const char *nrLib = getenv("MESA_KK_NR_LIB");
+  const char *nrDir = getenv("MESA_KK_NR_DIR");
+  c_nr = (nrLib && nrLib[0] && nrDir && nrDir[0]) && (ane_on || color_mod);
+  const char *fsrEnv = getenv("MESA_KK_FSR4");
+  const char *fsrRoot = getenv("FSR4_ROOT");
+  c_fsr4 = want_fsr4 && fsrEnv && fsrEnv[0] && strcmp(fsrEnv, "0") != 0 && fsrRoot && fsrRoot[0];
+  if (out_mako) *out_mako = c_mako;
+  if (out_nr) *out_nr = c_nr;
+  if (out_fsr4) *out_fsr4 = c_fsr4;
+}
+
+static bool d3dm_ctrl_wants_proxy(void) {
+  bool m = false, n = false;
+  d3dm_poll_ctrl_flags(&m, &n, NULL);
+  return m || n;
+}
+
+static void d3dm_fsr4_ensure_loaded(void) {
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    const char *env = getenv("MESA_KK_FSR4");
+    const char *root = getenv("FSR4_ROOT");
+    const char *path = getenv("MESA_KK_FSR4_LIB");
+    if (!env || !env[0] || strcmp(env, "0") == 0 || !root || !root[0] || !path || !path[0]) return;
+    void *h = dlopen(path, RTLD_NOW);
+    if (!h) {
+      fprintf(stderr, "[nivovk-d3dm-fsr4] dlopen(%s) failed: %s\n", path, dlerror());
+      return;
+    }
+    g_fsr4_encode_v2 = (d3dm_fsr4_encode_v2_fn)dlsym(h, "fsr4_encode_live_frame_v2");
+    g_fsr4_invalidate = (d3dm_fsr4_invalidate_fn)dlsym(h, "fsr4_invalidate_live_owner");
+    if (g_fsr4_encode_v2) {
+      g_fsr4_loaded = true;
+      fprintf(stderr, "[nivovk-d3dm-fsr4] loaded %s\n", path);
+    }
+  });
+}
+
+static void hook_fx4_encode(id<MTL4FXTemporalScaler> self, SEL _cmd, id<MTL4CommandBuffer> cb) {
+  bool want_fsr4 = false;
+  d3dm_poll_ctrl_flags(NULL, NULL, &want_fsr4);
+  if (want_fsr4) {
+    d3dm_fsr4_ensure_loaded();
+    id<MTLTexture> col = self.colorTexture;
+    id<MTLTexture> dep = self.depthTexture;
+    id<MTLTexture> mot = self.motionTexture;
+    id<MTLTexture> out = self.outputTexture;
+    if (g_fsr4_loaded && g_fsr4_encode_v2 && cb && col && dep && mot && out) {
+      uint32_t rw = (uint32_t)(self.inputContentWidth ?: col.width);
+      uint32_t rh = (uint32_t)(self.inputContentHeight ?: col.height);
+      uint32_t uw = (uint32_t)(self.outputWidth ?: out.width);
+      uint32_t uh = (uint32_t)(self.outputHeight ?: out.height);
+      bool was_active = (objc_getAssociatedObject(self, kFsr4WasActiveKey) != nil);
+      struct d3dm_fsr4_live_frame_v2 v2;
+      memset(&v2, 0, sizeof(v2));
+      v2.struct_size = (uint32_t)sizeof(v2);
+      v2.abi_version = D3DM_FSR4_ABI_V2;
+      v2.frame.device = (__bridge void *)col.device;
+      v2.frame.command_buffer = (__bridge void *)cb;
+      v2.frame.owner = (__bridge void *)self;
+      v2.frame.color = (__bridge void *)col;
+      v2.frame.depth = (__bridge void *)dep;
+      v2.frame.motion = (__bridge void *)mot;
+      v2.frame.output = (__bridge void *)out;
+      v2.frame.exposure = (__bridge void *)self.exposureTexture;
+      v2.frame.rw = rw; v2.frame.rh = rh;
+      v2.frame.uw = uw; v2.frame.uh = uh;
+      v2.frame.jitter_x = self.jitterOffsetX;
+      v2.frame.jitter_y = self.jitterOffsetY;
+      v2.frame.mv_scale_x = self.motionVectorScaleX;
+      v2.frame.mv_scale_y = self.motionVectorScaleY;
+      v2.frame.pre_exposure = (self.preExposure > 0.0f) ? self.preExposure : 1.0f;
+      v2.frame.reset = (self.reset || !was_active) ? 1 : 0;
+      v2.frame.depth_reversed = self.isDepthReversed ? 1 : 0;
+      v2.frame.auto_exposure = (self.exposureTexture == nil) ? 1 : 0;
+      v2.geometry.color = (struct d3dm_fsr4_surface){ rw, rh, 0, 0 };
+      v2.geometry.depth = (struct d3dm_fsr4_surface){ (uint32_t)dep.width, (uint32_t)dep.height, 0, 0 };
+      v2.geometry.motion = (struct d3dm_fsr4_surface){ (uint32_t)mot.width, (uint32_t)mot.height, 0, 0 };
+      v2.geometry.output = (struct d3dm_fsr4_surface){ uw, uh, 0, 0 };
+      v2.geometry.max_input_width = (uint32_t)col.width;
+      v2.geometry.max_input_height = (uint32_t)col.height;
+      if (g_fsr4_encode_v2(&v2) != 0) {
+        if (!was_active) {
+          objc_setAssociatedObject(self, kFsr4WasActiveKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+          fprintf(stderr, "[nivovk-d3dm-fsr4] FSR 4.1.2 active on D3DMetal 4 (%ux%u -> %ux%u)\n", rw, rh, uw, uh);
+        }
+        return;
+      }
+    }
+  }
+  if (objc_getAssociatedObject(self, kFsr4WasActiveKey)) {
+    objc_setAssociatedObject(self, kFsr4WasActiveKey, nil, OBJC_ASSOCIATION_ASSIGN);
+    if (g_fsr4_invalidate && self.colorTexture) {
+      g_fsr4_invalidate((__bridge void *)self.colorTexture.device, (__bridge void *)self);
+    }
+    self.reset = YES;
+  }
+  ((void (*)(id, SEL, id<MTL4CommandBuffer>))g_orig_fx4_encode)(self, _cmd, cb);
+}
+
+static id<MTL4FXTemporalScaler> hook_fx_new_mtl4(MTLFXTemporalScalerDescriptor *self, SEL _cmd,
+                                                 id<MTLDevice> dev, id<MTL4Compiler> compiler) {
+  id<MTL4FXTemporalScaler> sc = ((id<MTL4FXTemporalScaler> (*)(id, SEL, id, id))g_orig_fx_new_mtl4)(self, _cmd, dev, compiler);
+  if (sc && !g_fx4_class_hooked) {
+    pthread_mutex_lock(&g_mu);
+    if (!g_fx4_class_hooked) {
+      Class cls = object_getClass(sc);
+      Method m = class_getInstanceMethod(cls, @selector(encodeToCommandBuffer:));
+      if (m) {
+        g_orig_fx4_encode = method_setImplementation(m, (IMP)hook_fx4_encode);
+        g_fx4_class_hooked = true;
+        fprintf(stderr, "[nivovk-d3dm-fsr4] hooked MTL4FXTemporalScaler class %s\n", class_getName(cls));
+      }
+    }
+    pthread_mutex_unlock(&g_mu);
+  }
+  return sc;
+}
+
+static void d3dm_nr_destroy_state(struct d3dm_nr_state *nr) {
+  if (!nr) return;
+  if (nr->ctx && nr->destroy) nr->destroy(nr->ctx);
+  nr->ctx = NULL;
+  for (int i = 0; i < D3DM_RING_COUNT; i++) {
+    [nr->cb[i] release]; nr->cb[i] = nil;
+    [nr->alloc[i] release]; nr->alloc[i] = nil;
+  }
+  [nr->fp16_tex release]; nr->fp16_tex = nil;
+  [nr->to_fp16_pso release]; nr->to_fp16_pso = nil;
+  [nr->from_fp16_pso release]; nr->from_fp16_pso = nil;
+  [nr->pq_to_fp16_pso release]; nr->pq_to_fp16_pso = nil;
+  [nr->fp16_to_pq_pso release]; nr->fp16_to_pq_pso = nil;
+  [nr->arg_tbl release]; nr->arg_tbl = nil;
+  [nr->conv_rs release]; nr->conv_rs = nil;
+  if (nr->lib) { dlclose(nr->lib); nr->lib = NULL; }
+  nr->tried = false;
+  nr->failed = false;
+}
+
+static void d3dm_nr_run_mtl4(struct d3dm_nr_state *nr, id<MTL4CommandQueue> q4,
+                             id<MTLTexture> tex, uint32_t idx, bool is_hdr) {
+  if (!nr || !q4 || !tex || nr->failed || idx >= D3DM_RING_COUNT) return;
+  id<MTLDevice> dev = tex.device;
+  if (!dev) return;
+  if (!nr->tried) {
+    nr->tried = true;
+    const char *path = getenv("MESA_KK_NR_LIB");
+    const char *dir = getenv("MESA_KK_NR_DIR");
+    nr->lib = (path && path[0]) ? dlopen(path, RTLD_NOW) : NULL;
+    if (nr->lib) {
+      nr->create = (d3dm_nr_create_fn)dlsym(nr->lib, "nr_create");
+      nr->encode = (d3dm_nr_encode_fn)dlsym(nr->lib, "nr_encode_mtl4");
+      nr->encode_v2 = (d3dm_nr_encode_v2_fn)dlsym(nr->lib, "nr_encode_mtl4_v2");
+      nr->destroy = (d3dm_nr_destroy_fn)dlsym(nr->lib, "nr_destroy");
+    }
+    if (!nr->create || (!nr->encode && !nr->encode_v2) || !nr->destroy || !dir || !dir[0]) {
+      nr->failed = true;
+      return;
+    }
+    uint32_t cw = tex.width > 3840 ? (uint32_t)tex.width : 3840;
+    uint32_t ch = tex.height > 2160 ? (uint32_t)tex.height : 2160;
+    char err[512] = "";
+    nr->ctx = nr->create(dev, dir, (int)cw, (int)ch, err, sizeof(err));
+    if (!nr->ctx) {
+      fprintf(stderr, "[nivovk-d3dm-nr] create failed: %s\n", err);
+      nr->failed = true;
+      return;
+    }
+    for (int i = 0; i < D3DM_RING_COUNT; i++) {
+      nr->alloc[i] = [dev newCommandAllocator];
+      nr->cb[i] = [dev newCommandBuffer];
+      if (!nr->alloc[i] || !nr->cb[i]) { nr->failed = true; return; }
+    }
+    NSError *merr = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:kNrConvMSL options:nil error:&merr];
+    if (lib) {
+      id<MTLFunction> f1 = [lib newFunctionWithName:@"d3dm_to_fp16"];
+      id<MTLFunction> f2 = [lib newFunctionWithName:@"d3dm_from_fp16"];
+      id<MTLFunction> f3 = [lib newFunctionWithName:@"d3dm_pq_to_fp16"];
+      id<MTLFunction> f4 = [lib newFunctionWithName:@"d3dm_fp16_to_pq"];
+      if (f1) nr->to_fp16_pso = [dev newComputePipelineStateWithFunction:f1 error:&merr];
+      if (f2) nr->from_fp16_pso = [dev newComputePipelineStateWithFunction:f2 error:&merr];
+      if (f3) nr->pq_to_fp16_pso = [dev newComputePipelineStateWithFunction:f3 error:&merr];
+      if (f4) nr->fp16_to_pq_pso = [dev newComputePipelineStateWithFunction:f4 error:&merr];
+      [f1 release]; [f2 release]; [f3 release]; [f4 release]; [lib release];
+    }
+    MTL4ArgumentTableDescriptor *atd = [[MTL4ArgumentTableDescriptor alloc] init];
+    atd.maxTextureBindCount = 4;
+    nr->arg_tbl = [dev newArgumentTableWithDescriptor:atd error:&merr];
+    [atd release];
+    fprintf(stderr, "[nivovk-d3dm-nr] Open NivoANE active on D3DMetal 4 (%lux%lu pf=%lu)\n",
+            (unsigned long)tex.width, (unsigned long)tex.height, (unsigned long)tex.pixelFormat);
+  }
+  if (nr->failed || !nr->ctx) return;
+
+  bool is_fp16 = (tex.pixelFormat == MTLPixelFormatRGBA16Float || tex.pixelFormat == MTLPixelFormatRGBA32Float);
+  bool need_conv = !is_fp16;
+  bool is_pq = need_conv && is_hdr &&
+               (tex.pixelFormat == MTLPixelFormatRGB10A2Unorm || tex.pixelFormat == MTLPixelFormatBGR10A2Unorm);
+  id<MTLComputePipelineState> to_pso = is_pq ? nr->pq_to_fp16_pso : nr->to_fp16_pso;
+  id<MTLComputePipelineState> from_pso = is_pq ? nr->fp16_to_pq_pso : nr->from_fp16_pso;
+  id<MTLTexture> nr_tex = tex;
+  if (need_conv) {
+    if (!to_pso || !from_pso || !nr->arg_tbl) return;
+    if (!nr->fp16_tex || nr->fp16_tex.width != tex.width || nr->fp16_tex.height != tex.height) {
+      [nr->fp16_tex release];
+      MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                                    width:tex.width
+                                                                                   height:tex.height
+                                                                                mipmapped:NO];
+      td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+      td.storageMode = MTLStorageModePrivate;
+      nr->fp16_tex = [dev newTextureWithDescriptor:td];
+      if (!nr->fp16_tex) return;
+      [nr->conv_rs release]; nr->conv_rs = nil;
+      MTLResidencySetDescriptor *rsd = [[MTLResidencySetDescriptor alloc] init];
+      rsd.initialCapacity = 8;
+      NSError *rerr = nil;
+      nr->conv_rs = [dev newResidencySetWithDescriptor:rsd error:&rerr];
+      [rsd release];
+    }
+    if (nr->conv_rs) {
+      [nr->conv_rs addAllocation:nr->fp16_tex];
+      [nr->conv_rs addAllocation:tex];
+      [nr->conv_rs commit];
+    }
+    nr_tex = nr->fp16_tex;
+  }
+
+  id<MTL4CommandAllocator> al = nr->alloc[idx];
+  id<MTL4CommandBuffer> cb = nr->cb[idx];
+  [al reset];
+  [cb beginCommandBufferWithAllocator:al];
+  if (need_conv && nr->conv_rs) [cb useResidencySet:nr->conv_rs];
+
+  if (need_conv) {
+    id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    [ce setComputePipelineState:to_pso];
+    [nr->arg_tbl setTexture:tex.gpuResourceID atIndex:0];
+    [nr->arg_tbl setTexture:nr_tex.gpuResourceID atIndex:1];
+    [ce setArgumentTable:nr->arg_tbl];
+    MTLSize tg = MTLSizeMake(16, 16, 1);
+    MTLSize grid = MTLSizeMake((tex.width + 15) / 16, (tex.height + 15) / 16, 1);
+    [ce dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+    [ce barrierAfterStages:MTLStageDispatch beforeQueueStages:MTLStageAll
+         visibilityOptions:(MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias)];
+    [ce endEncoding];
+  }
+
+  const struct d3dm_nr_params_abi base = {
+    .paper_white = (is_hdr ? 2.5f : 1.0f),
+    .style = 0.0f,
+    .tone = 1.0f,
+    .structure = 1.0f,
+    .skin = -1.0f,
+    .intensity = 1.0f,
+    .strength = 1.0f,
+    .seed = ++nr->seed,
+    .auto_mask = 1,
+    .blend = 0.0f,
+    .mvsign = 1.0f,
+    .reset = (nr->seed == 1) ? 1 : 0,
+    .pre_exposure = 1.0f,
+  };
+  int rc = 0;
+  if (nr->encode_v2) {
+    const struct d3dm_nr_params_abi_v2 p2 = {
+      .size = (uint32_t)sizeof(struct d3dm_nr_params_abi_v2),
+      .version = 2u,
+      .flags = 0u,
+      .content_width = (uint32_t)nr_tex.width,
+      .content_height = (uint32_t)nr_tex.height,
+      .base = base,
+    };
+    rc = nr->encode_v2(nr->ctx, cb, nr_tex, nil, nil, &p2);
+  } else {
+    rc = nr->encode(nr->ctx, cb, nr_tex, nil, &base);
+  }
+
+  if (need_conv && rc != 0) {
+    id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    [ce setComputePipelineState:from_pso];
+    [nr->arg_tbl setTexture:nr_tex.gpuResourceID atIndex:0];
+    [nr->arg_tbl setTexture:tex.gpuResourceID atIndex:1];
+    [ce setArgumentTable:nr->arg_tbl];
+    MTLSize tg = MTLSizeMake(16, 16, 1);
+    MTLSize grid = MTLSizeMake((tex.width + 15) / 16, (tex.height + 15) / 16, 1);
+    [ce dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+    [ce barrierAfterStages:MTLStageDispatch beforeQueueStages:MTLStageAll
+         visibilityOptions:(MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias)];
+    [ce endEncoding];
+  }
+  [cb endCommandBuffer];
+  id<MTL4CommandBuffer> cbs[1] = { cb };
+  [q4 commit:cbs count:1];
+}
+
+static void proxy_on_real_drawable(void *ctx, void *real_drw) {
+  if (!ctx) return;
+  NivoProxyDrawable *proxy = (NivoProxyDrawable *)ctx;
+  id<CAMetalDrawable> rd = real_drw ? (id<CAMetalDrawable>)real_drw : nil;
+  [proxy firePresentedWithRealDrawable:rd];
+  [proxy release];
+}
+
+static struct d3dm_layer_slot *get_or_init_slot(CAMetalLayer *layer,
+                                                uint32_t w, uint32_t h,
+                                                MTLPixelFormat pf, bool edr) {
+  uint32_t vk_fmt = 0, vk_cs = 0;
+  if (!map_pixel_format(pf, edr, &vk_fmt, &vk_cs)) return NULL;
+
+  pthread_mutex_lock(&g_mu);
+  int idx = -1, empty = -1;
+  for (int i = 0; i < D3DM_MAX_LAYERS; i++) {
+    if (g_slots[i].layer_key == (__bridge void *)layer) { idx = i; break; }
+    if (empty < 0 && !g_slots[i].layer_key) empty = i;
+  }
+  if (idx < 0) idx = (empty >= 0) ? empty : 0;
+  struct d3dm_layer_slot *sl = &g_slots[idx];
+
+  bool need_init = (!sl->session || sl->layer_key != (__bridge void *)layer ||
+                    sl->width != w || sl->height != h || sl->pixfmt != pf || sl->hdr != edr);
+  if (need_init) {
+    struct mtl_mako_session *old = sl->session;
+    struct d3dm_nr_state old_nr = sl->nr;
+    memset(&sl->nr, 0, sizeof(sl->nr));
+    id<MTLTexture> old_tex[D3DM_RING_COUNT];
+    for (int k = 0; k < D3DM_RING_COUNT; k++) {
+      old_tex[k] = sl->offscreen[k];
+      sl->offscreen[k] = nil;
+    }
+    sl->session = NULL;
+    pthread_mutex_unlock(&g_mu);
+
+    if (old) mtl_mako_destroy(old);
+    d3dm_nr_destroy_state(&old_nr);
+    for (int k = 0; k < D3DM_RING_COUNT; k++) [old_tex[k] release];
+
+    id<MTLDevice> dev = layer.device ?: MTLCreateSystemDefaultDevice();
+    struct mtl_mako_session *ns = mtl_mako_create((__bridge mtl_device *)dev, w, h,
+                                                  vk_fmt, vk_cs, 0.0f, D3DM_RING_COUNT);
+    id<MTLTexture> new_tex[D3DM_RING_COUNT] = {nil};
+    bool ok = (ns != NULL);
+    if (ok) {
+      MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf
+                                                                                    width:w
+                                                                                   height:h
+                                                                                mipmapped:NO];
+      td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+      td.storageMode = MTLStorageModePrivate;
+      for (int k = 0; k < D3DM_RING_COUNT; k++) {
+        new_tex[k] = [dev newTextureWithDescriptor:td];
+        if (!new_tex[k]) { ok = false; break; }
+      }
+    }
+    if (!ok) {
+      if (ns) mtl_mako_destroy(ns);
+      for (int k = 0; k < D3DM_RING_COUNT; k++) [new_tex[k] release];
+      return NULL;
+    }
+
+    fprintf(stderr, "[nivovk-d3dm-mako] proxy ring created (%ux%u pf=%lu edr=%d)\n",
+            w, h, (unsigned long)pf, (int)edr);
+
+    pthread_mutex_lock(&g_mu);
+    sl->layer_key = (__bridge void *)layer;
+    sl->session = ns;
+    for (int k = 0; k < D3DM_RING_COUNT; k++) sl->offscreen[k] = new_tex[k];
+    sl->width = w;
+    sl->height = h;
+    sl->pixfmt = pf;
+    sl->hdr = edr;
+    sl->last_ns = 0;
+    sl->next_idx = 0;
+  }
+  pthread_mutex_unlock(&g_mu);
+  return sl;
+}
+
+static bool d3dm_kosmickrisp_loaded(void) {
+  static bool checked_kk = false;
+  if (checked_kk) return true;
+  if (dlopen("libvulkan_kosmickrisp.dylib", RTLD_NOLOAD)) {
+    checked_kk = true;
+    return true;
+  }
+  return false;
+}
+
+static id<CAMetalDrawable> hook_layer_next_drawable(CAMetalLayer *self, SEL _cmd) {
+  if (g_nivovk_mako_internal_thread || !d3dm_ctrl_wants_proxy()) {
+    return ((id<CAMetalDrawable> (*)(id, SEL))g_orig_layer_next_drawable)(self, _cmd);
+  }
+  /* When loaded via DXMT (Auto backend), never double-hook a Vulkan game that already
+   * runs KosmicKrisp's native MAKO FG / Open NivoANE hook. */
+  const char *dxmt = getenv("NIVOVK_DXMT_HOOK");
+  if (dxmt && dxmt[0] && d3dm_kosmickrisp_loaded()) {
+    return ((id<CAMetalDrawable> (*)(id, SEL))g_orig_layer_next_drawable)(self, _cmd);
+  }
+
+  CGSize sz = self.drawableSize;
+  uint32_t w = (uint32_t)sz.width;
+  uint32_t h = (uint32_t)sz.height;
+  if (w < 320 || h < 200) {
+    return ((id<CAMetalDrawable> (*)(id, SEL))g_orig_layer_next_drawable)(self, _cmd);
+  }
+
+  MTLPixelFormat pf = self.pixelFormat;
+  bool edr = self.wantsExtendedDynamicRangeContent ? true : false;
+  struct d3dm_layer_slot *sl = get_or_init_slot(self, w, h, pf, edr);
+  if (!sl) {
+    return ((id<CAMetalDrawable> (*)(id, SEL))g_orig_layer_next_drawable)(self, _cmd);
+  }
+
+  pthread_mutex_lock(&g_mu);
+  struct mtl_mako_session *sess = sl->session;
+  uint32_t idx = sl->next_idx % D3DM_RING_COUNT;
+  sl->next_idx++;
+  id<MTLTexture> tex = [sl->offscreen[idx] retain];
+  NSUInteger did = g_next_drawable_id++;
+  pthread_mutex_unlock(&g_mu);
+
+  if (!sess || !tex) {
+    [tex release];
+    return ((id<CAMetalDrawable> (*)(id, SEL))g_orig_layer_next_drawable)(self, _cmd);
+  }
+
+  /* Wait briefly if MAKO copy_in is still reading this offscreen ring slot. */
+  for (int spin = 0; spin < 250 && mtl_mako_image_busy(sess, idx); spin++) {
+    usleep(200);
+  }
+
+  NivoProxyDrawable *proxy = [[NivoProxyDrawable alloc] initWithTexture:tex
+                                                                  layer:self
+                                                             drawableID:did
+                                                                 imgIdx:idx];
+  [tex release];
+  return [proxy autorelease];
+}
+
+static bool enqueue_proxy_present(void *queue_or_cb, bool is_mtl4, id drawable, double min_dur_s) {
+  if (![drawable isKindOfClass:[NivoProxyDrawable class]]) return false;
+  NivoProxyDrawable *proxy = (NivoProxyDrawable *)drawable;
+  CAMetalLayer *layer = proxy.layer;
+  id<MTLTexture> tex = proxy.texture;
+  if (!layer || !tex) return true;
+
+  if (layer.displaySyncEnabled) layer.displaySyncEnabled = NO;
+
+  struct d3dm_layer_slot *sl = NULL;
+  struct mtl_mako_session *sess = NULL;
+  double dt_s = 0.0;
+  uint64_t t_now = now_ns();
+
+  pthread_mutex_lock(&g_mu);
+  for (int i = 0; i < D3DM_MAX_LAYERS; i++) {
+    if (g_slots[i].layer_key == (__bridge void *)layer) {
+      sl = &g_slots[i];
+      sess = sl->session;
+      if (sl->last_ns > 0 && t_now > sl->last_ns)
+        dt_s = (double)(t_now - sl->last_ns) * 1e-9;
+      sl->last_ns = t_now;
+      break;
+    }
+  }
+  pthread_mutex_unlock(&g_mu);
+
+  if (!sess) {
+    [proxy firePresentedWithRealDrawable:nil];
+    return true;
+  }
+
+  /* Run Open NivoANE v1.0 (+ Color/Clarity/LUTs) inline on Metal 4 queue before MAKO FG. */
+  bool want_mako = false, want_nr = false;
+  d3dm_poll_ctrl_flags(&want_mako, &want_nr, NULL);
+  if (is_mtl4 && want_nr && sl) {
+    d3dm_nr_run_mtl4(&sl->nr, (__bridge id<MTL4CommandQueue>)queue_or_cb, tex, proxy.imgIdx, sl->hdr);
+  }
+
+  /* Hand offscreen texture to mtl_mako_fg.m (exact KosmicKrisp path: MAKO worker has
+   * exclusive ownership of CAMetalLayer's real 3-drawable pool). */
+  mtl_mako_enqueue_present_ext(sess, queue_or_cb, is_mtl4,
+                               (__bridge mtl_texture *)tex,
+                               NULL,
+                               proxy.imgIdx, (__bridge void *)layer,
+                               dt_s, display_refresh_period_s(), min_dur_s, want_mako,
+                               proxy_on_real_drawable,
+                               (void *)[proxy retain]);
+  return true;
+}
+
+static void hook_q4_wait_drawable(id self, SEL _cmd, id<MTLDrawable> drawable) {
+  if ([drawable isKindOfClass:[NivoProxyDrawable class]]) return;
+  ((void (*)(id, SEL, id<MTLDrawable>))g_orig_q4_wait_drawable)(self, _cmd, drawable);
+}
+
+static void hook_q4_signal_drawable(id self, SEL _cmd, id<MTLDrawable> drawable) {
+  if (enqueue_proxy_present((__bridge void *)self, true, drawable, 0.0)) return;
+  ((void (*)(id, SEL, id<MTLDrawable>))g_orig_q4_signal_drawable)(self, _cmd, drawable);
+}
+
+static void hook_cb3_present(id self, SEL _cmd, id<MTLDrawable> drawable) {
+  if (enqueue_proxy_present((__bridge void *)self, false, drawable, 0.0)) return;
+  ((void (*)(id, SEL, id<MTLDrawable>))g_orig_cb3_present)(self, _cmd, drawable);
+}
+
+static void hook_cb3_present_min_dur(id self, SEL _cmd, id<MTLDrawable> drawable, CFTimeInterval dur) {
+  if (enqueue_proxy_present((__bridge void *)self, false, drawable, dur)) return;
+  ((void (*)(id, SEL, id<MTLDrawable>, CFTimeInterval))g_orig_cb3_present_min_dur)(self, _cmd, drawable, dur);
+}
+
+__attribute__((visibility("default")))
+void nivovk_d3dm_mako_init(void) {
+  const char *nrLib = getenv("MESA_KK_NR_LIB");
+  const char *nrGen = getenv("MESA_KK_NR_GENERIC");
+  bool nrAvail = (nrLib && nrLib[0] && nrGen && atoi(nrGen) != 0);
+  const char *fsrEnv = getenv("MESA_KK_FSR4");
+  bool fsrAvail = (fsrEnv && fsrEnv[0] && strcmp(fsrEnv, "0") != 0);
+  if (!mtl_mako_enabled() && !nrAvail && !fsrAvail) return;
+  pthread_mutex_lock(&g_mu);
+  if (g_hooked) {
+    pthread_mutex_unlock(&g_mu);
+    return;
+  }
+  g_hooked = true;
+  pthread_mutex_unlock(&g_mu);
+
+  @autoreleasepool {
+    Class layerCls = [CAMetalLayer class];
+    Method ml = class_getInstanceMethod(layerCls, @selector(nextDrawable));
+    if (ml) g_orig_layer_next_drawable = method_setImplementation(ml, (IMP)hook_layer_next_drawable);
+
+    Class fxDescCls = [MTLFXTemporalScalerDescriptor class];
+    Method mfx = class_getInstanceMethod(fxDescCls, @selector(newTemporalScalerWithDevice:compiler:));
+    if (mfx) g_orig_fx_new_mtl4 = method_setImplementation(mfx, (IMP)hook_fx_new_mtl4);
+
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    if (!dev) return;
+
+    const char *q4Name = "none";
+    if ([dev respondsToSelector:@selector(newMTL4CommandQueue)]) {
+      id q4 = [dev newMTL4CommandQueue];
+      if (q4) {
+        Class q4Cls = object_getClass(q4);
+        Method mw = class_getInstanceMethod(q4Cls, @selector(waitForDrawable:));
+        if (mw) g_orig_q4_wait_drawable = method_setImplementation(mw, (IMP)hook_q4_wait_drawable);
+        Method ms = class_getInstanceMethod(q4Cls, @selector(signalDrawable:));
+        if (ms) {
+          g_orig_q4_signal_drawable = method_setImplementation(ms, (IMP)hook_q4_signal_drawable);
+          q4Name = class_getName(q4Cls);
+        }
+        [q4 release];
+      }
+    }
+
+    const char *cb3Name = "none";
+    id<MTLCommandQueue> q3 = [dev newCommandQueue];
+    if (q3) {
+      id<MTLCommandBuffer> cb3 = [q3 commandBuffer];
+      if (cb3) {
+        Class cbCls = object_getClass(cb3);
+        Method mc1 = class_getInstanceMethod(cbCls, @selector(presentDrawable:));
+        if (mc1) {
+          g_orig_cb3_present = method_setImplementation(mc1, (IMP)hook_cb3_present);
+          cb3Name = class_getName(cbCls);
+        }
+        Method mc2 = class_getInstanceMethod(cbCls, @selector(presentDrawable:afterMinimumDuration:));
+        if (mc2) g_orig_cb3_present_min_dur = method_setImplementation(mc2, (IMP)hook_cb3_present_min_dur);
+      }
+      [q3 release];
+    }
+    [dev release];
+
+    fprintf(stderr, "[nivovk-d3dm-mako] proxy-ring active: Metal4=%s Metal3=%s\n", q4Name, cb3Name);
+  }
+}
+
+__attribute__((constructor))
+static void d3dm_mako_ctor(void) {
+  nivovk_d3dm_mako_init();
+}

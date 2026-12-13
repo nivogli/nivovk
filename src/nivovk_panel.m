@@ -25,6 +25,8 @@
   NSString *ctrlPath;
   NSString *lutDir;
   NSString *backendPath;
+  NSString *activeAppPath;
+  NSString *presetsDir;
   NSString *activeBackend;
   BOOL hasFsr4;
   BOOL hasAnr;   // ANR 2x needs the AMD ANR add-on runtime (build/anr_runtime_v20 in the FSR 4 root)
@@ -152,8 +154,8 @@
     lbStatus.stringValue = @"Mach9 Stock KK — NivoVK hooks disabled";
     lbStatus.textColor = [NSColor colorWithRed:0.95 green:0.72 blue:0.35 alpha:1.0];
   } else if (isD3dMetal) {
-    win.title = @"NivoVK Panel (Vulkan / KK)";
-    lbStatus.stringValue = @"D3DMetal 4 (DX12) · Panel applies to Vulkan";
+    win.title = @"NivoVK Panel (D3DMetal 4 / Vulkan)";
+    lbStatus.stringValue = @"D3DMetal 4 · FSR 4 + MAKO FG + NivoANE active";
     lbStatus.textColor = [NSColor colorWithRed:0.95 green:0.78 blue:0.42 alpha:1.0];
   } else {
     win.title = @"NivoVK Panel";
@@ -265,6 +267,13 @@
   NSString *tmp = [ctrlPath stringByAppendingString:@".tmp"];
   if ([out writeToFile:tmp atomically:NO encoding:NSUTF8StringEncoding error:nil]) {
     rename(tmp.UTF8String, ctrlPath.UTF8String);
+    NSString *appId = [[NSString stringWithContentsOfFile:activeAppPath encoding:NSUTF8StringEncoding error:nil]
+                        stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (appId.length > 0) {
+      [[NSFileManager defaultManager] createDirectoryAtPath:presetsDir withIntermediateDirectories:YES attributes:nil error:nil];
+      NSString *pDst = [presetsDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.txt", appId]];
+      [out writeToFile:pDst atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    }
     struct stat st;
     if (stat(ctrlPath.UTF8String, &st) == 0) {
       lastIno = st.st_ino; lastMtSec = st.st_mtimespec.tv_sec; lastMtNsec = st.st_mtimespec.tv_nsec;
@@ -323,6 +332,8 @@
   const char *envLut = getenv("NIVOVK_LUTS_DIR");
   lutDir = (envLut && envLut[0]) ? @(envLut) : [support stringByAppendingPathComponent:@"luts"];
   backendPath = [support stringByAppendingPathComponent:@"active_backend"];
+  activeAppPath = [support stringByAppendingPathComponent:@"active_appid"];
+  presetsDir = [support stringByAppendingPathComponent:@"presets"];
   activeBackend = @"auto";
 
   NSString *fsrMeta = [support stringByAppendingPathComponent:@"fsr4/fsr4_meta.json"];
@@ -355,7 +366,7 @@
 
   const CGFloat W = 360.0, H = 508.0;
   win = [[NivoStickyPanel alloc] initWithContentRect:NSMakeRect(80, 320, W, H)
-                                           styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskUtilityWindow)
+                                           styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskUtilityWindow | NSWindowStyleMaskNonactivatingPanel)
                                              backing:NSBackingStoreBuffered defer:NO];
   win.title = @"NivoVK Panel";
   win.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
@@ -363,7 +374,7 @@
   win.level = NSFloatingWindowLevel;
   win.hidesOnDeactivate = NO;
   win.floatingPanel = YES;
-  win.becomesKeyOnlyIfNeeded = NO;
+  win.becomesKeyOnlyIfNeeded = YES;
   win.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
   win.delegate = self;
 

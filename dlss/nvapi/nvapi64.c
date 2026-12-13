@@ -26,13 +26,16 @@ static FILE *g_log;
 static LUID g_luid;
 static int g_have_luid;
 
+static int g_log_checked;
+
 static void logm(const char *fmt, ...)
 {
 	EnterCriticalSection(&g_lk);
-	if (!g_log) {
+	if (!g_log_checked) {
+		g_log_checked = 1;
 		char p[MAX_PATH];
 		DWORD n = GetEnvironmentVariableA("NVAPISTUB_LOG", p, sizeof p);
-		g_log = fopen(n && n < sizeof p ? p : "C:\\nvapistub.log", "a");
+		if (n && n < sizeof p) g_log = fopen(p, "a");
 	}
 	if (g_log) {
 		SYSTEMTIME t;
@@ -51,6 +54,7 @@ static void logm(const char *fmt, ...)
 
 static LUID get_dxgi_luid(void)
 {
+	EnterCriticalSection(&g_lk);
 	if (!g_have_luid) {
 		IDXGIFactory1 *fac = NULL;
 		if (SUCCEEDED(CreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&fac)) && fac) {
@@ -70,7 +74,9 @@ static LUID get_dxgi_luid(void)
 			IDXGIFactory1_Release(fac);
 		}
 	}
-	return g_luid;
+	LUID out = g_luid;
+	LeaveCriticalSection(&g_lk);
+	return out;
 }
 
 static void *const kFakePhysGpu = (void *)(uintptr_t)0x10DE0001u;

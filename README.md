@@ -6,7 +6,13 @@
 
 **NivoVK** is an open-source, Homebrew-distributed launcher and live control panel for running Windows **Vulkan and DX12/DX11** games on Apple Silicon Macs using **KosmicKrisp**, **Mach9 Wine** (**FEX** or optional Apple **CrossArchitecture**), **MetalFX**, **Open NivoANE v1.0**, optional **D3DMetal 4** (via Apple's newest **GPTK 4** BYO DMG), and optional **FSR 4.1.2**, **ANR 2×**, and **MAKO FG** (1-click downloads).
 
-> **Status: `v0.3.1`**
+> **Status: `v0.3.2`**
+> **What’s new in `v0.3.2`:**
+> - **Full NivoVK stack on D3DMetal 4 (DX12/DX11) & DXMT (DX10/11):** Standalone Apache-2.0 Metal 4 interposer (`libnivovk_d3dm_mako.dylib`) adds **MAKO FG 2×/4×** (offscreen proxy drawable ring), **Open NivoANE v1.0 + Color/Clarity/LUTs** (SDR + HDR10 PQ + scRGB FP16), and **FSR 4.1.2** (via `MTL4FXTemporalScaler` hook) on top of Apple's D3DMetal 4 + MetalFX DLSS translation — verified live together in Path of Exile 2 DX12.
+> - **D3DMetal 4 NVIDIA DLSS & Reflex unlocking:** Automatically configures `D3DM_MTL4=1`, `D3DM_ENABLE_METALFX=1`, and Apple's `nvngx.dll` + `nvapi64.dll` in the prefix when launching with **D3DMetal 4 + DLSS Hook**, and cleans them up when switching back to Vulkan/DXMT.
+> - **Per-game panel presets & Fullscreen HUD overlay:** `nivovk-panel` now saves and restores per-game presets (`presets/<appid>.txt`) automatically and uses `NSWindowStyleMaskNonactivatingPanel` so clicking sliders over a Fullscreen game never switches back to the Desktop.
+> - **One-click `Quit Wine` button + updater/stability fixes:** Cleanly shut down Wine/Steam from the launcher, `NONINTERACTIVE=1` for Homebrew 7 GUI updates, automatic Steam shutdown before Wine updates, fresh-prefix controller fix, and thread-safe gated logging in `nvapi64.dll`.
+>
 > **What’s new in `v0.3.1`:**
 > - **Bluetooth Xbox / PlayStation controller fix:** Automatically sets `winebus` `DisableHidraw=1` + `Enable SDL=1` once per prefix so Wine uses its clean SDL GameController → XInput mapping instead of raw macOS IOHID (fixes inverted left-stick Y-axis and shifted RB/LB on Bluetooth Xbox Series X and similar controllers).
 >
