@@ -193,7 +193,8 @@ Where the data comes from: fsr4-native-macos is MIT-licensed code. The FSR 4.1.2
 | Game | API | Status | Notes |
 |---|---|---|---|
 | **Enshrouded** | Vulkan | Verified | Full KosmicKrisp + MetalFX / FSR 4.1.2 + ANR 2× / MAKO FG 2×/4× + Open NivoANE v1.0 (FEX & CrossArch) |
-| **Path of Exile 2** | Vulkan & DX12 | Verified | Vulkan: DLSS (Streamline) → MetalFX + HDR + MAKO FG. DX12: D3DMetal 4 + CrossArch (BYO GPTK 4) |
+| **Path of Exile 2** | Vulkan & DX12 | Verified | Vulkan: DLSS (Streamline) → MetalFX + HDR + MAKO FG. DX12: D3DMetal 4 + CrossArch (BYO GPTK 4) | 
+| **Windrose** | DX12 | Verified | DX12: D3DMetal 4 + CrossArch (BYO GPTK 4) + MAKO FG + Open NivoANE + FSR 4.1.2 |
 
 *Tested another Vulkan game on NivoVK? Open an issue or discussion to add it to the table.*
 
