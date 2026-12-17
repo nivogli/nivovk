@@ -1364,17 +1364,52 @@ static void nivoSyncControllerFixInPrefix(NSString *wine) {
   }
 }
 
-static NSString *nivoFindD3dmMakoLib(void) {
+static NSString *nivoFindOwnLib(NSString *name) {
   NSString *selfDir = [[[[NSBundle mainBundle] executablePath] stringByResolvingSymlinksInPath] stringByDeletingLastPathComponent];
   NSFileManager *fm = [NSFileManager defaultManager];
-  for (NSString *p in @[
-    [[selfDir stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"share/nivovk/lib/libnivovk_d3dm_mako.dylib"],
-    [[selfDir stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"lib/libnivovk_d3dm_mako.dylib"],
-    [selfDir stringByAppendingPathComponent:@"libnivovk_d3dm_mako.dylib"],
+  for (NSString *dir in @[
+    [[selfDir stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"share/nivovk/lib"],
+    [[selfDir stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"lib"],
+    selfDir,
   ]) {
+    NSString *p = [dir stringByAppendingPathComponent:name];
     if ([fm fileExistsAtPath:p]) return p;
   }
   return nil;
+}
+
+static NSString *nivoFindD3dmMakoLib(void) { return nivoFindOwnLib(@"libnivovk_d3dm_mako.dylib"); }
+
+static NSArray<NSDictionary *> *nivoScanSteamGames(void);
+
+// Make macOS show games by name instead of "Mach9": put libnivovk_winemac.dylib in front of winemac.so in our
+// copy of Wine, with the original kept as winemac-mach9.so, and write down the names it looks up by game folder. A new Wine download
+// replaces the whole folder, so this runs at every launch. src/winemac/game_name.m has the details.
+static void nivoSyncGameNames(void) {
+  NSFileManager *fm = [NSFileManager defaultManager];
+  NSMutableDictionary *names = [NSMutableDictionary dictionary];
+  for (NSDictionary *g in nivoScanSteamGames())
+    if ([g[@"installdir"] length]) names[[g[@"installdir"] lowercaseString]] = g[@"name"];
+
+  NSString *unixDir = [nivoInstalledWineDir() stringByAppendingPathComponent:@"lib/wine/aarch64-unix"];
+  NSString *lib = [unixDir stringByAppendingPathComponent:@"winemac.so"];
+  NSString *orig = [unixDir stringByAppendingPathComponent:@"winemac-mach9.so"];
+  [names writeToFile:[unixDir stringByAppendingPathComponent:@"nivovk-game-names.plist"] atomically:YES];
+  NSString *src = nivoFindOwnLib(@"libnivovk_winemac.dylib");
+  NSData *ours = src ? [NSData dataWithContentsOfFile:src] : nil;
+  NSData *now = [NSData dataWithContentsOfFile:lib];
+  if (!ours || !now || [now isEqualToData:ours]) return;
+
+  NSData *marker = [@"nivovk-winemac-game-name" dataUsingEncoding:NSUTF8StringEncoding];
+  if ([now rangeOfData:marker options:0 range:NSMakeRange(0, now.length)].location == NSNotFound) {
+    // Wine's own file: keep it before anything replaces it.
+    if (![now writeToFile:orig atomically:YES] || ![[NSData dataWithContentsOfFile:orig] isEqualToData:now]) return;
+  } else if (![fm fileExistsAtPath:orig]) {
+    return;
+  }
+  // Replaced in one step: programs that are already running keep the file they opened.
+  if ([ours writeToFile:lib options:NSDataWritingAtomic error:nil])
+    [fm setAttributes:@{NSFilePosixPermissions: @0755} ofItemAtPath:lib error:nil];
 }
 
 // Replace the plain dxgi.so symlink inside gptk4/d3dmetal/aarch64-unix/ with a tiny local
@@ -2093,6 +2128,7 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
   BOOL useCrossArch = [[profile[@"cpu_emu"] ?: @"fex" lowercaseString] isEqualToString:@"crossarch"];
   nivoSyncCpuEmuInPrefix(wine, useCrossArch);
   nivoSyncControllerFixInPrefix(wine);
+  nivoSyncGameNames();
 
   NSMutableDictionary *env = [NSProcessInfo.processInfo.environment mutableCopy];
   env[@"WINEPREFIX"] = nivoPrefixDir();

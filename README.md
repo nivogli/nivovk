@@ -10,6 +10,7 @@
 > **What’s new in `v0.4.0`:**
 > - **New Launcher and control panel:** the Launcher now has a game sidebar with Steam artwork, grouped options with short descriptions, light and dark appearance, and a **Settings** window for add-ons and updates. The panel shows which game it controls and hides options that don't apply.
 > - **FSR 4 without Xcode:** **Settings → Add-ons** now installs the prebuilt `crossover-v4.8.3` package from [omniscale](https://github.com/mfxswitch/omniscale), a fork of fsr4-native-macos, with shaders for M1–M4 and M5. Xcode, Python and the Metal Toolchain are no longer needed. If you have an older install, the Launcher shows `FSR 4 update available in Settings`; click **Update…** there.
+> - **Games show their own name in macOS:** the Dock, menu bar and app switcher show, for example, "Path of Exile 2" instead of "Mach9".
 > - **Mach9 `v0.8.0` (Wine 12.0-rc2 ARM64EC)** on macOS 27+. macOS 26 stays on `v0.4.0`. The Launcher offers the update.
 > - **Experimental `NIR→AIR` shader compiler (per game, off by default):** KosmicKrisp writes Apple's AIR format directly instead of Metal source text. Shaders compiled about 40% faster in our tests; shaders it can't handle use the normal `MSL` path.
 > - **Open NivoANE on D3DMetal 4 without MAKO FG:** runs directly on the game's image when macOS allows it, and no longer reuses or frees memory the GPU is still working on.

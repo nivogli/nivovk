@@ -1,0 +1,9 @@
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ arm64-macos ]
+install-name:    '@loader_path/winemac-mach9.so'
+exports:
+  - targets:     [ arm64-macos ]
+    symbols:     [ ___wine_unix_call_funcs, ___wine_unix_call_wow64_funcs, _macdrv_functions,
+                   _macdrv_create_remote_metal_layer, _macdrv_release_remote_metal_layer ]
+...

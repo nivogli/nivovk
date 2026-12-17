@@ -10,7 +10,7 @@ BUILD_DIR = build
 
 .PHONY: all clean install ui-test
 
-all: $(BUILD_DIR)/nivovk $(BUILD_DIR)/nivovk-panel $(BUILD_DIR)/libnivovk_d3dm_mako.dylib
+all: $(BUILD_DIR)/nivovk $(BUILD_DIR)/nivovk-panel $(BUILD_DIR)/libnivovk_d3dm_mako.dylib $(BUILD_DIR)/libnivovk_winemac.dylib
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -30,11 +30,19 @@ $(BUILD_DIR)/libnivovk_d3dm_mako.dylib: src/mako/d3dm_mako_hook.m src/mako/mtl_m
 		-o $@ src/mako/d3dm_mako_hook.m src/mako/mtl_mako_fg.m
 	codesign --force --sign - $@
 
+# Stands in for Wine's winemac.so, which it loads as winemac-mach9.so beside it (see src/winemac/game_name.m)
+$(BUILD_DIR)/libnivovk_winemac.dylib: src/winemac/game_name.m src/winemac/winemac.tbd | $(BUILD_DIR)
+	$(CC) -fobjc-arc -O2 -Wall -Werror -arch arm64 -mmacosx-version-min=26.0 -dynamiclib \
+		-install_name @rpath/winemac.so -Wl,-rpath,@loader_path \
+		-Wl,-reexport_library,src/winemac/winemac.tbd -framework Cocoa -o $@ src/winemac/game_name.m
+	codesign --force --sign - $@
+
 install: all
 	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/share/nivovk/assets $(DESTDIR)$(PREFIX)/share/nivovk/luts $(DESTDIR)$(PREFIX)/share/nivovk/lib $(DESTDIR)$(PREFIX)/share/nivovk/dlss/nvlayer $(DESTDIR)$(PREFIX)/share/nivovk/dlss/ngxcore $(DESTDIR)$(PREFIX)/share/nivovk/dlss/nvapi
 	install -m 755 $(BUILD_DIR)/nivovk $(DESTDIR)$(PREFIX)/bin/nivovk
 	install -m 755 $(BUILD_DIR)/nivovk-panel $(DESTDIR)$(PREFIX)/bin/nivovk-panel
 	install -m 755 $(BUILD_DIR)/libnivovk_d3dm_mako.dylib $(DESTDIR)$(PREFIX)/share/nivovk/lib/libnivovk_d3dm_mako.dylib
+	install -m 755 $(BUILD_DIR)/libnivovk_winemac.dylib $(DESTDIR)$(PREFIX)/share/nivovk/lib/libnivovk_winemac.dylib
 	install -m 644 assets/nivovk-icon.png $(DESTDIR)$(PREFIX)/share/nivovk/assets/nivovk-icon.png
 	install -m 644 assets/NivoVK.icns $(DESTDIR)$(PREFIX)/share/nivovk/assets/NivoVK.icns
 	install -m 644 luts/*.cube $(DESTDIR)$(PREFIX)/share/nivovk/luts/
