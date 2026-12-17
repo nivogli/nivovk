@@ -123,14 +123,22 @@ struct d3dm_nr_state {
   void *ctx;
   id<MTL4CommandAllocator> alloc[4];
   id<MTL4CommandBuffer> cb[4];
+  id<MTLSharedEvent> done_ev;
+  uint64_t done_seq;
+  uint64_t slot_val[4];
   id<MTLTexture> fp16_tex;
   id<MTLComputePipelineState> to_fp16_pso;
   id<MTLComputePipelineState> from_fp16_pso;
   id<MTLComputePipelineState> pq_to_fp16_pso;
   id<MTLComputePipelineState> fp16_to_pq_pso;
-  id<MTL4ArgumentTable> arg_tbl;
+  id<MTL4ArgumentTable> arg_to[4];
+  id<MTL4ArgumentTable> arg_from[4];
   id<MTLResidencySet> conv_rs;
+  void *rs_tex[16];
+  int rs_count;
   unsigned seed;
+  uint32_t direct_idx;
+  bool direct_nr_unsupported;
   bool tried;
   bool failed;
 };
@@ -440,12 +448,6 @@ static void d3dm_poll_ctrl_flags(bool *out_mako, bool *out_nr, bool *out_fsr4) {
   if (out_fsr4) *out_fsr4 = c_fsr4;
 }
 
-static bool d3dm_ctrl_wants_proxy(void) {
-  bool m = false, n = false;
-  d3dm_poll_ctrl_flags(&m, &n, NULL);
-  return m || n;
-}
-
 static void d3dm_fsr4_ensure_loaded(void) {
   static dispatch_once_t once;
   dispatch_once(&once, ^{
@@ -548,21 +550,41 @@ static id<MTL4FXTemporalScaler> hook_fx_new_mtl4(MTLFXTemporalScalerDescriptor *
   return sc;
 }
 
+/* Metal 4 command buffers do not retain what they use: true once the GPU is done with every
+ * NivoANE pass committed so far, so its allocators and textures can be reset or freed. */
+static bool d3dm_nr_wait_idle(struct d3dm_nr_state *nr, uint64_t value, uint64_t timeout_ms) {
+  if (!nr->done_ev || value == 0 || nr->done_ev.signaledValue >= value) return true;
+  return [nr->done_ev waitUntilSignaledValue:value timeoutMS:timeout_ms];
+}
+
 static void d3dm_nr_destroy_state(struct d3dm_nr_state *nr) {
   if (!nr) return;
+  if (!d3dm_nr_wait_idle(nr, nr->done_seq, 1000)) {
+    /* Leaking is safer than freeing memory the GPU may still use. */
+    fprintf(stderr, "[nivovk-d3dm-nr] GPU still busy after 1 s, keeping the old NivoANE state\n");
+    memset(nr, 0, sizeof(*nr));
+    return;
+  }
   if (nr->ctx && nr->destroy) nr->destroy(nr->ctx);
   nr->ctx = NULL;
   for (int i = 0; i < D3DM_RING_COUNT; i++) {
     [nr->cb[i] release]; nr->cb[i] = nil;
     [nr->alloc[i] release]; nr->alloc[i] = nil;
+    nr->slot_val[i] = 0;
   }
+  [nr->done_ev release]; nr->done_ev = nil;
+  nr->done_seq = 0;
   [nr->fp16_tex release]; nr->fp16_tex = nil;
   [nr->to_fp16_pso release]; nr->to_fp16_pso = nil;
   [nr->from_fp16_pso release]; nr->from_fp16_pso = nil;
   [nr->pq_to_fp16_pso release]; nr->pq_to_fp16_pso = nil;
   [nr->fp16_to_pq_pso release]; nr->fp16_to_pq_pso = nil;
-  [nr->arg_tbl release]; nr->arg_tbl = nil;
+  for (int i = 0; i < D3DM_RING_COUNT; i++) {
+    [nr->arg_to[i] release]; nr->arg_to[i] = nil;
+    [nr->arg_from[i] release]; nr->arg_from[i] = nil;
+  }
   [nr->conv_rs release]; nr->conv_rs = nil;
+  nr->rs_count = 0;
   if (nr->lib) { dlclose(nr->lib); nr->lib = NULL; }
   nr->tried = false;
   nr->failed = false;
@@ -600,8 +622,12 @@ static void d3dm_nr_run_mtl4(struct d3dm_nr_state *nr, id<MTL4CommandQueue> q4,
     for (int i = 0; i < D3DM_RING_COUNT; i++) {
       nr->alloc[i] = [dev newCommandAllocator];
       nr->cb[i] = [dev newCommandBuffer];
+      nr->slot_val[i] = 0;
       if (!nr->alloc[i] || !nr->cb[i]) { nr->failed = true; return; }
     }
+    nr->done_ev = [dev newSharedEvent];
+    nr->done_seq = 0;
+    if (!nr->done_ev) { nr->failed = true; return; }
     NSError *merr = nil;
     id<MTLLibrary> lib = [dev newLibraryWithSource:kNrConvMSL options:nil error:&merr];
     if (lib) {
@@ -617,12 +643,18 @@ static void d3dm_nr_run_mtl4(struct d3dm_nr_state *nr, id<MTL4CommandQueue> q4,
     }
     MTL4ArgumentTableDescriptor *atd = [[MTL4ArgumentTableDescriptor alloc] init];
     atd.maxTextureBindCount = 4;
-    nr->arg_tbl = [dev newArgumentTableWithDescriptor:atd error:&merr];
+    for (int i = 0; i < D3DM_RING_COUNT; i++) {
+      nr->arg_to[i] = [dev newArgumentTableWithDescriptor:atd error:&merr];
+      nr->arg_from[i] = [dev newArgumentTableWithDescriptor:atd error:&merr];
+    }
     [atd release];
     fprintf(stderr, "[nivovk-d3dm-nr] Open NivoANE active on D3DMetal 4 (%lux%lu pf=%lu)\n",
             (unsigned long)tex.width, (unsigned long)tex.height, (unsigned long)tex.pixelFormat);
   }
   if (nr->failed || !nr->ctx) return;
+
+  /* alloc[idx] is reset below: if the GPU still uses it, show this frame unfiltered. */
+  if (!d3dm_nr_wait_idle(nr, nr->slot_val[idx], 200)) return;
 
   bool is_fp16 = (tex.pixelFormat == MTLPixelFormatRGBA16Float || tex.pixelFormat == MTLPixelFormatRGBA32Float);
   bool need_conv = !is_fp16;
@@ -632,8 +664,10 @@ static void d3dm_nr_run_mtl4(struct d3dm_nr_state *nr, id<MTL4CommandQueue> q4,
   id<MTLComputePipelineState> from_pso = is_pq ? nr->fp16_to_pq_pso : nr->from_fp16_pso;
   id<MTLTexture> nr_tex = tex;
   if (need_conv) {
-    if (!to_pso || !from_pso || !nr->arg_tbl) return;
+    if (!to_pso || !from_pso || !nr->arg_to[idx] || !nr->arg_from[idx]) return;
     if (!nr->fp16_tex || nr->fp16_tex.width != tex.width || nr->fp16_tex.height != tex.height) {
+      /* Earlier frames may still use the old size's texture and residency set. */
+      if (!d3dm_nr_wait_idle(nr, nr->done_seq, 200)) return;
       [nr->fp16_tex release];
       MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
                                                                                     width:tex.width
@@ -644,16 +678,29 @@ static void d3dm_nr_run_mtl4(struct d3dm_nr_state *nr, id<MTL4CommandQueue> q4,
       nr->fp16_tex = [dev newTextureWithDescriptor:td];
       if (!nr->fp16_tex) return;
       [nr->conv_rs release]; nr->conv_rs = nil;
+      nr->rs_count = 0;
       MTLResidencySetDescriptor *rsd = [[MTLResidencySetDescriptor alloc] init];
-      rsd.initialCapacity = 8;
+      rsd.initialCapacity = 16;
       NSError *rerr = nil;
       nr->conv_rs = [dev newResidencySetWithDescriptor:rsd error:&rerr];
       [rsd release];
+      if (nr->conv_rs) {
+        [nr->conv_rs addAllocation:nr->fp16_tex];
+        [nr->conv_rs commit];
+      }
     }
     if (nr->conv_rs) {
-      [nr->conv_rs addAllocation:nr->fp16_tex];
-      [nr->conv_rs addAllocation:tex];
-      [nr->conv_rs commit];
+      /* Only register each ring/drawable texture once (avoids a per-frame residency commit). */
+      void *tp = (__bridge void *)tex;
+      bool seen = false;
+      for (int k = 0; k < nr->rs_count; k++) {
+        if (nr->rs_tex[k] == tp) { seen = true; break; }
+      }
+      if (!seen) {
+        if (nr->rs_count < 16) nr->rs_tex[nr->rs_count++] = tp;
+        [nr->conv_rs addAllocation:tex];
+        [nr->conv_rs commit];
+      }
     }
     nr_tex = nr->fp16_tex;
   }
@@ -666,15 +713,24 @@ static void d3dm_nr_run_mtl4(struct d3dm_nr_state *nr, id<MTL4CommandQueue> q4,
 
   if (need_conv) {
     id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    /* Metal 4 does not implicitly serialize separate commits on MTL4CommandQueue:
+     * wait for D3DMetal's prior render into tex AND any prior frame's NivoANE pass. */
+    [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch
+              visibilityOptions:(MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias)];
     [ce setComputePipelineState:to_pso];
-    [nr->arg_tbl setTexture:tex.gpuResourceID atIndex:0];
-    [nr->arg_tbl setTexture:nr_tex.gpuResourceID atIndex:1];
-    [ce setArgumentTable:nr->arg_tbl];
+    [nr->arg_to[idx] setTexture:tex.gpuResourceID atIndex:0];
+    [nr->arg_to[idx] setTexture:nr_tex.gpuResourceID atIndex:1];
+    [ce setArgumentTable:nr->arg_to[idx]];
     MTLSize tg = MTLSizeMake(16, 16, 1);
     MTLSize grid = MTLSizeMake((tex.width + 15) / 16, (tex.height + 15) / 16, 1);
     [ce dispatchThreadgroups:grid threadsPerThreadgroup:tg];
     [ce barrierAfterStages:MTLStageDispatch beforeQueueStages:MTLStageAll
          visibilityOptions:(MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias)];
+    [ce endEncoding];
+  } else {
+    id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch
+              visibilityOptions:(MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias)];
     [ce endEncoding];
   }
 
@@ -710,10 +766,12 @@ static void d3dm_nr_run_mtl4(struct d3dm_nr_state *nr, id<MTL4CommandQueue> q4,
 
   if (need_conv && rc != 0) {
     id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch
+              visibilityOptions:(MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias)];
     [ce setComputePipelineState:from_pso];
-    [nr->arg_tbl setTexture:nr_tex.gpuResourceID atIndex:0];
-    [nr->arg_tbl setTexture:tex.gpuResourceID atIndex:1];
-    [ce setArgumentTable:nr->arg_tbl];
+    [nr->arg_from[idx] setTexture:nr_tex.gpuResourceID atIndex:0];
+    [nr->arg_from[idx] setTexture:tex.gpuResourceID atIndex:1];
+    [ce setArgumentTable:nr->arg_from[idx]];
     MTLSize tg = MTLSizeMake(16, 16, 1);
     MTLSize grid = MTLSizeMake((tex.width + 15) / 16, (tex.height + 15) / 16, 1);
     [ce dispatchThreadgroups:grid threadsPerThreadgroup:tg];
@@ -724,6 +782,11 @@ static void d3dm_nr_run_mtl4(struct d3dm_nr_state *nr, id<MTL4CommandQueue> q4,
   [cb endCommandBuffer];
   id<MTL4CommandBuffer> cbs[1] = { cb };
   [q4 commit:cbs count:1];
+  if (nr->done_ev) {
+    uint64_t v = ++nr->done_seq;
+    [q4 signalEvent:nr->done_ev value:v];
+    nr->slot_val[idx] = v;
+  }
 }
 
 static void proxy_on_real_drawable(void *ctx, void *real_drw) {
@@ -754,7 +817,10 @@ static struct d3dm_layer_slot *get_or_init_slot(CAMetalLayer *layer,
   if (need_init) {
     struct mtl_mako_session *old = sl->session;
     struct d3dm_nr_state old_nr = sl->nr;
+    /* Whether the layer's drawables are writable does not change with the ring: keep it. */
+    bool no_direct = sl->layer_key == (__bridge void *)layer && sl->nr.direct_nr_unsupported;
     memset(&sl->nr, 0, sizeof(sl->nr));
+    sl->nr.direct_nr_unsupported = no_direct;
     id<MTLTexture> old_tex[D3DM_RING_COUNT];
     for (int k = 0; k < D3DM_RING_COUNT; k++) {
       old_tex[k] = sl->offscreen[k];
@@ -818,8 +884,33 @@ static bool d3dm_kosmickrisp_loaded(void) {
   return false;
 }
 
+static struct d3dm_layer_slot *get_or_init_nr_slot(CAMetalLayer *layer) {
+  if (!layer) return NULL;
+  pthread_mutex_lock(&g_mu);
+  struct d3dm_layer_slot *sl = NULL;
+  for (int i = 0; i < D3DM_MAX_LAYERS; i++) {
+    if (g_slots[i].layer_key == (__bridge void *)layer) { sl = &g_slots[i]; break; }
+  }
+  if (!sl) {
+    for (int i = 0; i < D3DM_MAX_LAYERS; i++) {
+      if (!g_slots[i].layer_key) {
+        sl = &g_slots[i];
+        sl->layer_key = (__bridge void *)layer;
+        break;
+      }
+    }
+  }
+  pthread_mutex_unlock(&g_mu);
+  return sl;
+}
+
 static id<CAMetalDrawable> hook_layer_next_drawable(CAMetalLayer *self, SEL _cmd) {
-  if (g_nivovk_mako_internal_thread || !d3dm_ctrl_wants_proxy()) {
+  if (g_nivovk_mako_internal_thread) {
+    return ((id<CAMetalDrawable> (*)(id, SEL))g_orig_layer_next_drawable)(self, _cmd);
+  }
+  bool want_mako = false, want_nr = false;
+  d3dm_poll_ctrl_flags(&want_mako, &want_nr, NULL);
+  if (!want_mako && !want_nr) {
     return ((id<CAMetalDrawable> (*)(id, SEL))g_orig_layer_next_drawable)(self, _cmd);
   }
   /* When loaded via DXMT (Auto backend), never double-hook a Vulkan game that already
@@ -834,6 +925,27 @@ static id<CAMetalDrawable> hook_layer_next_drawable(CAMetalLayer *self, SEL _cmd
   uint32_t h = (uint32_t)sz.height;
   if (w < 320 || h < 200) {
     return ((id<CAMetalDrawable> (*)(id, SEL))g_orig_layer_next_drawable)(self, _cmd);
+  }
+
+  /* Zero-copy bypass: when MAKO FG is OFF and only Open NivoANE is ON, run NivoANE
+   * directly on the real CAMetalDrawable when it supports compute ShaderRead|ShaderWrite.
+   * If CAMetalLayer drawables lack ShaderWrite (common on macOS), latch unsupported once
+   * so subsequent frames use the offscreen proxy ring where Open NivoANE always runs. */
+  if (!want_mako && want_nr) {
+    struct d3dm_layer_slot *nr_sl = get_or_init_nr_slot(self);
+    if (!nr_sl || !nr_sl->nr.direct_nr_unsupported) {
+      if (self.framebufferOnly) self.framebufferOnly = NO;
+      id<CAMetalDrawable> realDrw = ((id<CAMetalDrawable> (*)(id, SEL))g_orig_layer_next_drawable)(self, _cmd);
+      if (realDrw) {
+        MTLTextureUsage u = realDrw.texture.usage;
+        if ((u & (MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite)) ==
+            (MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite)) {
+          return realDrw;
+        }
+        if (nr_sl) nr_sl->nr.direct_nr_unsupported = true;
+        return realDrw;
+      }
+    }
   }
 
   MTLPixelFormat pf = self.pixelFormat;
@@ -927,6 +1039,29 @@ static void hook_q4_wait_drawable(id self, SEL _cmd, id<MTLDrawable> drawable) {
 
 static void hook_q4_signal_drawable(id self, SEL _cmd, id<MTLDrawable> drawable) {
   if (enqueue_proxy_present((__bridge void *)self, true, drawable, 0.0)) return;
+  /* Zero-copy direct Open NivoANE path when MAKO FG is OFF and real CAMetalDrawable is used. */
+  if (!g_nivovk_mako_internal_thread && [drawable conformsToProtocol:@protocol(CAMetalDrawable)]) {
+    bool want_mako = false, want_nr = false;
+    d3dm_poll_ctrl_flags(&want_mako, &want_nr, NULL);
+    if (want_nr && !want_mako) {
+      const char *dxmt = getenv("NIVOVK_DXMT_HOOK");
+      if (!(dxmt && dxmt[0] && d3dm_kosmickrisp_loaded())) {
+        id<CAMetalDrawable> md = (id<CAMetalDrawable>)drawable;
+        id<MTLTexture> tex = md.texture;
+        CAMetalLayer *layer = md.layer;
+        if (tex && layer && tex.width >= 320 && tex.height >= 200 &&
+            ((tex.usage & (MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite)) ==
+             (MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite))) {
+          struct d3dm_layer_slot *sl = get_or_init_nr_slot(layer);
+          if (sl) {
+            uint32_t idx = sl->nr.direct_idx++ % D3DM_RING_COUNT;
+            bool edr = layer.wantsExtendedDynamicRangeContent ? true : false;
+            d3dm_nr_run_mtl4(&sl->nr, (__bridge id<MTL4CommandQueue>)self, tex, idx, edr);
+          }
+        }
+      }
+    }
+  }
   ((void (*)(id, SEL, id<MTLDrawable>))g_orig_q4_signal_drawable)(self, _cmd, drawable);
 }
 

@@ -386,7 +386,7 @@ mako_alloc_surfaces(struct mtl_mako_session *s)
                                                            height:s->height
                                                         mipmapped:NO];
       desc.storageMode = MTLStorageModeShared;
-      desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+      desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView;
       id<MTLTexture> t = [s->dev newTextureWithDescriptor:desc
                                                 iosurface:(__bridge IOSurfaceRef)surf
                                                     plane:0];
@@ -657,7 +657,23 @@ mako_present_one(struct mtl_mako_session *s,
       rp.colorAttachments[0].storeAction = MTLStoreActionStore;
       id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rp];
       [enc setRenderPipelineState:pso];
-      id<MTLTexture> src_view = mako_raw_unorm_view(src_tex);
+      id<MTLTexture> src_view;
+      if (dst.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB &&
+          src_tex.pixelFormat == MTLPixelFormatBGRA8Unorm) {
+         src_view = [src_tex newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB];
+      } else if (dst.pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB &&
+                 src_tex.pixelFormat == MTLPixelFormatRGBA8Unorm) {
+         src_view = [src_tex newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB];
+      } else if (dst.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB &&
+                 src_tex.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB) {
+         src_view = [src_tex retain];
+      } else if (dst.pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB &&
+                 src_tex.pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB) {
+         src_view = [src_tex retain];
+      } else {
+         src_view = mako_raw_unorm_view(src_tex);
+      }
+      if (!src_view) src_view = mako_raw_unorm_view(src_tex);
       [enc setFragmentTexture:src_view atIndex:0];
       float scale = s->pq_scale;
       [enc setFragmentBytes:&scale length:sizeof(scale) atIndex:0];
@@ -1020,6 +1036,7 @@ static void *
 mako_worker_main(void *arg)
 {
    g_nivovk_mako_internal_thread = true;
+   pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
    struct mtl_mako_session *s = (struct mtl_mako_session *)arg;
    while (true) {
       pthread_mutex_lock(&s->mu);
