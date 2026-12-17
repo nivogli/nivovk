@@ -6,7 +6,11 @@
 
 **NivoVK** is an open-source, Homebrew-distributed launcher and live control panel for running Windows **Vulkan and DX12/DX11** games on Apple Silicon Macs using **KosmicKrisp**, **Mach9 Wine** (**FEX** or optional Apple **CrossArchitecture**), **MetalFX**, **Open NivoANE v1.0**, optional **D3DMetal 4** (via Apple's newest **GPTK 4** BYO DMG), and optional **FSR 4.1.2**, **ANR 2×**, and **MAKO FG** (1-click downloads).
 
-> **Status: `v0.4.0`**
+> **Status: `v0.4.1`**
+> **What’s new in `v0.4.1`:**
+> - **Enshrouded starts again:** it crashed a second or two after launch when DLSS was on. NivoVK told the game that NVIDIA Reflex 2 was available, but didn't list the display modes the game then asked for.
+> - **Fewer repeated shader compiles:** all games share the driver's shader cache, and its limit is now 4 GB instead of 1 GB, so they no longer push out each other's shaders as quickly. To use another limit, set `MESA_SHADER_CACHE_MAX_SIZE` yourself.
+>
 > **What’s new in `v0.4.0`:**
 > - **New Launcher and control panel:** the Launcher now has a game sidebar with Steam artwork, grouped options with short descriptions, light and dark appearance, and a **Settings** window for add-ons and updates. The panel shows which game it controls and hides options that don't apply.
 > - **FSR 4 without Xcode:** **Settings → Add-ons** now installs the prebuilt `crossover-v4.8.3` package from [omniscale](https://github.com/mfxswitch/omniscale), a fork of fsr4-native-macos, with shaders for M1–M4 and M5. Xcode, Python and the Metal Toolchain are no longer needed. If you have an older install, the Launcher shows `FSR 4 update available in Settings`; click **Update…** there.
