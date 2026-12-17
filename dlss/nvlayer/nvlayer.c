@@ -290,6 +290,37 @@ nv_EnumerateDeviceExtensionProperties(VkPhysicalDevice pd, const char *layer, ui
    return r;
 }
 
+/* VK_NV_low_latency2: the driver does not know VkLatencySurfaceCapabilitiesNV and leaves it untouched, so the
+ * layer fills in the surface's present modes, in the driver's order. Enshrouded reads the first entry of this
+ * list without checking the count and crashes at start-up when it is empty. */
+static VKAPI_ATTR VkResult VKAPI_CALL
+nv_GetPhysicalDeviceSurfaceCapabilities2KHR(VkPhysicalDevice pd, const VkPhysicalDeviceSurfaceInfo2KHR *info,
+                                            VkSurfaceCapabilities2KHR *caps)
+{
+   void *key = KEY(pd);
+   VkResult r = ((PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR)inst_next(
+      key, "vkGetPhysicalDeviceSurfaceCapabilities2KHR"))(pd, info, caps);
+   if (r != VK_SUCCESS || !fake_nvx())
+      return r;
+   for (VkBaseOutStructure *s = caps->pNext; s; s = s->pNext) {
+      if (s->sType != VK_STRUCTURE_TYPE_LATENCY_SURFACE_CAPABILITIES_NV)
+         continue;
+      VkLatencySurfaceCapabilitiesNV *l = (VkLatencySurfaceCapabilitiesNV *)s;
+      PFN_vkGetPhysicalDeviceSurfacePresentModesKHR modes =
+         (PFN_vkGetPhysicalDeviceSurfacePresentModesKHR)inst_next(key, "vkGetPhysicalDeviceSurfacePresentModesKHR");
+      VkResult mr = modes ? modes(pd, info->surface, &l->presentModeCount, l->pPresentModes)
+                          : VK_ERROR_EXTENSION_NOT_PRESENT;
+      if (mr < 0) {
+         l->presentModeCount = 0;
+         return mr;
+      }
+      /* VK_INCOMPLETE is not an error here: the structure just holds fewer modes than there are. */
+      logm("latency surface capabilities: %u present modes%s\n", l->presentModeCount,
+           l->pPresentModes ? "" : " (count only)");
+   }
+   return r;
+}
+
 /* VK_NVX_binary_import / VK_NVX_image_view_handle stubs. Each call is logged (launches and handle queries
  * only for the first few hundred) and nothing reaches the driver. */
 static uint64_t nvx_next_handle = 0x4e560000;
@@ -503,7 +534,10 @@ nv_GetInstanceProcAddr(VkInstance inst, const char *name)
 #undef HOOK
    if (!inst)
       return NULL;
-   return inst_next(KEY(inst), name);
+   PFN_vkVoidFunction next = inst_next(KEY(inst), name);
+   if (next && !strcmp(name, "vkGetPhysicalDeviceSurfaceCapabilities2KHR"))
+      return (PFN_vkVoidFunction)nv_GetPhysicalDeviceSurfaceCapabilities2KHR;
+   return next;
 }
 
 EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
