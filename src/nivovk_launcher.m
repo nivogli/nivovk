@@ -2050,7 +2050,7 @@ static BOOL nivoIsManagedEnvKey(NSString *k) {
     if ([k hasPrefix:pre]) return YES;
   return [@[@"VK_DRIVER_FILES", @"VK_LAYER_PATH", @"VK_INSTANCE_LAYERS", @"WINE_COMPATDB",
             @"DXMT_CONFIG", @"WINEDLLOVERRIDES", @"WINEDLLPATH", @"D3DM_MTL4", @"D3DM_ENABLE_METALFX",
-            @"NIVOVK_D3DM_MAKO_LIB"] containsObject:k];
+            @"NIVOVK_D3DM_MAKO_LIB", @"MESA_SHADER_CACHE_MAX_SIZE"] containsObject:k];
 }
 
 static NSArray<NSString *> *nivoManagedEnvDiff(NSDictionary *running, NSDictionary *wanted) {
@@ -2192,6 +2192,9 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
   if (!getenv("MESA_KK_DEFERRED_CS") && [appid isEqualToString:@"1203620"])
     env[@"MESA_KK_DEFERRED_CS"] = @"1";
   if ([[profile[@"shader_compiler"] ?: @"msl" lowercaseString] isEqualToString:@"air"]) env[@"MESA_KK_AIR"] = @"1";
+  // All games share the driver's shader cache, and Mesa's 1 GB default fills up after a few games or driver
+  // versions: they then push out each other's shaders. Setting MESA_SHADER_CACHE_MAX_SIZE yourself still wins.
+  if (!getenv("MESA_SHADER_CACHE_MAX_SIZE")) env[@"MESA_SHADER_CACHE_MAX_SIZE"] = @"4G";
   NSString *makoHost = nivoMakoHostPath();
   BOOL makoActive = NO;
   if ([profile[@"mako_fg"] boolValue] && makoHost) {
