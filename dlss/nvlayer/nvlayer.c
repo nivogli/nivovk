@@ -63,6 +63,7 @@ struct entry {
    void *key;
    PFN_vkGetInstanceProcAddr gipa;
    PFN_vkGetDeviceProcAddr gdpa;
+   PFN_vkSignalSemaphore signal_sem;
    VkInstance instance;
 };
 static struct entry table[64];
@@ -394,7 +395,19 @@ nv_SetLatencySleepModeNV(VkDevice dev, VkSwapchainKHR sc, const VkLatencySleepMo
 static VKAPI_ATTR VkResult VKAPI_CALL
 nv_LatencySleepNV(VkDevice dev, VkSwapchainKHR sc, const VkLatencySleepInfoNV *info)
 {
-   (void)dev; (void)sc; (void)info;
+   (void)sc;
+   if (info && info->signalSemaphore != VK_NULL_HANDLE) {
+      struct entry *e = find(KEY(dev));
+      if (e && e->signal_sem) {
+         VkSemaphoreSignalInfo si = {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
+            .pNext = NULL,
+            .semaphore = info->signalSemaphore,
+            .value = info->value,
+         };
+         return e->signal_sem(dev, &si);
+      }
+   }
    return VK_SUCCESS;
 }
 
@@ -461,8 +474,12 @@ nv_CreateDevice(VkPhysicalDevice pd, const VkDeviceCreateInfo *ci, const VkAlloc
    if (r == VK_SUCCESS) {
       pthread_mutex_lock(&lock);
       struct entry *e = add(KEY(*dev));
-      if (e)
+      if (e) {
          e->gdpa = gdpa;
+         e->signal_sem = (PFN_vkSignalSemaphore)gdpa(*dev, "vkSignalSemaphore");
+         if (!e->signal_sem)
+            e->signal_sem = (PFN_vkSignalSemaphore)gdpa(*dev, "vkSignalSemaphoreKHR");
+      }
       pthread_mutex_unlock(&lock);
    }
    return r;
