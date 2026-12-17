@@ -1,7 +1,7 @@
 From a51026dd1749c13ca3ec514478271cea38aed982 Mon Sep 17 00:00:00 2001
 From: nivogli <224451320+nivogli@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 15:08:35 +0300
-Subject: [PATCH 21/24] kk: Add generic WSI-present NR hook
+Subject: [PATCH 21/43] kk: Add generic WSI-present NR hook
  (MESA_KK_NR_GENERIC=1)
 
 Enable Open NivoANE v1.0, Color & Clarity, and .cube LUTs on any Vulkan /
@@ -316,6 +316,3 @@ index 1222d89b103..a0cb3f3d697 100644
        !(pCreateInfo->flags & VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT) &&
        !vk_dev->enabled_extensions.GOOGLE_display_timing;
     chain->interp_enabled &= chain->late_drawable;
--- 
-2.52.0
-

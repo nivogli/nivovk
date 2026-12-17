@@ -1,7 +1,7 @@
 From de45fce39bde128c296e46f3b413ca60ce9774b9 Mon Sep 17 00:00:00 2001
 From: nivogli <224451320+nivogli@users.noreply.github.com>
 Date: Mon, 23 Nov 2026 10:50:05 +0300
-Subject: [PATCH 14/24] kk/nr: add Neural Upstream pre-MetalFX placement
+Subject: [PATCH 14/43] kk/nr: add Neural Upstream pre-MetalFX placement
  (MESA_KK_NR_PRE_MFX + live ctrl.txt placement=pre|post)
 
 ---
@@ -204,6 +204,3 @@ index c0464674f95..0c880418b09 100644
           simple_mtx_lock(&dev->mfx.lock);
           mtl_nr_encode(&dev->mfx.nr, dev->mtl_handle, cmd->metal.cmd_buf,
                         output->planes[0].mtl_handle,
--- 
-2.52.0
-

@@ -1,7 +1,7 @@
 From d2a6dd661632139314c173b8ce595a7e2b469f25 Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Thu, 19 Nov 2026 22:50:50 +0300
-Subject: [PATCH 06/24] kk: Add opt-in MetalFX temporal upscaling command
+Subject: [PATCH 06/43] kk: Add opt-in MetalFX temporal upscaling command
 
 Assisted-by: LLM
 (cherry picked from commit 3f8b9977f468f740479f49810a355c89853663f8)
@@ -723,6 +723,3 @@ index 3c551e48538..9d679cfd92f 100644
    'kk_cmd_pool.h',
    'kk_cmd_pool.c',
    'kk_debug.h',
--- 
-2.52.0
-

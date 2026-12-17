@@ -1,7 +1,7 @@
 From 7d1f2b31e510330c493c1daf06bd2ddd5ae9b8de Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Wed, 18 Nov 2026 07:51:11 +0300
-Subject: [PATCH 09/24] [local] frame logger and pipeline-cache identity (KKb3)
+Subject: [PATCH 09/43] [local] frame logger and pipeline-cache identity (KKb3)
 
 (cherry picked from commit 36c282b0957a540b5cb115ec5efb5d240ec49137)
 ---
@@ -181,6 +181,3 @@ index f5030efb508..72a9d8846cc 100644
  void
  wsi_metal_layer_add_presented_handler(CAMetalDrawable *drawable_ptr,
                                        void (*presented_handler)(void *, uint64_t,
--- 
-2.52.0
-

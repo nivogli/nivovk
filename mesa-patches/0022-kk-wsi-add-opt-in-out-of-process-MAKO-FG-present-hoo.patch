@@ -1,7 +1,7 @@
 From b9d43667961b84cdedf4d94625421dc37cc2a5da Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 17:37:32 +0300
-Subject: [PATCH 22/24] kk/wsi: add opt-in out-of-process MAKO FG present hook
+Subject: [PATCH 22/43] kk/wsi: add opt-in out-of-process MAKO FG present hook
  (MESA_KK_MAKO_FG=1)
 
 ---
@@ -1781,6 +1781,3 @@ index a0cb3f3d697..2fbda9af7d4 100644
     wsi_metal_layer_release(chain->layer);
     wsi_swapchain_finish(&chain->base);
  
--- 
-2.52.0
-

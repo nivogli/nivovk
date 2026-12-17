@@ -1,7 +1,7 @@
 From 2f60577c670bfa33e1b824824ec198ed9c9b4c3a Mon Sep 17 00:00:00 2001
 From: nivogli <224451320+nivogli@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 12:19:23 +0300
-Subject: [PATCH 20/24] kk-interp+anr: port MetalFX/ANR 2x FG + FSR4 latch
+Subject: [PATCH 20/43] kk-interp+anr: port MetalFX/ANR 2x FG + FSR4 latch
  reset + KKb6 variant onto upstream main
 
 ---
@@ -2137,6 +2137,3 @@ index 52be998b2eb..5ea027a9d3a 100644
     VkResult (*wait_for_present)(struct wsi_swapchain *swap_chain,
                                  uint64_t present_id,
                                  uint64_t timeout);
--- 
-2.52.0
-

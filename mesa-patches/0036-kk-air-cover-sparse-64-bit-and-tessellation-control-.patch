@@ -1,0 +1,652 @@
+From cf4f1c9a68d0cce655785cbba8878e882f7a8861 Mon Sep 17 00:00:00 2001
+From: nivogli <224451320+nivogli@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 01:08:36 +0300
+Subject: [PATCH 36/43] kk/air: cover sparse, 64-bit and tessellation control
+ shaders
+
+Four groups of shaders still fell back to MSL:
+
+- Tessellation control: poly_nir_lower_tcs makes it a kernel but keeps
+  the stage; accept it as one, as nir_to_msl does.
+- texture_offset / sampler_offset sources left on input attachment
+  arrays: the handle already includes the index, so ignore them.
+- 64-bit integer textures: ulong read, write, gather and result-less
+  atomic min/max.
+- Sparse textures and images: the residency code is bit 0 of the i8 that
+  Apple's calls already return.
+
+Bump the emitter version for the shader cache.
+
+Assisted-by: LLM
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/kosmickrisp/compiler/air_decls.h  |  56 +++++++
+ src/kosmickrisp/compiler/air_emit.c   | 201 ++++++++++++++++++++++----
+ src/kosmickrisp/compiler/nir_to_air.h |   2 +-
+ 3 files changed, 233 insertions(+), 26 deletions(-)
+
+diff --git a/src/kosmickrisp/compiler/air_decls.h b/src/kosmickrisp/compiler/air_decls.h
+index 87dce5b5f48..3b7df2d6970 100644
+--- a/src/kosmickrisp/compiler/air_decls.h
++++ b/src/kosmickrisp/compiler/air_decls.h
+@@ -242,6 +242,22 @@ static const struct air_decl_info air_decl_table[] = {
+     "nounwind willreturn"},
+    {"air.atomic_fetch_xor_explicit_texture_buffer_1d.u.v4i32", "<4 x i32>", "%struct._texture_buffer_1d_t addrspace(1)*,i32,<4 x i32>,i32,i32", "nocapture;;;;",
+     "nounwind willreturn"},
++   {"air.atomic_max_explicit_texture_2d.u.v4i64", "void", "%struct._texture_2d_t addrspace(1)*,<2 x i32>,<2 x i32>,<4 x i64>,i32,i32", "nocapture;;;;;",
++    "nounwind"},
++   {"air.atomic_max_explicit_texture_2d_array.u.v4i64", "void", "%struct._texture_2d_array_t addrspace(1)*,<2 x i32>,i32,<2 x i32>,<4 x i64>,i32,i32", "nocapture;;;;;;",
++    "nounwind"},
++   {"air.atomic_max_explicit_texture_3d.u.v4i64", "void", "%struct._texture_3d_t addrspace(1)*,<3 x i32>,<3 x i32>,<4 x i64>,i32,i32", "nocapture;;;;;",
++    "nounwind"},
++   {"air.atomic_max_explicit_texture_buffer_1d.u.v4i64", "void", "%struct._texture_buffer_1d_t addrspace(1)*,i32,<4 x i64>,i32,i32", "nocapture;;;;",
++    "nounwind"},
++   {"air.atomic_min_explicit_texture_2d.u.v4i64", "void", "%struct._texture_2d_t addrspace(1)*,<2 x i32>,<2 x i32>,<4 x i64>,i32,i32", "nocapture;;;;;",
++    "nounwind"},
++   {"air.atomic_min_explicit_texture_2d_array.u.v4i64", "void", "%struct._texture_2d_array_t addrspace(1)*,<2 x i32>,i32,<2 x i32>,<4 x i64>,i32,i32", "nocapture;;;;;;",
++    "nounwind"},
++   {"air.atomic_min_explicit_texture_3d.u.v4i64", "void", "%struct._texture_3d_t addrspace(1)*,<3 x i32>,<3 x i32>,<4 x i64>,i32,i32", "nocapture;;;;;",
++    "nounwind"},
++   {"air.atomic_min_explicit_texture_buffer_1d.u.v4i64", "void", "%struct._texture_buffer_1d_t addrspace(1)*,i32,<4 x i64>,i32,i32", "nocapture;;;;",
++    "nounwind"},
+    {"air.calculate_clamped_lod_depth_2d", "float", "%struct._depth_2d_t addrspace(1)*,%struct._sampler_t addrspace(2)*,<2 x float>,i32", "nocapture readonly;nocapture readonly;;",
+     "argmemonly convergent nounwind readonly willreturn"},
+    {"air.calculate_clamped_lod_depth_2d_array", "float", "%struct._depth_2d_array_t addrspace(1)*,%struct._sampler_t addrspace(2)*,<2 x float>,i32", "nocapture readonly;nocapture readonly;;",
+@@ -494,24 +510,32 @@ static const struct air_decl_info air_decl_table[] = {
+     "argmemonly nounwind readonly willreturn"},
+    {"air.gather_texture_2d.u.v4i32", "{ <4 x i32>, i8 }", "%struct._texture_2d_t addrspace(1)*,%struct._sampler_t addrspace(2)*,<2 x float>,i1,<2 x i32>,i32,i32", "nocapture readonly;nocapture readonly;;;;;",
+     "argmemonly nounwind readonly willreturn"},
++   {"air.gather_texture_2d.u.v4i64", "{ <4 x i64>, i8 }", "%struct._texture_2d_t addrspace(1)*,%struct._sampler_t addrspace(2)*,<2 x float>,i1,<2 x i32>,i32,i32", "nocapture readonly;nocapture readonly;;;;;",
++    "argmemonly nounwind readonly willreturn"},
+    {"air.gather_texture_2d.v4f32", "{ <4 x float>, i8 }", "%struct._texture_2d_t addrspace(1)*,%struct._sampler_t addrspace(2)*,<2 x float>,i1,<2 x i32>,i32,i32", "nocapture readonly;nocapture readonly;;;;;",
+     "argmemonly nounwind readonly willreturn"},
+    {"air.gather_texture_2d_array.s.v4i32", "{ <4 x i32>, i8 }", "%struct._texture_2d_array_t addrspace(1)*,%struct._sampler_t addrspace(2)*,<2 x float>,i32,i1,<2 x i32>,i32,i32", "nocapture readonly;nocapture readonly;;;;;;",
+     "argmemonly nounwind readonly willreturn"},
+    {"air.gather_texture_2d_array.u.v4i32", "{ <4 x i32>, i8 }", "%struct._texture_2d_array_t addrspace(1)*,%struct._sampler_t addrspace(2)*,<2 x float>,i32,i1,<2 x i32>,i32,i32", "nocapture readonly;nocapture readonly;;;;;;",
+     "argmemonly nounwind readonly willreturn"},
++   {"air.gather_texture_2d_array.u.v4i64", "{ <4 x i64>, i8 }", "%struct._texture_2d_array_t addrspace(1)*,%struct._sampler_t addrspace(2)*,<2 x float>,i32,i1,<2 x i32>,i32,i32", "nocapture readonly;nocapture readonly;;;;;;",
++    "argmemonly nounwind readonly willreturn"},
+    {"air.gather_texture_2d_array.v4f32", "{ <4 x float>, i8 }", "%struct._texture_2d_array_t addrspace(1)*,%struct._sampler_t addrspace(2)*,<2 x float>,i32,i1,<2 x i32>,i32,i32", "nocapture readonly;nocapture readonly;;;;;;",
+     "argmemonly nounwind readonly willreturn"},
+    {"air.gather_texture_cube.s.v4i32", "{ <4 x i32>, i8 }", "%struct._texture_cube_t addrspace(1)*,%struct._sampler_t addrspace(2)*,<3 x float>,i32,i32", "nocapture readonly;nocapture readonly;;;",
+     "argmemonly nounwind readonly willreturn"},
+    {"air.gather_texture_cube.u.v4i32", "{ <4 x i32>, i8 }", "%struct._texture_cube_t addrspace(1)*,%struct._sampler_t addrspace(2)*,<3 x float>,i32,i32", "nocapture readonly;nocapture readonly;;;",
+     "argmemonly nounwind readonly willreturn"},
++   {"air.gather_texture_cube.u.v4i64", "{ <4 x i64>, i8 }", "%struct._texture_cube_t addrspace(1)*,%struct._sampler_t addrspace(2)*,<3 x float>,i32,i32", "nocapture readonly;nocapture readonly;;;",
++    "argmemonly nounwind readonly willreturn"},
+    {"air.gather_texture_cube.v4f32", "{ <4 x float>, i8 }", "%struct._texture_cube_t addrspace(1)*,%struct._sampler_t addrspace(2)*,<3 x float>,i32,i32", "nocapture readonly;nocapture readonly;;;",
+     "argmemonly nounwind readonly willreturn"},
+    {"air.gather_texture_cube_array.s.v4i32", "{ <4 x i32>, i8 }", "%struct._texture_cube_array_t addrspace(1)*,%struct._sampler_t addrspace(2)*,<3 x float>,i32,i32,i32", "nocapture readonly;nocapture readonly;;;;",
+     "argmemonly nounwind readonly willreturn"},
+    {"air.gather_texture_cube_array.u.v4i32", "{ <4 x i32>, i8 }", "%struct._texture_cube_array_t addrspace(1)*,%struct._sampler_t addrspace(2)*,<3 x float>,i32,i32,i32", "nocapture readonly;nocapture readonly;;;;",
+     "argmemonly nounwind readonly willreturn"},
++   {"air.gather_texture_cube_array.u.v4i64", "{ <4 x i64>, i8 }", "%struct._texture_cube_array_t addrspace(1)*,%struct._sampler_t addrspace(2)*,<3 x float>,i32,i32,i32", "nocapture readonly;nocapture readonly;;;;",
++    "argmemonly nounwind readonly willreturn"},
+    {"air.gather_texture_cube_array.v4f32", "{ <4 x float>, i8 }", "%struct._texture_cube_array_t addrspace(1)*,%struct._sampler_t addrspace(2)*,<3 x float>,i32,i32,i32", "nocapture readonly;nocapture readonly;;;;",
+     "argmemonly nounwind readonly willreturn"},
+    {"air.get_array_size_depth_2d_array", "i32", "%struct._depth_2d_array_t addrspace(1)*", "nocapture readonly",
+@@ -968,24 +992,32 @@ static const struct air_decl_info air_decl_table[] = {
+     "argmemonly nounwind readonly willreturn"},
+    {"air.read_texture_2d.device_coherent.u.v4i32", "{ <4 x i32>, i8 }", "%struct._texture_2d_t addrspace(1)*,%struct._sampler_t addrspace(2)*,<2 x i32>,<2 x i32>,i32,i32", "nocapture readonly;;;;;",
+     "argmemonly nounwind readonly willreturn"},
++   {"air.read_texture_2d.device_coherent.u.v4i64", "{ <4 x i64>, i8 }", "%struct._texture_2d_t addrspace(1)*,%struct._sampler_t addrspace(2)*,<2 x i32>,<2 x i32>,i32,i32", "nocapture readonly;;;;;",
++    "argmemonly nounwind readonly willreturn"},
+    {"air.read_texture_2d.device_coherent.v4f32", "{ <4 x float>, i8 }", "%struct._texture_2d_t addrspace(1)*,%struct._sampler_t addrspace(2)*,<2 x i32>,<2 x i32>,i32,i32", "nocapture readonly;;;;;",
+     "argmemonly nounwind readonly willreturn"},
+    {"air.read_texture_2d.s.v4i32", "{ <4 x i32>, i8 }", "%struct._texture_2d_t addrspace(1)*,%struct._sampler_t addrspace(2)*,<2 x i32>,<2 x i32>,i32,i32", "nocapture readonly;;;;;",
+     "argmemonly nounwind readonly willreturn"},
+    {"air.read_texture_2d.u.v4i32", "{ <4 x i32>, i8 }", "%struct._texture_2d_t addrspace(1)*,%struct._sampler_t addrspace(2)*,<2 x i32>,<2 x i32>,i32,i32", "nocapture readonly;;;;;",
+     "argmemonly nounwind readonly willreturn"},
++   {"air.read_texture_2d.u.v4i64", "{ <4 x i64>, i8 }", "%struct._texture_2d_t addrspace(1)*,%struct._sampler_t addrspace(2)*,<2 x i32>,<2 x i32>,i32,i32", "nocapture readonly;;;;;",
++    "argmemonly nounwind readonly willreturn"},
+    {"air.read_texture_2d.v4f32", "{ <4 x float>, i8 }", "%struct._texture_2d_t addrspace(1)*,%struct._sampler_t addrspace(2)*,<2 x i32>,<2 x i32>,i32,i32", "nocapture readonly;;;;;",
+     "argmemonly nounwind readonly willreturn"},
+    {"air.read_texture_2d_array.device_coherent.s.v4i32", "{ <4 x i32>, i8 }", "%struct._texture_2d_array_t addrspace(1)*,%struct._sampler_t addrspace(2)*,<2 x i32>,i32,<2 x i32>,i32,i32", "nocapture readonly;;;;;;",
+     "argmemonly nounwind readonly willreturn"},
+    {"air.read_texture_2d_array.device_coherent.u.v4i32", "{ <4 x i32>, i8 }", "%struct._texture_2d_array_t addrspace(1)*,%struct._sampler_t addrspace(2)*,<2 x i32>,i32,<2 x i32>,i32,i32", "nocapture readonly;;;;;;",
+     "argmemonly nounwind readonly willreturn"},
++   {"air.read_texture_2d_array.device_coherent.u.v4i64", "{ <4 x i64>, i8 }", "%struct._texture_2d_array_t addrspace(1)*,%struct._sampler_t addrspace(2)*,<2 x i32>,i32,<2 x i32>,i32,i32", "nocapture readonly;;;;;;",
++    "argmemonly nounwind readonly willreturn"},
+    {"air.read_texture_2d_array.device_coherent.v4f32", "{ <4 x float>, i8 }", "%struct._texture_2d_array_t addrspace(1)*,%struct._sampler_t addrspace(2)*,<2 x i32>,i32,<2 x i32>,i32,i32", "nocapture readonly;;;;;;",
+     "argmemonly nounwind readonly willreturn"},
+    {"air.read_texture_2d_array.s.v4i32", "{ <4 x i32>, i8 }", "%struct._texture_2d_array_t addrspace(1)*,%struct._sampler_t addrspace(2)*,<2 x i32>,i32,<2 x i32>,i32,i32", "nocapture readonly;;;;;;",
+     "argmemonly nounwind readonly willreturn"},
+    {"air.read_texture_2d_array.u.v4i32", "{ <4 x i32>, i8 }", "%struct._texture_2d_array_t addrspace(1)*,%struct._sampler_t addrspace(2)*,<2 x i32>,i32,<2 x i32>,i32,i32", "nocapture readonly;;;;;;",
+     "argmemonly nounwind readonly willreturn"},
++   {"air.read_texture_2d_array.u.v4i64", "{ <4 x i64>, i8 }", "%struct._texture_2d_array_t addrspace(1)*,%struct._sampler_t addrspace(2)*,<2 x i32>,i32,<2 x i32>,i32,i32", "nocapture readonly;;;;;;",
++    "argmemonly nounwind readonly willreturn"},
+    {"air.read_texture_2d_array.v4f32", "{ <4 x float>, i8 }", "%struct._texture_2d_array_t addrspace(1)*,%struct._sampler_t addrspace(2)*,<2 x i32>,i32,<2 x i32>,i32,i32", "nocapture readonly;;;;;;",
+     "argmemonly nounwind readonly willreturn"},
+    {"air.read_texture_2d_ms.s.v4i32", "{ <4 x i32>, i8 }", "%struct._texture_2d_ms_t addrspace(1)*,%struct._sampler_t addrspace(2)*,<2 x i32>,i32,i32", "nocapture readonly;;;;",
+@@ -1004,24 +1036,32 @@ static const struct air_decl_info air_decl_table[] = {
+     "argmemonly nounwind readonly willreturn"},
+    {"air.read_texture_3d.device_coherent.u.v4i32", "{ <4 x i32>, i8 }", "%struct._texture_3d_t addrspace(1)*,%struct._sampler_t addrspace(2)*,<3 x i32>,<3 x i32>,i32,i32", "nocapture readonly;;;;;",
+     "argmemonly nounwind readonly willreturn"},
++   {"air.read_texture_3d.device_coherent.u.v4i64", "{ <4 x i64>, i8 }", "%struct._texture_3d_t addrspace(1)*,%struct._sampler_t addrspace(2)*,<3 x i32>,<3 x i32>,i32,i32", "nocapture readonly;;;;;",
++    "argmemonly nounwind readonly willreturn"},
+    {"air.read_texture_3d.device_coherent.v4f32", "{ <4 x float>, i8 }", "%struct._texture_3d_t addrspace(1)*,%struct._sampler_t addrspace(2)*,<3 x i32>,<3 x i32>,i32,i32", "nocapture readonly;;;;;",
+     "argmemonly nounwind readonly willreturn"},
+    {"air.read_texture_3d.s.v4i32", "{ <4 x i32>, i8 }", "%struct._texture_3d_t addrspace(1)*,%struct._sampler_t addrspace(2)*,<3 x i32>,<3 x i32>,i32,i32", "nocapture readonly;;;;;",
+     "argmemonly nounwind readonly willreturn"},
+    {"air.read_texture_3d.u.v4i32", "{ <4 x i32>, i8 }", "%struct._texture_3d_t addrspace(1)*,%struct._sampler_t addrspace(2)*,<3 x i32>,<3 x i32>,i32,i32", "nocapture readonly;;;;;",
+     "argmemonly nounwind readonly willreturn"},
++   {"air.read_texture_3d.u.v4i64", "{ <4 x i64>, i8 }", "%struct._texture_3d_t addrspace(1)*,%struct._sampler_t addrspace(2)*,<3 x i32>,<3 x i32>,i32,i32", "nocapture readonly;;;;;",
++    "argmemonly nounwind readonly willreturn"},
+    {"air.read_texture_3d.v4f32", "{ <4 x float>, i8 }", "%struct._texture_3d_t addrspace(1)*,%struct._sampler_t addrspace(2)*,<3 x i32>,<3 x i32>,i32,i32", "nocapture readonly;;;;;",
+     "argmemonly nounwind readonly willreturn"},
+    {"air.read_texture_buffer_1d.device_coherent.s.v4i32", "{ <4 x i32>, i8 }", "%struct._texture_buffer_1d_t addrspace(1)*,%struct._sampler_t addrspace(2)*,i32,i32", "nocapture readonly;;;",
+     "argmemonly nounwind readonly willreturn"},
+    {"air.read_texture_buffer_1d.device_coherent.u.v4i32", "{ <4 x i32>, i8 }", "%struct._texture_buffer_1d_t addrspace(1)*,%struct._sampler_t addrspace(2)*,i32,i32", "nocapture readonly;;;",
+     "argmemonly nounwind readonly willreturn"},
++   {"air.read_texture_buffer_1d.device_coherent.u.v4i64", "{ <4 x i64>, i8 }", "%struct._texture_buffer_1d_t addrspace(1)*,%struct._sampler_t addrspace(2)*,i32,i32", "nocapture readonly;;;",
++    "argmemonly nounwind readonly willreturn"},
+    {"air.read_texture_buffer_1d.device_coherent.v4f32", "{ <4 x float>, i8 }", "%struct._texture_buffer_1d_t addrspace(1)*,%struct._sampler_t addrspace(2)*,i32,i32", "nocapture readonly;;;",
+     "argmemonly nounwind readonly willreturn"},
+    {"air.read_texture_buffer_1d.s.v4i32", "{ <4 x i32>, i8 }", "%struct._texture_buffer_1d_t addrspace(1)*,%struct._sampler_t addrspace(2)*,i32,i32", "nocapture readonly;;;",
+     "argmemonly nounwind readonly willreturn"},
+    {"air.read_texture_buffer_1d.u.v4i32", "{ <4 x i32>, i8 }", "%struct._texture_buffer_1d_t addrspace(1)*,%struct._sampler_t addrspace(2)*,i32,i32", "nocapture readonly;;;",
+     "argmemonly nounwind readonly willreturn"},
++   {"air.read_texture_buffer_1d.u.v4i64", "{ <4 x i64>, i8 }", "%struct._texture_buffer_1d_t addrspace(1)*,%struct._sampler_t addrspace(2)*,i32,i32", "nocapture readonly;;;",
++    "argmemonly nounwind readonly willreturn"},
+    {"air.read_texture_buffer_1d.v4f32", "{ <4 x float>, i8 }", "%struct._texture_buffer_1d_t addrspace(1)*,%struct._sampler_t addrspace(2)*,i32,i32", "nocapture readonly;;;",
+     "argmemonly nounwind readonly willreturn"},
+    {"air.reverse_bits.i16", "i16", "i16", "",
+@@ -1738,48 +1778,64 @@ static const struct air_decl_info air_decl_table[] = {
+     "argmemonly nounwind willreturn"},
+    {"air.write_texture_2d.device_coherent.u.v4i32", "void", "%struct._texture_2d_t addrspace(1)*,<2 x i32>,<4 x i32>,i32,i32", "nocapture;;;;",
+     "argmemonly nounwind willreturn"},
++   {"air.write_texture_2d.device_coherent.u.v4i64", "void", "%struct._texture_2d_t addrspace(1)*,<2 x i32>,<4 x i64>,i32,i32", "nocapture;;;;",
++    "argmemonly nounwind willreturn"},
+    {"air.write_texture_2d.device_coherent.v4f32", "void", "%struct._texture_2d_t addrspace(1)*,<2 x i32>,<4 x float>,i32,i32", "nocapture;;;;",
+     "argmemonly nounwind willreturn"},
+    {"air.write_texture_2d.s.v4i32", "void", "%struct._texture_2d_t addrspace(1)*,<2 x i32>,<4 x i32>,i32,i32", "nocapture;;;;",
+     "argmemonly nounwind willreturn"},
+    {"air.write_texture_2d.u.v4i32", "void", "%struct._texture_2d_t addrspace(1)*,<2 x i32>,<4 x i32>,i32,i32", "nocapture;;;;",
+     "argmemonly nounwind willreturn"},
++   {"air.write_texture_2d.u.v4i64", "void", "%struct._texture_2d_t addrspace(1)*,<2 x i32>,<4 x i64>,i32,i32", "nocapture;;;;",
++    "argmemonly nounwind willreturn"},
+    {"air.write_texture_2d.v4f32", "void", "%struct._texture_2d_t addrspace(1)*,<2 x i32>,<4 x float>,i32,i32", "nocapture;;;;",
+     "argmemonly nounwind willreturn"},
+    {"air.write_texture_2d_array.device_coherent.s.v4i32", "void", "%struct._texture_2d_array_t addrspace(1)*,<2 x i32>,i32,<4 x i32>,i32,i32", "nocapture;;;;;",
+     "argmemonly nounwind willreturn"},
+    {"air.write_texture_2d_array.device_coherent.u.v4i32", "void", "%struct._texture_2d_array_t addrspace(1)*,<2 x i32>,i32,<4 x i32>,i32,i32", "nocapture;;;;;",
+     "argmemonly nounwind willreturn"},
++   {"air.write_texture_2d_array.device_coherent.u.v4i64", "void", "%struct._texture_2d_array_t addrspace(1)*,<2 x i32>,i32,<4 x i64>,i32,i32", "nocapture;;;;;",
++    "argmemonly nounwind willreturn"},
+    {"air.write_texture_2d_array.device_coherent.v4f32", "void", "%struct._texture_2d_array_t addrspace(1)*,<2 x i32>,i32,<4 x float>,i32,i32", "nocapture;;;;;",
+     "argmemonly nounwind willreturn"},
+    {"air.write_texture_2d_array.s.v4i32", "void", "%struct._texture_2d_array_t addrspace(1)*,<2 x i32>,i32,<4 x i32>,i32,i32", "nocapture;;;;;",
+     "argmemonly nounwind willreturn"},
+    {"air.write_texture_2d_array.u.v4i32", "void", "%struct._texture_2d_array_t addrspace(1)*,<2 x i32>,i32,<4 x i32>,i32,i32", "nocapture;;;;;",
+     "argmemonly nounwind willreturn"},
++   {"air.write_texture_2d_array.u.v4i64", "void", "%struct._texture_2d_array_t addrspace(1)*,<2 x i32>,i32,<4 x i64>,i32,i32", "nocapture;;;;;",
++    "argmemonly nounwind willreturn"},
+    {"air.write_texture_2d_array.v4f32", "void", "%struct._texture_2d_array_t addrspace(1)*,<2 x i32>,i32,<4 x float>,i32,i32", "nocapture;;;;;",
+     "argmemonly nounwind willreturn"},
+    {"air.write_texture_3d.device_coherent.s.v4i32", "void", "%struct._texture_3d_t addrspace(1)*,<3 x i32>,<4 x i32>,i32,i32", "nocapture;;;;",
+     "argmemonly nounwind willreturn"},
+    {"air.write_texture_3d.device_coherent.u.v4i32", "void", "%struct._texture_3d_t addrspace(1)*,<3 x i32>,<4 x i32>,i32,i32", "nocapture;;;;",
+     "argmemonly nounwind willreturn"},
++   {"air.write_texture_3d.device_coherent.u.v4i64", "void", "%struct._texture_3d_t addrspace(1)*,<3 x i32>,<4 x i64>,i32,i32", "nocapture;;;;",
++    "argmemonly nounwind willreturn"},
+    {"air.write_texture_3d.device_coherent.v4f32", "void", "%struct._texture_3d_t addrspace(1)*,<3 x i32>,<4 x float>,i32,i32", "nocapture;;;;",
+     "argmemonly nounwind willreturn"},
+    {"air.write_texture_3d.s.v4i32", "void", "%struct._texture_3d_t addrspace(1)*,<3 x i32>,<4 x i32>,i32,i32", "nocapture;;;;",
+     "argmemonly nounwind willreturn"},
+    {"air.write_texture_3d.u.v4i32", "void", "%struct._texture_3d_t addrspace(1)*,<3 x i32>,<4 x i32>,i32,i32", "nocapture;;;;",
+     "argmemonly nounwind willreturn"},
++   {"air.write_texture_3d.u.v4i64", "void", "%struct._texture_3d_t addrspace(1)*,<3 x i32>,<4 x i64>,i32,i32", "nocapture;;;;",
++    "argmemonly nounwind willreturn"},
+    {"air.write_texture_3d.v4f32", "void", "%struct._texture_3d_t addrspace(1)*,<3 x i32>,<4 x float>,i32,i32", "nocapture;;;;",
+     "argmemonly nounwind willreturn"},
+    {"air.write_texture_buffer_1d.device_coherent.s.v4i32", "void", "%struct._texture_buffer_1d_t addrspace(1)*,i32,<4 x i32>,i32", "nocapture;;;",
+     "argmemonly nounwind willreturn"},
+    {"air.write_texture_buffer_1d.device_coherent.u.v4i32", "void", "%struct._texture_buffer_1d_t addrspace(1)*,i32,<4 x i32>,i32", "nocapture;;;",
+     "argmemonly nounwind willreturn"},
++   {"air.write_texture_buffer_1d.device_coherent.u.v4i64", "void", "%struct._texture_buffer_1d_t addrspace(1)*,i32,<4 x i64>,i32", "nocapture;;;",
++    "argmemonly nounwind willreturn"},
+    {"air.write_texture_buffer_1d.device_coherent.v4f32", "void", "%struct._texture_buffer_1d_t addrspace(1)*,i32,<4 x float>,i32", "nocapture;;;",
+     "argmemonly nounwind willreturn"},
+    {"air.write_texture_buffer_1d.s.v4i32", "void", "%struct._texture_buffer_1d_t addrspace(1)*,i32,<4 x i32>,i32", "nocapture;;;",
+     "argmemonly nounwind willreturn"},
+    {"air.write_texture_buffer_1d.u.v4i32", "void", "%struct._texture_buffer_1d_t addrspace(1)*,i32,<4 x i32>,i32", "nocapture;;;",
+     "argmemonly nounwind willreturn"},
++   {"air.write_texture_buffer_1d.u.v4i64", "void", "%struct._texture_buffer_1d_t addrspace(1)*,i32,<4 x i64>,i32", "nocapture;;;",
++    "argmemonly nounwind willreturn"},
+    {"air.write_texture_buffer_1d.v4f32", "void", "%struct._texture_buffer_1d_t addrspace(1)*,i32,<4 x float>,i32", "nocapture;;;",
+     "argmemonly nounwind willreturn"},
+    {"llvm.fmuladd.f16", "half", "half,half,half", "",
+diff --git a/src/kosmickrisp/compiler/air_emit.c b/src/kosmickrisp/compiler/air_emit.c
+index fa74d3b6001..f105e12f3ca 100644
+--- a/src/kosmickrisp/compiler/air_emit.c
++++ b/src/kosmickrisp/compiler/air_emit.c
+@@ -45,6 +45,8 @@
+ #define WA_ACTIVE(dwa, n) (!((dwa) & BITFIELD64_BIT(n)))
+ 
+ #define AIR_MAX_COMPS 4
++/* A sparse result has the residency code after its value. */
++#define AIR_MAX_DEF_COMPS (AIR_MAX_COMPS + 1)
+ 
+ /* ==========================================================================
+  * Shared decisions (scan and emit)
+@@ -738,11 +740,13 @@ tex_handle_of(const nir_def *d, struct tex_handle *th)
+ static bool
+ tex_type_ok(nir_alu_type t)
+ {
+-   return t == nir_type_float32 || t == nir_type_int32 || t == nir_type_uint32;
++   return t == nir_type_float32 || t == nir_type_int32 ||
++          t == nir_type_uint32 || t == nir_type_int64 || t == nir_type_uint64;
+ }
+ 
+ /* Probed handle types: texture 2D, 2D array, 3D, cube; depth 2D, 2D array;
+- * 32-bit elements; coherent only on read_write (Apple's .device_coherent). */
++ * 32-bit elements, and 64-bit integer ones (ulong for both signs, as in
++ * nir_to_msl); coherent only on read_write (Apple's .device_coherent). */
+ static const char *
+ scan_tex_handle(const nir_intrinsic_instr *h)
+ {
+@@ -789,6 +793,7 @@ scan_tex_handle(const nir_intrinsic_instr *h)
+          const nir_intrinsic_instr *ii = nir_instr_as_intrinsic(ui);
+          switch (ii->intrinsic) {
+          case nir_intrinsic_bindless_image_load:
++         case nir_intrinsic_bindless_image_sparse_load:
+          case nir_intrinsic_bindless_image_store:
+          case nir_intrinsic_bindless_image_fence_kk:
+          case nir_intrinsic_bindless_image_levels:
+@@ -844,11 +849,33 @@ src_is_32(const nir_src *s, unsigned comps)
+    return s->ssa->bit_size == 32 && s->ssa->num_components == comps;
+ }
+ 
++/* A sparse result is only read through ALU sources, which pick the value or
++ * the residency code (the same limit as nir_to_msl's tN_c). */
++static bool
++sparse_uses_ok(const nir_def *d)
++{
++   nir_foreach_use_including_if(u, (nir_def *)d) {
++      if (nir_src_is_if(u) ||
++          nir_src_use_instr(u)->type != nir_instr_type_alu)
++         return false;
++   }
++   return true;
++}
++
+ static const char *
+ scan_tex(const nir_tex_instr *tex)
+ {
+-   if (tex->is_sparse)
+-      return "sparse texture op";
++   /* components without the residency code */
++   const unsigned nc = tex->def.num_components - (tex->is_sparse ? 1 : 0);
++   if (tex->is_sparse) {
++      if (tex->op == nir_texop_txf_ms || tex->op == nir_texop_txs ||
++          tex->op == nir_texop_query_levels ||
++          tex->op == nir_texop_texture_samples || tex->op == nir_texop_lod ||
++          !nc)
++         return "sparse texture op";
++      if (!sparse_uses_ok(&tex->def))
++         return "sparse result use";
++   }
+    const int hi = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
+    struct tex_handle th;
+    if (hi < 0 || !tex_handle_of(tex->src[hi].src.ssa, &th))
+@@ -859,7 +886,11 @@ scan_tex(const nir_tex_instr *tex)
+                                tex->is_array == th.array;
+    if (!lowered_1d_txs && (tex->sampler_dim != th.dim || tex->is_array != th.array))
+       return "texture op and handle dim differ";
+-   if (tex->def.bit_size != 32)
++   const bool query = tex->op == nir_texop_txs ||
++                      tex->op == nir_texop_query_levels ||
++                      tex->op == nir_texop_texture_samples ||
++                      tex->op == nir_texop_lod;
++   if (tex->def.bit_size != (query ? 32 : nir_alu_type_get_type_size(th.type)))
+       return "texture result bit size";
+ 
+    const bool gather = tex->op == nir_texop_tg4;
+@@ -879,6 +910,9 @@ scan_tex(const nir_tex_instr *tex)
+          return "sample on a read/write texture";
+       if (th.depth != compare)
+          return "texture compare form";
++      /* Metal has no sample() on ulong textures, only read and gather */
++      if (!gather && nir_alu_type_get_type_size(th.type) == 64)
++         return "sample on a 64-bit texture";
+       /* gather(..., component::c) / gather_compare (component 0); the four
+        * per-texel offsets of textureGatherOffsets (lowered by
+        * msl_nir_lower_common) and 3D textures have no MSL form */
+@@ -923,7 +957,7 @@ scan_tex(const nir_tex_instr *tex)
+          return "texture size components";
+    } else if (tex->op == nir_texop_query_levels ||
+               tex->op == nir_texop_texture_samples || (compare && !gather)) {
+-      if (tex->def.num_components != 1)
++      if (nc != 1)
+          return "texture result components";
+       if (compare && tex->dest_type != nir_type_float32)
+          return "texture compare type";
+@@ -931,8 +965,7 @@ scan_tex(const nir_tex_instr *tex)
+       /* already checked above */
+    } else {
+       /* gather and gather_compare return a 4-vector of the texture's type */
+-      if (tex->def.num_components > 4 || tex->dest_type != th.type ||
+-          (gather && tex->def.num_components != 4))
++      if (nc > 4 || tex->dest_type != th.type || (gather && nc != 4))
+          return "texture result type";
+    }
+ 
+@@ -942,6 +975,11 @@ scan_tex(const nir_tex_instr *tex)
+       switch (tex->src[i].src_type) {
+       case nir_tex_src_texture_handle:
+          break;
++      case nir_tex_src_texture_offset:
++      case nir_tex_src_sampler_offset:
++         /* left on input attachment arrays; the handle already includes the
++          * index, and nir_to_msl does not read these either */
++         break;
+       case nir_tex_src_sampler_handle: {
+          const nir_instr *pi = nir_def_instr(s->ssa);
+          if (pi->type != nir_instr_type_intrinsic ||
+@@ -1037,7 +1075,8 @@ image_atomic_op_name(nir_atomic_op op)
+    }
+ }
+ 
+-/* bindless_image_load/store/atomic/fence_kk/levels on 2D, 2D array, 3D. */
++/* bindless_image_load/sparse_load/store/atomic/fence_kk/levels on 2D, 2D
++ * array, 3D. */
+ static const char *
+ scan_image(const nir_intrinsic_instr *intr)
+ {
+@@ -1069,6 +1108,17 @@ scan_image(const nir_intrinsic_instr *intr)
+       if (intr->intrinsic == nir_intrinsic_bindless_image_atomic &&
+           !image_atomic_op_name(nir_intrinsic_atomic_op(intr)))
+          return "image atomic op";
++      if (nir_alu_type_get_type_size(th.type) == 64) {
++         /* Metal: ulong atomic_min/max without a result */
++         const nir_atomic_op op = nir_intrinsic_atomic_op(intr);
++         if (intr->intrinsic != nir_intrinsic_bindless_image_atomic ||
++             (op != nir_atomic_op_umin && op != nir_atomic_op_umax) ||
++             !nir_def_is_unused((nir_def *)&intr->def) ||
++             intr->src[3].ssa->bit_size != 64 ||
++             intr->src[3].ssa->num_components != 1)
++            return "64-bit image atomic";
++         return NULL;
++      }
+       if (intr->def.bit_size != 32 || intr->def.num_components != 1 ||
+           !src_is_32(&intr->src[3], 1))
+          return "image atomic shape";
+@@ -1077,18 +1127,28 @@ scan_image(const nir_intrinsic_instr *intr)
+          return "image atomic shape";
+       return NULL;
+    }
+-   if (intr->intrinsic == nir_intrinsic_bindless_image_load) {
++   const unsigned bits = nir_alu_type_get_type_size(th.type);
++   const bool sparse =
++      intr->intrinsic == nir_intrinsic_bindless_image_sparse_load;
++   if (intr->intrinsic == nir_intrinsic_bindless_image_load || sparse) {
+       if (th.flags != MSL_ACCESS_READ && th.flags != MSL_ACCESS_READ_WRITE)
+          return "image read access";
+-      if (intr->def.bit_size != 32 || intr->def.num_components > 4 ||
++      if (intr->def.bit_size != bits ||
++          intr->def.num_components > (sparse ? 5 : 4) ||
+           nir_intrinsic_dest_type(intr) != th.type)
+          return "image load type";
++      if (sparse && (dim == GLSL_SAMPLER_DIM_MS || intr->def.num_components < 2))
++         return "sparse image load";
++      if (sparse && !sparse_uses_ok(&intr->def))
++         return "sparse result use";
+       if (!src_is_32(&intr->src[3], 1))
+          return "image lod";
+    } else {
+       if (th.flags != MSL_ACCESS_WRITE && th.flags != MSL_ACCESS_READ_WRITE)
+          return "image write access";
+-      if (!src_is_32(&intr->src[3], 4) || nir_intrinsic_src_type(intr) != th.type)
++      if (intr->src[3].ssa->bit_size != bits ||
++          intr->src[3].ssa->num_components != 4 ||
++          nir_intrinsic_src_type(intr) != th.type)
+          return "image store type";
+       if (!src_is_32(&intr->src[4], 1))
+          return "image lod";
+@@ -1123,9 +1183,13 @@ scan_intrinsic(const nir_intrinsic_instr *intr, uint64_t dwa)
+       case nir_intrinsic_quad_swap_horizontal:
+       case nir_intrinsic_quad_swap_vertical:
+       case nir_intrinsic_quad_swap_diagonal:
++      case nir_intrinsic_is_sparse_texels_resident:
+          if (intr->def.bit_size != 1 || intr->def.num_components > AIR_MAX_COMPS)
+             return "intrinsic result shape";
+          break;
++      case nir_intrinsic_bindless_image_sparse_load:
++         /* scan_image checks it */
++         break;
+       default:
+          return "intrinsic result shape";
+       }
+@@ -1303,12 +1367,23 @@ scan_intrinsic(const nir_intrinsic_instr *intr, uint64_t dwa)
+    case nir_intrinsic_load_sampler_handle_kk:
+       return scan_sampler_handle(intr);
+    case nir_intrinsic_bindless_image_load:
++   case nir_intrinsic_bindless_image_sparse_load:
+    case nir_intrinsic_bindless_image_store:
+    case nir_intrinsic_bindless_image_fence_kk:
+    case nir_intrinsic_bindless_image_levels:
+    case nir_intrinsic_bindless_image_atomic:
+    case nir_intrinsic_bindless_image_atomic_swap:
+       return scan_image(intr);
++   case nir_intrinsic_is_sparse_texels_resident:
++      if (!src_is_32(&intr->src[0], 1) || intr->def.bit_size != 1 ||
++          intr->def.num_components != 1)
++         return "residency shape";
++      return NULL;
++   case nir_intrinsic_sparse_residency_code_and:
++      if (!src_is_32(&intr->src[0], 1) || !src_is_32(&intr->src[1], 1) ||
++          intr->def.bit_size != 32 || intr->def.num_components != 1)
++         return "residency shape";
++      return NULL;
+    case nir_intrinsic_store_output: {
+       if (!nir_src_is_const(intr->src[1]))
+          return "indirect store_output";
+@@ -1414,7 +1489,10 @@ kk_nir_is_air_supported(const nir_shader *nir,
+ {
+    const uint64_t dwa = options ? options->disabled_workarounds : 0;
+ 
++   /* poly_nir_lower_tcs makes a tessellation control shader a kernel but keeps
++    * its stage; nir_to_msl prints it as one too */
+    if (nir->info.stage != MESA_SHADER_COMPUTE &&
++       nir->info.stage != MESA_SHADER_TESS_CTRL &&
+        nir->info.stage != MESA_SHADER_VERTEX &&
+        nir->info.stage != MESA_SHADER_FRAGMENT)
+       return scan_fail(why, "unsupported shader stage", NULL);
+@@ -1503,8 +1581,9 @@ tex_kind(nir_alu_type t)
+ }
+ 
+ struct edef {
+-   air_value vec; /* the whole value (== c[0] for a scalar) */
+-   air_value c[AIR_MAX_COMPS];
++   air_value vec; /* the whole value (== c[0] for a scalar; 0 for a sparse
++                   * result) */
++   air_value c[AIR_MAX_DEF_COMPS];
+    bool set;
+ };
+ 
+@@ -1669,7 +1748,7 @@ src_comp(struct ectx *e, const nir_src *src, unsigned c, enum ek want)
+       return air_c_undef(e->m, sty(e, want, bits));
+ 
+    const struct edef *ed = &e->defs[d->index];
+-   if (!ed->set || c >= AIR_MAX_COMPS) {
++   if (!ed->set || c >= AIR_MAX_DEF_COMPS || !ed->c[c]) {
+       emit_fail(e, "use before definition");
+       return 0;
+    }
+@@ -1892,8 +1971,10 @@ compute_kinds(struct ectx *e)
+                 float_bits_ok(d->bit_size))
+                k = EK_FLOAT;
+          } else if (instr->type == nir_instr_type_intrinsic &&
+-                    nir_instr_as_intrinsic(instr)->intrinsic ==
+-                       nir_intrinsic_bindless_image_load) {
++                    (nir_instr_as_intrinsic(instr)->intrinsic ==
++                        nir_intrinsic_bindless_image_load ||
++                     nir_instr_as_intrinsic(instr)->intrinsic ==
++                        nir_intrinsic_bindless_image_sparse_load)) {
+             if (tex_kind(nir_intrinsic_dest_type(nir_instr_as_intrinsic(instr))) ==
+                    EK_FLOAT &&
+                 float_bits_ok(d->bit_size))
+@@ -3117,9 +3198,10 @@ tex_air_dim(const struct tex_handle *th)
+ static const char *
+ tex_air_suffix(nir_alu_type t)
+ {
+-   return t == nir_type_float32 ? "v4f32"
+-          : t == nir_type_int32 ? "s.v4i32"
+-                                : "u.v4i32";
++   return t == nir_type_float32                 ? "v4f32"
++          : t == nir_type_int32                 ? "s.v4i32"
++          : nir_alu_type_get_type_size(t) == 64 ? "u.v4i64"
++                                                : "u.v4i32";
+ }
+ 
+ static air_value
+@@ -3251,6 +3333,39 @@ set_tex_result(struct ectx *e, nir_def *d, air_value r)
+    set_def_comps(e, d, cs);
+ }
+ 
++/* The same result of a sparse op: the value's components, then NIR's residency
++ * code, 0 when resident. Apple's resident() is (i8 & 1) == 0. */
++static void
++set_sparse_result(struct ectx *e, nir_def *d, air_value r)
++{
++   struct air_module *m = e->m;
++   if (!r) {
++      emit_fail(e, "no value");
++      return;
++   }
++   struct edef *ed = &e->defs[d->index];
++   const unsigned n = d->num_components - 1;
++   const air_type want = sty(e, def_kind(e, d), d->bit_size);
++   const air_value v = air_extractvalue(m, r, 0);
++   const bool vec = air_t_is_vector(m, air_value_type(m, v));
++   for (unsigned i = 0; i <= n; i++) {
++      air_value c;
++      if (i < n) {
++         c = vec ? air_extract(m, v, i) : v;
++      } else {
++         const air_type i8 = air_t_int(m, 8);
++         c = air_binop(m, AIR_AND, air_extractvalue(m, r, 1),
++                       air_c_int(m, i8, 1), 0);
++         c = air_cast(m, AIR_ZEXT, c, air_t_int(m, d->bit_size));
++      }
++      if (c && air_value_type(m, c) != want)
++         c = air_cast(m, AIR_BITCAST, c, want);
++      ed->c[i] = c;
++   }
++   ed->vec = 0;
++   ed->set = true;
++}
++
+ static bool
+ emit_tex(struct ectx *e, nir_tex_instr *tex)
+ {
+@@ -3334,7 +3449,10 @@ emit_tex(struct ectx *e, nir_tex_instr *tex)
+       }
+       snprintf(name, sizeof(name), "air.read_%s%s.%s", dim,
+                th.coherent ? ".device_coherent" : "", tex_air_suffix(th.type));
+-      set_tex_result(e, &tex->def, call(e, name, n, a, 0, 0));
++      if (tex->is_sparse)
++         set_sparse_result(e, &tex->def, call(e, name, n, a, 0, 0));
++      else
++         set_tex_result(e, &tex->def, call(e, name, n, a, 0, 0));
+       break;
+    }
+    case nir_texop_lod: {
+@@ -3457,7 +3575,10 @@ emit_tex(struct ectx *e, nir_tex_instr *tex)
+             snprintf(name, sizeof(name), "air.sample_%s_grad.%s", dim,
+                      tex_air_suffix(th.type));
+       }
+-      set_tex_result(e, &tex->def, call(e, name, n, a, 0, 0));
++      if (tex->is_sparse)
++         set_sparse_result(e, &tex->def, call(e, name, n, a, 0, 0));
++      else
++         set_tex_result(e, &tex->def, call(e, name, n, a, 0, 0));
+       break;
+    }
+    default:
+@@ -3505,9 +3626,19 @@ emit_image(struct ectx *e, nir_intrinsic_instr *intr)
+          a[n++] = tex_layer(e, &intr->src[1], dc, false);
+       if (th.dim != GLSL_SAMPLER_DIM_BUF)
+          a[n++] = air_c_null(m, vty(e, EK_INT, 32, dc));
+-      a[n++] = build_vec(e, vty(e, EK_INT, 32, 4), 4, vs);
++      const bool wide = nir_alu_type_get_type_size(th.type) == 64;
++      a[n++] = build_vec(e, vty(e, EK_INT, wide ? 64 : 32, 4), 4, vs);
+       a[n++] = c_i32(e, 0);
+       a[n++] = c_i32(e, th.flags);
++      if (wide) {
++         /* no result; the scan checked that nothing reads it */
++         snprintf(name, sizeof(name), "air.atomic_%s_explicit_%s.u.v4i64",
++                  nir_intrinsic_atomic_op(intr) == nir_atomic_op_umax ? "max"
++                                                                      : "min",
++                  dim);
++         call(e, name, n, a, 0, 0);
++         break;
++      }
+       snprintf(name, sizeof(name), "air.atomic_%s_explicit_%s.%s",
+                image_atomic_op_name(nir_intrinsic_atomic_op(intr)), dim,
+                tex_air_suffix(th.type));
+@@ -3554,8 +3685,12 @@ emit_image(struct ectx *e, nir_intrinsic_instr *intr)
+       break;
+    }
+    case nir_intrinsic_bindless_image_load:
++   case nir_intrinsic_bindless_image_sparse_load:
+    case nir_intrinsic_bindless_image_store: {
+-      const bool load = intr->intrinsic == nir_intrinsic_bindless_image_load;
++      const bool sparse =
++         intr->intrinsic == nir_intrinsic_bindless_image_sparse_load;
++      const bool load =
++         sparse || intr->intrinsic == nir_intrinsic_bindless_image_load;
+       const unsigned dc = tex_dim_comps(th.dim);
+       air_value a[7];
+       unsigned n = 0;
+@@ -3580,7 +3715,9 @@ emit_image(struct ectx *e, nir_intrinsic_instr *intr)
+       snprintf(name, sizeof(name), "air.%s_%s%s.%s", load ? "read" : "write",
+                dim, th.coherent ? ".device_coherent" : "",
+                tex_air_suffix(th.type));
+-      if (load)
++      if (sparse)
++         set_sparse_result(e, &intr->def, call(e, name, n, a, 0, 0));
++      else if (load)
+          set_tex_result(e, &intr->def, call(e, name, n, a, 0, 0));
+       else
+          call(e, name, n, a, 0, 0);
+@@ -3715,12 +3852,26 @@ emit_intrinsic(struct ectx *e, nir_intrinsic_instr *intr)
+    case nir_intrinsic_load_sampler_handle_kk:
+       return emit_sampler_handle(e, intr);
+    case nir_intrinsic_bindless_image_load:
++   case nir_intrinsic_bindless_image_sparse_load:
+    case nir_intrinsic_bindless_image_store:
+    case nir_intrinsic_bindless_image_fence_kk:
+    case nir_intrinsic_bindless_image_levels:
+    case nir_intrinsic_bindless_image_atomic:
+    case nir_intrinsic_bindless_image_atomic_swap:
+       return emit_image(e, intr);
++   case nir_intrinsic_is_sparse_texels_resident:
++      set_def_scalar(e, &intr->def,
++                     air_cmp(m, KK_LLVM_ICMP_EQ,
++                             src_comp(e, &intr->src[0], 0, EK_INT),
++                             c_i32(e, 0), 0));
++      return !air_module_failed(m) && !e->fail;
++   case nir_intrinsic_sparse_residency_code_and:
++      /* 0 = resident, so either source not resident stays set */
++      set_def_scalar(e, &intr->def,
++                     air_binop(m, AIR_OR,
++                               src_comp(e, &intr->src[0], 0, EK_INT),
++                               src_comp(e, &intr->src[1], 0, EK_INT), 0));
++      return !air_module_failed(m) && !e->fail;
+    case nir_intrinsic_store_output: {
+       const uint32_t idx = nir_src_as_uint(intr->src[1]);
+       const nir_io_semantics io = nir_intrinsic_io_semantics(intr);
+diff --git a/src/kosmickrisp/compiler/nir_to_air.h b/src/kosmickrisp/compiler/nir_to_air.h
+index c37ce5760b5..faa0839c8cd 100644
+--- a/src/kosmickrisp/compiler/nir_to_air.h
++++ b/src/kosmickrisp/compiler/nir_to_air.h
+@@ -18,7 +18,7 @@ struct kk_air_binary {
+ /* Bump whenever the emitter's output for the same NIR changes: it is part of
+  * the pipeline cache key (kk_physical_device_init_pipeline_cache), so cached
+  * AIR blobs from an older emitter are not used. */
+-#define KK_AIR_EMITTER_VERSION 10
++#define KK_AIR_EMITTER_VERSION 11
+ 
+ /* Size of the fallback reason buffers below. */
+ #define KK_AIR_WHY_SIZE 128

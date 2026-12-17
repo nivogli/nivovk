@@ -1,7 +1,7 @@
 From 521dfb99b9cc876c6bc9ddac82b3865195d69542 Mon Sep 17 00:00:00 2001
 From: nivogli <224451320+nivogli@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 10:24:29 +0300
-Subject: [PATCH 24/24] kk: use root descriptor table's zero field for WA21
+Subject: [PATCH 24/43] kk: use root descriptor table's zero field for WA21
  opaque zero
 
 ---
@@ -21,6 +21,3 @@ index 4e4eaad916b..b2a4a0b6e28 100644
     bool canonicalized = false;
     NIR_PASS(canonicalized, nir, kk_nir_lower_fcanonicalize);
     if (canonicalized) {
--- 
-2.52.0
-

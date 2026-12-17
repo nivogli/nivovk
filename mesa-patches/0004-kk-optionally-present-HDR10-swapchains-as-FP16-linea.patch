@@ -1,7 +1,7 @@
 From 28125d78589a6245dbb16d35e64f74f6495c2d26 Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Fri, 20 Nov 2026 14:58:05 +0300
-Subject: [PATCH 04/24] kk: optionally present HDR10 swapchains as FP16 linear
+Subject: [PATCH 04/43] kk: optionally present HDR10 swapchains as FP16 linear
  light
 
 The Metal WSI presents VK_COLOR_SPACE_HDR10_ST2084_EXT swapchains on a
@@ -504,6 +504,3 @@ index fe7cafb4999..f5030efb508 100644
        if (metal_layer.device == nil)
           metal_layer.device = metal_layer.preferredDevice;
  
--- 
-2.52.0
-

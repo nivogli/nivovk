@@ -1,0 +1,123 @@
+From 2468b7e489d8e1ba7141eea20b7ea1ee7dc23ddb Mon Sep 17 00:00:00 2001
+From: nivogli <224451320+nivogli@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 16:53:14 +0300
+Subject: [PATCH 31/43] kk/wsi+mako: fix SDR sRGB view usage and run
+ MESA_KK_NR_GENERIC with MAKO FG
+
+---
+ src/kosmickrisp/bridge/mtl_mako_fg.m |  2 +-
+ src/kosmickrisp/vulkan/kk_wsi.c      |  5 +++
+ src/vulkan/wsi/wsi_common_metal.c    | 63 ++++++++++++++++++++++++++++
+ 3 files changed, 69 insertions(+), 1 deletion(-)
+
+diff --git a/src/kosmickrisp/bridge/mtl_mako_fg.m b/src/kosmickrisp/bridge/mtl_mako_fg.m
+index 72498523fee..d9dbf1a8767 100644
+--- a/src/kosmickrisp/bridge/mtl_mako_fg.m
++++ b/src/kosmickrisp/bridge/mtl_mako_fg.m
+@@ -385,7 +385,7 @@ mako_alloc_surfaces(struct mtl_mako_session *s)
+                                                            height:s->height
+                                                         mipmapped:NO];
+       desc.storageMode = MTLStorageModeShared;
+-      desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
++      desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView;
+       id<MTLTexture> t = [s->dev newTextureWithDescriptor:desc
+                                                 iosurface:(__bridge IOSurfaceRef)surf
+                                                     plane:0];
+diff --git a/src/kosmickrisp/vulkan/kk_wsi.c b/src/kosmickrisp/vulkan/kk_wsi.c
+index 3bbf34081b3..14a70f76761 100644
+--- a/src/kosmickrisp/vulkan/kk_wsi.c
++++ b/src/kosmickrisp/vulkan/kk_wsi.c
+@@ -184,7 +184,9 @@ kk_wsi_cmd_blit_image(VkCommandBuffer vk_cmd, const VkBlitImageInfo2 *blit_info,
+ 
+    uint64_t seq = p_atomic_inc_return(&dev->mfx.present_seq);
+    uint64_t last_mfx = p_atomic_read(&dev->mfx.last_mfx_present_seq);
++   const bool in_place = (blit_info->srcImage == blit_info->dstImage);
+    if (dev->mfx.nr_generic && seq > 8 && (seq - last_mfx) > 8 &&
++       !(in_place && pq_scale > 0.0f) &&
+        blit_info->regionCount == 1 &&
+        dst->vk.extent.width >= 64 && dst->vk.extent.height >= 64) {
+       const uint32_t w = dst->vk.extent.width;
+@@ -239,6 +241,9 @@ kk_wsi_cmd_blit_image(VkCommandBuffer vk_cmd, const VkBlitImageInfo2 *blit_info,
+       simple_mtx_unlock(&dev->mfx.lock);
+    }
+ 
++   if (in_place)
++      return;
++
+    if (pq_scale > 0.0f) {
+       kk_cmd_blit_image_pq_to_linear(vk_cmd, blit_info, pq_scale);
+       return;
+diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
+index 2fbda9af7d4..45a401aef10 100644
+--- a/src/vulkan/wsi/wsi_common_metal.c
++++ b/src/vulkan/wsi/wsi_common_metal.c
+@@ -743,6 +743,69 @@ wsi_cmd_blit_image_to_image(const struct wsi_swapchain *chain,
+       };
+       wsi->BeginCommandBuffer(image->blit.cmd_buffers[i], &begin_info);
+       if (metal_chain->mako_enabled) {
++         const char *nr_gen = getenv("MESA_KK_NR_GENERIC");
++         if (nr_gen && atoi(nr_gen) && wsi->metal.cmd_blit_image) {
++            VkImageMemoryBarrier nr_barrier = {
++               .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++               .srcAccessMask = 0,
++               .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
++               .oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
++               .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++               .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++               .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++               .image = image->image,
++               .subresourceRange = {
++                  .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
++                  .baseMipLevel = 0,
++                  .levelCount = 1,
++                  .baseArrayLayer = 0,
++                  .layerCount = 1,
++               },
++            };
++            wsi->CmdPipelineBarrier(image->blit.cmd_buffers[i],
++                                    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
++                                    VK_PIPELINE_STAGE_TRANSFER_BIT,
++                                    0, 0, NULL, 0, NULL, 1, &nr_barrier);
++            const VkImageSubresourceLayers sub = {
++               .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
++               .mipLevel = 0,
++               .baseArrayLayer = 0,
++               .layerCount = 1,
++            };
++            const VkOffset3D ext = {
++               .x = info->create.extent.width,
++               .y = info->create.extent.height,
++               .z = 1,
++            };
++            const VkImageBlit2 blit_reg = {
++               .sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2,
++               .srcSubresource = sub,
++               .srcOffsets = { { 0, 0, 0 }, ext },
++               .dstSubresource = sub,
++               .dstOffsets = { { 0, 0, 0 }, ext },
++            };
++            const VkBlitImageInfo2 in_place = {
++               .sType = VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2,
++               .srcImage = image->image,
++               .srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++               .dstImage = image->image,
++               .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++               .regionCount = 1,
++               .pRegions = &blit_reg,
++               .filter = VK_FILTER_NEAREST,
++            };
++            wsi->metal.cmd_blit_image(image->blit.cmd_buffers[i], &in_place,
++                                      metal_chain->opaque_composition,
++                                      metal_chain->pq_scale);
++            nr_barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
++            nr_barrier.dstAccessMask = 0;
++            nr_barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++            nr_barrier.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
++            wsi->CmdPipelineBarrier(image->blit.cmd_buffers[i],
++                                    VK_PIPELINE_STAGE_TRANSFER_BIT,
++                                    VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
++                                    0, 0, NULL, 0, NULL, 1, &nr_barrier);
++         }
+          result = wsi->EndCommandBuffer(image->blit.cmd_buffers[i]);
+          if (result != VK_SUCCESS)
+             return result;

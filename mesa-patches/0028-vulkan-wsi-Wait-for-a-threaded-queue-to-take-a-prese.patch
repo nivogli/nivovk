@@ -1,0 +1,56 @@
+From 56024e40c07edc8ffa8f91c2a9a9b8488d83a51d Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Sun, 13 Dec 2026 11:56:50 -0500
+Subject: [PATCH 28/43] vulkan/wsi: Wait for a threaded queue to take a
+ present's submission
+
+wsi_common_queue_present submits the present's blit and then calls the
+backend's queue_present. On a queue with a submit thread the submission
+can still sit in the thread's list when queue_present runs. The Metal
+backend presents the drawable in queue_present, and Metal requires the
+command buffer that signals the drawable to be committed before that:
+KosmicKrisp encodes signalDrawable when it commits the blit, and a
+drawable that was already presented and released by then makes
+-[CAMetalDrawable signalOnCommandQueue:] crash on the submit thread.
+
+When the queue that signals the image's fence runs a submit thread,
+wait with VK_SYNC_WAIT_PENDING on that fence before queue_present. The
+fence is signaled by the same submission as the blit, so it is pending
+once the driver has committed the blit. Queues without a submit thread
+skip the wait.
+
+On a threaded queue the present now waits until every earlier submit
+to that queue is committed: a present behind a submit that waits on a
+host signal stalls until that signal, and never returns when the same
+thread sends the signal only after presenting.
+---
+ src/vulkan/wsi/wsi_common.c | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
+index 47d1a8c2b98..f80be37b824 100644
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -2991,6 +2991,22 @@ wsi_common_queue_present(const struct wsi_device *wsi,
+                             1, &swapchain->fences[image_index], true, ~0ull);
+       }
+ 
++      /* A queue with a submit thread can still hold the submission above,
++       * and a backend can present before the GPU work ends: Metal's present
++       * must follow the command buffer that signals the drawable. Wait until
++       * the driver has the submission that signals the image's fence.
++       */
++      struct vk_queue *fence_queue =
++         swapchain->blit.type != WSI_SWAPCHAIN_NO_BLIT && swapchain->blit.queue ?
++         swapchain->blit.queue : queue;
++      if (fence_queue->submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED) {
++         VK_FROM_HANDLE(vk_fence, fence, swapchain->fences[image_index]);
++         results[i] = vk_sync_wait(dev, vk_fence_get_active_sync(fence), 0,
++                                   VK_SYNC_WAIT_PENDING, UINT64_MAX);
++         if (results[i] != VK_SUCCESS)
++            continue;
++      }
++
+       const VkPresentRegionKHR *region = NULL;
+       if (regions && regions->pRegions)
+          region = &regions->pRegions[i];

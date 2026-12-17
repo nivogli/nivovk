@@ -1,0 +1,199 @@
+From 23db15abda6eab93669058742426fde74097028c Mon Sep 17 00:00:00 2001
+From: nivogli <224451320+nivogli@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 00:42:24 +0300
+Subject: [PATCH 35/43] kk/air: match NivoVK's bounded loads and fast division
+
+The AIR emitter was ported unchanged, but this branch's NIR differs from
+upstream's:
+
+- Uniform buffer loads are joined into one bounded vector load, so the bound
+  has to cover the last byte of the load, not its first. A vec4 crossing the
+  end of the buffer read up to 12 bytes past it.
+- Storage buffer loads with robust access are load_global_bounded, which the
+  emitter did not know, so those shaders fell back to MSL.
+- 32-bit fdiv is fast::divide in MSL: an fdiv with the relaxed fast-math
+  flags in every math mode.
+
+Assisted-by: LLM
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/kosmickrisp/compiler/air_emit.c   | 99 +++++++++++++++++----------
+ src/kosmickrisp/compiler/nir_to_air.h |  2 +-
+ 2 files changed, 63 insertions(+), 38 deletions(-)
+
+diff --git a/src/kosmickrisp/compiler/air_emit.c b/src/kosmickrisp/compiler/air_emit.c
+index 1a20e557164..fa74d3b6001 100644
+--- a/src/kosmickrisp/compiler/air_emit.c
++++ b/src/kosmickrisp/compiler/air_emit.c
+@@ -1170,12 +1170,16 @@ scan_intrinsic(const nir_intrinsic_instr *intr, uint64_t dwa)
+           !int_bits_ok(intr->src[1].ssa->bit_size))
+          return "load_constant_agx address or offset bit size";
+       return NULL;
++   case nir_intrinsic_load_global_bounded:
+    case nir_intrinsic_load_global_constant_bounded:
+-      /* "off < size": emit_bounded_load compares the two as they are */
++      /* emit_bounded_load compares the offset and the bound as they are */
+       if (intr->src[0].ssa->bit_size != 64 ||
+           intr->src[1].ssa->bit_size != 32 || intr->src[2].ssa->bit_size != 32)
+          return "bounded load address, offset or bound bit size";
+-      return NULL;
++      if (intr->intrinsic == nir_intrinsic_load_global_constant_bounded ||
++          load_global_is_constant(nir_intrinsic_access(intr)))
++         return NULL;
++      return scan_global_access(intr, intr->def.bit_size, dwa);
+    case nir_intrinsic_store_global: {
+       const nir_def *v = intr->src[0].ssa;
+       if (!int_bits_ok(v->bit_size) || v->num_components > AIR_MAX_COMPS)
+@@ -1817,6 +1821,7 @@ kind_follows_inference(const nir_instr *instr)
+    case nir_intrinsic_load_global:
+    case nir_intrinsic_load_global_constant:
+    case nir_intrinsic_load_global_constant_offset:
++   case nir_intrinsic_load_global_bounded:
+    case nir_intrinsic_load_global_constant_bounded:
+    case nir_intrinsic_load_scratch:
+    case nir_intrinsic_load_constant:
+@@ -2305,7 +2310,12 @@ emit_alu(struct ectx *e, nir_alu_instr *alu)
+       }
+       break;
+    case nir_op_fdiv:
+-      r = air_binop(m, AIR_FDIV, F(0), F(1), mf);
++      /* 32-bit: fast::divide, which is an fdiv with the relaxed flags in
++       * every math mode, see nir_to_msl.c */
++      r = air_binop(m, AIR_FDIV, F(0), F(1),
++                    bits == 32
++                       ? (uint8_t)kk_fp_mode_llvm_flags(KK_FP_MODE_RELAXED)
++                       : mf);
+       break;
+    case nir_op_frcp: /* "1/x" */
+       r = air_binop(m, AIR_FDIV, fp_one(e, bits), F(0), mf);
+@@ -2571,32 +2581,66 @@ emit_packed_load(struct ectx *e, nir_intrinsic_instr *intr, air_value addr,
+    return !air_module_failed(m) && !e->fail;
+ }
+ 
+-/* load_global_constant_bounded: "off < size ? load(base + off) : 0" as a
+- * conditional load, never a load behind a select (as Apple's front end does). */
++/* load_global and load_global_bounded: the load from device memory at addr,
++ * or from constant memory when nothing can write it. */
++static bool
++emit_global_load(struct ectx *e, nir_intrinsic_instr *intr, air_value addr)
++{
++   struct air_module *m = e->m;
++   const enum gl_access_qualifier access = nir_intrinsic_access(intr);
++   if (access & ACCESS_ATOMIC) {
++      const air_type i32 = air_t_int(m, 32);
++      const air_value args[4] = {
++         air_cast(m, AIR_INTTOPTR, addr, air_t_ptr(m, i32, 1)),
++         air_c_int(m, i32, 0), air_c_int(m, i32, 2),
++         air_c_int(m, air_t_int(m, 1), 1),
++      };
++      set_def_scalar(e, &intr->def,
++                     call(e, "air.atomic.global.load.i32", 4, args, 0, 0));
++      return !air_module_failed(m) && !e->fail;
++   }
++   if (load_global_is_constant(access)) {
++      const struct mem_qual q = { 0 };
++      return emit_packed_load(e, intr, addr, 2, q);
++   }
++   return emit_packed_load(e, intr, addr, 1, global_qual(access, e->dwa));
++}
++
++/* load_global_bounded and load_global_constant_bounded, as nir_to_msl's
++ * bounded_load_to_msl: the load happens only when its last byte is below the
++ * bound, else the result is 0. The offset is clamped first so that adding the
++ * size cannot wrap around. A conditional load, never a load behind a select
++ * (as Apple's front end does). */
+ static bool
+ emit_bounded_load(struct ectx *e, nir_intrinsic_instr *intr)
+ {
+    struct air_module *m = e->m;
+-   const struct mem_qual q = { 0 };
++   const nir_def *d = &intr->def;
++   const air_type i32 = air_t_int(m, 32);
++   const unsigned last = d->num_components * d->bit_size / 8 - 1;
+    const air_value base = src_comp(e, &intr->src[0], 0, EK_INT);
+    const air_value off = src_comp(e, &intr->src[1], 0, EK_INT);
+-   const air_value addr = air_binop(m, AIR_ADD, base, zext64(e, off), 0);
+-
+-   if (nir_src_is_const(intr->src[2]) &&
+-       nir_src_as_uint(intr->src[2]) == UINT32_MAX)
+-      return emit_packed_load(e, intr, addr, 2, q);
+-
+    const air_value size = src_comp(e, &intr->src[2], 0, EK_INT);
+-   const air_value in = air_cmp(m, KK_LLVM_ICMP_ULT, off, size, 0);
++
++   air_value end = off;
++   if (last > 0) {
++      const air_value args[2] = { off, air_c_int(m, i32, UINT32_MAX - last) };
++      end = air_binop(m, AIR_ADD, call(e, "air.min.u.i32", 2, args, 0, 0),
++                      air_c_int(m, i32, last), 0);
++   }
++   const air_value in = air_cmp(m, KK_LLVM_ICMP_ULT, end, size, 0);
+    const air_block from = air_block_current(m);
+    const air_block bl = air_block_new(m);
+    const air_block bj = air_block_new(m);
+    air_condbr(m, in, bl, bj);
+ 
+    air_block_begin(m, bl);
+-   if (!emit_packed_load(e, intr, addr, 2, q))
++   const air_value addr = air_binop(m, AIR_ADD, base, zext64(e, off), 0);
++   const struct mem_qual q = { 0 };
++   if (intr->intrinsic == nir_intrinsic_load_global_constant_bounded
++          ? !emit_packed_load(e, intr, addr, 2, q)
++          : !emit_global_load(e, intr, addr))
+       return false;
+-   const nir_def *d = &intr->def;
+    const air_value loaded = e->defs[d->index].vec;
+    const air_block load_end = air_block_current(m);
+    air_br(m, bj);
+@@ -3570,28 +3614,8 @@ emit_intrinsic(struct ectx *e, nir_intrinsic_instr *intr)
+    case nir_intrinsic_load_per_draw_ptr_kk:
+       set_def_vec(e, &intr->def, e->per_draw_int);
+       return true;
+-   case nir_intrinsic_load_global: {
+-      const enum gl_access_qualifier access = nir_intrinsic_access(intr);
+-      if (access & ACCESS_ATOMIC) {
+-         const air_value p = air_cast(m, AIR_INTTOPTR,
+-                                      src_comp(e, &intr->src[0], 0, EK_INT),
+-                                      air_t_ptr(m, i32, 1));
+-         const air_value args[4] = {
+-            p, air_c_int(m, i32, 0), air_c_int(m, i32, 2),
+-            air_c_int(m, air_t_int(m, 1), 1),
+-         };
+-         set_def_scalar(e, &intr->def,
+-                        call(e, "air.atomic.global.load.i32", 4, args, 0, 0));
+-         return !air_module_failed(m) && !e->fail;
+-      }
+-      if (load_global_is_constant(access)) {
+-         const struct mem_qual q = { 0 };
+-         return emit_packed_load(e, intr, src_comp(e, &intr->src[0], 0, EK_INT),
+-                                 2, q);
+-      }
+-      return emit_packed_load(e, intr, src_comp(e, &intr->src[0], 0, EK_INT),
+-                              1, global_qual(access, e->dwa));
+-   }
++   case nir_intrinsic_load_global:
++      return emit_global_load(e, intr, src_comp(e, &intr->src[0], 0, EK_INT));
+    case nir_intrinsic_load_global_constant: {
+       const struct mem_qual q = { 0 };
+       return emit_packed_load(e, intr, src_comp(e, &intr->src[0], 0, EK_INT),
+@@ -3614,6 +3638,7 @@ emit_intrinsic(struct ectx *e, nir_intrinsic_instr *intr)
+                    zext64(e, src_comp(e, &intr->src[1], 0, EK_INT)), 0);
+       return emit_packed_load(e, intr, addr, 2, q);
+    }
++   case nir_intrinsic_load_global_bounded:
+    case nir_intrinsic_load_global_constant_bounded:
+       return emit_bounded_load(e, intr);
+    case nir_intrinsic_store_global:
+diff --git a/src/kosmickrisp/compiler/nir_to_air.h b/src/kosmickrisp/compiler/nir_to_air.h
+index 1527664554d..c37ce5760b5 100644
+--- a/src/kosmickrisp/compiler/nir_to_air.h
++++ b/src/kosmickrisp/compiler/nir_to_air.h
+@@ -18,7 +18,7 @@ struct kk_air_binary {
+ /* Bump whenever the emitter's output for the same NIR changes: it is part of
+  * the pipeline cache key (kk_physical_device_init_pipeline_cache), so cached
+  * AIR blobs from an older emitter are not used. */
+-#define KK_AIR_EMITTER_VERSION 9
++#define KK_AIR_EMITTER_VERSION 10
+ 
+ /* Size of the fallback reason buffers below. */
+ #define KK_AIR_WHY_SIZE 128

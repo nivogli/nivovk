@@ -23,6 +23,7 @@ MESA_SRC="${MESA_SRC:-$TOOLS/../src/mesa}"
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 MIN=26.0
 SDK="$(xcrun --show-sdk-path)"
+SDKV="$(/usr/libexec/PlistBuddy -c "Print :Version" "$SDK/SDKSettings.plist")"
 CF=(-O2 -fobjc-arc -arch arm64 -mmacosx-version-min=$MIN -isysroot "$SDK")
 
 WORK="$(mktemp -d)"
@@ -62,7 +63,7 @@ EOF
 cp -R "$MESA_SRC/licenses" "$R/licenses/mesa"
 {
   echo "nivovk-runtime $VER"
-  echo "built: $(date '+%Y-%m-%d %H:%M:%S %z')  macOS SDK $(xcrun --show-sdk-version)  min macOS $MIN"
+  echo "built: $(date '+%Y-%m-%d %H:%M:%S %z')  macOS SDK $SDKV  min macOS $MIN"
   echo
   echo "[kk]"; cat "$R/kk/BUILD-INFO.txt"
   echo

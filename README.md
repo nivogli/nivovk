@@ -10,10 +10,13 @@
 > **What’s new in `v0.4.0`:**
 > - **New Launcher and control panel:** the Launcher now has a game sidebar with Steam artwork, grouped options with short descriptions, light and dark appearance, and a **Settings** window for add-ons and updates. The panel shows which game it controls and hides options that don't apply.
 > - **FSR 4 without Xcode:** **Settings → Add-ons** now installs the prebuilt `crossover-v4.8.3` package from [omniscale](https://github.com/mfxswitch/omniscale), a fork of fsr4-native-macos, with shaders for M1–M4 and M5. Xcode, Python and the Metal Toolchain are no longer needed. If you have an older install, the Launcher shows `FSR 4 update available in Settings`; click **Update…** there.
-> - **Games show their own name in macOS:** the Dock, menu bar and app switcher show, for example, "Path of Exile 2" instead of "Mach9".
 > - **Mach9 `v0.8.0` (Wine 12.0-rc2 ARM64EC)** on macOS 27+. macOS 26 stays on `v0.4.0`. The Launcher offers the update.
-> - **Experimental `NIR→AIR` shader compiler (per game, off by default):** KosmicKrisp writes Apple's AIR format directly instead of Metal source text. Shaders compiled about 40% faster in our tests; shaders it can't handle use the normal `MSL` path.
-> - **Open NivoANE on D3DMetal 4 without MAKO FG:** runs directly on the game's image when macOS allows it, and no longer reuses or frees memory the GPU is still working on.
+> - **Experimental `NIR→AIR` shader compiler (per game, off by default):** KosmicKrisp writes Apple's AIR format directly instead of Metal source text. It works in Vulkan games that run on KosmicKrisp and helps when new shaders compile, such as the first launch or a new area: shaders compiled about 40% faster in our tests. It doesn't raise FPS. Shaders it can't handle use the normal path.
+> - **Shaders are kept between launches:** the driver now saves compiled shaders on disk, so they don't have to be translated again at the next start.
+> - **Open NivoANE uses less GPU time:** about 16% less for the same picture (2.09 → 1.75 ms per frame at 3024×1964 on an M5 Pro).
+> - **Path of Exile 2 (Vulkan):** fixes the drop to 2-3 fps while the game window is in front. Short freezes can still happen while new shaders compile.
+> - **Driver fixes:** shader results with 8 and 16-bit shifts and NaNs, and graphics shaders that could be mixed up in the pipeline cache.
+> - **Open NivoANE on D3DMetal 4 without MAKO FG:** runs directly on the game's image when macOS allows it, and no longer reuses or frees memory the GPU is still working on. Tested in Path of Exile 2 (DX12, SDR); HDR is not tested yet.
 >
 > **What’s new in `v0.3.2`:**
 > - **Full NivoVK stack on D3DMetal 4 (DX12/DX11) & DXMT (DX10/11):** Standalone Apache-2.0 Metal 4 interposer (`libnivovk_d3dm_mako.dylib`) adds **MAKO FG 2×/4×** (offscreen proxy drawable ring), **Open NivoANE v1.0 + Color/Clarity/LUTs** (SDR + HDR10 PQ + scRGB FP16), and **FSR 4.1.2** (via `MTL4FXTemporalScaler` hook) on top of Apple's D3DMetal 4 + MetalFX DLSS translation — verified live together in Path of Exile 2 DX12.

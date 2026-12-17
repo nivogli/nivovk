@@ -1,7 +1,7 @@
 From dc4b07ad5ca51833ad7ee5d3104f8a59d42f8e95 Mon Sep 17 00:00:00 2001
 From: Sercan Firat <nivogli@users.noreply.github.com>
 Date: Mon, 23 Nov 2026 02:50:04 +0300
-Subject: [PATCH 10/24] kk: MESA_KK_NR local experiment, neural renderer hook
+Subject: [PATCH 10/43] kk: MESA_KK_NR local experiment, neural renderer hook
  after MetalFX (dlopen, off by default)
 
 Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
@@ -292,6 +292,3 @@ index 77f5f9afd6c..ed916516699 100644
     } mfx;
  };
  
--- 
-2.52.0
-

@@ -1,7 +1,7 @@
 From 7de1bce28689dbd268a7688e8b04a4bcd0b54dc3 Mon Sep 17 00:00:00 2001
 From: nivogli <224451320+nivogli@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 04:04:02 +0300
-Subject: [PATCH 18/24] kk-metalfx: add env-gated MESA_KK_FSR4 dlopen bridge
+Subject: [PATCH 18/43] kk-metalfx: add env-gated MESA_KK_FSR4 dlopen bridge
  for FSR 4.1.2
 
 ---
@@ -373,6 +373,3 @@ index 8d0b65dfbc7..5b5c2da834d 100644
        for (size_t i = 0; i < c->count; i++) {
           [c->entries[i].scaler release];
        }
--- 
-2.52.0
-

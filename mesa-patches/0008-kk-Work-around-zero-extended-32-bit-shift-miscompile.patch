@@ -1,7 +1,7 @@
 From a40a3d91763480bc4628aea1e2424387825d3978 Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Fri, 20 Nov 2026 09:21:44 +0300
-Subject: [PATCH 08/24] kk: Work around zero-extended 32-bit shift miscompile
+Subject: [PATCH 08/43] kk: Work around zero-extended 32-bit shift miscompile
 
 Metal's compiler miscompiles a 64-bit address whose offset is the
 zero-extension of a 32-bit left shift (or of a multiplication by a
@@ -833,6 +833,3 @@ index cbd98cd086b..aaaa91ff9d4 100644
     bool canonicalized = false;
     NIR_PASS(canonicalized, nir, kk_nir_lower_fcanonicalize);
     if (canonicalized) {
--- 
-2.52.0
-

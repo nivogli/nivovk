@@ -1,7 +1,7 @@
 From ca322fbcac66bbc0a2b8ef673abbd81c72b0533e Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Fri, 13 Nov 2026 16:28:57 +0300
-Subject: [PATCH 01/24] kk: Fold sample ID and position in single-sample
+Subject: [PATCH 01/43] kk: Fold sample ID and position in single-sample
  fragment shaders
 
 With a single rasterization sample, the sample ID is always 0 and the
@@ -121,6 +121,3 @@ index 62885d751d9..84cf632d73a 100644
     };
  
     if (!apply_wa19)
--- 
-2.52.0
-

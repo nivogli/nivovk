@@ -1,7 +1,7 @@
 From 08e87adaed56fa976b9f863bff36c52cbd9772df Mon Sep 17 00:00:00 2001
 From: nivogli <224451320+nivogli@users.noreply.github.com>
 Date: Fri, 27 Nov 2026 02:00:01 +0300
-Subject: [PATCH 19/24] wsi/metal: port opt-in MESA_KK_LATE_DRAWABLE=1 to
+Subject: [PATCH 19/43] wsi/metal: port opt-in MESA_KK_LATE_DRAWABLE=1 to
  eliminate acquire-side CAMetalLayer stalls
 
 ---
@@ -322,6 +322,3 @@ index d7cb437fdb6..52be998b2eb 100644
     VkResult (*queue_present)(struct wsi_swapchain *swap_chain,
                               uint32_t image_index,
                               uint64_t present_id,
--- 
-2.52.0
-

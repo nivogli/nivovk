@@ -1,0 +1,163 @@
+From cbff3a2d71e3e5f85091bbf10aeb24cd7b9e3a01 Mon Sep 17 00:00:00 2001
+From: nivogli <224451320+nivogli@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 01:24:15 +0300
+Subject: [PATCH 37/43] kk/air: lift the stage I/O limit and take signed 64-bit
+ images
+
+A stage can have 128 scalarized inputs or outputs; the arrays held 64.
+64-bit image accesses are always lowered to uint64, so an r64i image's
+load and store types differ from its format in sign only.
+
+Assisted-by: LLM
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/kosmickrisp/compiler/air_builder.c |  2 +-
+ src/kosmickrisp/compiler/air_builder.h |  3 +++
+ src/kosmickrisp/compiler/air_emit.c    | 37 +++++++++++++++++---------
+ src/kosmickrisp/compiler/nir_to_air.h  |  2 +-
+ 4 files changed, 30 insertions(+), 14 deletions(-)
+
+diff --git a/src/kosmickrisp/compiler/air_builder.c b/src/kosmickrisp/compiler/air_builder.c
+index 78a4e4638e4..61d3122c3b6 100644
+--- a/src/kosmickrisp/compiler/air_builder.c
++++ b/src/kosmickrisp/compiler/air_builder.c
+@@ -2184,7 +2184,7 @@ air_entry_create(struct air_module *m, const char *name, air_type ret_type,
+       air_fail(m, "one entry per module");
+       return 0;
+    }
+-   if (nargs > 128) {
++   if (nargs > AIR_MAX_ENTRY_ARGS) {
+       air_fail(m, "too many entry arguments");
+       return 0;
+    }
+diff --git a/src/kosmickrisp/compiler/air_builder.h b/src/kosmickrisp/compiler/air_builder.h
+index a252a30af71..0ae2c54558a 100644
+--- a/src/kosmickrisp/compiler/air_builder.h
++++ b/src/kosmickrisp/compiler/air_builder.h
+@@ -170,6 +170,9 @@ struct air_out_desc {
+    uint32_t index;
+ };
+ 
++/* Most arguments a shader entry function can have. */
++#define AIR_MAX_ENTRY_ARGS 224
++
+ /* Creates the shader entry function (compute, vertex, or fragment) with an
+  * empty entry block placed and selected. Writes argument handles to args[]. */
+ air_value air_entry_create(struct air_module *m, const char *name,
+diff --git a/src/kosmickrisp/compiler/air_emit.c b/src/kosmickrisp/compiler/air_emit.c
+index f105e12f3ca..87f10868ae4 100644
+--- a/src/kosmickrisp/compiler/air_emit.c
++++ b/src/kosmickrisp/compiler/air_emit.c
+@@ -47,6 +47,9 @@
+ #define AIR_MAX_COMPS 4
+ /* A sparse result has the residency code after its value. */
+ #define AIR_MAX_DEF_COMPS (AIR_MAX_COMPS + 1)
++/* Stage inputs or outputs: up to 128 scalarized components (the limits in
++ * kk_physical_device.c) plus the built-in slots. */
++#define AIR_MAX_STAGE_IO 160
+ 
+ /* ==========================================================================
+  * Shared decisions (scan and emit)
+@@ -1075,6 +1078,16 @@ image_atomic_op_name(nir_atomic_op op)
+    }
+ }
+ 
++/* An access has its texture's type. The sign may differ at 64 bits, where
++ * every texture is ulong (kk_nir_lower_atomic64 always reads uint64). */
++static bool
++image_type_ok(nir_alu_type access, nir_alu_type tex)
++{
++   return access == tex ||
++          (nir_alu_type_get_type_size(tex) == 64 &&
++           (access == nir_type_int64 || access == nir_type_uint64));
++}
++
+ /* bindless_image_load/sparse_load/store/atomic/fence_kk/levels on 2D, 2D
+  * array, 3D. */
+ static const char *
+@@ -1135,7 +1148,7 @@ scan_image(const nir_intrinsic_instr *intr)
+          return "image read access";
+       if (intr->def.bit_size != bits ||
+           intr->def.num_components > (sparse ? 5 : 4) ||
+-          nir_intrinsic_dest_type(intr) != th.type)
++          !image_type_ok(nir_intrinsic_dest_type(intr), th.type))
+          return "image load type";
+       if (sparse && (dim == GLSL_SAMPLER_DIM_MS || intr->def.num_components < 2))
+          return "sparse image load";
+@@ -1148,7 +1161,7 @@ scan_image(const nir_intrinsic_instr *intr)
+          return "image write access";
+       if (intr->src[3].ssa->bit_size != bits ||
+           intr->src[3].ssa->num_components != 4 ||
+-          nir_intrinsic_src_type(intr) != th.type)
++          !image_type_ok(nir_intrinsic_src_type(intr), th.type))
+          return "image store type";
+       if (!src_is_32(&intr->src[4], 1))
+          return "image lod";
+@@ -1631,8 +1644,8 @@ struct ectx {
+    air_value fb_in_arg[MAX_DRAW_BUFFERS];
+    air_value out_alloca[NUM_TOTAL_VARYING_SLOTS][4];
+    air_value clip_dist_alloca[8];
+-   struct air_out_field out_fields[64];
+-   struct air_out_desc out_descs[64];
++   struct air_out_field out_fields[AIR_MAX_STAGE_IO];
++   struct air_out_desc out_descs[AIR_MAX_STAGE_IO];
+    unsigned nouts;
+    air_type ret_type;
+    bool has_layer;
+@@ -4541,7 +4554,7 @@ prepare_vs_outputs(struct ectx *e)
+    struct air_module *m = e->m;
+    msl_gather_io_info_shader(e->nir, e->inputs_info, e->outputs_info);
+ 
+-   air_type field_tys[64];
++   air_type field_tys[AIR_MAX_STAGE_IO];
+    e->nouts = 0;
+ 
+    u_foreach_bit64(location, e->nir->info.outputs_written) {
+@@ -4628,7 +4641,7 @@ prepare_fs_outputs(struct ectx *e)
+       e->outputs_info[FRAG_RESULT_DATA0 + i].num_components =
+          e->rts_component_count[i];
+ 
+-   air_type field_tys[64];
++   air_type field_tys[AIR_MAX_STAGE_IO];
+    e->nouts = 0;
+ 
+    u_foreach_bit64(location, e->nir->info.outputs_written) {
+@@ -4867,11 +4880,11 @@ emit_module(struct ectx *e, const char *entry)
+       }
+    }
+ 
+-   struct air_arg_desc descs[128];
+-   char fs_in_air_names[64][40];
+-   char fs_in_type_names[64][24];
+-   char fs_in_arg_names[64][32];
+-   struct { uint32_t loc; uint32_t comp; unsigned arg_idx; } fs_in_map[64];
++   struct air_arg_desc descs[AIR_MAX_ENTRY_ARGS];
++   char fs_in_air_names[AIR_MAX_STAGE_IO][40];
++   char fs_in_type_names[AIR_MAX_STAGE_IO][24];
++   char fs_in_arg_names[AIR_MAX_STAGE_IO][32];
++   struct { uint32_t loc; uint32_t comp; unsigned arg_idx; } fs_in_map[AIR_MAX_STAGE_IO];
+    unsigned nfs_in = 0;
+ 
+    char fb_type_names[MAX_DRAW_BUFFERS][24];
+@@ -5075,7 +5088,7 @@ emit_module(struct ectx *e, const char *entry)
+                              air_c_undef(m, e->shared_type));
+    }
+ 
+-   air_value args[128];
++   air_value args[AIR_MAX_ENTRY_ARGS];
+    air_block entry_block;
+    air_entry_create(m, entry, e->ret_type, nargs, descs, args, &entry_block);
+    if (air_module_failed(m))
+diff --git a/src/kosmickrisp/compiler/nir_to_air.h b/src/kosmickrisp/compiler/nir_to_air.h
+index faa0839c8cd..99250d548d0 100644
+--- a/src/kosmickrisp/compiler/nir_to_air.h
++++ b/src/kosmickrisp/compiler/nir_to_air.h
+@@ -18,7 +18,7 @@ struct kk_air_binary {
+ /* Bump whenever the emitter's output for the same NIR changes: it is part of
+  * the pipeline cache key (kk_physical_device_init_pipeline_cache), so cached
+  * AIR blobs from an older emitter are not used. */
+-#define KK_AIR_EMITTER_VERSION 11
++#define KK_AIR_EMITTER_VERSION 12
+ 
+ /* Size of the fallback reason buffers below. */
+ #define KK_AIR_WHY_SIZE 128

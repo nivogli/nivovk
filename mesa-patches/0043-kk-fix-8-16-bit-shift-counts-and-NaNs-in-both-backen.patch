@@ -1,0 +1,343 @@
+From d13024c774d06106665eef91fe01dffe6db530e2 Mon Sep 17 00:00:00 2001
+From: nivogli <224451320+nivogli@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 09:58:39 +0300
+Subject: [PATCH 43/43] kk: fix 8/16-bit shift counts and NaNs in both backends
+
+Shift counts of 8 and 16-bit values are now masked like NIR expects.
+The AIR emitter also checks for vector sources it can't handle, and the
+bitcode writer reports running out of memory.
+
+Metal puts nnan on "c ? a : b" under fast math and then folds later
+compares, so a NaN read through a bounded load or a select was no longer
+seen as one. Print both in the safe math mode, and give a bcsel no flags
+in AIR.
+
+The AIR math calls and fneg were always flagged "fast". Use the flags of
+the instruction instead, so compares of their results are right in
+shaders that ask for NaNs to be preserved.
+
+Assisted-by: LLM
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/kosmickrisp/compiler/air_emit.c       | 37 +++++++++++------------
+ src/kosmickrisp/compiler/kk_air_bitcode.c | 12 ++++++--
+ src/kosmickrisp/compiler/kk_fp_mode.c     | 25 +++++++--------
+ src/kosmickrisp/compiler/kk_fp_mode.h     |  4 ++-
+ src/kosmickrisp/compiler/nir_to_air.h     |  2 +-
+ src/kosmickrisp/compiler/nir_to_msl.c     | 36 +++++++++++++++++++---
+ 6 files changed, 74 insertions(+), 42 deletions(-)
+
+diff --git a/src/kosmickrisp/compiler/air_emit.c b/src/kosmickrisp/compiler/air_emit.c
+index 87f10868ae4..3baf2bd64e9 100644
+--- a/src/kosmickrisp/compiler/air_emit.c
++++ b/src/kosmickrisp/compiler/air_emit.c
+@@ -1437,6 +1437,8 @@ scan_intrinsic(const nir_intrinsic_instr *intr, uint64_t dwa)
+       const unsigned loc = io.location + nir_src_as_uint(intr->src[off_src]);
+       if (loc >= NUM_TOTAL_VARYING_SLOTS)
+          return "load_input location";
++      if (msl_varying_slot_is_scalarized(loc) && intr->def.num_components != 1)
++         return "vector load of a scalarized input";
+       if (nir_intrinsic_component(intr) + intr->def.num_components > 4)
+          return "load_input component range";
+       return NULL;
+@@ -2098,11 +2100,12 @@ emit_shift(struct ectx *e, const nir_alu_instr *alu, enum air_binop op)
+       cconst ? nir_src_comp_as_uint(*cs, alu->src[1].swizzle[0]) : 0;
+    air_value cnt = cconst ? 0 : alu_src(e, alu, 1, EK_INT);
+ 
++   /* The count uses its low log2(bits) bits: nir_opt_algebraic removes an
++    * explicit mask, and a larger count is poison in LLVM. */
+    if (bits <= 16) {
+-      /* MSL promotes 8/16-bit ints to int: count is masked to 31. */
+       a = air_cast(m, op == AIR_ASHR ? AIR_SEXT : AIR_ZEXT, a, i32);
+-      cnt = cconst ? air_c_int(m, i32, cval & 31)
+-                   : air_binop(m, AIR_AND, cnt, air_c_int(m, i32, 31), 0);
++      cnt = cconst ? air_c_int(m, i32, cval & (bits - 1))
++                   : air_binop(m, AIR_AND, cnt, air_c_int(m, i32, bits - 1), 0);
+       const air_value r = air_binop(m, op, a, cnt, 0);
+       return air_cast(m, AIR_TRUNC, r, air_t_int(m, bits));
+    }
+@@ -2189,7 +2192,6 @@ emit_alu(struct ectx *e, nir_alu_instr *alu)
+    const enum kk_fp_mode mode = kk_fp_mode_for_alu(alu, e->dwa);
+    const struct kk_fp_form form = kk_fp_form_for_alu(alu, e->dwa);
+    const uint8_t mf = (uint8_t)kk_fp_mode_llvm_flags(mode);
+-   const uint8_t cf = (uint8_t)kk_fp_call_llvm_flags();
+    const enum ek dk = def_kind(e, &alu->def);
+ 
+    /* nir_to_msl puts every ALU statement under its mode's pragma. */
+@@ -2417,7 +2419,7 @@ emit_alu(struct ectx *e, nir_alu_instr *alu)
+    case nir_op_fneg:
+       if (fneg_unused(alu))
+          return true; /* every use became an fsub */
+-      r = air_fneg(m, F(0), cf);
++      r = air_fneg(m, F(0), mf);
+       break;
+    case nir_op_feq:
+    case nir_op_fneu:
+@@ -2441,7 +2443,7 @@ emit_alu(struct ectx *e, nir_alu_instr *alu)
+       NEED_NAME();
+       const air_value a = F(0), b = F(1);
+       const air_value args[2] = { a, b };
+-      const air_value c = call(e, name, 2, args, cf, 0);
++      const air_value c = call(e, name, 2, args, mf, 0);
+       if (!form.expand) {
+          r = c;
+          break;
+@@ -2461,11 +2463,11 @@ emit_alu(struct ectx *e, nir_alu_instr *alu)
+       if (form.expand) {
+          /* x - floor(x) */
+          const air_value x = F(0);
+-         const air_value fl = call(e, name, 1, &x, cf, 0);
++         const air_value fl = call(e, name, 1, &x, mf, 0);
+          r = air_binop(m, AIR_FSUB, x, fl, mf);
+       } else {
+          const air_value x = F(0);
+-         r = call(e, name, 1, &x, cf, 0);
++         r = call(e, name, 1, &x, mf, 0);
+       }
+       break;
+    case nir_op_flrp: {
+@@ -2474,7 +2476,7 @@ emit_alu(struct ectx *e, nir_alu_instr *alu)
+       if (!form.expand) {
+          NEED_NAME();
+          const air_value args[3] = { a, b, c };
+-         r = call(e, name, 3, args, cf, 0);
++         r = call(e, name, 3, args, mf, 0);
+          break;
+       }
+       /* a + (b - a) * c */
+@@ -2493,20 +2495,20 @@ emit_alu(struct ectx *e, nir_alu_instr *alu)
+    case nir_op_ldexp: {
+       NEED_NAME();
+       const air_value args[2] = { F(0), I(1) };
+-      r = call(e, name, 2, args, cf, 0);
++      r = call(e, name, 2, args, mf, 0);
+       break;
+    }
+    case nir_op_ffma: {
+       NEED_NAME();
+       const air_value args[3] = { F(0), F(1), F(2) };
+-      r = call(e, name, 3, args, cf, 0);
++      r = call(e, name, 3, args, mf, 0);
+       break;
+    }
+    case nir_op_fpow:
+    case nir_op_frem: {
+       NEED_NAME();
+       const air_value args[2] = { F(0), F(1) };
+-      r = call(e, name, 2, args, cf, 0);
++      r = call(e, name, 2, args, mf, 0);
+       break;
+    }
+    case nir_op_fsqrt:
+@@ -2524,7 +2526,7 @@ emit_alu(struct ectx *e, nir_alu_instr *alu)
+    case nir_op_fsign: {
+       NEED_NAME();
+       const air_value x = F(0);
+-      r = call(e, name, 1, &x, cf, 0);
++      r = call(e, name, 1, &x, mf, 0);
+       break;
+    }
+    case nir_op_fdot2:
+@@ -2536,7 +2538,7 @@ emit_alu(struct ectx *e, nir_alu_instr *alu)
+          src_vec(e, &alu->src[0].src, alu->src[0].swizzle, n, EK_FLOAT),
+          src_vec(e, &alu->src[1].src, alu->src[1].swizzle, n, EK_FLOAT),
+       };
+-      r = call(e, name, 2, args, cf, 0);
++      r = call(e, name, 2, args, mf, 0);
+       break;
+    }
+ 
+@@ -2662,9 +2664,7 @@ emit_packed_load(struct ectx *e, nir_intrinsic_instr *intr, air_value addr,
+          else
+             snprintf(cname, sizeof(cname), "air.load.device_coherent.i%u.p1i%u",
+                      d->bit_size, d->bit_size);
+-         cs[i] = call(e, cname, 1, &p,
+-                      coh_f32 ? (uint8_t)kk_fp_call_llvm_flags() : 0,
+-                      d->bit_size / 8);
++         cs[i] = call(e, cname, 1, &p, 0, d->bit_size / 8);
+          if (!coh_f32 && k == EK_FLOAT && cs[i])
+             cs[i] = air_cast(m, AIR_BITCAST, cs[i], t);
+       } else {
+@@ -3132,8 +3132,7 @@ emit_simd_value(struct ectx *e, nir_intrinsic_instr *intr, const char *prefix,
+    else if (fixed_lane >= 0)
+       a[na++] = air_c_int(m, air_t_int(m, 16), (uint64_t)fixed_lane);
+ 
+-   const uint8_t fmf = k == EK_FLOAT ? (uint8_t)kk_fp_call_llvm_flags() : 0;
+-   const air_value r = call(e, name, na, a, fmf, 0);
++   const air_value r = call(e, name, na, a, 0, 0);
+    if (!r)
+       return false;
+    if (is_bool) {
+diff --git a/src/kosmickrisp/compiler/kk_air_bitcode.c b/src/kosmickrisp/compiler/kk_air_bitcode.c
+index ed57fa92ec5..b46841d1ca3 100644
+--- a/src/kosmickrisp/compiler/kk_air_bitcode.c
++++ b/src/kosmickrisp/compiler/kk_air_bitcode.c
+@@ -215,8 +215,11 @@ kk_air_bs_emit_record_str(struct kk_air_bitstream *bs,
+                           const char *str)
+ {
+    size_t len = strlen(str);
+-   uint64_t *ops = malloc(len * sizeof(uint64_t));
+-   assert(ops != NULL || len == 0);
++   uint64_t *ops = malloc((len ? len : 1) * sizeof(uint64_t));
++   if (!ops) {
++      bs->oom = true;
++      return;
++   }
+    for (size_t i = 0; i < len; ++i)
+       ops[i] = (uint8_t)str[i];
+    kk_air_bs_emit_record(bs, code, ops, len);
+@@ -231,7 +234,10 @@ kk_air_bs_emit_record_id_str(struct kk_air_bitstream *bs,
+ {
+    size_t len = strlen(str);
+    uint64_t *ops = malloc((len + 1) * sizeof(uint64_t));
+-   assert(ops != NULL);
++   if (!ops) {
++      bs->oom = true;
++      return;
++   }
+    ops[0] = id;
+    for (size_t i = 0; i < len; ++i)
+       ops[i + 1] = (uint8_t)str[i];
+diff --git a/src/kosmickrisp/compiler/kk_fp_mode.c b/src/kosmickrisp/compiler/kk_fp_mode.c
+index f1e4d71f513..afb4a80bdb8 100644
+--- a/src/kosmickrisp/compiler/kk_fp_mode.c
++++ b/src/kosmickrisp/compiler/kk_fp_mode.c
+@@ -20,9 +20,12 @@
+  *   air.convert.f.*  fast    reassoc nsz arcp contract afn     (none)
+  *     (int to float; float to int and fptrunc/fpext carry no flags)
+  *
+- *   Not affected by the mode:
+- *   fneg             fneg fast (any mode)
+- *   air.* math calls call fast (any mode)
++ *   Not affected by the pragma, only by -fmetal-math-mode:
++ *   fneg             fneg fast
++ *   air.* math calls call fast
++ *     The emitter gives them the instruction's mode instead, with the flags
++ *     -fmetal-math-mode=relaxed and =safe produce. With "fast", a compare of
++ *     abs(x) ignores NAN even if the shader asks for NANs to be preserved.
+  *   a*b+c in SAFE    @llvm.fmuladd (contraction stays on); in FAST and
+  *                    RELAXED it is fmul + fadd with the mode's flags
+  *   1/x              air.convert.f.fN.s.i32(i32 1) with the mode's flags,
+@@ -58,16 +61,10 @@ kk_fp_mode_for_alu(const nir_alu_instr *alu, uint64_t disabled_workarounds)
+ {
+    unsigned fp_math_ctrl = alu->fp_math_ctrl;
+ 
+-   /* TODO_KOSMICKRISP Investigate why bcsel do not have inf nan preserve */
+-   if (alu->op == nir_op_bcsel) {
+-      for (unsigned i = 0; i < 3; i++) {
+-         const nir_instr *parent = nir_def_instr(alu->src[i].src.ssa);
+-         if (parent->type == nir_instr_type_alu) {
+-            const nir_alu_instr *src_alu = nir_instr_as_alu(parent);
+-            fp_math_ctrl |= src_alu->fp_math_ctrl;
+-         }
+-      }
+-   }
++   /* A select only moves bits, but Metal puts the fast math flags on it and
++    * then assumes that the result is never NAN. */
++   if (alu->op == nir_op_bcsel)
++      return KK_FP_MODE_SAFE;
+ 
+    /* KK_WORKAROUND_14 Since comparison operations must always preserve NANs,
+     * this is always applied */
+@@ -183,7 +180,7 @@ kk_fp_mode_llvm_flags(enum kk_fp_mode mode)
+ uint64_t
+ kk_fp_call_llvm_flags(void)
+ {
+-   return KK_LLVM_FMF_FAST;
++   return KK_FMF_RELAXED;
+ }
+ 
+ bool
+diff --git a/src/kosmickrisp/compiler/kk_fp_mode.h b/src/kosmickrisp/compiler/kk_fp_mode.h
+index fa14e9b9630..37e1d414022 100644
+--- a/src/kosmickrisp/compiler/kk_fp_mode.h
++++ b/src/kosmickrisp/compiler/kk_fp_mode.h
+@@ -63,7 +63,9 @@ struct kk_fp_form kk_fp_form_for_alu(const nir_alu_instr *alu,
+  */
+ uint64_t kk_fp_mode_llvm_flags(enum kk_fp_mode mode);
+ 
+-/* Flags on air.* math calls and fneg, whatever the mode. */
++/* Flags on the float calls that don't come from an ALU instruction (derivatives,
++ * interpolation, float reductions): the relaxed ones, so that a NAN or INF
++ * result is kept. Calls that only move a value take no flags. */
+ uint64_t kk_fp_call_llvm_flags(void);
+ 
+ /* True when the math call for this op is air.fast_<name>.f32: a 32-bit op
+diff --git a/src/kosmickrisp/compiler/nir_to_air.h b/src/kosmickrisp/compiler/nir_to_air.h
+index 22306cc5b58..e270a03c7a4 100644
+--- a/src/kosmickrisp/compiler/nir_to_air.h
++++ b/src/kosmickrisp/compiler/nir_to_air.h
+@@ -18,7 +18,7 @@ struct kk_air_binary {
+ /* Bump whenever the emitter's output for the same NIR changes: it is part of
+  * the pipeline cache key (kk_physical_device_init_pipeline_cache), so cached
+  * AIR blobs from an older emitter are not used. */
+-#define KK_AIR_EMITTER_VERSION 14
++#define KK_AIR_EMITTER_VERSION 16
+ 
+ /* Size of the fallback reason buffers below. */
+ #define KK_AIR_WHY_SIZE 128
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.c b/src/kosmickrisp/compiler/nir_to_msl.c
+index b9f771185fc..1cf99f8dd84 100644
+--- a/src/kosmickrisp/compiler/nir_to_msl.c
++++ b/src/kosmickrisp/compiler/nir_to_msl.c
+@@ -296,6 +296,23 @@ alu_funclike_precise(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr,
+       alu_src_to_msl(ctx, instr, 1);                                           \
+    } while (0)
+ 
++/* NIR shifts use the low log2(bit size) bits of the count. MSL promotes 8 and
++ * 16-bit values to int and uses the low 5 bits, so mask the count for them. */
++static void
++alu_shift_to_msl(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr,
++                 const char *op)
++{
++   if (instr->def.bit_size >= 32) {
++      ALU_BINOP(op);
++      return;
++   }
++
++   alu_src_to_msl(ctx, instr, 0);
++   P(ctx, " %s (", op);
++   alu_src_to_msl(ctx, instr, 1);
++   P(ctx, " & %u)", instr->def.bit_size - 1);
++}
++
+ static void
+ alu_fcmp_to_msl(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr,
+                 const struct kk_fp_form *form, const char *op)
+@@ -364,11 +381,11 @@ alu_to_msl(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr)
+       ALU_BINOP("%");
+       break;
+    case nir_op_ishl:
+-      ALU_BINOP("<<");
++      alu_shift_to_msl(ctx, instr, "<<");
+       break;
+    case nir_op_ishr:
+    case nir_op_ushr:
+-      ALU_BINOP(">>");
++      alu_shift_to_msl(ctx, instr, ">>");
+       break;
+    case nir_op_ige:
+    case nir_op_uge:
+@@ -2228,9 +2245,20 @@ instr_to_msl(struct nir_to_msl_ctx *ctx, nir_instr *instr)
+    case nir_instr_type_tex:
+       tex_to_msl(ctx, nir_instr_as_tex(instr));
+       break;
+-   case nir_instr_type_intrinsic:
+-      intrinsic_to_msl(ctx, nir_instr_as_intrinsic(instr));
++   case nir_instr_type_intrinsic: {
++      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++      /* Printed as "bound check ? load : 0". Under fast math Metal would
++       * assume that the result is never NAN. */
++      const bool select =
++         intr->intrinsic == nir_intrinsic_load_global_constant_bounded ||
++         intr->intrinsic == nir_intrinsic_load_global_bounded;
++      if (select)
++         P_IND(ctx, "{\n#pragma METAL fp math_mode(safe)\n");
++      intrinsic_to_msl(ctx, intr);
++      if (select)
++         P_IND(ctx, "}\n");
+       break;
++   }
+    case nir_instr_type_load_const:
+       // consts get inlined into their uses
+       break;
