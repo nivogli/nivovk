@@ -1,0 +1,1473 @@
+// NivoVK Launcher window: game list on the left, the selected game's settings on the right.
+// Copyright 2026 Sercan Firat (Nivogli) · SPDX-License-Identifier: Apache-2.0
+//
+// Included once by nivovk_launcher.m, after the launch, download and import helpers it calls.
+
+#pragma once
+#import "nivo_ui_kit.h"
+
+@interface NivoFlippedView : NSView
+@end
+@implementation NivoFlippedView
+- (BOOL)isFlipped { return YES; }
+@end
+
+// The game's library artwork, scaled to fill a rounded card.
+@interface NivoArtView : NSView
+@property(nonatomic, strong) NSImage *image;
+@end
+@implementation NivoArtView
+- (instancetype)initWithFrame:(NSRect)f {
+  if ((self = [super initWithFrame:f])) {
+    self.wantsLayer = YES;
+    self.layer.cornerRadius = 12;
+    self.layer.cornerCurve = kCACornerCurveContinuous;
+    self.layer.masksToBounds = YES;
+    self.layer.contentsGravity = kCAGravityResizeAspectFill;
+    self.translatesAutoresizingMaskIntoConstraints = NO;
+    self.accessibilityElement = NO;
+  }
+  return self;
+}
+- (BOOL)wantsUpdateLayer { return YES; }
+- (void)setImage:(NSImage *)image { _image = image; self.needsDisplay = YES; }
+- (void)updateLayer {
+  self.layer.backgroundColor = NSColor.quaternarySystemFillColor.CGColor;
+  self.layer.contents = _image ? [_image layerContentsForContentsScale:self.window.backingScaleFactor ?: 2.0] : nil;
+}
+@end
+
+// Steam keeps artwork in appcache/librarycache/<appid>/[<hash>/]<name>. Returns nil if it has none.
+static NSString *nivoSteamArtPath(NSString *appid, NSString *name) {
+  NSString *dir = [[nivoPrefixDir() stringByAppendingPathComponent:
+                    @"drive_c/Program Files (x86)/Steam/appcache/librarycache"] stringByAppendingPathComponent:appid];
+  NSFileManager *fm = NSFileManager.defaultManager;
+  for (NSString *e in [[fm contentsOfDirectoryAtPath:dir error:nil] sortedArrayUsingSelector:@selector(compare:)]) {
+    if (!name) {  // the small list icon is a <sha1>.jpg directly in the folder
+      if (e.length == 44 && [e hasSuffix:@".jpg"]) return [dir stringByAppendingPathComponent:e];
+      continue;
+    }
+    if ([e isEqualToString:name]) return [dir stringByAppendingPathComponent:e];
+    NSString *p = [[dir stringByAppendingPathComponent:e] stringByAppendingPathComponent:name];
+    if ([fm fileExistsAtPath:p]) return p;
+  }
+  return nil;
+}
+
+static NSToolbarItemIdentifier const kTbSteam = @"steam", kTbPanel = @"panel", kTbStop = @"stop";
+
+@interface NivoLauncherApp : NSObject <NSApplicationDelegate, NSTableViewDataSource, NSTableViewDelegate,
+                                       NSToolbarDelegate, NSTextFieldDelegate, NSMenuItemValidation, NSToolbarItemValidation> {
+  NSWindow *win, *settingsWin;
+  NSTableView *tblGames;
+  NSArray<NSDictionary *> *games;
+  NSMutableDictionary *cfg;
+
+  // Selected game
+  NSView *detailPane, *emptyPane;
+  NivoArtView *art;
+  NSTextField *lbGame, *lbStatus, *lbEmptyTitle, *lbEmptyText;
+  NSProgressIndicator *spin;
+  NSButton *btnPlay, *btnEmpty;
+  NSSegmentedControl *segHud;
+  NSSwitch *swRetina, *swHdr, *swDlss, *swMako;
+  NSButton *btnGetMako;
+  NSPopUpButton *popGfx, *popCompiler, *popCpu;
+  NSString *shownAppid;   // the game whose options are on screen; the table's selection changes first
+  NSTextField *tfArgs, *capGfx, *capCpu, *capCompiler, *capDlss, *capMako;
+
+  // Settings window
+  NSStackView *addonList;
+  NSSwitch *swAutoUpdate;
+  NSButton *btnUpdate;
+  NSTextField *capUpdate;
+  NSMutableDictionary<NSString *, NSString *> *addonBusy;   // add-on id -> what it is doing
+
+  // Add-ons sheet shown at start while something is missing
+  NSWindow *offerSheet;
+  NSArray<NSString *> *offered;      // the add-ons that were missing when it opened
+  NSStackView *offerList;
+  NSButton *offerHide, *offerClose;
+
+  NSString *availReleaseTag, *availReleaseUrl;
+  BOOL checkingUpdates, updating, restartNeeded, launching, stopping, hasMako, oldMako;
+  BOOL askingStop, scanningCrossOver;
+  NSString *importing;               // name of the game being copied from CrossOver
+  NSString *startingAppid, *runningAppid;
+  NSDate *startingSince, *steamSeen;
+  unsigned long long steamLogStart;  // size of Steam's process log when the game was started
+  int endedPolls;
+  NSString *startNote;               // why the last start did not end in a running game
+  NSMutableDictionary<NSString *, NSImage *> *icons;
+  NSCache<NSString *, NSImage *> *heroes;
+  NSUInteger gamesScan;
+  BOOL askedScan;                    // a refresh the user asked for is running: automatic ones must not replace it
+  NSTimer *stateTimer;
+}
+@end
+
+// A web link in a row: lines up with the text above it and shows the hand pointer, as links do.
+@interface NivoLinkButton : NSButton
+@end
+@implementation NivoLinkButton
+- (NSEdgeInsets)alignmentRectInsets { return NSEdgeInsetsMake(0, 2, 0, 0); }
+- (void)resetCursorRects { [self addCursorRect:self.bounds cursor:NSCursor.pointingHandCursor]; }
+@end
+
+static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
+
+@implementation NivoLauncherApp
+
+// ---- Building blocks ------------------------------------------------------------------------
+
+- (NSView *)rowTitle:(NSString *)title caption:(NSTextField *)caption control:(NSView *)control {
+  NSView *row = [[NSView alloc] init];
+  row.translatesAutoresizingMaskIntoConstraints = NO;
+  NSTextField *t = nuiLabel(title, 13, NSFontWeightRegular, nil);
+  NSStackView *text = nuiStack(NSUserInterfaceLayoutOrientationVertical, 2, caption ? @[t, caption] : @[t]);
+  control.translatesAutoresizingMaskIntoConstraints = NO;
+  control.accessibilityLabel = title;
+  if (caption) control.accessibilityHelp = caption.stringValue;
+  [control setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+  [control setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+  [row addSubview:text];
+  [row addSubview:control];
+  [NSLayoutConstraint activateConstraints:@[
+    [text.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:12],
+    [text.topAnchor constraintGreaterThanOrEqualToAnchor:row.topAnchor constant:9],
+    [text.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+    [text.trailingAnchor constraintLessThanOrEqualToAnchor:control.leadingAnchor constant:-16],
+    [control.trailingAnchor constraintEqualToAnchor:row.trailingAnchor constant:-12],
+    [control.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+    [row.heightAnchor constraintGreaterThanOrEqualToConstant:40],
+  ]];
+  return row;
+}
+
+// A System Settings style group: rounded card, hairlines between rows.
+- (NSView *)groupWithRows:(NSArray<NSView *> *)rows {
+  NSBox *box = [[NSBox alloc] init];
+  box.boxType = NSBoxCustom;
+  box.titlePosition = NSNoTitle;
+  box.cornerRadius = 10;
+  box.borderWidth = 0;
+  box.fillColor = NSColor.quaternarySystemFillColor;
+  box.contentViewMargins = NSZeroSize;
+  box.translatesAutoresizingMaskIntoConstraints = NO;
+  NSStackView *s = nuiStack(NSUserInterfaceLayoutOrientationVertical, 0, @[]);
+  for (NSView *r in rows) {
+    if (r != rows.firstObject) {
+      NSBox *line = [[NSBox alloc] init];
+      line.boxType = NSBoxSeparator;
+      line.translatesAutoresizingMaskIntoConstraints = NO;
+      [s addArrangedSubview:line];
+      [line.leadingAnchor constraintEqualToAnchor:s.leadingAnchor constant:12].active = YES;
+      [line.trailingAnchor constraintEqualToAnchor:s.trailingAnchor constant:-12].active = YES;
+    }
+    [s addArrangedSubview:r];
+    [r.widthAnchor constraintEqualToAnchor:s.widthAnchor].active = YES;
+  }
+  [box.contentView addSubview:s];
+  [NSLayoutConstraint activateConstraints:@[
+    [s.leadingAnchor constraintEqualToAnchor:box.contentView.leadingAnchor],
+    [s.trailingAnchor constraintEqualToAnchor:box.contentView.trailingAnchor],
+    [s.topAnchor constraintEqualToAnchor:box.contentView.topAnchor],
+    [s.bottomAnchor constraintEqualToAnchor:box.contentView.bottomAnchor],
+  ]];
+  return box;
+}
+
+- (NSSwitch *)makeSwitch {
+  NSSwitch *s = [[NSSwitch alloc] init];
+  s.controlSize = NSControlSizeSmall;
+  s.target = self;
+  s.action = @selector(onOptionChanged:);
+  return s;
+}
+
+- (NSPopUpButton *)makePopup:(NSArray<NSString *> *)titles {
+  NSPopUpButton *p = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+  p.autoenablesItems = NO;
+  [p addItemsWithTitles:titles];
+  p.target = self;
+  p.action = @selector(onOptionChanged:);
+  [p.widthAnchor constraintEqualToConstant:190].active = YES;
+  return p;
+}
+
+- (void)showError:(NSString *)text title:(NSString *)title in:(NSWindow *)w {
+  NSAlert *al = [[NSAlert alloc] init];
+  al.alertStyle = NSAlertStyleWarning;
+  al.messageText = title;
+  al.informativeText = text ?: @"";
+  [al beginSheetModalForWindow:w ?: win completionHandler:nil];
+}
+
+// ---- Games ----------------------------------------------------------------------------------
+
+// Reads the game list and the missing icons off the main thread. `automatic` refreshes change nothing on
+// screen unless something is new, and never interrupt typing.
+- (void)refreshGamesSelecting:(NSString *)select automatic:(BOOL)automatic {
+  if (automatic && askedScan) return;
+  if (!automatic) askedScan = YES;
+  NSUInteger scan = ++gamesScan;
+  NSSet<NSString *> *have = [NSSet setWithArray:icons.allKeys];
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    NSArray<NSDictionary *> *list = nivoScanSteamGames();
+    NSMutableDictionary<NSString *, NSImage *> *fresh = [NSMutableDictionary dictionary];
+    for (NSDictionary *g in list) {
+      if ([have containsObject:g[@"appid"]]) continue;
+      NSString *path = nivoSteamArtPath(g[@"appid"], nil);
+      NSImage *im = path ? [[NSImage alloc] initWithContentsOfFile:path] : nil;
+      if (im) fresh[g[@"appid"]] = im;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+      if (scan != self->gamesScan) return;   // a newer refresh is on its way
+      self->askedScan = NO;
+      if (automatic && [self->win.firstResponder isKindOfClass:[NSTextView class]]) return;
+      [self showGames:list icons:fresh selecting:select automatic:automatic];
+    });
+  });
+}
+
+- (void)showGames:(NSArray<NSDictionary *> *)list icons:(NSDictionary<NSString *, NSImage *> *)fresh
+        selecting:(NSString *)select automatic:(BOOL)automatic {
+  [icons addEntriesFromDictionary:fresh];
+  BOOL same = [list isEqual:games];
+  if (same && automatic && !select) {
+    if (fresh.count) {
+      NSMutableIndexSet *rows = [NSMutableIndexSet indexSet];
+      for (NSUInteger i = 0; i < games.count; i++) if (fresh[games[i][@"appid"]]) [rows addIndex:i];
+      [tblGames reloadDataForRowIndexes:rows columnIndexes:[NSIndexSet indexSetWithIndex:0]];
+    }
+    if (!list.count || !art.image) [self showSelectedGame];   // Steam got installed, or the artwork arrived
+    return;
+  }
+  if (!automatic) [win makeFirstResponder:tblGames];   // commits a half-typed launch argument first
+  NSString *keep = select ?: shownAppid ?: cfg[@"last_selected"];
+  games = list;
+  [tblGames reloadData];
+  NSInteger sel = games.count ? 0 : -1;
+  for (NSUInteger i = 0; i < games.count; i++)
+    if ([games[i][@"appid"] isEqualToString:keep ?: @""]) sel = (NSInteger)i;
+  if (sel >= 0) [tblGames selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)sel] byExtendingSelection:NO];
+  [self showSelectedGame];
+}
+
+- (void)onRefresh:(id)sender { (void)sender; [self refreshGamesSelecting:nil automatic:NO]; }
+
+- (NSDictionary *)selectedGame {
+  NSInteger r = tblGames.selectedRow;
+  return (r < 0 || r >= (NSInteger)games.count) ? nil : games[(NSUInteger)r];
+}
+
+- (NSString *)selectedAppId { return [self selectedGame][@"appid"]; }
+
+- (NSInteger)numberOfRowsInTableView:(NSTableView *)tv { (void)tv; return (NSInteger)games.count; }
+
+- (NSView *)tableView:(NSTableView *)tv viewForTableColumn:(NSTableColumn *)col row:(NSInteger)row {
+  (void)col;
+  NSTableCellView *c = [tv makeViewWithIdentifier:@"game" owner:self];
+  if (!c) {
+    c = [[NSTableCellView alloc] init];
+    c.identifier = @"game";
+    NSImageView *iv = [[NSImageView alloc] init];
+    iv.translatesAutoresizingMaskIntoConstraints = NO;
+    iv.wantsLayer = YES;
+    iv.layer.cornerRadius = 5;
+    iv.layer.masksToBounds = YES;
+    NSTextField *t = nuiLabel(@"", 13, NSFontWeightRegular, nil);
+    t.lineBreakMode = NSLineBreakByTruncatingTail;
+    [c addSubview:iv];
+    [c addSubview:t];
+    c.imageView = iv;
+    c.textField = t;
+    [NSLayoutConstraint activateConstraints:@[
+      [iv.leadingAnchor constraintEqualToAnchor:c.leadingAnchor constant:2],
+      [iv.centerYAnchor constraintEqualToAnchor:c.centerYAnchor],
+      [iv.widthAnchor constraintEqualToConstant:22],
+      [iv.heightAnchor constraintEqualToConstant:22],
+      [t.leadingAnchor constraintEqualToAnchor:iv.trailingAnchor constant:8],
+      [t.trailingAnchor constraintEqualToAnchor:c.trailingAnchor constant:-2],
+      [t.centerYAnchor constraintEqualToAnchor:c.centerYAnchor],
+    ]];
+  }
+  NSDictionary *g = games[(NSUInteger)row];
+  c.imageView.image = icons[g[@"appid"]] ?: nuiSymbol(@"gamecontroller", nil);
+  c.textField.stringValue = g[@"name"];
+  c.toolTip = g[@"name"];
+  return c;
+}
+
+- (NSString *)tableView:(NSTableView *)tv typeSelectStringForTableColumn:(NSTableColumn *)col row:(NSInteger)row {
+  (void)tv; (void)col;
+  return games[(NSUInteger)row][@"name"];
+}
+
+- (void)tableViewSelectionDidChange:(NSNotification *)n {
+  (void)n;
+  [win makeFirstResponder:tblGames];   // commits a half-typed launch argument to the game it belongs to
+  [self showSelectedGame];
+}
+
+- (NSMutableDictionary *)profile {
+  return shownAppid ? nivoGameProfile(cfg, shownAppid) : nil;
+}
+
+- (void)showSelectedGame {
+  NSDictionary *g = [self selectedGame];
+  if (startNote && ![shownAppid isEqual:g[@"appid"]]) startNote = nil;
+  shownAppid = g[@"appid"];
+  detailPane.hidden = (g == nil);
+  emptyPane.hidden = (g != nil);
+  if (!g) {
+    BOOL steam = nivoSteamInstalled();
+    win.title = @"NivoVK";
+    lbEmptyTitle.stringValue = steam ? @"No Games Yet" : @"Welcome to NivoVK";
+    lbEmptyText.stringValue = steam
+      ? @"Install a game in Steam, or import one from CrossOver. It appears here when the download is done."
+      : @"NivoVK plays your Windows Steam games. Install Steam first, sign in and download a game.";
+    btnEmpty.title = steam ? @"Open Steam" : @"Install Steam";
+    [self refreshState];
+    return;
+  }
+  win.title = g[@"name"];
+  lbGame.stringValue = g[@"name"];
+  NSImage *hero = [heroes objectForKey:shownAppid];
+  if (!hero) {
+    NSString *path = nivoSteamArtPath(shownAppid, @"library_hero.jpg") ?: nivoSteamArtPath(shownAppid, @"library_header.jpg");
+    hero = path ? [[NSImage alloc] initWithContentsOfFile:path] : nil;
+    if (hero) [heroes setObject:hero forKey:shownAppid];
+  }
+  art.image = hero;
+  art.hidden = (art.image == nil);
+  if (![cfg[@"last_selected"] isEqual:g[@"appid"]]) cfg[@"last_selected"] = g[@"appid"];   // saved with the next change
+
+  NSDictionary *p = [self profile];
+  NSString *hud = p[@"hud"] ?: @"slim";
+  segHud.selectedSegment = [hud isEqualToString:@"off"] ? 0 : ([hud isEqualToString:@"full"] ? 2 : 1);
+  swRetina.state = (p[@"retina"] == nil || [p[@"retina"] boolValue]);   // same default as the launch code
+  swHdr.state = [p[@"hdr_linear"] boolValue];
+  swDlss.state = [p[@"dlss_hook"] boolValue];
+  swMako.state = [p[@"mako_fg"] boolValue] && hasMako;
+  NSString *gfx = p[@"gfx_backend"] ?: @"auto";
+  NSInteger gi = 0;
+  if ([gfx isEqualToString:@"d3dmetal"] && nivoHasGptk4D3DMetal()) gi = 1;
+  else if ([gfx isEqualToString:@"wined3d"]) gi = 2;
+  else if ([gfx isEqualToString:@"mach9_kk"]) gi = 3;
+  [popGfx selectItemAtIndex:gi];
+  [popCompiler selectItemAtIndex:[[p[@"shader_compiler"] ?: @"msl" lowercaseString] isEqualToString:@"air"] ? 1 : 0];
+  BOOL ca = [[p[@"cpu_emu"] ?: @"fex" lowercaseString] isEqualToString:@"crossarch"] && nivoHasGptk4CrossArch();
+  [popCpu selectItemAtIndex:ca ? 1 : 0];
+  tfArgs.stringValue = p[@"extra_args"] ?: @"";
+  [self syncOptions];
+  [self refreshState];
+}
+
+// Captions and availability that depend on the other choices and on the installed add-ons.
+- (void)syncOptions {
+  NSInteger gi = popGfx.indexOfSelectedItem;
+  BOOL stock = (gi == 3);
+  [popGfx itemAtIndex:1].enabled = nivoHasGptk4D3DMetal();
+  [popCpu itemAtIndex:1].enabled = nivoHasGptk4CrossArch();
+  swHdr.enabled = swDlss.enabled = popCompiler.enabled = !stock;
+  swMako.enabled = !stock;
+  swMako.hidden = !hasMako;
+  btnGetMako.hidden = hasMako;
+  btnGetMako.title = oldMako ? @"Update…" : @"Get…";
+  btnGetMako.accessibilityLabel = oldMako ? @"Update MAKO FG" : @"Get MAKO FG";
+  NSString *gfx[] = {
+    @"Best choice for most games. Vulkan and DirectX 12 use NivoVK's own driver.",
+    @"Apple's DirectX 12 and 11 from your Game Porting Toolkit. Good for heavy Unreal Engine 5 games.",
+    @"For older DirectX 9, 10 and 11 games that show glitches.",
+    @"For troubleshooting. HDR, DLSS, MAKO and the panel's effects are off.",
+  };
+  capGfx.stringValue = gfx[MAX(0, MIN(3, gi))];
+  capCpu.stringValue = nivoHasGptk4CrossArch()
+    ? (popCpu.indexOfSelectedItem == 1 ? @"Apple's translator, from your Game Porting Toolkit."
+                                       : @"The open-source translator that comes with NivoVK.")
+    : @"CrossArch needs the Game Porting Toolkit add-on.";
+  capCompiler.stringValue = popCompiler.indexOfSelectedItem == 1
+    ? @"Experimental. Prepares new shaders faster, which shortens first loads."
+    : @"The default. Fast shortens first loads, but is still experimental.";
+}
+
+- (void)onOptionChanged:(id)sender {
+  NSMutableDictionary *p = [self profile];
+  if (!p) return;
+  // Write only what was changed: a choice that needs a missing add-on must survive editing the others.
+  if (sender == segHud) p[@"hud"] = @[@"off", @"slim", @"full"][(NSUInteger)segHud.selectedSegment];
+  else if (sender == swRetina) p[@"retina"] = @(swRetina.state == NSControlStateValueOn);
+  else if (sender == swHdr) p[@"hdr_linear"] = @(swHdr.state == NSControlStateValueOn);
+  else if (sender == swDlss) p[@"dlss_hook"] = @(swDlss.state == NSControlStateValueOn);
+  else if (sender == swMako) p[@"mako_fg"] = @(swMako.state == NSControlStateValueOn);
+  else if (sender == popGfx) p[@"gfx_backend"] = @[@"auto", @"d3dmetal", @"wined3d", @"mach9_kk"][(NSUInteger)popGfx.indexOfSelectedItem];
+  else if (sender == popCompiler) p[@"shader_compiler"] = popCompiler.indexOfSelectedItem == 1 ? @"air" : @"msl";
+  else if (sender == popCpu) p[@"cpu_emu"] = popCpu.indexOfSelectedItem == 1 ? @"crossarch" : @"fex";
+  else if (sender == tfArgs) p[@"extra_args"] = tfArgs.stringValue ?: @"";
+  nivoSaveConfig(cfg);
+  [self syncOptions];
+  [self refreshState];
+}
+
+- (void)controlTextDidEndEditing:(NSNotification *)n {
+  if (n.object == tfArgs && ![tfArgs.stringValue isEqualToString:[self profile][@"extra_args"] ?: @""]) [self onOptionChanged:tfArgs];
+}
+
+// ---- Running state --------------------------------------------------------------------------
+
+- (NSString *)nameFor:(NSString *)appid {
+  for (NSDictionary *g in games) if ([g[@"appid"] isEqualToString:appid]) return g[@"name"];
+  return @"The game";
+}
+
+- (void)refreshState {
+  NSString *sel = [self selectedAppId];
+  BOOL selRunning = sel && [sel isEqualToString:runningAppid ?: @""];
+  BOOL busy = launching || stopping || startingAppid != nil;
+  NSString *text = @"";
+  if (stopping) text = @"Stopping Steam and games…";
+  else if (launching && !startingAppid) text = nivoSteamInstalled() ? @"Opening Steam…" : @"Preparing the Steam installer…";
+  else if (startingAppid) text = [startingAppid isEqualToString:sel ?: @""]
+    ? @"Starting…" : [NSString stringWithFormat:@"Starting %@…", [self nameFor:startingAppid]];
+  else if (selRunning) text = @"Running. Changes apply the next time you start it.";
+  else if (runningAppid) text = [NSString stringWithFormat:@"%@ is running.", [self nameFor:runningAppid]];
+  else if (startNote) text = startNote;
+  lbStatus.stringValue = text;
+  lbStatus.hidden = !text.length;
+  spin.hidden = !busy;
+  if (busy) [spin startAnimation:nil]; else [spin stopAnimation:nil];
+  btnPlay.enabled = sel && !busy && !runningAppid;
+  btnPlay.title = selRunning ? @"Playing" : @"Play";
+  btnEmpty.enabled = !busy;
+  [win.toolbar validateVisibleItems];
+}
+
+// Looks through the process list off the main thread. Only while the Launcher is in front or a game is
+// starting, so it costs a running game nothing.
+- (void)pollState {
+  if (!startingAppid && !NSApp.active) return;
+  NSArray<NSDictionary *> *list = games;
+  NSString *starting = launching ? nil : startingAppid;   // nothing to judge until Steam has been asked
+  NSDate *since = startingSince;
+  unsigned long long logStart = steamLogStart;
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    NSString *run = nil;
+    if (nivoFindGame(@""))
+      for (NSDictionary *g in list)
+        if ([g[@"installdir"] length] && nivoFindGame(g[@"installdir"])) { run = g[@"appid"]; break; }
+    BOOL watch = starting && !run;
+    BOOL ended = watch && nivoGameEndedInLog(nivoSteamProcessLog(), logStart, starting);
+    BOOL steam = watch && nivoFindSteam(nil) != 0;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      self->runningAppid = run;
+      if (run) { self->startingAppid = nil; self->startNote = nil; }
+      else if (starting && since == self->startingSince) [self noteStartOf:starting ended:ended steam:steam];
+      [self refreshState];
+    });
+  });
+}
+
+// A game that Steam closed again, a Steam that went away, or three minutes of nothing: give Play back.
+- (void)noteStartOf:(NSString *)appid ended:(BOOL)ended steam:(BOOL)steam {
+  if (!startingAppid) return;
+  if (steam) steamSeen = NSDate.date;
+  endedPolls = ended ? endedPolls + 1 : 0;   // twice in a row: some games start themselves again
+  NSString *name = [self nameFor:appid], *note = nil;
+  if (endedPolls >= 2) note = [NSString stringWithFormat:@"%@ closed right after it started.", name];
+  else if (-steamSeen.timeIntervalSinceNow > 25) note = [NSString stringWithFormat:@"Steam closed before %@ started.", name];
+  else if (-startingSince.timeIntervalSinceNow > 180) note = [NSString stringWithFormat:@"%@ has not started. Check Steam for a message.", name];
+  if (!note) return;
+  startingAppid = nil;
+  startNote = note;
+}
+
+- (void)launch:(NSString *)appid {
+  if (launching) return;
+  [win makeFirstResponder:tblGames];
+  // The launch helpers wait for Wine, so they must not run on the main thread. Hand them a copy.
+  NSDictionary *p = appid ? [[NSDictionary alloc] initWithDictionary:nivoGameProfile(cfg, appid) copyItems:YES] : @{@"hud": @"off"};
+  if (appid) nivoSaveConfig(cfg);
+  launching = YES;
+  startingAppid = appid;
+  startingSince = NSDate.date;
+  startNote = nil;
+  steamLogStart = nivoFileSize(nivoSteamProcessLog());
+  [self refreshState];
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    NSString *err = nil;
+    BOOL ok = nivoLaunchSteamOrGame(appid, p, &err);
+    dispatch_async(dispatch_get_main_queue(), ^{
+      self->launching = NO;
+      self->startingSince = self->steamSeen = NSDate.date;
+      self->endedPolls = 0;
+      if (!ok) {
+        self->startingAppid = nil;
+        [self showError:err title:appid ? [NSString stringWithFormat:@"%@ could not start", [self nameFor:appid]]
+                                        : @"Steam could not start" in:self->win];
+      }
+      [self refreshState];
+    });
+  });
+}
+
+- (void)onPlayGame:(id)sender { (void)sender; if (btnPlay.enabled) [self launch:[self selectedAppId]]; }
+- (void)onLaunchSteam:(id)sender { (void)sender; [self launch:nil]; }
+
+- (void)onRowDoubleClick:(id)sender { (void)sender; if (tblGames.clickedRow >= 0) [self onPlayGame:nil]; }
+
+- (void)onOpenPanel:(id)sender {
+  (void)sender;
+  if (!nivoLaunchPanel()) [self showError:@"Reinstall NivoVK with Homebrew to get it back." title:@"The control panel is missing" in:win];
+}
+
+- (void)stopWine {
+  stopping = YES;
+  startingAppid = nil;
+  [self refreshState];
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    NSString *msg = nil;
+    BOOL ok = nivoQuitWine(&msg);
+    dispatch_async(dispatch_get_main_queue(), ^{
+      self->stopping = NO;
+      self->runningAppid = nil;
+      if (!ok) [self showError:msg title:@"Steam could not be stopped" in:self->win];
+      [self refreshState];
+    });
+  });
+}
+
+- (void)onQuitWine:(id)sender {
+  (void)sender;
+  if (askingStop || stopping) return;
+  askingStop = YES;
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    BOOL game = nivoFindGame(@"") != 0;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      if (game) { [self confirmStop]; return; }
+      self->askingStop = NO;
+      [self stopWine];
+    });
+  });
+}
+
+- (void)confirmStop {
+  NSAlert *al = [[NSAlert alloc] init];
+  al.messageText = @"Stop the running game?";
+  al.informativeText = @"This closes the game and Steam at once. Progress you have not saved is lost.";
+  [al addButtonWithTitle:@"Stop"].hasDestructiveAction = YES;
+  [al addButtonWithTitle:@"Cancel"];
+  [al beginSheetModalForWindow:win completionHandler:^(NSModalResponse r) {
+    self->askingStop = NO;
+    if (r == NSAlertFirstButtonReturn) [self stopWine];
+  }];
+}
+
+- (void)onShowGameFiles:(id)sender {
+  (void)sender;
+  NSString *sa = [nivoPrefixDir() stringByAppendingPathComponent:@"drive_c/Program Files (x86)/Steam/steamapps/common"];
+  NSString *dir = [sa stringByAppendingPathComponent:[self selectedGame][@"installdir"] ?: @""];
+  if ([NSFileManager.defaultManager fileExistsAtPath:dir])
+    [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:dir]]];
+}
+
+// ---- Import from CrossOver ------------------------------------------------------------------
+
+- (void)onImportGame:(id)sender {
+  (void)sender;
+  if (importing || scanningCrossOver) return;
+  scanningCrossOver = YES;
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    NSArray<NSDictionary *> *cands = nivoScanCrossOverGames();
+    dispatch_async(dispatch_get_main_queue(), ^{ [self offerImport:cands]; });
+  });
+}
+
+// scanningCrossOver stays set until the sheet is answered, so there is only ever one import
+- (void)offerImport:(NSArray<NSDictionary *> *)cands {
+  NSAlert *al = [[NSAlert alloc] init];
+  if (!cands.count) {
+    al.messageText = @"No games to import";
+    al.informativeText = @"NivoVK found no Steam games in your CrossOver bottles that are not already here.";
+    [al beginSheetModalForWindow:win completionHandler:nil];
+    scanningCrossOver = NO;
+    return;
+  }
+  al.messageText = @"Import a game from CrossOver";
+  al.informativeText = @"NivoVK makes its own copy and leaves your CrossOver bottle alone. On the same disk the copy is instant and takes no extra space.";
+  [al addButtonWithTitle:@"Import"];
+  [al addButtonWithTitle:@"Cancel"];
+  NSPopUpButton *pop = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 260, 26) pullsDown:NO];
+  for (NSDictionary *g in cands) {
+    // menu items directly: addItemWithTitle: on the button drops an earlier game with the same title
+    [pop.menu addItemWithTitle:[NSString stringWithFormat:@"%@ (%@)", g[@"name"], g[@"bottle"]] action:nil keyEquivalent:@""];
+  }
+  al.accessoryView = pop;
+  [al beginSheetModalForWindow:win completionHandler:^(NSModalResponse r) {
+    self->scanningCrossOver = NO;
+    NSInteger i = pop.indexOfSelectedItem;
+    if (r != NSAlertFirstButtonReturn || i < 0) return;
+    NSDictionary *g = cands[(NSUInteger)i];
+    self->importing = g[@"name"];
+    [self refreshSubtitle];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      NSString *msg = nil;
+      BOOL ok = nivoImportGameFromCrossOver(g, &msg);
+      dispatch_async(dispatch_get_main_queue(), ^{
+        self->importing = nil;
+        [self refreshSubtitle];
+        [self refreshGamesSelecting:ok ? g[@"appid"] : nil automatic:NO];
+        if (!ok) [self showError:msg title:@"The game could not be imported" in:self->win];
+      });
+    });
+  }];
+}
+
+// ---- Add-ons (Settings window) --------------------------------------------------------------
+
+// The title bar's second line. Always worked out from the current state, so one job cannot wipe another's.
+- (void)refreshSubtitle {
+  NSMutableArray<NSString *> *now = [NSMutableArray array];
+  if (updating) [now addObject:@"Updating…"];
+  if (importing) [now addObject:[NSString stringWithFormat:@"Importing %@…", importing]];
+  if (addonBusy.count && !offerSheet && !settingsWin.visible) [now addObject:@"Installing an add-on…"];
+  if (!now.count) {
+    if (restartNeeded) [now addObject:@"Open NivoVK again to use the new version"];
+    else if ([self hasAppUpdate] || [self hasWineUpdate]) [now addObject:@"Update available"];
+    else {
+      NSMutableArray<NSString *> *old = [NSMutableArray array];
+      for (NSString *key in kAddons) if ([self hasAddonUpdate:key]) [old addObject:[self addonName:key]];
+      if (old.count) [now addObject:old.count > 1 ? @"Add-on updates available in Settings"
+                                                  : [old[0] stringByAppendingString:@" update available in Settings"]];
+    }
+  }
+  win.subtitle = [now componentsJoinedByString:@"  ·  "];
+}
+
+- (void)refreshAddons {
+  hasMako = (nivoMakoHostPath() != nil);   // checks the file's SHA-256, so not on every redraw
+  oldMako = !hasMako && nivoMakoUpdateAvailable();
+  [self refreshSubtitle];
+  if (addonList) {
+    for (NSView *v in addonList.arrangedSubviews.copy) [v removeFromSuperview];
+    NSArray *rows = @[
+      [self addonRow:@"fsr4" text:@"AMD's upscaler. Adds FSR 4 next to MetalFX in the control panel." action:@selector(onGetFsr4:) verb:@"Download…"],
+      [self addonRow:@"mako" text:@"Frame generation by Eugenio Segala, up to 4×. Non-commercial licence." action:@selector(onGetMako:) verb:@"Download…"],
+      [self addonRow:@"gptk" text:@"Apple's D3DMetal and CrossArch, from the disk image you download from Apple." action:@selector(onImportGptk4:) verb:@"Import…"],
+    ];
+    NSView *g = [self groupWithRows:rows];
+    [addonList addArrangedSubview:g];
+    [g.widthAnchor constraintEqualToAnchor:addonList.widthAnchor].active = YES;
+  }
+  [self refreshOffer];
+  [self syncOptions];
+}
+
+- (NSView *)addonRow:(NSString *)key text:(NSString *)text action:(SEL)act verb:(NSString *)verb {
+  NSString *title = [self addonName:key];
+  BOOL on = [self hasAddon:key], update = [self hasAddonUpdate:key], gptk = [key isEqualToString:@"gptk"];
+  if (update) text = [self updateText:key];
+  NSString *busy = addonBusy[key];
+  NSView *control;
+  if (busy) {
+    NSProgressIndicator *p = [[NSProgressIndicator alloc] init];
+    p.style = NSProgressIndicatorStyleSpinning;
+    p.controlSize = NSControlSizeSmall;
+    [p startAnimation:nil];
+    control = p;
+  } else {
+    if (gptk && (!on || update)) {
+      NSButton *b = [NSButton buttonWithTitle:on ? @"Replace…" : verb target:self action:act];
+      return [self rowTitle:title caption:nuiCaption(text)
+                    control:nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 10, @[[self linkTitle:@"Download from Apple" url:kGptkDownloadUrl], b])];
+    }
+    NSButton *b = [NSButton buttonWithTitle:update ? @"Update…" : !on ? verb : gptk ? @"Replace…" : @"Reinstall…" target:self action:act];
+    if (on && !update) {
+      NSImageView *ok = [NSImageView imageViewWithImage:nuiSymbol(@"checkmark.circle.fill", @"Installed")];
+      ok.contentTintColor = NSColor.systemGreenColor;
+      ok.toolTip = [self addonTip:key];
+      control = nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 8, @[ok, b]);
+    } else control = b;
+  }
+  return [self rowTitle:title caption:nuiCaption(busy ?: text) control:control];
+}
+
+// Add-on jobs report in the window they were started from, or in whichever is still open.
+- (NSWindow *)addonWindowFor:(id)sender {
+  if (offerSheet && [sender isKindOfClass:[NSView class]] && [sender window] == offerSheet) return offerSheet;
+  [self onSettings:nil];
+  return settingsWin;
+}
+
+- (void)runAddon:(NSString *)key doing:(NSString *)doing failed:(NSString *)failed work:(BOOL (^)(NSString *__autoreleasing *))work {
+  if (addonBusy[key]) return;
+  addonBusy[key] = doing;
+  [self refreshAddons];
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    NSString *msg = nil;
+    BOOL ok = work(&msg);
+    dispatch_async(dispatch_get_main_queue(), ^{
+      [self->addonBusy removeObjectForKey:key];
+      [self refreshAddons];
+      [self showSelectedGame];
+      if (!ok) [self showError:msg title:failed in:self->offerSheet ?: self->settingsWin.visible ? self->settingsWin : self->win];
+    });
+  });
+}
+
+- (void)onGetMako:(id)sender {
+  (void)sender;
+  [self onSettings:nil];
+  NSAlert *al = [[NSAlert alloc] init];
+  al.messageText = oldMako ? @"Update MAKO FG?" : @"Download MAKO FG?";
+  al.informativeText = @"About 2 MB, from Eugenio Segala's page on Hugging Face. NivoVK checks the file before installing it.\n\nMAKO FG has its own licence: non-commercial use only. Its model and shaders are CC BY-NC 4.0.";
+  [al addButtonWithTitle:oldMako ? @"Update" : @"Download"];
+  [al addButtonWithTitle:@"Cancel"];
+  [al addButtonWithTitle:@"Read the Licence"];
+  [al beginSheetModalForWindow:settingsWin completionHandler:^(NSModalResponse r) {
+    if (r == NSAlertThirdButtonReturn)
+      [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:kMakoLicenceUrl]];
+    if (r == NSAlertFirstButtonReturn) [self installMako:nil];
+  }];
+}
+
+- (void)installMako:(id)sender {
+  (void)sender;
+  [self runAddon:@"mako" doing:@"Downloading about 2 MB…" failed:@"MAKO FG could not be installed"
+            work:^BOOL(NSString *__autoreleasing *m) { return nivoDownloadMako(m); }];
+}
+
+- (void)onGetFsr4:(id)sender {
+  (void)sender;
+  [self onSettings:nil];
+  NSAlert *al = [[NSAlert alloc] init];
+  BOOL update = nivoFsr4UpdateAvailable(nivoLoadFsr4Meta());
+  al.messageText = update ? @"Update FSR 4?" : @"Download FSR 4?";
+  al.informativeText = @"About 38 MB, from the omniscale project on GitHub. NivoVK checks the file before installing it. Xcode is not needed.\n\nThe model data is AMD's, as that project ships it.";
+  [al addButtonWithTitle:update ? @"Update" : @"Download"];
+  [al addButtonWithTitle:@"Cancel"];
+  [al beginSheetModalForWindow:settingsWin completionHandler:^(NSModalResponse r) {
+    if (r == NSAlertFirstButtonReturn) [self installFsr4:nil];
+  }];
+}
+
+- (void)installFsr4:(id)sender {
+  (void)sender;
+  [self runAddon:@"fsr4" doing:@"Downloading about 38 MB…" failed:@"FSR 4 could not be installed"
+            work:^BOOL(NSString *__autoreleasing *m) { return nivoDownloadFsr4(m); }];
+}
+
+- (void)pickFile:(NSString *)message type:(NSString *)ext in:(NSWindow *)w then:(void (^)(NSString *path))then {
+  NSOpenPanel *op = [NSOpenPanel openPanel];
+  op.message = message;
+  op.directoryURL = [NSFileManager.defaultManager URLsForDirectory:NSDownloadsDirectory inDomains:NSUserDomainMask].firstObject;
+  UTType *t = [UTType typeWithFilenameExtension:ext];
+  if (t) op.allowedContentTypes = @[t];
+  [op beginSheetModalForWindow:w completionHandler:^(NSModalResponse r) {
+    if (r == NSModalResponseOK && op.URL) then(op.URL.path);
+  }];
+}
+
+- (void)onImportGptk4:(id)sender {
+  [self pickFile:@"Choose the Game Porting Toolkit 4 disk image you downloaded from Apple. It stays on this Mac."
+            type:@"dmg" in:[self addonWindowFor:sender] then:^(NSString *path) {
+    [self runAddon:@"gptk" doing:@"Copying Apple's libraries…" failed:@"The disk image could not be imported"
+              work:^BOOL(NSString *__autoreleasing *m) { return nivoImportGptk4Dmg(path, m); }];
+  }];
+}
+
+// ---- Add-ons sheet --------------------------------------------------------------------------
+
+- (BOOL)hasAddon:(NSString *)key {
+  if ([key isEqualToString:@"fsr4"]) return nivoLoadFsr4Meta() != nil;
+  if ([key isEqualToString:@"mako"]) return hasMako;
+  return nivoHasGptk4CrossArch() || nivoHasGptk4D3DMetal();
+}
+
+- (NSString *)addonName:(NSString *)key {
+  return [key isEqualToString:@"fsr4"] ? @"FSR 4" : [key isEqualToString:@"mako"] ? @"MAKO FG" : @"Game Porting Toolkit 4";
+}
+
+// Installed, but not the version this NivoVK was made for.
+- (BOOL)hasAddonUpdate:(NSString *)key {
+  if ([key isEqualToString:@"fsr4"]) return nivoFsr4UpdateAvailable(nivoLoadFsr4Meta());
+  if ([key isEqualToString:@"mako"]) return oldMako;
+  return nivoGptk4UpdateAvailable();
+}
+- (BOOL)needsAddon:(NSString *)key { return ![self hasAddon:key] || [self hasAddonUpdate:key]; }
+
+- (NSString *)updateText:(NSString *)key {
+  if ([key isEqualToString:@"fsr4"]) return @"A new version is available, 38 MB. Your current FSR 4 keeps working until you install it.";
+  if ([key isEqualToString:@"mako"]) return [NSString stringWithFormat:@"This NivoVK uses version %@, 2 MB. MAKO FG stays off until you install it.", kMakoVersion];
+  return [NSString stringWithFormat:@"You have %@. NivoVK is tested with %@. Your current one keeps working until you replace it.",
+          nivoGptk4VersionName(nivoGptk4Version()), nivoGptk4VersionName(kGptk4Version)];
+}
+
+- (NSString *)addonTip:(NSString *)key {
+  id v = [key isEqualToString:@"fsr4"] ? nivoLoadFsr4Meta()[@"release"] : [key isEqualToString:@"mako"] ? kMakoVersion : nivoGptk4VersionName(nivoGptk4Version());
+  return [v isKindOfClass:[NSString class]] ? [NSString stringWithFormat:@"Installed: %@", v] : @"Installed";
+}
+
+// How a turned-down offer is remembered: a missing add-on for good, an update only for that version.
+- (NSString *)offerId:(NSString *)key {
+  if (![self hasAddonUpdate:key]) return key;
+  NSString *v = [key isEqualToString:@"fsr4"] ? kFsr4ReleaseTag : [key isEqualToString:@"mako"] ? kMakoVersion : kGptk4Version;
+  return [NSString stringWithFormat:@"%@ %@", key, v];
+}
+
+// What to offer at start: everything missing or out of date that was not turned down before.
+- (NSArray<NSString *> *)addonsToOffer {
+  NSArray *hidden = [cfg[@"addons_hidden"] isKindOfClass:[NSArray class]] ? cfg[@"addons_hidden"] : @[];
+  NSMutableArray<NSString *> *offer = [NSMutableArray array];
+  for (NSString *key in kAddons)
+    if ([self needsAddon:key] && ![hidden containsObject:[self offerId:key]]) [offer addObject:key];
+  return offer;
+}
+
+- (NSButton *)linkTitle:(NSString *)title url:(NSString *)url {
+  NSButton *b = [NivoLinkButton buttonWithTitle:title target:self action:@selector(openLink:)];
+  b.bordered = NO;
+  b.attributedTitle = [[NSAttributedString alloc] initWithString:title
+    attributes:@{NSFontAttributeName: [NSFont systemFontOfSize:11], NSForegroundColorAttributeName: NSColor.linkColor}];
+  b.image = [nuiSymbol(@"arrow.up.forward", nil) imageWithSymbolConfiguration:
+    [NSImageSymbolConfiguration configurationWithPointSize:9 weight:NSFontWeightMedium]];
+  b.imagePosition = NSImageTrailing;
+  b.contentTintColor = NSColor.linkColor;
+  b.toolTip = url;
+  [b.cell setRepresentedObject:url];
+  return b;
+}
+- (void)openLink:(NSButton *)sender { [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:[sender.cell representedObject]]]; }
+
+- (NSView *)offerRow:(NSString *)key {
+  BOOL fsr = [key isEqualToString:@"fsr4"], mako = [key isEqualToString:@"mako"];
+  BOOL update = [self hasAddonUpdate:key], on = ![self needsAddon:key];
+  NSString *title = [self addonName:key];
+  NSString *text = update ? [self updateText:key] : fsr ? @"AMD's upscaler, a second choice next to MetalFX in games with DLSS. 38 MB, from the omniscale project."
+    : mako ? @"Adds frames for smoother motion, up to 4×. 2 MB, by Eugenio Segala. For non-commercial use only."
+           : @"Apple's D3DMetal and CrossArch, for games that run poorly with the standard choices. Download it with a free Apple Account, then choose the file here.";
+  NSImageView *icon = [NSImageView imageViewWithImage:nuiSymbol(fsr ? @"sparkles" : mako ? @"film.stack" : @"shippingbox", nil)];
+  icon.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:22 weight:NSFontWeightRegular];
+  icon.contentTintColor = NSColor.controlAccentColor;
+  icon.translatesAutoresizingMaskIntoConstraints = NO;
+
+  NSTextField *cap = nuiCaption(addonBusy[key] ?: text);
+  NSMutableArray<NSView *> *lines = [@[nuiLabel(title, 13, NSFontWeightSemibold, nil), cap] mutableCopy];
+  if (!fsr && !on && !addonBusy[key])
+    [lines addObject:mako ? [self linkTitle:@"Read the licence" url:kMakoLicenceUrl] : [self linkTitle:@"Download from Apple" url:kGptkDownloadUrl]];
+  NSStackView *words = nuiStack(NSUserInterfaceLayoutOrientationVertical, 3, lines);
+
+  NSView *control;
+  if (addonBusy[key]) {
+    NSProgressIndicator *p = [[NSProgressIndicator alloc] init];
+    p.style = NSProgressIndicatorStyleSpinning;
+    p.controlSize = NSControlSizeSmall;
+    [p startAnimation:nil];
+    control = p;
+  } else if (on) {
+    NSImageView *ok = [NSImageView imageViewWithImage:nuiSymbol(@"checkmark.circle.fill", @"Installed")];
+    ok.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:16 weight:NSFontWeightRegular];
+    ok.contentTintColor = NSColor.systemGreenColor;
+    ok.toolTip = [self addonTip:key];
+    control = ok;
+  } else {
+    NSButton *b = [NSButton buttonWithTitle:!fsr && !mako ? @"Choose File…" : update ? @"Update" : @"Download" target:self
+                                     action:fsr ? @selector(installFsr4:) : mako ? @selector(installMako:) : @selector(onImportGptk4:)];
+    b.accessibilityLabel = [NSString stringWithFormat:@"%@ %@", b.title, title];
+    control = b;
+  }
+  control.translatesAutoresizingMaskIntoConstraints = NO;
+  [control setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+  [control setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+
+  NSView *row = [[NSView alloc] init];
+  row.translatesAutoresizingMaskIntoConstraints = NO;
+  for (NSView *v in @[icon, words, control]) [row addSubview:v];
+  [NSLayoutConstraint activateConstraints:@[
+    [icon.centerXAnchor constraintEqualToAnchor:row.leadingAnchor constant:30],
+    [icon.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+    [words.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:58],
+    [words.topAnchor constraintEqualToAnchor:row.topAnchor constant:12],
+    [words.bottomAnchor constraintEqualToAnchor:row.bottomAnchor constant:-12],
+    [control.trailingAnchor constraintEqualToAnchor:row.trailingAnchor constant:-14],
+    [control.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+    [words.trailingAnchor constraintEqualToAnchor:row.trailingAnchor constant:-128],   // one text width for every row
+  ]];
+  return row;
+}
+
+- (void)refreshOffer {
+  if (!offerSheet) return;
+  for (NSView *v in offerList.arrangedSubviews.copy) [v removeFromSuperview];
+  NSMutableArray<NSView *> *rows = [NSMutableArray array];
+  BOOL left = NO;
+  for (NSString *key in offered) {
+    [rows addObject:[self offerRow:key]];
+    if ([self needsAddon:key]) left = YES;
+  }
+  NSView *g = [self groupWithRows:rows];
+  [offerList addArrangedSubview:g];
+  [g.widthAnchor constraintEqualToAnchor:offerList.widthAnchor].active = YES;
+  offerHide.hidden = !left;
+  BOOL used = !left || addonBusy.count;
+  for (NSString *key in offered) if (![self needsAddon:key]) used = YES;
+  offerClose.title = used ? @"Done" : @"Not Now";
+  [offerSheet layoutIfNeeded];
+  [offerSheet setContentSize:offerSheet.contentView.fittingSize];
+}
+
+- (void)offerAddons {
+  if (offerSheet || win.attachedSheet || !nivoSteamInstalled()) return;
+  offered = [self addonsToOffer];
+  if (!offered.count) return;
+  BOOL updates = YES;   // nothing but updates
+  for (NSString *key in offered) if (![self hasAddonUpdate:key]) updates = NO;
+
+  NSImageView *icon = [NSImageView imageViewWithImage:NSApp.applicationIconImage];
+  icon.translatesAutoresizingMaskIntoConstraints = NO;
+  NSTextField *title = nuiLabel(updates ? @"Update Your Add-ons" : @"Get More from Your Games", 22, NSFontWeightBold, nil);
+  NSTextField *text = nuiLabel(updates ? @"This NivoVK works with newer versions. You can also update later in Settings."
+                                       : @"These add-ons are optional. You can also get them later in Settings.", 13, NSFontWeightRegular, NSColor.secondaryLabelColor);
+  NSStackView *head = nuiStack(NSUserInterfaceLayoutOrientationVertical, 6, @[icon, title, text]);
+  head.alignment = NSLayoutAttributeCenterX;
+  [head setCustomSpacing:6 afterView:icon];
+  offerList = nuiStack(NSUserInterfaceLayoutOrientationVertical, 0, @[]);
+  offerHide = [NSButton checkboxWithTitle:@"Don't show this again" target:nil action:nil];
+  offerClose = [NSButton buttonWithTitle:@"Not Now" target:self action:@selector(onCloseOffer:)];
+  offerClose.controlSize = NSControlSizeLarge;
+  offerClose.keyEquivalent = @"\r";
+  for (NSView *v in @[offerHide, offerClose]) v.translatesAutoresizingMaskIntoConstraints = NO;
+
+  offerSheet = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 540, 10) styleMask:NSWindowStyleMaskTitled
+                                             backing:NSBackingStoreBuffered defer:YES];
+  offerSheet.releasedWhenClosed = NO;
+  offerSheet.title = title.stringValue;
+  offerSheet.preventsApplicationTerminationWhenModal = NO;   // Cmd-Q keeps working
+  NSView *v = offerSheet.contentView;
+  for (NSView *x in @[head, offerList, offerHide, offerClose]) [v addSubview:x];
+  [NSLayoutConstraint activateConstraints:@[
+    [v.widthAnchor constraintEqualToConstant:540],
+    [icon.widthAnchor constraintEqualToConstant:80],
+    [icon.heightAnchor constraintEqualToConstant:80],
+    [head.topAnchor constraintEqualToAnchor:v.topAnchor constant:18],
+    [head.centerXAnchor constraintEqualToAnchor:v.centerXAnchor],
+    [offerList.topAnchor constraintEqualToAnchor:head.bottomAnchor constant:20],
+    [offerList.leadingAnchor constraintEqualToAnchor:v.leadingAnchor constant:24],
+    [offerList.trailingAnchor constraintEqualToAnchor:v.trailingAnchor constant:-24],
+    [offerClose.topAnchor constraintEqualToAnchor:offerList.bottomAnchor constant:20],
+    [offerClose.trailingAnchor constraintEqualToAnchor:offerList.trailingAnchor],
+    [offerClose.widthAnchor constraintGreaterThanOrEqualToConstant:90],
+    [offerClose.bottomAnchor constraintEqualToAnchor:v.bottomAnchor constant:-20],
+    [offerHide.leadingAnchor constraintEqualToAnchor:offerList.leadingAnchor],
+    [offerHide.centerYAnchor constraintEqualToAnchor:offerClose.centerYAnchor],
+  ]];
+  [self refreshOffer];
+  [win beginSheet:offerSheet completionHandler:nil];
+}
+
+- (void)onCloseOffer:(id)sender {
+  (void)sender;
+  if (!offerHide.hidden && offerHide.state == NSControlStateValueOn) {
+    // By name, so an add-on that a later version brings is still shown
+    NSArray *was = [cfg[@"addons_hidden"] isKindOfClass:[NSArray class]] ? cfg[@"addons_hidden"] : @[];
+    NSMutableOrderedSet *hidden = [NSMutableOrderedSet orderedSetWithArray:was];
+    for (NSString *key in offered) if ([self needsAddon:key]) [hidden addObject:[self offerId:key]];
+    cfg[@"addons_hidden"] = hidden.array;
+    nivoSaveConfig(cfg);
+  }
+  NSWindow *w = offerSheet;
+  offerSheet = nil;
+  [win endSheet:w];
+  [self refreshSubtitle];
+}
+
+// ---- Updates --------------------------------------------------------------------------------
+
+- (BOOL)hasAppUpdate { return !restartNeeded && availReleaseTag.length && nivoCompareSemver(availReleaseTag, kNivoVKVersion) == NSOrderedDescending; }
+- (BOOL)hasWineUpdate { return nivoFindWine() != nil && !nivoInstalledWineIsCurrent(); }
+
+- (void)refreshUpdateRow {
+  BOOL app = [self hasAppUpdate], wine = [self hasWineUpdate];
+  btnUpdate.title = (app || wine) ? @"Update…" : @"Check Now";
+  btnUpdate.enabled = !checkingUpdates && !updating && !restartNeeded;
+  capUpdate.stringValue = updating ? @"Updating…" : checkingUpdates ? @"Checking…"
+    : restartNeeded ? @"Quit and open NivoVK again to use the new version."
+    : app ? [NSString stringWithFormat:@"%@ is available.", availReleaseTag]
+    : wine ? [NSString stringWithFormat:@"A newer Wine (%@) is available.", nivoWineTag()]
+    : [cfg[@"last_update_check"] doubleValue] > 0 ? @"Up to date." : @"Not checked yet.";
+}
+
+- (void)onToggleAutoUpdate:(id)sender {
+  (void)sender;
+  cfg[@"auto_check_updates"] = @(swAutoUpdate.state == NSControlStateValueOn);
+  nivoSaveConfig(cfg);
+}
+
+- (void)offerUpdateIn:(NSWindow *)w {
+  BOOL app = [self hasAppUpdate], wine = [self hasWineUpdate];
+  if (!app && !wine) return;
+  NSAlert *al = [[NSAlert alloc] init];
+  al.messageText = app ? [NSString stringWithFormat:@"NivoVK %@ is available", availReleaseTag]
+                       : [NSString stringWithFormat:@"A newer Wine (%@) is available", nivoWineTag()];
+  al.informativeText = app
+    ? [NSString stringWithFormat:@"You have %@. NivoVK updates itself with Homebrew. Your games, saves and settings stay as they are.", kNivoVKVersion]
+    : @"NivoVK downloads it and checks the file. Your games, saves and settings stay as they are.";
+  [al addButtonWithTitle:@"Update"];
+  [al addButtonWithTitle:@"Later"];
+  [al addButtonWithTitle:@"What's New"];
+  [al beginSheetModalForWindow:w completionHandler:^(NSModalResponse r) {
+    if (r == NSAlertThirdButtonReturn)
+      [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:self->availReleaseUrl ?: kUpdateReleasesUrl]];
+    if (r != NSAlertFirstButtonReturn) return;
+    self->updating = YES;
+    [self refreshSubtitle];
+    [self refreshUpdateRow];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      NSString *msg = nil;
+      BOOL ok = nivoRunUpdateNow(app, wine, &msg);
+      dispatch_async(dispatch_get_main_queue(), ^{
+        self->updating = NO;
+        if (ok && app) self->restartNeeded = YES;
+        [self refreshSubtitle];
+        [self refreshUpdateRow];
+        NSAlert *done = [[NSAlert alloc] init];
+        done.messageText = ok ? @"Update complete" : @"The update failed";
+        done.informativeText = ok && app ? @"Quit and open NivoVK again to use the new version." : (msg ?: @"");
+        [done beginSheetModalForWindow:self->win completionHandler:nil];
+      });
+    });
+  }];
+}
+
+- (void)checkForUpdates:(BOOL)interactive {
+  if (checkingUpdates || updating || restartNeeded) return;
+  checkingUpdates = YES;
+  [self refreshUpdateRow];
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    NSString *tag = nil, *url = nil, *err = nil;
+    BOOL ok = nivoFetchLatestRelease(&tag, &url, &err);
+    dispatch_async(dispatch_get_main_queue(), ^{
+      self->checkingUpdates = NO;
+      if (ok) {
+        self->cfg[@"last_update_check"] = @(NSDate.date.timeIntervalSince1970);
+        nivoSaveConfig(self->cfg);
+        self->availReleaseTag = tag;
+        self->availReleaseUrl = url;
+      }
+      [self refreshUpdateRow];
+      BOOL any = [self hasAppUpdate] || [self hasWineUpdate];
+      [self refreshSubtitle];
+      if (!interactive) return;
+      NSWindow *w = self->settingsWin.visible ? self->settingsWin : self->win;
+      if (any) { [self offerUpdateIn:w]; return; }
+      NSAlert *al = [[NSAlert alloc] init];
+      al.messageText = ok ? @"NivoVK is up to date" : @"Could not check for updates";
+      al.informativeText = ok ? [NSString stringWithFormat:@"%@ is the newest version.", kNivoVKVersion] : (err ?: @"");
+      [al beginSheetModalForWindow:w completionHandler:nil];
+    });
+  });
+}
+
+- (void)onCheckUpdates:(id)sender {
+  (void)sender;
+  if ([self hasAppUpdate] || [self hasWineUpdate]) [self offerUpdateIn:settingsWin.visible ? settingsWin : win];
+  else [self checkForUpdates:YES];
+}
+
+- (void)openWeb:(NSMenuItem *)sender { [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:sender.representedObject]]; }
+- (void)onShowData:(id)sender { (void)sender; [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:nivoSupportDir()]]; }
+
+- (void)onAbout:(id)sender {
+  (void)sender;
+  NSAttributedString *credits = [[NSAttributedString alloc] initWithString:
+    @"Windows games on Apple silicon.\n\nUses KosmicKrisp, Mach9 Wine and Open NivoANE (CC0 1.0).\nOptional MAKO FG by Eugenio Segala."
+    attributes:@{NSFontAttributeName: [NSFont systemFontOfSize:11], NSForegroundColorAttributeName: NSColor.secondaryLabelColor}];
+  [NSApp orderFrontStandardAboutPanelWithOptions:@{
+    NSAboutPanelOptionApplicationName: @"NivoVK",
+    NSAboutPanelOptionApplicationVersion: kNivoVKVersion,
+    NSAboutPanelOptionVersion: @"",
+    NSAboutPanelOptionCredits: credits,
+    @"Copyright": @"© 2026 Sercan Firat, Nivogli. Apache-2.0.",
+  }];
+}
+
+- (void)onSettings:(id)sender {
+  (void)sender;
+  if (!settingsWin) {
+    settingsWin = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 520, 10)
+                                              styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
+                                                backing:NSBackingStoreBuffered defer:YES];
+    settingsWin.title = @"Settings";
+    settingsWin.releasedWhenClosed = NO;
+
+    swAutoUpdate = [self makeSwitch];
+    swAutoUpdate.action = @selector(onToggleAutoUpdate:);
+    swAutoUpdate.state = (cfg[@"auto_check_updates"] == nil || [cfg[@"auto_check_updates"] boolValue]);
+    btnUpdate = [NSButton buttonWithTitle:@"Check Now" target:self action:@selector(onCheckUpdates:)];
+    capUpdate = nuiCaption(@"");
+    NSButton *show = [NSButton buttonWithTitle:@"Show in Finder" target:self action:@selector(onShowData:)];
+    addonList = nuiStack(NSUserInterfaceLayoutOrientationVertical, 0, @[]);
+
+    NSView *general = [self groupWithRows:@[
+      [self rowTitle:[NSString stringWithFormat:@"NivoVK %@", kNivoVKVersion] caption:capUpdate control:btnUpdate],
+      [self rowTitle:@"Check for updates daily" caption:nuiCaption(@"Asks GitHub for the newest version. Sends nothing about you.") control:swAutoUpdate],
+      [self rowTitle:@"NivoVK's files" caption:nuiCaption(@"Steam, games, presets and LUTs.") control:show],
+    ]];
+    NSStackView *s = nuiStack(NSUserInterfaceLayoutOrientationVertical, 8, @[
+      nuiLabel(@"Add-ons", 13, NSFontWeightSemibold, nil), addonList, nuiLabel(@"General", 13, NSFontWeightSemibold, nil), general]);
+    [s setCustomSpacing:20 afterView:addonList];
+    NSView *v = settingsWin.contentView;
+    [v addSubview:s];
+    [NSLayoutConstraint activateConstraints:@[
+      [s.leadingAnchor constraintEqualToAnchor:v.leadingAnchor constant:20],
+      [s.trailingAnchor constraintEqualToAnchor:v.trailingAnchor constant:-20],
+      [s.topAnchor constraintEqualToAnchor:v.topAnchor constant:16],
+      [s.bottomAnchor constraintEqualToAnchor:v.bottomAnchor constant:-20],
+      [s.widthAnchor constraintEqualToConstant:480],
+      [addonList.widthAnchor constraintEqualToAnchor:s.widthAnchor],
+      [general.widthAnchor constraintEqualToAnchor:s.widthAnchor],
+    ]];
+    [self refreshAddons];
+    [self refreshUpdateRow];
+    [settingsWin layoutIfNeeded];
+    [settingsWin center];
+  }
+  [self refreshUpdateRow];
+  [settingsWin makeKeyAndOrderFront:nil];
+}
+
+// ---- Menus and toolbar ----------------------------------------------------------------------
+
+- (void)buildMenus {
+  NSMenu *bar = [[NSMenu alloc] init];
+  const NSEventModifierFlags cmd = NSEventModifierFlagCommand, shift = NSEventModifierFlagShift, opt = NSEventModifierFlagOption;
+  NSMenu *m = nuiSubmenu(bar, @"NivoVK");
+  nuiItem(m, @"About NivoVK", @selector(onAbout:), nil, 0, self);
+  nuiItem(m, @"Check for Updates…", @selector(onCheckUpdates:), nil, 0, self);
+  [m addItem:NSMenuItem.separatorItem];
+  nuiItem(m, @"Settings…", @selector(onSettings:), @",", cmd, self);
+  [m addItem:NSMenuItem.separatorItem];
+  nuiAddHideItems(m);
+  [m addItem:NSMenuItem.separatorItem];
+  nuiItem(m, @"Quit NivoVK", @selector(terminate:), @"q", cmd, NSApp);
+
+  m = nuiSubmenu(bar, @"File");
+  nuiItem(m, @"Import from CrossOver…", @selector(onImportGame:), @"i", cmd | shift, self);
+  nuiItem(m, @"Refresh Games", @selector(onRefresh:), @"r", cmd, self);
+  [m addItem:NSMenuItem.separatorItem];
+  nuiItem(m, @"Close Window", @selector(performClose:), @"w", cmd, nil);
+
+  nuiAddEditMenu(bar);
+
+  m = nuiSubmenu(bar, @"Game");
+  nuiItem(m, @"Play", @selector(onPlayGame:), @"\r", cmd, self);
+  nuiItem(m, @"Show Game in Finder", @selector(onShowGameFiles:), nil, 0, self);
+  [m addItem:NSMenuItem.separatorItem];
+  nuiItem(m, @"Open Control Panel", @selector(onOpenPanel:), @"p", cmd | opt, self);
+  nuiItem(m, @"Open Steam", @selector(onLaunchSteam:), @"s", cmd | opt, self);
+  [m addItem:NSMenuItem.separatorItem];
+  nuiItem(m, @"Stop Steam and Games…", @selector(onQuitWine:), @".", cmd, self);
+
+  m = nuiSubmenu(bar, @"Window");
+  nuiItem(m, @"Minimize", @selector(performMiniaturize:), @"m", cmd, nil);
+  nuiItem(m, @"Zoom", @selector(performZoom:), nil, 0, nil);
+  NSApp.windowsMenu = m;
+
+  m = nuiSubmenu(bar, @"Help");
+  nuiItem(m, @"NivoVK Guide", @selector(openWeb:), nil, 0, self).representedObject = @"https://github.com/nivogli/nivovk#readme";
+  nuiItem(m, @"Report a Problem", @selector(openWeb:), nil, 0, self).representedObject = @"https://github.com/nivogli/nivovk/issues";
+  nuiItem(m, @"Support NivoVK on Ko-fi", @selector(openWeb:), nil, 0, self).representedObject = @"https://ko-fi.com/nivogli";
+  NSApp.helpMenu = m;
+  NSApp.mainMenu = bar;
+}
+
+- (BOOL)canDo:(SEL)a {
+  BOOL busy = launching || stopping || askingStop;
+  if (a == @selector(onImportGame:)) return !importing && !scanningCrossOver;
+  if (a == @selector(onPlayGame:)) return btnPlay.enabled;
+  if (a == @selector(onLaunchSteam:) || a == @selector(onQuitWine:)) return !busy;
+  if (a == @selector(onShowGameFiles:)) return [self selectedGame] != nil;
+  if (a == @selector(onCheckUpdates:)) return !checkingUpdates && !updating && !restartNeeded;
+  return YES;
+}
+- (BOOL)validateMenuItem:(NSMenuItem *)i { return [self canDo:i.action]; }
+- (BOOL)validateToolbarItem:(NSToolbarItem *)i { return [self canDo:i.action]; }
+
+- (NSArray *)toolbarDefaultItemIdentifiers:(NSToolbar *)t {
+  (void)t;
+  return @[NSToolbarFlexibleSpaceItemIdentifier, NSToolbarToggleSidebarItemIdentifier, NSToolbarSidebarTrackingSeparatorItemIdentifier,
+           NSToolbarFlexibleSpaceItemIdentifier, kTbSteam, kTbPanel, kTbStop];
+}
+- (NSArray *)toolbarAllowedItemIdentifiers:(NSToolbar *)t { return [self toolbarDefaultItemIdentifiers:t]; }
+
+- (NSToolbarItem *)toolbar:(NSToolbar *)t itemForItemIdentifier:(NSToolbarItemIdentifier)k willBeInsertedIntoToolbar:(BOOL)f {
+  (void)t; (void)f;
+  NSToolbarItem *i = [[NSToolbarItem alloc] initWithItemIdentifier:k];
+  i.bordered = YES;
+  i.target = self;
+  if ([k isEqualToString:kTbSteam]) {
+    i.label = i.title = nivoSteamInstalled() ? @"Open Steam" : @"Install Steam";
+    i.toolTip = @"Open Steam to download, update or sign in";
+    i.action = @selector(onLaunchSteam:);
+  } else if ([k isEqualToString:kTbPanel]) {
+    i.label = @"Control Panel";
+    i.image = nuiSymbol(@"slider.horizontal.3", @"Control Panel");
+    i.toolTip = @"Open the control panel for upscaling, frame generation and colour";
+    i.action = @selector(onOpenPanel:);
+  } else {
+    i.label = @"Stop";
+    i.image = nuiSymbol(@"stop.fill", @"Stop Steam and games");
+    i.toolTip = @"Stop Steam and all games";
+    i.action = @selector(onQuitWine:);
+  }
+  return i;
+}
+
+// ---- Window ---------------------------------------------------------------------------------
+
+- (NSViewController *)sidebar {
+  tblGames = [[NSTableView alloc] init];
+  tblGames.style = NSTableViewStyleSourceList;
+  tblGames.headerView = nil;
+  tblGames.rowHeight = 32;
+  tblGames.allowsEmptySelection = YES;
+  NSTableColumn *col = [[NSTableColumn alloc] initWithIdentifier:@"name"];
+  [tblGames addTableColumn:col];
+  tblGames.columnAutoresizingStyle = NSTableViewFirstColumnOnlyAutoresizingStyle;
+  tblGames.dataSource = self;
+  tblGames.delegate = self;
+  tblGames.target = self;
+  tblGames.doubleAction = @selector(onRowDoubleClick:);
+  tblGames.accessibilityLabel = @"Games";
+  NSMenu *ctx = [[NSMenu alloc] init];
+  nuiItem(ctx, @"Show Game in Finder", @selector(onShowGameFiles:), nil, 0, self);
+  tblGames.menu = ctx;
+  NSScrollView *sc = [[NSScrollView alloc] init];
+  sc.documentView = tblGames;
+  sc.hasVerticalScroller = YES;
+  sc.drawsBackground = NO;
+  NSViewController *vc = [[NSViewController alloc] init];
+  vc.view = sc;
+  return vc;
+}
+
+- (NSViewController *)detail {
+  NSView *root = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 620, 620)];
+
+  // Header: artwork, name, state, Play
+  art = [[NivoArtView alloc] initWithFrame:NSZeroRect];
+  [art setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+  lbGame = nuiLabel(@"", 22, NSFontWeightBold, nil);
+  lbGame.lineBreakMode = NSLineBreakByTruncatingTail;
+  [lbGame setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+  lbStatus = nuiLabel(@"", 12, NSFontWeightRegular, NSColor.secondaryLabelColor);
+  lbStatus.lineBreakMode = NSLineBreakByTruncatingTail;
+  [lbStatus setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+  spin = [[NSProgressIndicator alloc] init];
+  spin.style = NSProgressIndicatorStyleSpinning;
+  spin.controlSize = NSControlSizeSmall;
+  spin.translatesAutoresizingMaskIntoConstraints = NO;
+  btnPlay = [NSButton buttonWithTitle:@"Play" target:self action:@selector(onPlayGame:)];
+  btnPlay.image = nuiSymbol(@"play.fill", nil);
+  btnPlay.imagePosition = NSImageLeading;
+  btnPlay.controlSize = NSControlSizeLarge;
+  btnPlay.keyEquivalent = @"\r";
+  btnPlay.translatesAutoresizingMaskIntoConstraints = NO;
+  NSView *gap = [[NSView alloc] init];
+  [gap setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+  NSStackView *names = nuiStack(NSUserInterfaceLayoutOrientationVertical, 2,
+    @[lbGame, nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 6, @[spin, lbStatus])]);
+  NSStackView *head = nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 12, @[names, gap, btnPlay]);
+
+  // Display
+  segHud = [NSSegmentedControl segmentedControlWithLabels:@[@"Off", @"FPS", @"Full"] trackingMode:NSSegmentSwitchTrackingSelectOne
+                                                   target:self action:@selector(onOptionChanged:)];
+  swRetina = [self makeSwitch];
+  swHdr = [self makeSwitch];
+  NSView *gDisplay = [self groupWithRows:@[
+    [self rowTitle:@"Full Retina resolution" caption:nuiCaption(@"Lets the game use every pixel. Turn it off for more speed.") control:swRetina],
+    [self rowTitle:@"HDR" caption:nuiCaption(@"Also turn on HDR in the game's own settings.") control:swHdr],
+    [self rowTitle:@"Performance overlay" caption:nuiCaption(@"Shift-F9 shows or hides it while you play.") control:segHud],
+  ]];
+
+  // Performance
+  swDlss = [self makeSwitch];
+  swMako = [self makeSwitch];
+  btnGetMako = [NSButton buttonWithTitle:@"Get…" target:self action:@selector(onGetMako:)];
+  capDlss = nuiCaption(@"Runs the game's DLSS option on MetalFX or FSR 4. Keep it off in games with anti-cheat.");
+  capMako = nuiCaption(@"Adds frames for smoother motion. Choose 2× or 4× in the control panel.");
+  NSView *gPerf = [self groupWithRows:@[
+    [self rowTitle:@"DLSS upscaling" caption:capDlss control:swDlss],
+    [self rowTitle:@"MAKO frame generation" caption:capMako
+           control:nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 0, @[swMako, btnGetMako])],
+  ]];
+  swMako.accessibilityLabel = @"MAKO frame generation";
+
+  // Compatibility
+  popGfx = [self makePopup:@[@"Automatic", @"D3DMetal 4", @"WineD3D", @"Mach9's own driver"]];
+  popCompiler = [self makePopup:@[@"Standard (MSL)", @"Fast (AIR)"]];
+  popCpu = [self makePopup:@[@"FEX", @"CrossArch"]];
+  capGfx = nuiCaption(@"");
+  capCompiler = nuiCaption(@"");
+  capCpu = nuiCaption(@"");
+  tfArgs = [[NSTextField alloc] init];
+  tfArgs.placeholderString = @"-vulkan";
+  tfArgs.delegate = self;
+  [tfArgs.widthAnchor constraintEqualToConstant:190].active = YES;
+  NSView *gCompat = [self groupWithRows:@[
+    [self rowTitle:@"Graphics" caption:capGfx control:popGfx],
+    [self rowTitle:@"Shader compiler" caption:capCompiler control:popCompiler],
+    [self rowTitle:@"Processor translation" caption:capCpu control:popCpu],
+    [self rowTitle:@"Launch arguments" caption:nil control:tfArgs],
+  ]];
+
+  NSStackView *s = nuiStack(NSUserInterfaceLayoutOrientationVertical, 8, @[
+    art, head,
+    nuiLabel(@"Display", 13, NSFontWeightSemibold, nil), gDisplay,
+    nuiLabel(@"Performance", 13, NSFontWeightSemibold, nil), gPerf,
+    nuiLabel(@"Compatibility", 13, NSFontWeightSemibold, nil), gCompat,
+  ]);
+  [s setCustomSpacing:16 afterView:art];
+  [s setCustomSpacing:20 afterView:head];
+  [s setCustomSpacing:20 afterView:gDisplay];
+  [s setCustomSpacing:20 afterView:gPerf];
+
+  NivoFlippedView *doc = [[NivoFlippedView alloc] init];
+  doc.translatesAutoresizingMaskIntoConstraints = NO;
+  [doc addSubview:s];
+  NSScrollView *sc = [[NSScrollView alloc] init];
+  sc.translatesAutoresizingMaskIntoConstraints = NO;
+  sc.drawsBackground = NO;
+  sc.hasVerticalScroller = YES;
+  sc.documentView = doc;
+  detailPane = sc;
+  [root addSubview:sc];
+
+  // No games yet
+  NSImageView *icon = [NSImageView imageViewWithImage:nuiSymbol(@"gamecontroller", nil)];
+  icon.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:48 weight:NSFontWeightLight];
+  icon.contentTintColor = NSColor.tertiaryLabelColor;
+  lbEmptyTitle = nuiLabel(@"", 20, NSFontWeightSemibold, nil);
+  lbEmptyText = nuiCaption(@"");
+  lbEmptyText.font = [NSFont systemFontOfSize:13];
+  lbEmptyText.alignment = NSTextAlignmentCenter;
+  btnEmpty = [NSButton buttonWithTitle:@"" target:self action:@selector(onLaunchSteam:)];
+  btnEmpty.controlSize = NSControlSizeLarge;
+  NSStackView *e = nuiStack(NSUserInterfaceLayoutOrientationVertical, 10, @[icon, lbEmptyTitle, lbEmptyText, btnEmpty]);
+  e.alignment = NSLayoutAttributeCenterX;
+  [e setCustomSpacing:18 afterView:lbEmptyText];
+  emptyPane = e;
+  [root addSubview:e];
+
+  NSLayoutConstraint *fill = [s.widthAnchor constraintEqualToAnchor:doc.widthAnchor constant:-40];
+  fill.priority = NSLayoutPriorityDefaultHigh;
+  NSMutableArray *c = [@[
+    [sc.leadingAnchor constraintEqualToAnchor:root.leadingAnchor],
+    [sc.trailingAnchor constraintEqualToAnchor:root.trailingAnchor],
+    [sc.topAnchor constraintEqualToAnchor:root.topAnchor],
+    [sc.bottomAnchor constraintEqualToAnchor:root.bottomAnchor],
+    [doc.leadingAnchor constraintEqualToAnchor:sc.contentView.leadingAnchor],
+    [doc.trailingAnchor constraintEqualToAnchor:sc.contentView.trailingAnchor],
+    [doc.topAnchor constraintEqualToAnchor:sc.contentView.topAnchor],
+    [s.topAnchor constraintEqualToAnchor:doc.topAnchor constant:16],
+    [s.bottomAnchor constraintEqualToAnchor:doc.bottomAnchor constant:-20],
+    [s.centerXAnchor constraintEqualToAnchor:doc.centerXAnchor],
+    [s.widthAnchor constraintLessThanOrEqualToConstant:720],
+    fill,
+    [art.heightAnchor constraintEqualToAnchor:art.widthAnchor multiplier:0.26],
+    [btnPlay.widthAnchor constraintGreaterThanOrEqualToConstant:104],
+    [e.centerXAnchor constraintEqualToAnchor:root.centerXAnchor],
+    [e.centerYAnchor constraintEqualToAnchor:root.centerYAnchor],
+    [lbEmptyText.widthAnchor constraintEqualToConstant:340],
+  ] mutableCopy];
+  for (NSView *v in @[art, head, gDisplay, gPerf, gCompat]) [c addObject:[v.widthAnchor constraintEqualToAnchor:s.widthAnchor]];
+  [NSLayoutConstraint activateConstraints:c];
+
+  NSViewController *vc = [[NSViewController alloc] init];
+  vc.view = root;
+  return vc;
+}
+
+- (void)applicationDidFinishLaunching:(NSNotification *)n {
+  (void)n;
+  nivoEnsureDirs();
+  cfg = nivoLoadConfig();
+  addonBusy = [NSMutableDictionary dictionary];
+  icons = [NSMutableDictionary dictionary];
+  heroes = [[NSCache alloc] init];
+  heroes.countLimit = 6;
+  NSImage *appIcon = nuiAppIcon(nivoFindAsset(@"nivovk-icon.png"));
+  if (appIcon) NSApp.applicationIconImage = appIcon;
+  [self buildMenus];
+
+  NSSplitViewController *split = [[NSSplitViewController alloc] init];
+  NSSplitViewItem *side = [NSSplitViewItem sidebarWithViewController:[self sidebar]];
+  side.minimumThickness = 190;
+  side.maximumThickness = 320;
+  side.canCollapse = YES;
+  NSSplitViewItem *main = [NSSplitViewItem splitViewItemWithViewController:[self detail]];
+  main.minimumThickness = 520;
+  [split addSplitViewItem:side];
+  [split addSplitViewItem:main];
+
+  win = [NSWindow windowWithContentViewController:split];
+  win.styleMask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable |
+                  NSWindowStyleMaskResizable | NSWindowStyleMaskFullSizeContentView;
+  win.title = @"NivoVK";
+  win.releasedWhenClosed = NO;
+  win.toolbarStyle = NSWindowToolbarStyleUnified;
+  win.contentMinSize = NSMakeSize(740, 460);
+  NSToolbar *tb = [[NSToolbar alloc] initWithIdentifier:@"main"];
+  tb.delegate = self;
+  tb.displayMode = NSToolbarDisplayModeIconOnly;
+  win.toolbar = tb;
+  [win setContentSize:NSMakeSize(860, 780)];
+  [win center];
+  [win setFrameAutosaveName:@"NivoVKLauncher"];
+  split.splitView.autosaveName = @"NivoVKLauncherSplit";
+
+  [self refreshAddons];
+  [self showGames:nivoScanSteamGames() icons:@{} selecting:nil automatic:NO];   // at once; the icons follow
+  [self refreshGamesSelecting:nil automatic:YES];
+  [win makeFirstResponder:tblGames];
+  [win makeKeyAndOrderFront:nil];
+  [NSApp activateIgnoringOtherApps:YES];
+
+  stateTimer = [NSTimer scheduledTimerWithTimeInterval:3 repeats:YES block:^(NSTimer *t) { (void)t; [self pollState]; }];
+  stateTimer.tolerance = 1;
+  [self pollState];
+  [self performSelector:@selector(offerAddons) withObject:nil afterDelay:0.4];   // once the window is on screen
+
+  BOOL autoCheck = cfg[@"auto_check_updates"] == nil || [cfg[@"auto_check_updates"] boolValue];
+  if (autoCheck && NSDate.date.timeIntervalSince1970 - [cfg[@"last_update_check"] doubleValue] >= 86400.0) [self checkForUpdates:NO];
+}
+
+// A download that finished in Steam shows up when the user comes back, without a refresh button.
+- (void)applicationDidBecomeActive:(NSNotification *)n {
+  (void)n;
+  if (!win) return;
+  [self refreshGamesSelecting:nil automatic:YES];
+  for (NSToolbarItem *i in win.toolbar.items)
+    if ([i.itemIdentifier isEqualToString:kTbSteam]) i.label = i.title = nivoSteamInstalled() ? @"Open Steam" : @"Install Steam";
+  [self pollState];
+}
+
+- (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app { (void)app; return YES; }
+
+- (BOOL)hasUnfinishedWork { return updating || importing || addonBusy.count; }
+
+// Quitting kills a download or an import half way: ask first.
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)app {
+  (void)app;
+  if (![self hasUnfinishedWork]) return NSTerminateNow;
+  NSAlert *al = [[NSAlert alloc] init];
+  al.messageText = importing ? @"A game is still being imported" : @"An installation is still running";
+  al.informativeText = @"If you quit now, you have to start it again.";
+  [al addButtonWithTitle:@"Keep Open"];
+  [al addButtonWithTitle:@"Quit"].hasDestructiveAction = YES;
+  if ([al runModal] != NSAlertFirstButtonReturn) return NSTerminateNow;
+  [win makeKeyAndOrderFront:nil];   // closing the window is what asked to quit
+  return NSTerminateCancel;
+}
+
+@end

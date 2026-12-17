@@ -1,14 +1,15 @@
-// NivoVK Panel — Slim floating dark macOS live control HUD
+// NivoVK Panel — small floating control window for the running game
 // Copyright 2026 Sercan Firat (Nivogli) · SPDX-License-Identifier: Apache-2.0
 //
-// Controls (zero preset bar, zero dev/debug bloat):
+// Rows that do not apply (MAKO options, NivoANE sliders, LUT strength) are hidden, and the window
+// grows and shrinks with them. Controls:
 //   - Upscaler:         MetalFX | FSR 4.1.2 (unlocked after Get FSR 4… in the Launcher)
 //   - Frame Gen:        Off | MFX 2× | ANR 2× | MAKO FG (MAKO FG by Eugenio Segala, optional download)
 //   - Open NivoANE v1.0: Off | On + Strength, Tone, GI/AO, Specular
 //   - Color & Clarity:  Saturation, Contrast, Detail (+ Reset)
 //   - LUT (.cube):      Picker + Open Folder + Strength
 
-#import <Cocoa/Cocoa.h>
+#import "nivo_ui_kit.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,8 +21,24 @@
 - (void)cancelOperation:(id)sender { (void)sender; /* Ignore Esc so it never closes the panel */ }
 @end
 
+// Double-click puts a slider back to its default.
+@interface NivoSlider : NSSlider
+@property(nonatomic) double defaultValue;
+@end
+@implementation NivoSlider
+- (void)mouseDown:(NSEvent *)e {
+  if (e.clickCount == 2) { self.doubleValue = _defaultValue; [self sendAction:self.action to:self.target]; }
+  else [super mouseDown:e];
+}
+@end
+
 @interface NivoPanelController : NSObject <NSApplicationDelegate, NSWindowDelegate> {
   NSPanel *win;
+  NSStackView *stack, *rowsMako, *rowsAne, *rowLutStr;
+  NSTextField *lbGame;
+  NSImageView *ivGame;
+  NSButton *btnReset, *btnResetAne;
+  NSString *activeApp;   // app id of the game the panel controls
   NSString *ctrlPath;
   NSString *lutDir;
   NSString *backendPath;
@@ -33,7 +50,9 @@
   BOOL hasMako;  // MAKO FG by Eugenio Segala (optional macOS runtime in Application Support/NivoVK/mako-fg)
 
   NSButton *btnPin;
-  NSSegmentedControl *segUpscaler, *segFg, *segMakoFactor, *segMakoFlow, *segMakoPeriod, *segAneMode;
+  NSSegmentedControl *segUpscaler, *segMakoFactor, *segMakoFlow;
+  NSPopUpButton *popFg, *popMakoPeriod;
+  NSSwitch *swAne;
   NSSlider *slStr, *slTone, *slGi, *slSpec;
   NSSlider *slSat, *slCon, *slDet;
   NSPopUpButton *popLut;
@@ -53,24 +72,74 @@
 
 @implementation NivoPanelController
 
-- (NSTextField *)makeLabel:(NSString *)txt frame:(NSRect)f align:(NSTextAlignment)al size:(CGFloat)sz bold:(BOOL)b {
-  NSTextField *t = [[NSTextField alloc] initWithFrame:f];
-  t.stringValue = txt; t.editable = NO; t.selectable = NO; t.bezeled = NO; t.drawsBackground = NO;
-  t.alignment = al;
-  t.font = b ? [NSFont boldSystemFontOfSize:sz] : [NSFont monospacedDigitSystemFontOfSize:sz weight:NSFontWeightRegular];
-  t.textColor = b ? [NSColor colorWithWhite:0.93 alpha:1.0] : [NSColor colorWithWhite:0.78 alpha:1.0];
-  return t;
+// A label on the left, a control that fills the rest.
+- (NSStackView *)row:(NSString *)title control:(NSView *)c {
+  NSTextField *t = nuiLabel(title, 12, NSFontWeightRegular, nil);
+  [t.widthAnchor constraintEqualToConstant:88].active = YES;
+  c.accessibilityLabel = title;
+  [c setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+  return nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 8, @[t, c]);
 }
 
-- (void)addSliderRow:(NSView *)v y:(CGFloat)y title:(NSString *)title min:(double)mn max:(double)mx val:(double)val tag:(NSInteger)tag slider:(NSSlider * __strong *)outS label:(NSTextField * __strong *)outL {
-  [v addSubview:[self makeLabel:title frame:NSMakeRect(14, y + 2, 102, 16) align:NSTextAlignmentLeft size:11 bold:NO]];
-  NSSlider *sl = [[NSSlider alloc] initWithFrame:NSMakeRect(118, y + 1, 178, 18)];
-  sl.minValue = mn; sl.maxValue = mx; sl.doubleValue = val; sl.continuous = YES; sl.controlSize = NSControlSizeSmall;
-  sl.target = self; sl.action = @selector(onChanged:); sl.tag = tag;
-  [v addSubview:sl];
-  NSTextField *lb = [self makeLabel:@"" frame:NSMakeRect(300, y + 2, 46, 16) align:NSTextAlignmentRight size:11 bold:NO];
-  [v addSubview:lb];
+- (NSStackView *)sliderRow:(NSString *)title min:(double)mn max:(double)mx val:(double)val help:(NSString *)help
+                    slider:(NSSlider * __strong *)outS label:(NSTextField * __strong *)outL {
+  NivoSlider *sl = [[NivoSlider alloc] init];
+  sl.minValue = mn; sl.maxValue = mx; sl.doubleValue = sl.defaultValue = val;
+  sl.continuous = YES; sl.controlSize = NSControlSizeSmall;
+  sl.target = self; sl.action = @selector(onChanged:);
+  sl.toolTip = [help stringByAppendingString:@" Double-click to reset."];
+  NSTextField *lb = nuiLabel(@"", 11, NSFontWeightRegular, NSColor.secondaryLabelColor);
+  lb.font = [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightRegular];
+  lb.alignment = NSTextAlignmentRight;
+  [lb.widthAnchor constraintEqualToConstant:36].active = YES;
+  NSStackView *r = [self row:title control:sl];
+  [r addArrangedSubview:lb];
   *outS = sl; *outL = lb;
+  return r;
+}
+
+- (NSSegmentedControl *)segments:(NSArray<NSString *> *)labels {
+  NSSegmentedControl *s = [NSSegmentedControl segmentedControlWithLabels:labels trackingMode:NSSegmentSwitchTrackingSelectOne
+                                                                  target:self action:@selector(onChanged:)];
+  s.controlSize = NSControlSizeSmall;
+  s.segmentDistribution = NSSegmentDistributionFillEqually;
+  s.selectedSegment = 0;
+  return s;
+}
+
+- (NSPopUpButton *)popup:(NSArray<NSString *> *)titles {
+  NSPopUpButton *p = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+  p.controlSize = NSControlSizeSmall;
+  p.font = [NSFont systemFontOfSize:[NSFont systemFontSizeForControlSize:NSControlSizeSmall]];
+  p.autoenablesItems = NO;
+  [p addItemsWithTitles:titles];
+  p.target = self; p.action = @selector(onChanged:);
+  [p setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+  return p;
+}
+
+- (NSButton *)iconButton:(NSString *)symbol help:(NSString *)help action:(SEL)a {
+  NSButton *b = [NSButton buttonWithImage:nuiSymbol(symbol, help) target:self action:a];
+  b.bordered = NO;
+  b.contentTintColor = NSColor.secondaryLabelColor;
+  b.toolTip = help;
+  b.accessibilityLabel = help;
+  return b;
+}
+
+- (NSStackView *)header:(NSString *)title accessories:(NSArray<NSView *> *)views {
+  NSView *gap = [[NSView alloc] init];
+  [gap setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+  NSStackView *s = nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 6, @[nuiLabel(title, 12, NSFontWeightSemibold, nil), gap]);
+  for (NSView *v in views) [s addArrangedSubview:v];
+  return s;
+}
+
+- (NSView *)line {
+  NSBox *b = [[NSBox alloc] init];
+  b.boxType = NSBoxSeparator;
+  b.translatesAutoresizingMaskIntoConstraints = NO;
+  return b;
 }
 
 - (void)seedDefaultLuts {
@@ -131,36 +200,53 @@
   // Only Mach9 Stock KK swaps out NivoVK's KosmicKrisp; D3DMetal 4 / WineD3D only override DirectX,
   // so Vulkan games (and dual-API games running Vulkan) still use NivoVK KosmicKrisp live controls.
   BOOL kkActive = ![activeBackend isEqualToString:@"mach9_kk"];
-  BOOL isD3dMetal = [activeBackend isEqualToString:@"d3dmetal"];
-  segUpscaler.enabled = kkActive;
-  segFg.enabled = kkActive;
-  segAneMode.enabled = kkActive;
-  popLut.enabled = kkActive;
-  slSat.enabled = kkActive;
-  slCon.enabled = kkActive;
-  slDet.enabled = kkActive;
+  for (NSControl *c in @[segUpscaler, popFg, segMakoFactor, segMakoFlow, popMakoPeriod, swAne, popLut, slStr, slTone, slGi,
+                         slSpec, slSat, slCon, slDet, slLutStr, btnReset, btnResetAne]) c.enabled = kkActive;
+  [segUpscaler setEnabled:kkActive && hasFsr4 forSegment:1];
 
-  BOOL aneOn = kkActive && (segAneMode.selectedSegment == 1);
-  slStr.enabled = aneOn; slTone.enabled = aneOn; slGi.enabled = aneOn; slSpec.enabled = aneOn;
-  BOOL makoOn = kkActive && (segFg.selectedSegment == 3 && hasMako);
-  segMakoFactor.enabled = makoOn;
-  segMakoFlow.enabled   = makoOn;
-  segMakoPeriod.enabled = makoOn;
-  BOOL lutOn = kkActive && (popLut.indexOfSelectedItem > 0);
-  slLutStr.enabled = lutOn;
+  rowsMako.hidden = !(popFg.indexOfSelectedItem == 3 && hasMako);
+  rowsAne.hidden = btnResetAne.hidden = (swAne.state != NSControlStateValueOn);
+  if (!btnResetAne.hidden)
+    btnResetAne.hidden = slStr.doubleValue == 1.0 && slTone.doubleValue == 1.0 && slGi.doubleValue == 1.0 && slSpec.doubleValue == 1.0;
+  btnReset.hidden = slSat.doubleValue == 1.0 && slCon.doubleValue == 1.0 && slDet.doubleValue == 1.0;
+  rowLutStr.hidden = popLut.indexOfSelectedItem <= 0;
 
-  if (!kkActive) {
-    win.title = @"NivoVK Panel — Mach9 Stock KK (Inactive)";
-    lbStatus.stringValue = @"Mach9 Stock KK — NivoVK hooks disabled";
-    lbStatus.textColor = [NSColor colorWithRed:0.95 green:0.72 blue:0.35 alpha:1.0];
-  } else if (isD3dMetal) {
-    win.title = @"NivoVK Panel (D3DMetal 4 / Vulkan)";
-    lbStatus.stringValue = @"D3DMetal 4 · FSR 4 + MAKO FG + NivoANE active";
-    lbStatus.textColor = [NSColor colorWithRed:0.95 green:0.78 blue:0.42 alpha:1.0];
-  } else {
-    win.title = @"NivoVK Panel";
-    lbStatus.textColor = [NSColor colorWithWhite:0.58 alpha:1.0];
-  }
+  lbStatus.hidden = kkActive;
+  lbStatus.stringValue = kkActive ? @"" : @"This game uses Mach9's own driver, so these controls have no effect.";
+  [self fitWindow];
+}
+
+// Keep the top edge where the user put it while rows appear and disappear.
+- (void)fitWindow {
+  [stack layoutSubtreeIfNeeded];
+  CGFloat h = ceil(stack.fittingSize.height);
+  NSRect f = win.frame, want = [win frameRectForContentRect:NSMakeRect(0, 0, win.contentView.frame.size.width, h)];
+  if (fabs(f.size.height - want.size.height) < 0.5) return;
+  f.origin.y += f.size.height - want.size.height;
+  f.size.height = want.size.height;
+  [win setFrame:f display:YES animate:win.visible && !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion];
+}
+
+// The name and icon of the game whose settings these are.
+- (void)loadGameIfChanged {
+  NSString *app = [[NSString stringWithContentsOfFile:activeAppPath encoding:NSUTF8StringEncoding error:nil]
+                    stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
+  if ([app isEqualToString:activeApp ?: @"?"]) return;
+  activeApp = app;
+  NSString *steam = [activeAppPath.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"prefix/drive_c/Program Files (x86)/Steam"];
+  NSString *acf = app.length ? [NSString stringWithContentsOfFile:[steam stringByAppendingFormat:@"/steamapps/appmanifest_%@.acf", app]
+                                                         encoding:NSUTF8StringEncoding error:nil] : nil;
+  NSString *name = nil;
+  NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"\"name\"\\s+\"([^\"]+)\"" options:0 error:nil];
+  NSTextCheckingResult *m = acf ? [re firstMatchInString:acf options:0 range:NSMakeRange(0, acf.length)] : nil;
+  if (m) name = [acf substringWithRange:[m rangeAtIndex:1]];
+  lbGame.stringValue = name ?: @"All games";
+  NSImage *icon = nil;
+  NSString *dir = [steam stringByAppendingFormat:@"/appcache/librarycache/%@", app];
+  if (app.length)
+    for (NSString *f in [NSFileManager.defaultManager contentsOfDirectoryAtPath:dir error:nil])
+      if (f.length == 44 && [f hasSuffix:@".jpg"]) icon = [[NSImage alloc] initWithContentsOfFile:[dir stringByAppendingPathComponent:f]];
+  ivGame.image = icon ?: nuiSymbol(@"gamecontroller", nil);
 }
 
 - (void)loadBackendIfChanged {
@@ -192,7 +278,7 @@
     NSString *k = [line substringToIndex:eq.location];
     NSString *val = [line substringFromIndex:eq.location + 1];
 
-    if ([k isEqualToString:@"mode"]) segAneMode.selectedSegment = [val isEqualToString:@"on"] ? 1 : 0;
+    if ([k isEqualToString:@"mode"]) swAne.state = [val isEqualToString:@"on"] ? NSControlStateValueOn : NSControlStateValueOff;
     else if ([k isEqualToString:@"upscaler"]) segUpscaler.selectedSegment = ([val isEqualToString:@"fsr4"] && hasFsr4) ? 1 : 0;
     else if ([k isEqualToString:@"fg"]) fgOn = ([val isEqualToString:@"on"] || val.intValue != 0);
     else if ([k isEqualToString:@"fg_engine"]) fgEngVal = val;
@@ -201,7 +287,7 @@
       double fv = val.doubleValue;
       segMakoFlow.selectedSegment = (fv < 0.65) ? 0 : ((fv < 0.90) ? 1 : 2);
     }
-    else if ([k isEqualToString:@"mako_period"]) segMakoPeriod.selectedSegment = MIN(3, MAX(0, val.intValue - 1));
+    else if ([k isEqualToString:@"mako_period"]) [popMakoPeriod selectItemAtIndex:MIN(3, MAX(0, val.intValue - 1))];
     else if ([k isEqualToString:@"strength"]) slStr.doubleValue = MIN(1.0, MAX(0.0, val.doubleValue));
     else if ([k isEqualToString:@"vx_tone"])  slTone.doubleValue = MIN(1.5, MAX(0.0, val.doubleValue));
     else if ([k isEqualToString:@"vx_gi"])    slGi.doubleValue = MIN(1.5, MAX(0.0, val.doubleValue));
@@ -216,10 +302,10 @@
       slLutStr.doubleValue = MIN(1.0, MAX(0.0, val.doubleValue));
     }
   }
-  if (!fgOn) segFg.selectedSegment = 0;
-  else if ([fgEngVal isEqualToString:@"mako"] && hasMako) segFg.selectedSegment = 3;
-  else if ([fgEngVal isEqualToString:@"anr"] && hasAnr) segFg.selectedSegment = 2;
-  else segFg.selectedSegment = 1;
+  if (!fgOn) [popFg selectItemAtIndex:0];
+  else if ([fgEngVal isEqualToString:@"mako"] && hasMako) [popFg selectItemAtIndex:3];
+  else if ([fgEngVal isEqualToString:@"anr"] && hasAnr) [popFg selectItemAtIndex:2];
+  else [popFg selectItemAtIndex:1];
   [self updateLabels];
   loading = NO;
 }
@@ -231,20 +317,20 @@
   NSString *dir = [ctrlPath stringByDeletingLastPathComponent];
   [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
 
-  BOOL fgOn = (segFg.selectedSegment > 0);
+  BOOL fgOn = (popFg.indexOfSelectedItem > 0);
   NSString *fgEng = @"metalfx";
-  if (segFg.selectedSegment == 3 && hasMako) fgEng = @"mako";
-  else if (segFg.selectedSegment == 2 && hasAnr) fgEng = @"anr";
+  if (popFg.indexOfSelectedItem == 3 && hasMako) fgEng = @"mako";
+  else if (popFg.indexOfSelectedItem == 2 && hasAnr) fgEng = @"anr";
   NSString *upscaler = (segUpscaler.selectedSegment == 1 && hasFsr4) ? @"fsr4" : @"metalfx";
   NSInteger li = popLut.indexOfSelectedItem;
   NSString *lval = (li >= 0 && li < (NSInteger)lutNames.count) ? lutNames[li] : @"off";
   static const double kMakoFlows[3] = {0.50, 0.80, 1.00};
   double mflow = (segMakoFlow.selectedSegment >= 0 && segMakoFlow.selectedSegment < 3) ? kMakoFlows[segMakoFlow.selectedSegment] : 0.50;
   int mfactor = (segMakoFactor.selectedSegment == 1) ? 4 : 2;
-  int mperiod = (int)(segMakoPeriod.selectedSegment + 1);
+  int mperiod = (int)(popMakoPeriod.indexOfSelectedItem + 1);
 
   NSMutableString *out = [NSMutableString string];
-  [out appendFormat:@"mode=%@\n", segAneMode.selectedSegment == 1 ? @"on" : @"off"];
+  [out appendFormat:@"mode=%@\n", swAne.state == NSControlStateValueOn ? @"on" : @"off"];
   [out appendString:@"model=open-ane6\n"];
   [out appendFormat:@"upscaler=%@\n", upscaler];
   [out appendFormat:@"fg_engine=%@\n", fgEng];
@@ -278,31 +364,24 @@
     if (stat(ctrlPath.UTF8String, &st) == 0) {
       lastIno = st.st_ino; lastMtSec = st.st_mtimespec.tv_sec; lastMtNsec = st.st_mtimespec.tv_nsec;
     }
-    NSString *fgTxt = @"FG Off";
-    if (fgOn) {
-      if ([fgEng isEqualToString:@"mako"])
-        fgTxt = (mfactor == 4) ? @"MAKO 4×" : @"MAKO 2×";
-      else
-        fgTxt = [fgEng isEqualToString:@"anr"] ? @"ANR 2×" : @"MFX 2×";
-    }
-    lbStatus.stringValue = [NSString stringWithFormat:@"%@ · %@ · NivoANE %@",
-                            [upscaler isEqualToString:@"fsr4"] ? @"FSR 4.1.2" : @"MetalFX",
-                            fgTxt,
-                            segAneMode.selectedSegment == 1 ? @"ON" : @"OFF"];
   }
 }
 
-- (void)onChanged:(id)sender { (void)sender; [self writeCtrl]; }
+- (void)onChanged:(id)sender {
+  // A LUT at strength 0 looks like it does not work: start a newly chosen one at full strength.
+  if (sender == popLut && popLut.indexOfSelectedItem > 0 && slLutStr.doubleValue == 0.0) slLutStr.doubleValue = 1.0;
+  [self writeCtrl];
+}
 
 - (void)onResetColor:(id)sender {
   (void)sender;
-  slStr.doubleValue = 1.0;
-  slTone.doubleValue = 1.0;
-  slGi.doubleValue = 1.0;
-  slSpec.doubleValue = 1.0;
-  slSat.doubleValue = 1.0;
-  slCon.doubleValue = 1.0;
-  slDet.doubleValue = 1.0;
+  slSat.doubleValue = slCon.doubleValue = slDet.doubleValue = 1.0;
+  [self writeCtrl];
+}
+
+- (void)onResetAne:(id)sender {
+  (void)sender;
+  slStr.doubleValue = slTone.doubleValue = slGi.doubleValue = slSpec.doubleValue = 1.0;
   [self writeCtrl];
 }
 
@@ -317,9 +396,39 @@
   [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:@"https://ko-fi.com/nivogli"]];
 }
 
+- (void)applyPin {
+  BOOL on = ![NSUserDefaults.standardUserDefaults boolForKey:@"NivoPanelUnpinned"];
+  win.level = on ? NSFloatingWindowLevel : NSNormalWindowLevel;
+  btnPin.image = nuiSymbol(on ? @"pin.fill" : @"pin", @"Keep on top");
+  btnPin.contentTintColor = on ? NSColor.controlAccentColor : NSColor.secondaryLabelColor;
+  btnPin.toolTip = on ? @"Stays above the game. Click to let it go behind." : @"Click to keep it above the game.";
+  btnPin.accessibilityValue = on ? @"On" : @"Off";
+}
+
 - (void)onPin:(id)sender {
   (void)sender;
-  win.level = (btnPin.state == NSControlStateValueOn) ? NSFloatingWindowLevel : NSNormalWindowLevel;
+  NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+  [d setBool:![d boolForKey:@"NivoPanelUnpinned"] forKey:@"NivoPanelUnpinned"];
+  [self applyPin];
+}
+
+// A LUT copied into the folder shows up when the list is opened.
+- (void)menuNeedsUpdate:(NSMenu *)menu { (void)menu; [self scanLuts]; }
+
+- (void)buildMenus {
+  NSMenu *bar = [[NSMenu alloc] init];
+  const NSEventModifierFlags cmd = NSEventModifierFlagCommand;
+  NSMenu *m = nuiSubmenu(bar, @"NivoVK");
+  nuiAddHideItems(m);
+  [m addItem:NSMenuItem.separatorItem];
+  nuiItem(m, @"Quit NivoVK Panel", @selector(terminate:), @"q", cmd, NSApp);
+  m = nuiSubmenu(bar, @"Window");
+  nuiItem(m, @"Minimize", @selector(performMiniaturize:), @"m", cmd, nil);
+  nuiItem(m, @"Close", @selector(performClose:), @"w", cmd, nil);
+  NSApp.windowsMenu = m;
+  m = nuiSubmenu(bar, @"Help");
+  nuiItem(m, @"Support NivoVK on Ko-fi", @selector(onOpenSupport:), nil, 0, self);
+  NSApp.mainMenu = bar;
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
@@ -364,147 +473,120 @@
                        : [support stringByAppendingPathComponent:@"mako-fg/MAKOFGHost.xpc/Contents/MacOS/mako-fg-host"];
   hasMako = [[NSFileManager defaultManager] isExecutableFileAtPath:makoHost];
 
-  const CGFloat W = 360.0, H = 508.0;
-  win = [[NivoStickyPanel alloc] initWithContentRect:NSMakeRect(80, 320, W, H)
-                                           styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskUtilityWindow | NSWindowStyleMaskNonactivatingPanel)
+  const CGFloat W = 320.0;
+  win = [[NivoStickyPanel alloc] initWithContentRect:NSMakeRect(80, 320, W, 400)
+                                           styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskUtilityWindow | NSWindowStyleMaskNonactivatingPanel | NSWindowStyleMaskFullSizeContentView)
                                              backing:NSBackingStoreBuffered defer:NO];
   win.title = @"NivoVK Panel";
-  win.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
-  win.backgroundColor = [NSColor colorWithRed:0.11 green:0.11 blue:0.13 alpha:0.96];
-  win.level = NSFloatingWindowLevel;
+  win.titleVisibility = NSWindowTitleHidden;
+  win.titlebarAppearsTransparent = YES;
+  win.movableByWindowBackground = YES;
   win.hidesOnDeactivate = NO;
   win.floatingPanel = YES;
   win.becomesKeyOnlyIfNeeded = YES;
   win.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
   win.delegate = self;
+  // Always dark, like the system's own controls over video and games: it sits on top of a game.
+  win.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+  NSVisualEffectView *glass = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, W, 400)];
+  glass.material = NSVisualEffectMaterialHUDWindow;
+  glass.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+  glass.state = NSVisualEffectStateActive;   // the game is the active app, not the panel
+  win.contentView = glass;
 
-  NSView *v = win.contentView;
-  CGFloat y = H - 30.0;
+  // Which game, and the pin
+  ivGame = [NSImageView imageViewWithImage:nuiSymbol(@"gamecontroller", nil)];
+  ivGame.wantsLayer = YES;
+  ivGame.layer.cornerRadius = 4;
+  ivGame.layer.masksToBounds = YES;
+  [ivGame.widthAnchor constraintEqualToConstant:18].active = YES;
+  [ivGame.heightAnchor constraintEqualToConstant:18].active = YES;
+  lbGame = nuiLabel(@"", 13, NSFontWeightSemibold, nil);
+  lbGame.lineBreakMode = NSLineBreakByTruncatingTail;
+  [lbGame setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+  [lbGame setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+  btnPin = [self iconButton:@"pin.fill" help:@"Keep on top" action:@selector(onPin:)];
+  NSStackView *head = nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 6, @[ivGame, lbGame, btnPin]);
+  lbStatus = nuiCaption(@"");
+  lbStatus.textColor = NSColor.systemOrangeColor;
 
-  // Header: Upscaler & Frame Gen + Pin
-  [v addSubview:[self makeLabel:@"Upscaler & Frame Gen" frame:NSMakeRect(14, y, 220, 16) align:NSTextAlignmentLeft size:11 bold:YES]];
-  btnPin = [[NSButton alloc] initWithFrame:NSMakeRect(W - 62, y - 2, 50, 20)];
-  btnPin.buttonType = NSButtonTypeSwitch; btnPin.title = @"Pin"; btnPin.state = NSControlStateValueOn;
-  btnPin.controlSize = NSControlSizeSmall; btnPin.target = self; btnPin.action = @selector(onPin:);
-  [v addSubview:btnPin];
-
-  y -= 28;
-  [v addSubview:[self makeLabel:@"Upscaler" frame:NSMakeRect(14, y + 3, 100, 16) align:NSTextAlignmentLeft size:11 bold:NO]];
-  segUpscaler = [NSSegmentedControl segmentedControlWithLabels:@[@"MetalFX", @"FSR 4.1.2"]
-                                                  trackingMode:NSSegmentSwitchTrackingSelectOne
-                                                        target:self action:@selector(onChanged:)];
-  segUpscaler.frame = NSMakeRect(118, y + 1, 228, 20); segUpscaler.controlSize = NSControlSizeSmall;
-  segUpscaler.selectedSegment = 0;
-  [segUpscaler setEnabled:hasFsr4 forSegment:1];
-  if (!hasFsr4) segUpscaler.toolTip = @"Click Get FSR 4… in the NivoVK Launcher to unlock";
-  [v addSubview:segUpscaler];
-
-  y -= 26;
-  [v addSubview:[self makeLabel:@"Frame Gen" frame:NSMakeRect(14, y + 3, 86, 16) align:NSTextAlignmentLeft size:11 bold:NO]];
-  segFg = [NSSegmentedControl segmentedControlWithLabels:@[@"Off", @"MFX 2×", @"ANR 2×", @"MAKO FG"]
-                                            trackingMode:NSSegmentSwitchTrackingSelectOne
-                                                  target:self action:@selector(onChanged:)];
-  segFg.frame = NSMakeRect(102, y + 1, 244, 20); segFg.controlSize = NSControlSizeSmall;
-  segFg.selectedSegment = 0;
-  [segFg setEnabled:hasAnr forSegment:2];
-  [segFg setEnabled:hasMako forSegment:3];
-  segFg.toolTip = hasMako
-    ? @"MAKO FG by Eugenio Segala (enable MAKO FG in the NivoVK Launcher before Play)"
-    : @"Click Get MAKO… in the NivoVK Launcher (MAKO FG by Eugenio Segala, non-commercial terms)";
-  [v addSubview:segFg];
-
-  y -= 24;
-  [v addSubview:[self makeLabel:@"MAKO Factor" frame:NSMakeRect(14, y + 3, 100, 16) align:NSTextAlignmentLeft size:11 bold:NO]];
-  segMakoFactor = [NSSegmentedControl segmentedControlWithLabels:@[@"2×", @"4×"]
-                                                    trackingMode:NSSegmentSwitchTrackingSelectOne
-                                                          target:self action:@selector(onChanged:)];
-  segMakoFactor.frame = NSMakeRect(118, y + 1, 228, 20); segMakoFactor.controlSize = NSControlSizeSmall;
-  segMakoFactor.selectedSegment = 0;
-  [v addSubview:segMakoFactor];
-
-  y -= 24;
-  [v addSubview:[self makeLabel:@"MAKO Flow" frame:NSMakeRect(14, y + 3, 100, 16) align:NSTextAlignmentLeft size:11 bold:NO]];
-  segMakoFlow = [NSSegmentedControl segmentedControlWithLabels:@[@"0.5", @"0.8", @"1.0"]
-                                                  trackingMode:NSSegmentSwitchTrackingSelectOne
-                                                        target:self action:@selector(onChanged:)];
-  segMakoFlow.frame = NSMakeRect(118, y + 1, 228, 20); segMakoFlow.controlSize = NSControlSizeSmall;
+  // Performance
+  segUpscaler = [self segments:@[@"MetalFX", @"FSR 4"]];
+  segUpscaler.toolTip = hasFsr4 ? nil : @"Download FSR 4 in the NivoVK Launcher: Settings, Add-ons.";
+  popFg = [self popup:@[@"Off", @"MetalFX 2×", hasAnr ? @"ANR 2×" : @"ANR 2× (not installed)", hasMako ? @"MAKO" : @"MAKO (not installed)"]];
+  [popFg itemAtIndex:2].enabled = hasAnr;
+  [popFg itemAtIndex:3].enabled = hasMako;
+  popFg.toolTip = hasMako ? @"MAKO FG is by Eugenio Segala. Turn it on for the game in the Launcher before you press Play."
+                          : @"Download MAKO FG in the NivoVK Launcher: Settings, Add-ons.";
+  segMakoFactor = [self segments:@[@"2×", @"4×"]];
+  segMakoFlow = [self segments:@[@"50%", @"80%", @"100%"]];
   segMakoFlow.selectedSegment = 2;
-  [v addSubview:segMakoFlow];
+  segMakoFlow.toolTip = @"Resolution at which motion is measured. Higher is cleaner, lower is faster.";
+  popMakoPeriod = [self popup:@[@"Quality", @"Balanced", @"Performance", @"Extra Performance"]];
+  rowsMako = nuiStack(NSUserInterfaceLayoutOrientationVertical, 8, @[
+    [self row:@"Frames" control:segMakoFactor], [self row:@"Motion detail" control:segMakoFlow], [self row:@"Mode" control:popMakoPeriod]]);
 
-  y -= 24;
-  [v addSubview:[self makeLabel:@"MAKO Period" frame:NSMakeRect(14, y + 3, 100, 16) align:NSTextAlignmentLeft size:11 bold:NO]];
-  segMakoPeriod = [NSSegmentedControl segmentedControlWithLabels:@[@"Qual", @"Bal", @"Perf", @"Extra"]
-                                                    trackingMode:NSSegmentSwitchTrackingSelectOne
-                                                          target:self action:@selector(onChanged:)];
-  segMakoPeriod.frame = NSMakeRect(118, y + 1, 228, 20); segMakoPeriod.controlSize = NSControlSizeSmall;
-  segMakoPeriod.selectedSegment = 0;
-  [v addSubview:segMakoPeriod];
+  // NivoANE
+  swAne = [[NSSwitch alloc] init];
+  swAne.controlSize = NSControlSizeMini;
+  swAne.state = NSControlStateValueOn;
+  swAne.target = self;
+  swAne.action = @selector(onChanged:);
+  swAne.accessibilityLabel = @"NivoANE";
+  btnResetAne = [self iconButton:@"arrow.counterclockwise" help:@"Reset NivoANE" action:@selector(onResetAne:)];
+  rowsAne = nuiStack(NSUserInterfaceLayoutOrientationVertical, 6, @[
+    [self sliderRow:@"Strength" min:0.0 max:1.0 val:1.0 help:@"How much of the effect is mixed in." slider:&slStr label:&lbStr],
+    [self sliderRow:@"Tone" min:0.0 max:1.5 val:1.0 help:@"Light and dark balance." slider:&slTone label:&lbTone],
+    [self sliderRow:@"Shading" min:0.0 max:1.5 val:1.0 help:@"Bounced light and contact shadows (GI and AO)." slider:&slGi label:&lbGi],
+    [self sliderRow:@"Highlights" min:0.0 max:1.5 val:1.0 help:@"Reflections on shiny surfaces." slider:&slSpec label:&lbSpec]]);
 
-  // Open NivoANE v1.0
-  y -= 30;
-  [v addSubview:[self makeLabel:@"Open NivoANE v1.0" frame:NSMakeRect(14, y + 3, 160, 16) align:NSTextAlignmentLeft size:11 bold:YES]];
-  segAneMode = [NSSegmentedControl segmentedControlWithLabels:@[@"Off", @"On"]
-                                                 trackingMode:NSSegmentSwitchTrackingSelectOne
-                                                       target:self action:@selector(onChanged:)];
-  segAneMode.frame = NSMakeRect(226, y + 1, 120, 20); segAneMode.controlSize = NSControlSizeSmall;
-  segAneMode.selectedSegment = 1;
-  [v addSubview:segAneMode];
+  // Picture
+  btnReset = [self iconButton:@"arrow.counterclockwise" help:@"Reset picture" action:@selector(onResetColor:)];
+  popLut = [self popup:@[@"Off"]];
+  popLut.menu.delegate = (id<NSMenuDelegate>)self;
+  NSStackView *lutRow = [self row:@"LUT" control:popLut];
+  [lutRow addArrangedSubview:[self iconButton:@"folder" help:@"Show the LUT folder. Put .cube files there." action:@selector(onOpenLutFolder:)]];
+  rowLutStr = [self sliderRow:@"LUT strength" min:0.0 max:1.0 val:0.0 help:@"How much of the LUT is mixed in." slider:&slLutStr label:&lbLutStr];
+  ((NivoSlider *)slLutStr).defaultValue = 1.0;
 
-  y -= 24; [self addSliderRow:v y:y title:@"Strength" min:0.0 max:1.0 val:1.0 tag:1 slider:&slStr label:&lbStr];
-  y -= 23; [self addSliderRow:v y:y title:@"Tone"     min:0.0 max:1.5 val:1.0 tag:2 slider:&slTone label:&lbTone];
-  y -= 23; [self addSliderRow:v y:y title:@"GI / AO"  min:0.0 max:1.5 val:1.0 tag:3 slider:&slGi label:&lbGi];
-  y -= 23; [self addSliderRow:v y:y title:@"Specular" min:0.0 max:1.5 val:1.0 tag:4 slider:&slSpec label:&lbSpec];
-
-  // Color & Clarity
-  y -= 28;
-  [v addSubview:[self makeLabel:@"Color & Clarity" frame:NSMakeRect(14, y + 2, 160, 16) align:NSTextAlignmentLeft size:11 bold:YES]];
-  NSButton *btnReset = [[NSButton alloc] initWithFrame:NSMakeRect(W - 68, y, 54, 18)];
-  btnReset.title = @"Reset"; btnReset.bezelStyle = NSBezelStyleRounded; btnReset.controlSize = NSControlSizeMini;
-  btnReset.target = self; btnReset.action = @selector(onResetColor:);
-  [v addSubview:btnReset];
-
-  y -= 24; [self addSliderRow:v y:y title:@"Saturation" min:0.5 max:1.5 val:1.0 tag:5 slider:&slSat label:&lbSat];
-  y -= 23; [self addSliderRow:v y:y title:@"Contrast"   min:0.5 max:1.5 val:1.0 tag:6 slider:&slCon label:&lbCon];
-  y -= 23; [self addSliderRow:v y:y title:@"Detail"     min:0.0 max:1.5 val:1.0 tag:7 slider:&slDet label:&lbDet];
-
-  // LUT (.cube)
-  y -= 28;
-  [v addSubview:[self makeLabel:@"LUT (.cube)" frame:NSMakeRect(14, y + 2, 120, 16) align:NSTextAlignmentLeft size:11 bold:YES]];
-  NSButton *btnFolder = [[NSButton alloc] initWithFrame:NSMakeRect(W - 92, y, 78, 18)];
-  btnFolder.title = @"Open Folder"; btnFolder.bezelStyle = NSBezelStyleRounded; btnFolder.controlSize = NSControlSizeMini;
-  btnFolder.target = self; btnFolder.action = @selector(onOpenLutFolder:);
-  [v addSubview:btnFolder];
-
-  y -= 25;
-  [v addSubview:[self makeLabel:@"Active LUT" frame:NSMakeRect(14, y + 3, 100, 16) align:NSTextAlignmentLeft size:11 bold:NO]];
-  popLut = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(116, y, 232, 22) pullsDown:NO];
-  popLut.controlSize = NSControlSizeSmall;
-  popLut.target = self; popLut.action = @selector(onChanged:);
-  [v addSubview:popLut];
+  NSView *l1 = [self line], *l2 = [self line];
+  stack = nuiStack(NSUserInterfaceLayoutOrientationVertical, 8, @[
+    head, lbStatus,
+    [self row:@"Upscaler" control:segUpscaler], [self row:@"Frame gen" control:popFg], rowsMako, l1,
+    [self header:@"NivoANE" accessories:@[btnResetAne, swAne]], rowsAne, l2,
+    [self header:@"Picture" accessories:@[btnReset]],
+    [self sliderRow:@"Saturation" min:0.5 max:1.5 val:1.0 help:@"Colour intensity." slider:&slSat label:&lbSat],
+    [self sliderRow:@"Contrast" min:0.5 max:1.5 val:1.0 help:@"Difference between light and dark." slider:&slCon label:&lbCon],
+    [self sliderRow:@"Detail" min:0.0 max:1.5 val:1.0 help:@"Sharpness of fine detail." slider:&slDet label:&lbDet],
+    lutRow, rowLutStr]);
+  stack.edgeInsets = NSEdgeInsetsMake(26, 14, 14, 14);
+  [stack setCustomSpacing:12 afterView:head];
+  [glass addSubview:stack];
+  [NSLayoutConstraint activateConstraints:@[
+    [stack.leadingAnchor constraintEqualToAnchor:glass.leadingAnchor],
+    [stack.trailingAnchor constraintEqualToAnchor:glass.trailingAnchor],
+    [stack.topAnchor constraintEqualToAnchor:glass.topAnchor],
+  ]];
+  for (NSStackView *group in @[stack, rowsMako, rowsAne])
+    for (NSView *v in group.arrangedSubviews)
+      [v.widthAnchor constraintEqualToAnchor:group.widthAnchor constant:group == stack ? -28 : 0].active = YES;
   [self scanLuts];
-
-  y -= 24; [self addSliderRow:v y:y title:@"LUT Strength" min:0.0 max:1.0 val:0.0 tag:8 slider:&slLutStr label:&lbLutStr];
-
-  // Footer
-  lbStatus = [self makeLabel:@"Ready" frame:NSMakeRect(14, 10, W - 134, 16) align:NSTextAlignmentLeft size:10 bold:NO];
-  lbStatus.textColor = [NSColor colorWithWhite:0.58 alpha:1.0];
-  [v addSubview:lbStatus];
-
-  NSButton *btnSupport = [[NSButton alloc] initWithFrame:NSMakeRect(W - 114, 8, 100, 18)];
-  btnSupport.title = @"☕ Support"; btnSupport.bezelStyle = NSBezelStyleRounded; btnSupport.controlSize = NSControlSizeMini;
-  btnSupport.target = self; btnSupport.action = @selector(onOpenSupport:);
-  [v addSubview:btnSupport];
+  [self buildMenus];
+  [self applyPin];
+  [win setFrameAutosaveName:@"NivoVKPanel"];
 
   if ([[NSFileManager defaultManager] fileExistsAtPath:ctrlPath]) {
     [self loadCtrlIfChanged];
   } else {
     [self writeCtrl];
   }
+  [self loadGameIfChanged];
   [self loadBackendIfChanged];
   [self updateLabels];
 
   syncTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t) {
     (void)t;
+    [self loadGameIfChanged];
     [self loadCtrlIfChanged];
     [self loadBackendIfChanged];
   }];
@@ -535,6 +617,7 @@
 int main(int argc, const char *argv[]) {
   (void)argc; (void)argv;
   @autoreleasepool {
+    NSProcessInfo.processInfo.processName = @"NivoVK Panel";
     NSApplication *app = [NSApplication sharedApplication];
     // Regular app: shows in Cmd-Tab and the Dock, so it can be reached over a fullscreen game.
     [app setActivationPolicy:NSApplicationActivationPolicyRegular];
@@ -542,7 +625,7 @@ int main(int argc, const char *argv[]) {
     for (NSString *p in @[
            [[selfDir stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"assets/nivovk-icon.png"],
            [[selfDir stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"share/nivovk/assets/nivovk-icon.png"]]) {
-      NSImage *icon = [[NSImage alloc] initWithContentsOfFile:p];
+      NSImage *icon = nuiAppIcon(p);
       if (icon) { app.applicationIconImage = icon; break; }
     }
     NivoPanelController *del = [[NivoPanelController alloc] init];

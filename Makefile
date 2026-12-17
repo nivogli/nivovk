@@ -4,22 +4,22 @@
 PREFIX ?= /opt/homebrew
 CC      = clang
 CFLAGS  = -fobjc-arc -O2 -Wall -Werror -mmacosx-version-min=15.0
-LDFLAGS = -framework Cocoa -framework UniformTypeIdentifiers
+LDFLAGS = -framework Cocoa -framework QuartzCore -framework UniformTypeIdentifiers
 
 BUILD_DIR = build
 
-.PHONY: all clean install
+.PHONY: all clean install ui-test
 
 all: $(BUILD_DIR)/nivovk $(BUILD_DIR)/nivovk-panel $(BUILD_DIR)/libnivovk_d3dm_mako.dylib
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-$(BUILD_DIR)/nivovk: src/nivovk_launcher.m | $(BUILD_DIR)
+$(BUILD_DIR)/nivovk: src/nivovk_launcher.m src/launcher_ui.h src/nivo_ui_kit.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $<
 	codesign --force --sign - $@
 
-$(BUILD_DIR)/nivovk-panel: src/nivovk_panel.m | $(BUILD_DIR)
+$(BUILD_DIR)/nivovk-panel: src/nivovk_panel.m src/nivo_ui_kit.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $<
 	codesign --force --sign - $@
 
@@ -43,6 +43,13 @@ install: all
 	install -m 644 dlss/ngxcore/_nvngx.dll $(DESTDIR)$(PREFIX)/share/nivovk/dlss/ngxcore/
 	install -m 644 dlss/ngxcore/ngxtrust.exe $(DESTDIR)$(PREFIX)/share/nivovk/dlss/ngxcore/
 	install -m 644 dlss/nvapi/nvapi64.dll $(DESTDIR)$(PREFIX)/share/nivovk/dlss/nvapi/
+
+# Opens both windows on a copy of your settings and checks every control: make ui-test TEST_HOME=<copy> OUT=<folder>
+ui-test: | $(BUILD_DIR)
+	$(CC) -fobjc-arc -O1 -Wno-unused-function -mmacosx-version-min=15.0 $(LDFLAGS) -o $(BUILD_DIR)/ui_test tests/ui_test.m
+	$(CC) -fobjc-arc -O1 -Wno-unused-function -mmacosx-version-min=15.0 $(LDFLAGS) -o $(BUILD_DIR)/panel_test tests/panel_test.m
+	NIVOVK_HOME="$(TEST_HOME)" $(BUILD_DIR)/ui_test "$(OUT)"
+	NIVOVK_HOME="$(TEST_HOME)" $(BUILD_DIR)/panel_test "$(OUT)"
 
 clean:
 	rm -rf $(BUILD_DIR)

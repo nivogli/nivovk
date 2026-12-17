@@ -12,3 +12,10 @@ release. MAKO FG is NOT covered by NivoVK's Apache-2.0 licence: the model weight
 shaders are licensed under CC BY-NC 4.0 (https://creativecommons.org/licenses/by-nc/4.0/)
 and the runtime is governed by the MAKO FG non-commercial-only terms
 (https://huggingface.co/eugeniosegala/MAKO-FG#licence-and-terms), unmodified.
+
+Optional third-party upscaling:
+FSR 4.1.2 runtime from omniscale (https://github.com/mfxswitch/omniscale), a fork of
+fsr4-native-macos. NivoVK does not bundle or host it. If the user asks for it, NivoVK downloads
+it directly from that project's pinned release. FSR 4 is NOT covered by NivoVK's Apache-2.0
+licence: the model data is AMD's, as that project ships it, and the licences and notices for its
+FSR parts are in that project's third_party/fsr411 folder.
