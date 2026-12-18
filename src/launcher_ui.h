@@ -54,7 +54,7 @@ static NSString *nivoSteamArtPath(NSString *appid, NSString *name) {
   return nil;
 }
 
-static NSToolbarItemIdentifier const kTbSteam = @"steam", kTbPanel = @"panel", kTbStop = @"stop";
+static NSToolbarItemIdentifier const kTbSteam = @"steam", kTbPanel = @"panel", kTbStop = @"stop", kTbSupport = @"support";
 
 @interface NivoLauncherApp : NSObject <NSApplicationDelegate, NSTableViewDataSource, NSTableViewDelegate,
                                        NSToolbarDelegate, NSTextFieldDelegate, NSMenuItemValidation, NSToolbarItemValidation> {
@@ -1089,6 +1089,7 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
   else [self checkForUpdates:YES];
 }
 
+- (void)onSupport:(id)sender { (void)sender; [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"https://ko-fi.com/nivogli"]]; }
 - (void)openWeb:(NSMenuItem *)sender { [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:sender.representedObject]]; }
 - (void)onShowData:(id)sender { (void)sender; [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:nivoSupportDir()]]; }
 
@@ -1213,7 +1214,7 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
 - (NSArray *)toolbarDefaultItemIdentifiers:(NSToolbar *)t {
   (void)t;
   return @[NSToolbarFlexibleSpaceItemIdentifier, NSToolbarToggleSidebarItemIdentifier, NSToolbarSidebarTrackingSeparatorItemIdentifier,
-           NSToolbarFlexibleSpaceItemIdentifier, kTbSteam, kTbPanel, kTbStop];
+           NSToolbarFlexibleSpaceItemIdentifier, kTbSteam, kTbPanel, kTbStop, kTbSupport];
 }
 - (NSArray *)toolbarAllowedItemIdentifiers:(NSToolbar *)t { return [self toolbarDefaultItemIdentifiers:t]; }
 
@@ -1231,6 +1232,11 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
     i.image = nuiSymbol(@"slider.horizontal.3", @"Control Panel");
     i.toolTip = @"Open the control panel for upscaling, frame generation and colour";
     i.action = @selector(onOpenPanel:);
+  } else if ([k isEqualToString:kTbSupport]) {
+    i.label = @"Support";
+    i.image = nuiSymbol(@"heart", @"Support NivoVK on Ko-fi");
+    i.toolTip = @"Support NivoVK on Ko-fi";
+    i.action = @selector(onSupport:);
   } else {
     i.label = @"Force Quit";
     i.image = nuiSymbol(@"xmark.octagon", @"Force quit Steam and games");
