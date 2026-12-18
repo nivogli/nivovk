@@ -29,6 +29,7 @@
 #import <time.h>
 #import <unistd.h>
 
+#include "d3dm_fg_probe.h"
 #include "mtl_mako_fg.h"
 
 /* Frozen FSR 4.1.2 live-frame ABI v2 (matches KosmicKrisp mtl_metalfx.m & libfsr4_kk.dylib). */
@@ -517,6 +518,7 @@ static void hook_fx4_encode(id<MTL4FXTemporalScaler> self, SEL _cmd, id<MTL4Comm
           objc_setAssociatedObject(self, kFsr4WasActiveKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
           fprintf(stderr, "[nivovk-d3dm-fsr4] FSR 4.1.2 active on D3DMetal 4 (%ux%u -> %ux%u)\n", rw, rh, uw, uh);
         }
+        d3dm_probe_upscale(self, true, true);
         return;
       }
     }
@@ -528,6 +530,7 @@ static void hook_fx4_encode(id<MTL4FXTemporalScaler> self, SEL _cmd, id<MTL4Comm
     }
     self.reset = YES;
   }
+  d3dm_probe_upscale(self, true, false);
   ((void (*)(id, SEL, id<MTL4CommandBuffer>))g_orig_fx4_encode)(self, _cmd, cb);
 }
 
@@ -987,6 +990,7 @@ static bool enqueue_proxy_present(void *queue_or_cb, bool is_mtl4, id drawable, 
   CAMetalLayer *layer = proxy.layer;
   id<MTLTexture> tex = proxy.texture;
   if (!layer || !tex) return true;
+  d3dm_probe_present(tex, is_mtl4, true);
 
   if (layer.displaySyncEnabled) layer.displaySyncEnabled = NO;
 
@@ -1037,8 +1041,17 @@ static void hook_q4_wait_drawable(id self, SEL _cmd, id<MTLDrawable> drawable) {
   ((void (*)(id, SEL, id<MTLDrawable>))g_orig_q4_wait_drawable)(self, _cmd, drawable);
 }
 
+/* NIVOVK_FG_PROBE: a game present to the layer's own drawable (not the MAKO
+ * presenter's own presents). */
+static void probe_real_present(id<MTLDrawable> drawable, bool mtl4) {
+  if (d3dm_probe_on() && !g_nivovk_mako_internal_thread &&
+      [drawable conformsToProtocol:@protocol(CAMetalDrawable)])
+    d3dm_probe_present(((id<CAMetalDrawable>)drawable).texture, mtl4, false);
+}
+
 static void hook_q4_signal_drawable(id self, SEL _cmd, id<MTLDrawable> drawable) {
   if (enqueue_proxy_present((__bridge void *)self, true, drawable, 0.0)) return;
+  probe_real_present(drawable, true);
   /* Zero-copy direct Open NivoANE path when MAKO FG is OFF and real CAMetalDrawable is used. */
   if (!g_nivovk_mako_internal_thread && [drawable conformsToProtocol:@protocol(CAMetalDrawable)]) {
     bool want_mako = false, want_nr = false;
@@ -1067,11 +1080,13 @@ static void hook_q4_signal_drawable(id self, SEL _cmd, id<MTLDrawable> drawable)
 
 static void hook_cb3_present(id self, SEL _cmd, id<MTLDrawable> drawable) {
   if (enqueue_proxy_present((__bridge void *)self, false, drawable, 0.0)) return;
+  probe_real_present(drawable, false);
   ((void (*)(id, SEL, id<MTLDrawable>))g_orig_cb3_present)(self, _cmd, drawable);
 }
 
 static void hook_cb3_present_min_dur(id self, SEL _cmd, id<MTLDrawable> drawable, CFTimeInterval dur) {
   if (enqueue_proxy_present((__bridge void *)self, false, drawable, dur)) return;
+  probe_real_present(drawable, false);
   ((void (*)(id, SEL, id<MTLDrawable>, CFTimeInterval))g_orig_cb3_present_min_dur)(self, _cmd, drawable, dur);
 }
 
@@ -1082,7 +1097,9 @@ void nivovk_d3dm_mako_init(void) {
   bool nrAvail = (nrLib && nrLib[0] && nrGen && atoi(nrGen) != 0);
   const char *fsrEnv = getenv("MESA_KK_FSR4");
   bool fsrAvail = (fsrEnv && fsrEnv[0] && strcmp(fsrEnv, "0") != 0);
-  if (!mtl_mako_enabled() && !nrAvail && !fsrAvail) return;
+  const char *probeEnv = getenv("NIVOVK_FG_PROBE");
+  bool probe = probeEnv && probeEnv[0] && strcmp(probeEnv, "0") != 0;
+  if (!mtl_mako_enabled() && !nrAvail && !fsrAvail && !probe) return;
   pthread_mutex_lock(&g_mu);
   if (g_hooked) {
     pthread_mutex_unlock(&g_mu);
@@ -1136,6 +1153,7 @@ void nivovk_d3dm_mako_init(void) {
       [q3 release];
     }
     [dev release];
+    d3dm_probe_init();
 
     fprintf(stderr, "[nivovk-d3dm-mako] proxy-ring active: Metal4=%s Metal3=%s\n", q4Name, cb3Name);
   }

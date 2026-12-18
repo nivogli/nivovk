@@ -23,11 +23,11 @@ $(BUILD_DIR)/nivovk-panel: src/nivovk_panel.m src/nivo_ui_kit.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $<
 	codesign --force --sign - $@
 
-$(BUILD_DIR)/libnivovk_d3dm_mako.dylib: src/mako/d3dm_mako_hook.m src/mako/mtl_mako_fg.m src/mako/mtl_mako_fg.h src/mako/mtl_types.h | $(BUILD_DIR)
+$(BUILD_DIR)/libnivovk_d3dm_mako.dylib: src/mako/d3dm_mako_hook.m src/mako/d3dm_fg_probe.m src/mako/d3dm_fg_probe.h src/mako/mtl_mako_fg.m src/mako/mtl_mako_fg.h src/mako/mtl_types.h | $(BUILD_DIR)
 	$(CC) -fno-objc-arc -O2 -Wall -Werror -mmacosx-version-min=26.0 -dynamiclib -Isrc/mako \
 		-install_name @rpath/libnivovk_d3dm_mako.dylib \
 		-framework Cocoa -framework Metal -framework MetalFX -framework IOSurface -framework QuartzCore \
-		-o $@ src/mako/d3dm_mako_hook.m src/mako/mtl_mako_fg.m
+		-o $@ src/mako/d3dm_mako_hook.m src/mako/d3dm_fg_probe.m src/mako/mtl_mako_fg.m
 	codesign --force --sign - $@
 
 # Stands in for Wine's winemac.so, which it loads as winemac-mach9.so beside it (see src/winemac/game_name.m)
