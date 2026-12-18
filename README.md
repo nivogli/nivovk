@@ -8,7 +8,12 @@
 
 **NivoVK** is an open-source, Homebrew-distributed launcher and live control panel for running Windows **Vulkan and DX12/DX11** games on Apple Silicon Macs using **KosmicKrisp**, **Mach9 Wine** (**FEX** or optional Apple **CrossArchitecture**), **MetalFX**, **Open NivoANE v1.0**, optional **D3DMetal 4** (via Apple's newest **GPTK 4** BYO DMG), **NivoFG 2×** (NivoVK's own frame generation), and optional **FSR 4.1.2** and **MAKO FG** (1-click downloads).
 
-> **Status: `v0.4.5`**
+> **Status: `v0.4.6`**
+> **What’s new in `v0.4.6`:**
+> - **Clearer Launcher toolbar:** **Control Panel** is now a labelled button instead of a slider icon, and a new **Settings** (gear) button opens Steam, add-on and update settings, the same window as ⌘,.
+> - **Support NivoVK:** a ♥ button in the toolbar and a **Support ☕** link at the bottom of the game list open NivoVK's [Ko-fi page](https://ko-fi.com/nivogli).
+> - The driver and runtime are the same as in `v0.4.5`.
+>
 > **What’s new in `v0.4.5`:**
 > - **NivoFG 2×, NivoVK's own frame generation:** a new **Frame gen** choice in the control panel. It uses the game's depth and motion to place each generated frame, and costs about 1.5 ms of GPU time per generated frame at 3024×1964 on an M5 Pro, much less than the other frame generators. It works in Vulkan games on KosmicKrisp and in DX12 games on D3DMetal 4 when the game's DLSS is on. It's open source (Apache-2.0) like the rest of NivoVK. Tested in Path of Exile 2 (Vulkan and DX12) and Enshrouded. In games where it can't tell the HUD apart from the scene, it finds the parts of the screen that stay still and keeps them in place, so the HUD doesn't smear.
 > - **Open NivoANE in Path of Exile 2 on Vulkan:** it was skipped on every frame there, because the game's image uses a packed HDR format. It now runs.
