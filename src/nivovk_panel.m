@@ -47,7 +47,7 @@
   NSString *presetsDir;
   NSString *activeBackend;
   BOOL hasFsr4;
-  BOOL hasAnr;   // ANR 2x needs the AMD ANR add-on runtime (build/anr_runtime_v20 in the FSR 4 root)
+  BOOL hasAnr;   // ANR 2x needs the runtime built from Apex Compute's ANR add-on (build/anr_runtime_v20 in the FSR 4 root)
   BOOL hasMako;  // MAKO FG by Eugenio Segala (optional macOS runtime in Application Support/NivoVK/mako-fg)
 
   NSButton *btnPin;

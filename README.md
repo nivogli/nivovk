@@ -190,7 +190,7 @@ Open **Settings → Add-ons** in the Launcher and get **FSR 4** (or run `nivovk 
 
 > **Licence note (FSR 4):** NivoVK does not bundle or host FSR 4, and its Apache-2.0 licence does not cover it. The download comes straight from omniscale's release on your click. The model data in it is AMD's, as that project ships it. omniscale has no licence file for the project as a whole; its FSR parts carry AMD's MIT licence text in [`third_party/fsr411`](https://github.com/mfxswitch/omniscale/tree/crossover-v4.8.3/third_party/fsr411).
 
-**ANR 2×** frame generation is not part of this download: it needs AMD's ANR add-on, which you supply yourself (see omniscale's [ANR guide](https://github.com/mfxswitch/omniscale/blob/crossover-v4.8.3/tools/anr/README.md)). An ANR runtime you built earlier is kept when you update. MetalFX 2× frame generation works without it.
+**ANR 2×** frame generation is not part of this download: it needs the ANR frame generation add-on by Apex Compute (github.com/apex-compute/ANR, no open-source licence), which you download yourself (see omniscale's [ANR guide](https://github.com/mfxswitch/omniscale/blob/crossover-v4.8.3/tools/anr/README.md)). An ANR runtime you built earlier is kept when you update. MetalFX 2× frame generation works without it.
 
 > **Why no BYO DLSS 5 DLL?** Heavy Tensor-Core neural-rendering models have a huge GPU performance cost on Apple Silicon, and distilling them to smaller models loses quality while still taxing the GPU. That’s why NivoVK uses **Open NivoANE v1.0** — built from scratch for the idle Apple Neural Engine at near-zero GPU cost ([details →](docs/OPEN_NIVOANE_ARCHITECTURE.md)).
 
