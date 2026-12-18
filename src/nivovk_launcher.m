@@ -22,7 +22,7 @@
 #include <libproc.h>
 #include <unistd.h>
 
-static NSString *const kNivoVKVersion = @"0.4.1";
+static NSString *const kNivoVKVersion = @"0.4.5";
 
 // --- Paths & Config Helpers ---
 
