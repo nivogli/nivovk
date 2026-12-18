@@ -737,6 +737,21 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
             work:^BOOL(NSString *__autoreleasing *m) { return nivoDownloadMako(m); }];
 }
 
+- (void)onReinstallSteam:(id)sender {
+  (void)sender;
+  [self onSettings:nil];
+  NSAlert *al = [[NSAlert alloc] init];
+  al.messageText = @"Reinstall Steam?";
+  al.informativeText = @"NivoVK closes Steam and installs a fresh copy from Valve.\n\nKept: your installed games, their settings and saves, and your library folders.\nReset: Steam's own settings. Steam asks you to sign in again.";
+  [al addButtonWithTitle:@"Reinstall"];
+  [al addButtonWithTitle:@"Cancel"];
+  [al beginSheetModalForWindow:settingsWin completionHandler:^(NSModalResponse r) {
+    if (r == NSAlertFirstButtonReturn)
+      [self runAddon:@"steam" doing:@"Reinstalling Steam…" failed:@"Steam could not be reinstalled"
+                work:^BOOL(NSString *__autoreleasing *m) { return nivoReinstallSteam(m); }];
+  }];
+}
+
 - (void)onGetFsr4:(id)sender {
   (void)sender;
   [self onSettings:nil];
@@ -1112,6 +1127,8 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
       [self rowTitle:[NSString stringWithFormat:@"NivoVK %@", kNivoVKVersion] caption:capUpdate control:btnUpdate],
       [self rowTitle:@"Check for updates daily" caption:nuiCaption(@"Asks GitHub for the newest version. Sends nothing about you.") control:swAutoUpdate],
       [self rowTitle:@"NivoVK's files" caption:nuiCaption(@"Steam, games, presets and LUTs.") control:show],
+      [self rowTitle:@"Steam" caption:nuiCaption(@"If Steam's window stays black or Steam won't start. Keeps your games and their settings.")
+             control:[NSButton buttonWithTitle:@"Reinstall…" target:self action:@selector(onReinstallSteam:)]],
     ]];
     NSStackView *s = nuiStack(NSUserInterfaceLayoutOrientationVertical, 8, @[
       nuiLabel(@"Add-ons", 13, NSFontWeightSemibold, nil), addonList, nuiLabel(@"General", 13, NSFontWeightSemibold, nil), general]);

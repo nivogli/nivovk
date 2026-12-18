@@ -1873,6 +1873,8 @@ static void nivoInitPrefixIfNeeded(NSString *wine) {
   if ([boot launchAndReturnError:nil]) [boot waitUntilExit];
 }
 
+static NSString *nivoEnsureSteamSetup(NSString * __autoreleasing *outErr);
+
 static BOOL nivoInstallSteamInPrefix(NSString * __autoreleasing *outErr) {
   nivoEnsureDirs();
   NSString *wine = nivoFindWine();
@@ -1882,27 +1884,8 @@ static BOOL nivoInstallSteamInPrefix(NSString * __autoreleasing *outErr) {
   }
   nivoInitPrefixIfNeeded(wine);
   nivoSyncControllerFixInPrefix(wine);
-  NSString *installer = [nivoSupportDir() stringByAppendingPathComponent:@"SteamSetup.exe"];
-  NSString *part = [installer stringByAppendingString:@".part"];
-  if (![[NSFileManager defaultManager] fileExistsAtPath:installer] || !nivoCheckPEDll(installer, NULL)) {
-    [[NSFileManager defaultManager] removeItemAtPath:part error:nil];
-    NSTask *dl = [[NSTask alloc] init];
-    dl.executableURL = [NSURL fileURLWithPath:@"/usr/bin/curl"];
-    dl.arguments = @[@"-fsSL", @"-o", part,
-                     @"https://cdn.fastly.steamstatic.com/client/installer/SteamSetup.exe"];
-    NSError *err = nil;
-    if (![dl launchAndReturnError:&err]) {
-      if (outErr) *outErr = err.localizedDescription;
-      return NO;
-    }
-    [dl waitUntilExit];
-    if (dl.terminationStatus != 0 || !nivoCheckPEDll(part, NULL)) {
-      [[NSFileManager defaultManager] removeItemAtPath:part error:nil];
-      if (outErr) *outErr = @"Failed to download valid SteamSetup.exe from Valve CDN.";
-      return NO;
-    }
-    rename(part.UTF8String, installer.UTF8String);
-  }
+  NSString *installer = nivoEnsureSteamSetup(outErr);
+  if (!installer) return NO;
   nivoSetRetinaMode(wine, YES);
   NSTask *t = [[NSTask alloc] init];
   t.executableURL = [NSURL fileURLWithPath:wine];
@@ -1916,6 +1899,32 @@ static BOOL nivoInstallSteamInPrefix(NSString * __autoreleasing *outErr) {
     return NO;
   }
   return YES;
+}
+
+// Valve's SteamSetup.exe, downloaded once into NivoVK's folder and checked to be a Windows program.
+static NSString *nivoEnsureSteamSetup(NSString * __autoreleasing *outErr) {
+  NSString *installer = [nivoSupportDir() stringByAppendingPathComponent:@"SteamSetup.exe"];
+  NSString *part = [installer stringByAppendingString:@".part"];
+  if (![[NSFileManager defaultManager] fileExistsAtPath:installer] || !nivoCheckPEDll(installer, NULL)) {
+    [[NSFileManager defaultManager] removeItemAtPath:part error:nil];
+    NSTask *dl = [[NSTask alloc] init];
+    dl.executableURL = [NSURL fileURLWithPath:@"/usr/bin/curl"];
+    dl.arguments = @[@"-fsSL", @"-o", part,
+                     @"https://cdn.fastly.steamstatic.com/client/installer/SteamSetup.exe"];
+    NSError *err = nil;
+    if (![dl launchAndReturnError:&err]) {
+      if (outErr) *outErr = err.localizedDescription;
+      return nil;
+    }
+    [dl waitUntilExit];
+    if (dl.terminationStatus != 0 || !nivoCheckPEDll(part, NULL)) {
+      [[NSFileManager defaultManager] removeItemAtPath:part error:nil];
+      if (outErr) *outErr = @"Failed to download valid SteamSetup.exe from Valve CDN.";
+      return nil;
+    }
+    rename(part.UTF8String, installer.UTF8String);
+  }
+  return installer;
 }
 
 // --- Steam process tracking ---
@@ -2075,6 +2084,82 @@ static BOOL nivoShutdownSteam(NSString *wine) {
     if (!nivoFindSteam(nil)) return YES;
     sleep(1);
   }
+  return NO;
+}
+
+// Steam draws its window black under Mach9 when its web views render in software, which is what Steam's
+// "Enable GPU accelerated rendering in web views" set to off does (nivovk issue #2). Steam keeps that
+// setting as GPUAccelWebViewsV3 in HKCU\Software\Valve\Steam; turn it back on before Steam starts.
+static void nivoSteamKeepGpuWebViews(NSString *wine) {
+  NSString *s = [NSString stringWithContentsOfFile:[nivoPrefixDir() stringByAppendingPathComponent:@"user.reg"]
+                                          encoding:NSUTF8StringEncoding error:nil];
+  NSRange h = s ? [s rangeOfString:@"\n[Software\\\\Valve\\\\Steam]"] : NSMakeRange(NSNotFound, 0);
+  if (h.location == NSNotFound) return;
+  NSUInteger from = NSMaxRange(h);
+  NSRange next = [s rangeOfString:@"\n[" options:0 range:NSMakeRange(from, s.length - from)];
+  NSUInteger end = next.location == NSNotFound ? s.length : next.location;
+  if ([s rangeOfString:@"\"GPUAccelWebViewsV3\"=dword:00000000" options:0 range:NSMakeRange(from, end - from)].location == NSNotFound)
+    return;
+  fprintf(stderr, "nivovk: turning Steam's GPU accelerated web views back on (Steam's window is black without them)\n");
+  NSMutableDictionary *env = [NSProcessInfo.processInfo.environment mutableCopy];
+  env[@"WINEPREFIX"] = nivoPrefixDir();
+  env[@"WINEDEBUG"] = @"-all";
+  nivoRunTask(wine, @[@"reg", @"add", @"HKCU\\Software\\Valve\\Steam", @"/v", @"GPUAccelWebViewsV3",
+                      @"/t", @"REG_DWORD", @"/d", @"1", @"/f"], env, nil);
+}
+
+// Reinstall the Steam client in the prefix. Kept: installed games (steamapps), each account's game settings,
+// launch options and saves (userdata) and the library folder list. Reset: Steam's own settings (config/ and
+// HKCU\Software\Valve\Steam), so Steam asks to sign in again. The old client stays in
+// "Steam.before-reinstall" until the next reinstall; if the installer fails, everything is put back.
+static BOOL nivoReinstallSteam(NSString * __autoreleasing *outErr) {
+  NSString *wine = nivoFindWine();
+  if (!wine) {
+    if (outErr) *outErr = @"Mach9 Wine not found. Run `nivovk setup` first.";
+    return NO;
+  }
+  if (nivoFindGame(@"")) {
+    if (outErr) *outErr = @"A game is running. Quit it first, then reinstall Steam.";
+    return NO;
+  }
+  if (nivoFindSteam(nil) && !nivoShutdownSteam(wine)) {
+    if (outErr) *outErr = @"Steam did not close. Quit Steam (Steam ▸ Exit), then try again.";
+    return NO;
+  }
+  NSString *setup = nivoEnsureSteamSetup(outErr);
+  if (!setup) return NO;
+  NSFileManager *fm = NSFileManager.defaultManager;
+  NSString *steam = [nivoPrefixDir() stringByAppendingPathComponent:@"drive_c/Program Files (x86)/Steam"];
+  NSString *old = [steam stringByAppendingString:@".before-reinstall"];
+  NSArray<NSString *> *keep = @[@"steamapps", @"userdata", @"config/libraryfolders.vdf"];
+  BOOL had = [fm fileExistsAtPath:steam];
+  if (had) {
+    [fm removeItemAtPath:old error:nil];
+    NSError *e = nil;
+    if (![fm moveItemAtPath:steam toPath:old error:&e]) {
+      if (outErr) *outErr = e.localizedDescription;
+      return NO;
+    }
+    [fm createDirectoryAtPath:[steam stringByAppendingPathComponent:@"config"] withIntermediateDirectories:YES attributes:nil error:nil];
+    for (NSString *k in keep)
+      if ([fm fileExistsAtPath:[old stringByAppendingPathComponent:k]])
+        [fm moveItemAtPath:[old stringByAppendingPathComponent:k] toPath:[steam stringByAppendingPathComponent:k] error:nil];
+  }
+  NSMutableDictionary *env = [NSProcessInfo.processInfo.environment mutableCopy];
+  env[@"WINEPREFIX"] = nivoPrefixDir();
+  env[@"WINEDEBUG"] = @"-all";
+  nivoRunTask(wine, @[@"reg", @"delete", @"HKCU\\Software\\Valve\\Steam", @"/f"], env, nil);
+  nivoSetRetinaMode(wine, YES);
+  nivoRunTask(wine, @[setup, @"/S"], env, nil);
+  if ([fm fileExistsAtPath:[steam stringByAppendingPathComponent:@"steam.exe"]]) return YES;
+  if (had) {
+    for (NSString *k in keep)
+      if ([fm fileExistsAtPath:[steam stringByAppendingPathComponent:k]])
+        [fm moveItemAtPath:[steam stringByAppendingPathComponent:k] toPath:[old stringByAppendingPathComponent:k] error:nil];
+    [fm removeItemAtPath:steam error:nil];
+    [fm moveItemAtPath:old toPath:steam error:nil];
+  }
+  if (outErr) *outErr = @"Steam's installer did not finish. Your Steam folder was put back as it was.";
   return NO;
 }
 
@@ -2293,6 +2378,8 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
     NSString *extra = [profile[@"extra_args"] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (extra.length > 0) {
       for (NSString *tok in [extra componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceCharacterSet]]) {
+        // These make Steam's web views render in software, which shows as a black window (issue #2).
+        if ([tok isEqualToString:@"-cef-disable-gpu"] || [tok isEqualToString:@"-cef-disable-gpu-compositing"]) continue;
         if (tok.length > 0) [args addObject:tok];
       }
     }
@@ -2325,6 +2412,7 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
     nivoLaunchPanel();
   }
 
+  if (!steamRunning) nivoSteamKeepGpuWebViews(wine);
   NSTask *t = [[NSTask alloc] init];
   t.executableURL = [NSURL fileURLWithPath:wine];
   t.arguments = args;
@@ -2647,6 +2735,12 @@ int main(int argc, const char *argv[]) {
         BOOL ok = nivoDownloadMako(&msg);
         printf("%s\n", msg ? msg.UTF8String : (ok ? "OK" : "FAILED"));
         return ok ? 0 : 1;
+      } else if ([cmd isEqualToString:@"reinstall-steam"]) {
+        printf("Reinstalling Steam (games and their settings are kept)…\n");
+        NSString *msg = nil;
+        BOOL ok = nivoReinstallSteam(&msg);
+        printf("%s\n", msg ? msg.UTF8String : (ok ? "OK" : "FAILED"));
+        return ok ? 0 : 1;
       } else if ([cmd isEqualToString:@"remove-mako"]) {
         NSString *msg = nil;
         BOOL ok = nivoRemoveMako(&msg);
@@ -2689,7 +2783,7 @@ int main(int argc, const char *argv[]) {
         return 0;
       } else if (![cmd isEqualToString:@"ui"]) {
         fprintf(stderr,
-                "Usage: nivovk [ui | setup | doctor | check-update | steam | play <appid> | get-fsr4 | build-fsr4 | get-mako | remove-mako | panel | dlss <on|off> | --version]\n");
+                "Usage: nivovk [ui | setup | doctor | check-update | steam | play <appid> | get-fsr4 | build-fsr4 | get-mako | remove-mako | reinstall-steam | panel | dlss <on|off> | --version]\n");
         return 1;
       }
     }
