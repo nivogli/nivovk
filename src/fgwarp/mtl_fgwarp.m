@@ -27,11 +27,13 @@ enum {
    K_FILL,
    K_RESOLVE,
    K_FXMIX,
+   K_MASK,
    K_COUNT,
 };
 
 static const char *const fgwarp_names[K_COUNT] = {
    "wclear", "wdilate", "wsplat", "wsplat2", "wfill", "wresolve", "wfxmix",
+   "wmask",
 };
 
 /* Each run's constants in wp, apart by more than the 256 B constant alignment. */
@@ -51,6 +53,12 @@ struct mtl_fgwarp {
    MTLPixelFormat out_fmt;
    id<MTLBuffer> key, dil, ip;
    id<MTLTexture> tmp, fxm;
+   /* HUD mask (6d): per pixel which of the last 8 pairs were still (two,
+    * wresolve reads hs[hcur] and writes the other), 8x8 blocks with a HUD
+    * pixel, and those widened */
+   id<MTLTexture> hs[2], bc, mk;
+   unsigned hcur;
+   bool hist_ok; /* hs[hcur] and mk hold the pairs before this one */
 
    bool warned_format;
    /* The sizes the work memory couldn't be made for: skipped until they change */
@@ -130,7 +138,7 @@ mtl_fgwarp_create(mtl_device *device, mtl_compiler *compiler, unsigned runs)
 
       MTL4ArgumentTableDescriptor *td = [[MTL4ArgumentTableDescriptor new] autorelease];
       td.maxBufferBindCount = 5;
-      td.maxTextureBindCount = 6;
+      td.maxTextureBindCount = 10;
       warp->table = [dev newArgumentTableWithDescriptor:td error:&err];
       warp->wp = [dev newBufferWithLength:FGWARP_WP_STRIDE * runs
                                   options:MTLResourceStorageModeShared];
@@ -205,14 +213,16 @@ static void
 fgwarp_free(struct mtl_fgwarp *warp, id<MTLResidencySet> set)
 {
    id<MTLAllocation> all[] = {warp->key, warp->dil, warp->ip, warp->tmp,
-                              warp->fxm};
+                              warp->fxm, warp->hs[0], warp->hs[1], warp->bc,
+                              warp->mk};
    for (unsigned i = 0; i < ARRAY_SIZE(all); i++) {
       if (all[i] && set)
          [set removeAllocation:all[i]];
       [all[i] release];
    }
    warp->key = warp->dil = warp->ip = nil;
-   warp->tmp = warp->fxm = nil;
+   warp->tmp = warp->fxm = warp->hs[0] = warp->hs[1] = warp->bc = warp->mk = nil;
+   warp->hist_ok = false;
    warp->w = warp->h = warp->W = warp->H = 0;
 }
 
@@ -250,8 +260,15 @@ mtl_fgwarp_alloc(struct mtl_fgwarp *warp,
       warp->tmp = fgwarp_texture(warp->dev, out.pixelFormat, out.width, out.height);
       warp->fxm = fgwarp_texture(warp->dev, MTLPixelFormatR16Float,
                                  (out.width + 7) / 8, (out.height + 7) / 8);
+      for (unsigned i = 0; i < 2; i++)
+         warp->hs[i] = fgwarp_texture(warp->dev, MTLPixelFormatR8Uint,
+                                      out.width, out.height);
+      warp->bc = fgwarp_texture(warp->dev, MTLPixelFormatR8Uint,
+                                (out.width + 7) / 8, (out.height + 7) / 8);
+      warp->mk = fgwarp_texture(warp->dev, MTLPixelFormatR8Uint,
+                                (out.width + 7) / 8, (out.height + 7) / 8);
       if (!warp->key || !warp->dil || !warp->ip || !warp->tmp ||
-          !warp->fxm) {
+          !warp->fxm || !warp->hs[0] || !warp->hs[1] || !warp->bc || !warp->mk) {
          mesa_logw("frame generation warp: no work memory for %lux%lu",
                    (unsigned long)out.width, (unsigned long)out.height);
          fgwarp_free(warp, nil);
@@ -263,7 +280,8 @@ mtl_fgwarp_alloc(struct mtl_fgwarp *warp,
          return false;
       }
       id<MTLAllocation> all[] = {warp->key, warp->dil, warp->ip,
-                                 warp->tmp, warp->fxm, warp->wp};
+                                 warp->tmp, warp->fxm, warp->hs[0],
+                                 warp->hs[1], warp->bc, warp->mk, warp->wp};
       for (unsigned i = 0; i < ARRAY_SIZE(all); i++)
          [set addAllocation:all[i]];
       [set commit];
@@ -318,7 +336,11 @@ mtl_fgwarp_encode(struct mtl_fgwarp *warp, void *cmd_buf, unsigned run,
          .fx = MTL_FGWARP_FX,
          .fxk = MTL_FGWARP_FXK,
          .st = p->hud_in_color ? MTL_FGWARP_ST : 0.0f,
+         .t2 = p->hud_in_color ? MTL_FGWARP_T2 : 0.0f,
+         .hreset = !warp->hist_ok,
       };
+      /* The history only follows pairs with the HUD in the colour. */
+      warp->hist_ok = p->hud_in_color;
       const size_t wp_off = (size_t)(run % warp->runs) * FGWARP_WP_STRIDE;
       memcpy((char *)warp->wp.contents + wp_off, &wp, sizeof(wp));
 
@@ -355,7 +377,14 @@ mtl_fgwarp_encode(struct mtl_fgwarp *warp, void *cmd_buf, unsigned run,
          [enc dispatchThreads:lo threadsPerThreadgroup:g16];
       }
 
-      /* Output size. wresolve sums 8x8 blocks, so it needs whole groups. */
+      /* Output size. whist and wresolve work on 8x8 blocks, so they need
+       * whole groups. */
+      const MTLSize g8n = MTLSizeMake((warp->W + 7) / 8, (warp->H + 7) / 8, 1);
+      const MTLSize g8 = MTLSizeMake(8, 8, 1);
+      [warp->table setTexture:warp->hs[warp->hcur].gpuResourceID atIndex:6];
+      [warp->table setTexture:warp->mk.gpuResourceID atIndex:7];
+      [warp->table setTexture:warp->hs[warp->hcur ^ 1].gpuResourceID atIndex:8];
+      [warp->table setTexture:warp->bc.gpuResourceID atIndex:9];
       fgwarp_barrier(enc);
       fgwarp_buf(warp, warp->ip, 0);
       fgwarp_tex(warp, p->prev_color, 0);
@@ -366,8 +395,7 @@ mtl_fgwarp_encode(struct mtl_fgwarp *warp, void *cmd_buf, unsigned run,
       [warp->table setTexture:warp->fxm.gpuResourceID atIndex:5];
       [enc setComputePipelineState:cd ? warp->pso_cd[K_RESOLVE]
                                       : warp->pso[K_RESOLVE]];
-      [enc dispatchThreadgroups:MTLSizeMake((warp->W + 7) / 8, (warp->H + 7) / 8, 1)
-          threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+      [enc dispatchThreadgroups:g8n threadsPerThreadgroup:g8];
 
       fgwarp_barrier(enc);
       [warp->table setTexture:warp->fxm.gpuResourceID atIndex:2];
@@ -375,6 +403,14 @@ mtl_fgwarp_encode(struct mtl_fgwarp *warp, void *cmd_buf, unsigned run,
       fgwarp_tex(warp, p->output, 4);
       [enc setComputePipelineState:warp->pso[K_FXMIX]];
       [enc dispatchThreads:hi threadsPerThreadgroup:g16];
+      if (wp.t2 > 0.0f) {
+         /* The next pair's mask, after wfxmix has read this one's. */
+         fgwarp_barrier(enc);
+         [warp->table setTexture:warp->bc.gpuResourceID atIndex:0];
+         [enc setComputePipelineState:warp->pso[K_MASK]];
+         [enc dispatchThreads:g8n threadsPerThreadgroup:g16];
+         warp->hcur ^= 1;
+      }
       [enc endEncoding];
    }
 }
