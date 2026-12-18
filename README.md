@@ -4,7 +4,7 @@
 
 # NivoVK — Vulkan Gaming on Apple Silicon (Metal 4)
 
-**NivoVK** is an open-source, Homebrew-distributed launcher and live control panel for running Windows **Vulkan and DX12/DX11** games on Apple Silicon Macs using **KosmicKrisp**, **Mach9 Wine** (**FEX** or optional Apple **CrossArchitecture**), **MetalFX**, **Open NivoANE v1.0**, optional **D3DMetal 4** (via Apple's newest **GPTK 4** BYO DMG), and optional **FSR 4.1.2**, **ANR 2×**, and **MAKO FG** (1-click downloads).
+**NivoVK** is an open-source, Homebrew-distributed launcher and live control panel for running Windows **Vulkan and DX12/DX11** games on Apple Silicon Macs using **KosmicKrisp**, **Mach9 Wine** (**FEX** or optional Apple **CrossArchitecture**), **MetalFX**, **Open NivoANE v1.0**, optional **D3DMetal 4** (via Apple's newest **GPTK 4** BYO DMG), and optional **FSR 4.1.2** and **MAKO FG** (1-click downloads).
 
 > **Status: `v0.4.1`**
 > **What’s new in `v0.4.1`:**
@@ -116,7 +116,7 @@ Native macOS app that follows your light or dark appearance, plus a CLI (`nivovk
 ### 2. Live Control Panel (`nivovk-panel`)
 Small floating window that stays above the game, shows which game it controls, and hides options that don't apply. Double-click a slider to reset it.
 - **Upscaler:** `MetalFX` | `FSR 4`
-- **Frame gen:** `Off` | `MetalFX 2×` | `ANR 2×` | **`MAKO`** *(with `Frames` `2×`/`4×`, `Motion detail` `50%`/`80%`/`100%` and `Mode` `Quality`/`Balanced`/`Performance`/`Extra Performance`; default `2× · 100% · Quality`)*
+- **Frame gen:** `Off` | `MetalFX 2×` | **`MAKO`** *(with `Frames` `2×`/`4×`, `Motion detail` `50%`/`80%`/`100%` and `Mode` `Quality`/`Balanced`/`Performance`/`Extra Performance`; default `2× · 100% · Quality`)*
 - **Open NivoANE v1.0:** on/off + `Strength`, `Tone`, `Shading` (GI and AO), `Highlights` (specular). It runs **100% on the idle Apple Neural Engine** at near-zero GPU cost ([read how it works & how to build on it →](docs/OPEN_NIVOANE_ARCHITECTURE.md))
 - **Picture:** `Saturation`, `Contrast`, `Detail`
 - **LUTs (`.cube`):** picker, `LUT strength` and a button that opens `~/Library/Application Support/NivoVK/luts/`
@@ -190,7 +190,7 @@ Open **Settings → Add-ons** in the Launcher and get **FSR 4** (or run `nivovk 
 
 > **Licence note (FSR 4):** NivoVK does not bundle or host FSR 4, and its Apache-2.0 licence does not cover it. The download comes straight from omniscale's release on your click. The model data in it is AMD's, as that project ships it. omniscale has no licence file for the project as a whole; its FSR parts carry AMD's MIT licence text in [`third_party/fsr411`](https://github.com/mfxswitch/omniscale/tree/crossover-v4.8.3/third_party/fsr411).
 
-**ANR 2×** frame generation is not part of this download: it needs the ANR frame generation add-on by Apex Compute (github.com/apex-compute/ANR, no open-source licence), which you download yourself (see omniscale's [ANR guide](https://github.com/mfxswitch/omniscale/blob/crossover-v4.8.3/tools/anr/README.md)). An ANR runtime you built earlier is kept when you update. MetalFX 2× frame generation works without it.
+**ANR 2×** (Apex Compute's frame generation add-on, github.com/apex-compute/ANR, no open-source licence) is no longer in the control panel's frame gen list.
 
 > **Why no BYO DLSS 5 DLL?** Heavy Tensor-Core neural-rendering models have a huge GPU performance cost on Apple Silicon, and distilling them to smaller models loses quality while still taxing the GPU. That’s why NivoVK uses **Open NivoANE v1.0** — built from scratch for the idle Apple Neural Engine at near-zero GPU cost ([details →](docs/OPEN_NIVOANE_ARCHITECTURE.md)).
 
@@ -200,7 +200,7 @@ Open **Settings → Add-ons** in the Launcher and get **FSR 4** (or run `nivovk 
 
 | Game | API | Status | Notes |
 |---|---|---|---|
-| **Enshrouded** | Vulkan | Verified | Full KosmicKrisp + MetalFX / FSR 4.1.2 + ANR 2× / MAKO FG 2×/4× + Open NivoANE v1.0 (FEX & CrossArch) |
+| **Enshrouded** | Vulkan | Verified | Full KosmicKrisp + MetalFX / FSR 4.1.2 + MAKO FG 2×/4× + Open NivoANE v1.0 (FEX & CrossArch) |
 | **Path of Exile 2** | Vulkan & DX12 | Verified | Vulkan: DLSS (Streamline) → MetalFX + HDR + MAKO FG. DX12: D3DMetal 4 + CrossArch (BYO GPTK 4) | 
 | **Windrose** | DX12 | Verified | DX12: D3DMetal 4 + CrossArch (BYO GPTK 4) + MAKO FG + Open NivoANE + FSR 4.1.2 |
 

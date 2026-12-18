@@ -21,14 +21,14 @@ static void spinFor(double s) { [NSRunLoop.currentRunLoop runUntilDate:[NSDate d
 }
 - (void)test {
   OK([lbGame.stringValue isEqual:@"Path of Exile 2"]);
-  NSArray *eng = @[@"", @"metalfx", @"anr", @"mako"];
+  NSArray *eng = @[@"", @"metalfx", @"mako", @"warp"];
   CGFloat top = NSMaxY(win.frame);
   for (NSInteger i = 0; i < 4; i++) {
     if (![popFg itemAtIndex:i].enabled) { fprintf(stderr, "skip fg %ld (not installed)\n", (long)i); continue; }
     [popFg selectItemAtIndex:i]; [self onChanged:popFg];
     OK([[self get:@"fg"] isEqual:i ? @"on" : @"off"]);
     if (i) OK([[self get:@"fg_engine"] isEqual:eng[(NSUInteger)i]]);
-    OK(rowsMako.hidden == (i != 3));
+    OK(rowsMako.hidden == (i != 2));
   }
   for (NSInteger i = 0; i < 2; i++) { segMakoFactor.selectedSegment = i; [self onChanged:segMakoFactor]; OK([self get:@"mako_factor"].intValue == (i ? 4 : 2)); }
   NSArray *flow = @[@"0.50", @"0.80", @"1.00"];

@@ -553,9 +553,9 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
 
 - (void)confirmStop {
   NSAlert *al = [[NSAlert alloc] init];
-  al.messageText = @"Stop the running game?";
-  al.informativeText = @"This closes the game and Steam at once. Progress you have not saved is lost.";
-  [al addButtonWithTitle:@"Stop"].hasDestructiveAction = YES;
+  al.messageText = @"Force quit the game and Steam?";
+  al.informativeText = @"Progress you have not saved is lost. To keep it, quit from the game's own menu first.";
+  [al addButtonWithTitle:@"Force Quit"].hasDestructiveAction = YES;
   [al addButtonWithTitle:@"Cancel"];
   [al beginSheetModalForWindow:win completionHandler:^(NSModalResponse r) {
     self->askingStop = NO;
@@ -1183,7 +1183,7 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
   nuiItem(m, @"Open Control Panel", @selector(onOpenPanel:), @"p", cmd | opt, self);
   nuiItem(m, @"Open Steam", @selector(onLaunchSteam:), @"s", cmd | opt, self);
   [m addItem:NSMenuItem.separatorItem];
-  nuiItem(m, @"Stop Steam and Games…", @selector(onQuitWine:), @".", cmd, self);
+  nuiItem(m, @"Force Quit Steam and Games…", @selector(onQuitWine:), @".", cmd, self);
 
   m = nuiSubmenu(bar, @"Window");
   nuiItem(m, @"Minimize", @selector(performMiniaturize:), @"m", cmd, nil);
@@ -1232,9 +1232,9 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
     i.toolTip = @"Open the control panel for upscaling, frame generation and colour";
     i.action = @selector(onOpenPanel:);
   } else {
-    i.label = @"Stop";
-    i.image = nuiSymbol(@"stop.fill", @"Stop Steam and games");
-    i.toolTip = @"Stop Steam and all games";
+    i.label = @"Force Quit";
+    i.image = nuiSymbol(@"xmark.octagon", @"Force quit Steam and games");
+    i.toolTip = @"Force quit Steam and all games. Unsaved game progress is lost.";
     i.action = @selector(onQuitWine:);
   }
   return i;

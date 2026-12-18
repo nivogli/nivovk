@@ -4,7 +4,7 @@
 // Rows that do not apply (MAKO options, NivoANE sliders, LUT strength) are hidden, and the window
 // grows and shrinks with them. Controls:
 //   - Upscaler:         MetalFX | FSR 4.1.2 (unlocked after Get FSR 4… in the Launcher)
-//   - Frame Gen:        Off | MFX 2× | ANR 2× | MAKO FG (MAKO FG by Eugenio Segala, optional download)
+//   - Frame Gen:        Off | MFX 2× | MAKO FG (MAKO FG by Eugenio Segala, optional download) | NivoFG 2×
 //                       | NivoFG 2× (NivoVK's own frame generation, fg_engine=warp; drivers without it run MetalFX)
 //   - Open NivoANE v1.0: Off | On + Strength, Tone, GI/AO, Specular
 //   - Color & Clarity:  Saturation, Contrast, Detail (+ Reset)
@@ -47,7 +47,6 @@
   NSString *presetsDir;
   NSString *activeBackend;
   BOOL hasFsr4;
-  BOOL hasAnr;   // ANR 2x needs the runtime built from Apex Compute's ANR add-on (build/anr_runtime_v20 in the FSR 4 root)
   BOOL hasMako;  // MAKO FG by Eugenio Segala (optional macOS runtime in Application Support/NivoVK/mako-fg)
 
   NSButton *btnPin;
@@ -205,7 +204,7 @@
                          slSpec, slSat, slCon, slDet, slLutStr, btnReset, btnResetAne]) c.enabled = kkActive;
   [segUpscaler setEnabled:kkActive && hasFsr4 forSegment:1];
 
-  rowsMako.hidden = !(popFg.indexOfSelectedItem == 3 && hasMako);
+  rowsMako.hidden = !(popFg.indexOfSelectedItem == 2 && hasMako);
   rowsAne.hidden = btnResetAne.hidden = (swAne.state != NSControlStateValueOn);
   if (!btnResetAne.hidden)
     btnResetAne.hidden = slStr.doubleValue == 1.0 && slTone.doubleValue == 1.0 && slGi.doubleValue == 1.0 && slSpec.doubleValue == 1.0;
@@ -304,9 +303,8 @@
     }
   }
   if (!fgOn) [popFg selectItemAtIndex:0];
-  else if ([fgEngVal isEqualToString:@"mako"] && hasMako) [popFg selectItemAtIndex:3];
-  else if ([fgEngVal isEqualToString:@"anr"] && hasAnr) [popFg selectItemAtIndex:2];
-  else if ([fgEngVal isEqualToString:@"warp"]) [popFg selectItemAtIndex:4];
+  else if ([fgEngVal isEqualToString:@"mako"] && hasMako) [popFg selectItemAtIndex:2];
+  else if ([fgEngVal isEqualToString:@"warp"]) [popFg selectItemAtIndex:3];
   else [popFg selectItemAtIndex:1];
   [self updateLabels];
   loading = NO;
@@ -321,9 +319,8 @@
 
   BOOL fgOn = (popFg.indexOfSelectedItem > 0);
   NSString *fgEng = @"metalfx";
-  if (popFg.indexOfSelectedItem == 3 && hasMako) fgEng = @"mako";
-  else if (popFg.indexOfSelectedItem == 2 && hasAnr) fgEng = @"anr";
-  else if (popFg.indexOfSelectedItem == 4) fgEng = @"warp";
+  if (popFg.indexOfSelectedItem == 2 && hasMako) fgEng = @"mako";
+  else if (popFg.indexOfSelectedItem == 3) fgEng = @"warp";
   NSString *upscaler = (segUpscaler.selectedSegment == 1 && hasFsr4) ? @"fsr4" : @"metalfx";
   NSInteger li = popLut.indexOfSelectedItem;
   NSString *lval = (li >= 0 && li < (NSInteger)lutNames.count) ? lutNames[li] : @"off";
@@ -457,20 +454,6 @@
   BOOL hasFsrRuntime = [[NSFileManager defaultManager] fileExistsAtPath:fsrLib];
   hasFsr4 = hasFsrRuntime && ([[NSFileManager defaultManager] fileExistsAtPath:fsrMeta] || (fsrRoot && fsrRoot[0]));
 
-  // Same FSR 4 root order as the launcher: FSR4_ROOT, then the downloaded copy.
-  hasAnr = NO;
-  if (hasFsr4) {
-    NSMutableArray<NSString *> *roots = [NSMutableArray array];
-    if (fsrRoot && fsrRoot[0]) [roots addObject:@(fsrRoot)];
-    [roots addObjectsFromArray:@[
-      [support stringByAppendingPathComponent:@"fsr4/fsr4-mac-v4.2-crossover"]]];
-    for (NSString *r in roots) {
-      if (![[NSFileManager defaultManager] fileExistsAtPath:r]) continue;
-      hasAnr = [[NSFileManager defaultManager] fileExistsAtPath:[r stringByAppendingPathComponent:@"build/anr_runtime_v20"]];
-      break;
-    }
-  }
-
   const char *makoEnv = getenv("NIVOVK_MAKO_HOST");
   NSString *makoHost = (makoEnv && makoEnv[0]) ? @(makoEnv)
                        : [support stringByAppendingPathComponent:@"mako-fg/MAKOFGHost.xpc/Contents/MacOS/mako-fg-host"];
@@ -516,11 +499,9 @@
   // Performance
   segUpscaler = [self segments:@[@"MetalFX", @"FSR 4"]];
   segUpscaler.toolTip = hasFsr4 ? nil : @"Download FSR 4 in the NivoVK Launcher: Settings, Add-ons.";
-  popFg = [self popup:@[@"Off", @"MetalFX 2×", hasAnr ? @"ANR 2×" : @"ANR 2× (not installed)", hasMako ? @"MAKO" : @"MAKO (not installed)",
-                        @"NivoFG 2×"]];
-  [popFg itemAtIndex:2].enabled = hasAnr;
-  [popFg itemAtIndex:3].enabled = hasMako;
-  [popFg itemAtIndex:4].toolTip = @"NivoFG: NivoVK's own frame generation, the cheapest on the GPU. Drivers that don't have it run MetalFX 2× instead.";
+  popFg = [self popup:@[@"Off", @"MetalFX 2×", hasMako ? @"MAKO" : @"MAKO (not installed)", @"NivoFG 2×"]];
+  [popFg itemAtIndex:2].enabled = hasMako;
+  [popFg itemAtIndex:3].toolTip = @"NivoFG: NivoVK's own frame generation, the cheapest on the GPU. Drivers that don't have it run MetalFX 2× instead.";
   popFg.toolTip = hasMako ? @"MAKO FG is by Eugenio Segala. Turn it on for the game in the Launcher before you press Play."
                           : @"Download MAKO FG in the NivoVK Launcher: Settings, Add-ons.";
   segMakoFactor = [self segments:@[@"2×", @"4×"]];
