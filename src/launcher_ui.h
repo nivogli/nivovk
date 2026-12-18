@@ -1269,8 +1269,26 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
   sc.documentView = tblGames;
   sc.hasVerticalScroller = YES;
   sc.drawsBackground = NO;
+  sc.translatesAutoresizingMaskIntoConstraints = NO;
+  NSButton *sup = [NSButton buttonWithTitle:@"Support \u2615" target:self action:@selector(onSupport:)];
+  sup.bordered = NO;
+  sup.font = [NSFont systemFontOfSize:12];
+  sup.contentTintColor = NSColor.secondaryLabelColor;
+  sup.toolTip = @"Support NivoVK on Ko-fi";
+  sup.translatesAutoresizingMaskIntoConstraints = NO;
+  NSView *root = [[NSView alloc] init];
+  [root addSubview:sc];
+  [root addSubview:sup];
+  [NSLayoutConstraint activateConstraints:@[
+    [sc.topAnchor constraintEqualToAnchor:root.topAnchor],
+    [sc.leadingAnchor constraintEqualToAnchor:root.leadingAnchor],
+    [sc.trailingAnchor constraintEqualToAnchor:root.trailingAnchor],
+    [sc.bottomAnchor constraintEqualToAnchor:sup.topAnchor constant:-6],
+    [sup.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:14],
+    [sup.bottomAnchor constraintEqualToAnchor:root.bottomAnchor constant:-12],
+  ]];
   NSViewController *vc = [[NSViewController alloc] init];
-  vc.view = sc;
+  vc.view = root;
   return vc;
 }
 
