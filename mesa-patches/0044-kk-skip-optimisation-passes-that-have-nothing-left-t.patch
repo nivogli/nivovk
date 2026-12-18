@@ -1,0 +1,173 @@
+From 66ecc3f89f63e1839fcabd17bcf5bff08de75dae Mon Sep 17 00:00:00 2001
+From: nivogli <224451320+nivogli@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 04:34:34 +0300
+Subject: [PATCH 44/63] kk: skip optimisation passes that have nothing left to
+ do
+
+Use NIR_LOOP_PASS in the two optimisation loops. A pass that made no
+progress isn't run again until another pass changes the shader, so the
+output stays the same.
+
+Assisted-by: LLM
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/kosmickrisp/compiler/nir_to_msl.c | 61 ++++++++++++++++-----------
+ src/kosmickrisp/vulkan/kk_shader.c    | 38 ++++++++++-------
+ 2 files changed, 60 insertions(+), 39 deletions(-)
+
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.c b/src/kosmickrisp/compiler/nir_to_msl.c
+index 1cf99f8dd84..cd266531afe 100644
+--- a/src/kosmickrisp/compiler/nir_to_msl.c
++++ b/src/kosmickrisp/compiler/nir_to_msl.c
+@@ -9,6 +9,7 @@
+ #include "msl_private.h"
+ #include "nir.h"
+ #include "nir_builder.h"
++#include "util/set.h"
+ 
+ static const char *
+ get_stage_string(mesa_shader_stage stage)
+@@ -2444,35 +2445,47 @@ msl_optimize_nir_ssa(struct nir_shader *nir, uint64_t disabled_workarounds,
+                      int32_t opaque_zero_root_offset)
+ {
+    bool progress;
++   /* A pass that made no progress is skipped until another pass changes the
++    * shader, so the result is the same as with NIR_PASS.
++    */
++   struct set *skip = _mesa_pointer_set_create(NULL);
+    NIR_PASS(_, nir, nir_lower_int64);
+    do {
+       progress = false;
+ 
+-      NIR_PASS(progress, nir, nir_split_var_copies);
+-      NIR_PASS(progress, nir, nir_split_struct_vars, nir_var_function_temp);
+-      NIR_PASS(progress, nir, nir_lower_var_copies);
+-      NIR_PASS(progress, nir, nir_lower_vars_to_ssa);
+-      NIR_PASS(progress, nir, nir_opt_undef);
+-      NIR_PASS(progress, nir, nir_opt_dce);
+-      NIR_PASS(progress, nir, nir_opt_cse);
+-      NIR_PASS(progress, nir, nir_opt_dead_cf);
+-      NIR_PASS(progress, nir, nir_opt_copy_prop);
+-      NIR_PASS(progress, nir, nir_opt_deref);
+-      NIR_PASS(progress, nir, nir_opt_constant_folding);
+-      NIR_PASS(progress, nir, nir_opt_copy_prop_vars);
+-      NIR_PASS(progress, nir, nir_opt_dead_write_vars);
+-      NIR_PASS(progress, nir, nir_opt_combine_stores, nir_var_all);
+-      NIR_PASS(progress, nir, nir_remove_dead_variables, nir_var_function_temp,
+-               NULL);
+-      NIR_PASS(progress, nir, nir_opt_algebraic);
+-      NIR_PASS(progress, nir, nir_opt_if, 0);
+-      NIR_PASS(progress, nir, nir_opt_remove_phis);
+-      NIR_PASS(progress, nir, nir_opt_loop);
+-      NIR_PASS(progress, nir, nir_opt_licm, NULL);
+-      NIR_PASS(progress, nir, nir_lower_pack);
+-      NIR_PASS(progress, nir, nir_lower_alu_to_scalar, kk_scalarize_filter,
+-               NULL);
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir, nir_split_var_copies);
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir,
++                                   nir_split_struct_vars,
++                                   nir_var_function_temp);
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir, nir_lower_var_copies);
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir, nir_lower_vars_to_ssa);
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir, nir_opt_undef);
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir, nir_opt_dce);
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir, nir_opt_cse);
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir, nir_opt_dead_cf);
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir, nir_opt_copy_prop);
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir, nir_opt_deref);
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir,
++                                   nir_opt_constant_folding);
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir, nir_opt_copy_prop_vars);
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir,
++                                   nir_opt_dead_write_vars);
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir,
++                                   nir_opt_combine_stores, nir_var_all);
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir,
++                                   nir_remove_dead_variables,
++                                   nir_var_function_temp, NULL);
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir, nir_opt_algebraic);
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir, nir_opt_if, 0);
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir, nir_opt_remove_phis);
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir, nir_opt_loop);
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir, nir_opt_licm, NULL);
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir, nir_lower_pack);
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir,
++                                   nir_lower_alu_to_scalar,
++                                   kk_scalarize_filter, NULL);
+    } while (progress);
++   _mesa_set_destroy(skip, NULL);
+    /* nir_opt_shrink_stores needs to go after nir_opt_remove_phis since
+     * writes may be dependent on phis. We could have a situation such that the
+     * stored vector can be (valid,undef,undef,undef) or
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index 130c803edc6..cc33c3a4d13 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -26,6 +26,7 @@
+ #include "util/u_atomic.h"
+ #define XXH_INLINE_ALL
+ #include "util/xxhash.h"
++#include "util/set.h"
+ 
+ #include "nir_builder.h"
+ #include "nir_control_flow.h"
+@@ -2359,34 +2360,41 @@ static void
+ nir_opts(nir_shader *nir, void *data)
+ {
+    bool progress;
++   /* A pass that made no progress is skipped until another pass changes the
++    * shader, so the result is the same as with NIR_PASS.
++    */
++   struct set *skip = _mesa_pointer_set_create(NULL);
+ 
+    do {
+       progress = false;
+ 
+-      NIR_PASS(progress, nir, nir_opt_loop);
+-      NIR_PASS(progress, nir, nir_opt_copy_prop);
+-      NIR_PASS(progress, nir, nir_opt_remove_phis);
+-      NIR_PASS(progress, nir, nir_opt_dce);
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir, nir_opt_loop);
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir, nir_opt_copy_prop);
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir, nir_opt_remove_phis);
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir, nir_opt_dce);
+ 
+-      NIR_PASS(progress, nir, nir_opt_if, 0);
+-      NIR_PASS(progress, nir, nir_opt_dead_cf);
+-      NIR_PASS(progress, nir, nir_opt_cse);
+-      NIR_PASS(progress, nir, nir_opt_licm, NULL);
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir, nir_opt_if, 0);
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir, nir_opt_dead_cf);
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir, nir_opt_cse);
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir, nir_opt_licm, NULL);
+ 
+-      NIR_PASS(progress, nir, nir_opt_peephole_select,
+-               &(nir_opt_peephole_select_options){
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir,
++                                   nir_opt_peephole_select,
++                                   &(nir_opt_peephole_select_options){
+                   .limit = 8,
+                   .expensive_alu_ok = true,
+                   .discard_ok = true,
+                });
+ 
+-      NIR_PASS(progress, nir, nir_opt_phi_precision);
+-      NIR_PASS(progress, nir, nir_opt_algebraic);
+-      NIR_PASS(progress, nir, nir_opt_constant_folding);
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir, nir_opt_phi_precision);
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir, nir_opt_algebraic);
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir,
++                                   nir_opt_constant_folding);
+ 
+-      NIR_PASS(progress, nir, nir_opt_undef);
+-      NIR_PASS(progress, nir, nir_opt_loop_unroll);
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir, nir_opt_undef);
++      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir, nir_opt_loop_unroll);
+    } while (progress);
++   _mesa_set_destroy(skip, NULL);
+ }
+ 
+ static nir_shader *
+-- 
+2.52.0
+

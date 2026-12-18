@@ -1,0 +1,908 @@
+From 0f0659668b75327d4772fc9792a827c49b9de781 Mon Sep 17 00:00:00 2001
+From: nivogli <224451320+nivogli@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 11:06:53 +0300
+Subject: [PATCH 46/63] kk: run the MetalFX frame generation on its own GPU
+ queue
+
+The interpolation was encoded into the game's command buffer, so the game's
+next frame waited about 5 ms for it. The session's worker now commits it to a
+separate Metal 4 queue once the game's frame is done, so both can overlap. The
+game also gets its swapchain image back before the interpolation.
+
+Every frame slot has its own depth and motion copies, and counts the frames
+that still read it, because the next frame interpolates from it.
+
+Assisted-by: LLM
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/kosmickrisp/bridge/mtl_mako_fg.h       |  16 +-
+ src/kosmickrisp/bridge/mtl_mako_fg.m       |  64 ++++--
+ src/kosmickrisp/bridge/mtl_metalfx.h       |  22 ++
+ src/kosmickrisp/bridge/mtl_metalfx.m       | 236 +++++++++++++++++++++
+ src/kosmickrisp/bridge/stubs/mtl_metalfx.c |  38 ++++
+ src/kosmickrisp/vulkan/kk_cmd_mfxfg.c      | 146 +++++++------
+ src/kosmickrisp/vulkan/kk_cmd_mfxfg.h      |  28 ++-
+ src/kosmickrisp/vulkan/kk_image.c          |   2 +-
+ src/kosmickrisp/vulkan/kk_wsi.c            |  13 +-
+ 9 files changed, 456 insertions(+), 109 deletions(-)
+
+diff --git a/src/kosmickrisp/bridge/mtl_mako_fg.h b/src/kosmickrisp/bridge/mtl_mako_fg.h
+index 6028bbf7644..9d89110df89 100644
+--- a/src/kosmickrisp/bridge/mtl_mako_fg.h
++++ b/src/kosmickrisp/bridge/mtl_mako_fg.h
+@@ -6,6 +6,7 @@
+ #ifndef MTL_MAKO_FG_H
+ #define MTL_MAKO_FG_H 1
+ 
++#include "mtl_metalfx.h"
+ #include "mtl_types.h"
+ 
+ #include <stdbool.h>
+@@ -21,13 +22,16 @@ bool mtl_mako_enabled(void);
+  * itself, and the session composites and presents it. */
+ bool mtl_mako_want_local(void);
+ 
+-/* A frame the driver generated. hudless is the presented image before its HUD
+- * was drawn, gen the frame between the last hudless image and this one. The
+- * caller sets *busy; it is cleared when the GPU is done with both. */
++/* A frame for the driver to generate. interp.color is the presented image before
++ * its HUD was drawn, interp.output the frame between the last such image and this
++ * one, which the session has the queue interpolate. The caller has counted up
++ * *uses; each is counted down when the GPU is done with the frame, or at once if
++ * it isn't generated. */
+ struct mtl_mako_local_frame {
+-   mtl_texture *hudless;
+-   mtl_texture *gen;
+-   int *busy;
++   struct mtl_mfxfg_queue *queue;
++   struct mtl_metalfx_interp_params interp;
++   uint64_t serial;
++   int *uses[2];
+ };
+ 
+ struct mtl_mako_session *
+diff --git a/src/kosmickrisp/bridge/mtl_mako_fg.m b/src/kosmickrisp/bridge/mtl_mako_fg.m
+index ed826b8c473..22e55c6c40f 100644
+--- a/src/kosmickrisp/bridge/mtl_mako_fg.m
++++ b/src/kosmickrisp/bridge/mtl_mako_fg.m
+@@ -237,14 +237,21 @@ struct mako_job {
+    double hz_dt_s;     /* display refresh period (1 / hz) */
+    double real_min_dur_s;
+    bool allow_fg;
+-   id<MTLTexture> hudless; /* a frame the driver generated, or nil */
+-   id<MTLTexture> gen;
+-   int *busy;
++   struct mtl_mako_local_frame local; /* a frame to generate if it has a queue */
+    mtl_mako_drawable_cb on_real_drawable;
+    mtl_mako_drawable_cb on_gen_drawable;
+    void *cb_ctx;
+ };
+ 
++static void
++mako_local_release(const struct mtl_mako_local_frame *local)
++{
++   for (unsigned i = 0; i < 2; i++) {
++      if (local->uses[i])
++         __atomic_sub_fetch(local->uses[i], 1, __ATOMIC_RELEASE);
++   }
++}
++
+ /* Written by the worker's ctrl.txt poll, read by command buffer recording. */
+ static int mako_want_local;
+ 
+@@ -895,11 +902,19 @@ mako_slice_hold_s(const struct mtl_mako_session *s, double hz_dt_s, int factor)
+    return hold;
+ }
+ 
+-/* Composites and presents a frame the driver generated, then the real one. */
+-static void
++/* Generates, composites and presents a frame, then presents the real one. The
++ * generation has its own queue, so the game's next frame can run beside it.
++ * Returns false if there is nothing to generate it with. */
++static bool
+ mako_present_local(struct mtl_mako_session *s, const struct mako_job *j,
+                    uint64_t img_sig_val)
+ {
++   const uint64_t generated =
++      mtl_mfxfg_queue_run(j->local.queue, &j->local.interp, j->local.serial,
++                          s->kk_done_event, j->copy_ready_val);
++   if (!generated)
++      return false;
++
+    const uint64_t seq = ++s->local_seq;
+    const unsigned slot = (unsigned)(seq % 2);
+    id<MTLTexture> real = s->tex[slot];
+@@ -909,24 +924,30 @@ mako_present_local(struct mtl_mako_session *s, const struct mako_job *j,
+    [cmd encodeWaitForEvent:s->kk_done_event value:j->copy_ready_val];
+    if (s->slot_done_val[slot] > 0)
+       [cmd encodeWaitForEvent:s->slot_done[slot] value:s->slot_done_val[slot]];
++   mako_encode_copy_in(s, cmd, j->src_tex, real);
++   /* The game gets its image back without waiting for the generation. */
++   [cmd encodeSignalEvent:s->img_done_event value:img_sig_val];
++   [cmd commit];
++
++   cmd = [s->blit_queue commandBuffer];
++   [cmd encodeWaitForEvent:(id<MTLEvent>)mtl_mfxfg_queue_done_event(j->local.queue)
++                     value:generated];
+    if (s->out_done_val > 0)
+       [cmd encodeWaitForEvent:s->out_done value:s->out_done_val];
+-   mako_encode_copy_in(s, cmd, j->src_tex, real);
+ 
+    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+    [enc setComputePipelineState:s->composite_pso];
+    [enc setTexture:real atIndex:0];
+-   [enc setTexture:j->hudless atIndex:1];
+-   [enc setTexture:j->gen atIndex:2];
++   [enc setTexture:(id<MTLTexture>)j->local.interp.color atIndex:1];
++   [enc setTexture:(id<MTLTexture>)j->local.interp.output atIndex:2];
+    [enc setTexture:out atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake((s->width + 15) / 16, (s->height + 15) / 16, 1)
+        threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+    [enc endEncoding];
+-   [cmd encodeSignalEvent:s->img_done_event value:img_sig_val];
+    [cmd encodeSignalEvent:s->local_ready value:seq];
+-   int *busy = j->busy;
++   const struct mtl_mako_local_frame local = j->local;
+    [cmd addCompletedHandler:^(id<MTLCommandBuffer> done) {
+-      __atomic_store_n(busy, 0, __ATOMIC_RELEASE);
++      mako_local_release(&local);
+    }];
+    [cmd commit];
+ 
+@@ -948,6 +969,7 @@ mako_present_local(struct mtl_mako_session *s, const struct mako_job *j,
+                     mako_slice_hold_s(s, j->hz_dt_s, 2),
+                     j->on_real_drawable, j->cb_ctx);
+    mako_log_maybe(s);
++   return true;
+ }
+ 
+ static void
+@@ -970,12 +992,12 @@ mako_process_job(struct mtl_mako_session *s, const struct mako_job *j)
+       s->img_done_val[img] = img_sig_val;
+       pthread_mutex_unlock(&s->mu);
+ 
+-      if (j->gen && j->allow_fg && mtl_mako_want_local()) {
+-         mako_present_local(s, j, img_sig_val);
+-         return;
++      if (j->local.queue) {
++         if (j->allow_fg && mtl_mako_want_local() &&
++             mako_present_local(s, j, img_sig_val))
++            return;
++         mako_local_release(&j->local);
+       }
+-      if (j->busy)
+-         __atomic_store_n(j->busy, 0, __ATOMIC_RELEASE);
+ 
+       bool can_fg = j->allow_fg && s->ctrl_active && mako_stream_ready_or_start_open(s);
+       if (!can_fg) {
+@@ -1146,8 +1168,6 @@ mako_worker_main(void *arg)
+ 
+       [job.src_tex release];
+       [job.layer release];
+-      [job.hudless release];
+-      [job.gen release];
+    }
+    return NULL;
+ }
+@@ -1314,7 +1334,7 @@ mtl_mako_enqueue_present(struct mtl_mako_session *s,
+ {
+    if (!s || !kk_queue || !src_tex || !ca_metal_layer) {
+       if (local)
+-         __atomic_store_n(local->busy, 0, __ATOMIC_RELEASE);
++         mako_local_release(local);
+       if (on_real_drawable)
+          on_real_drawable(cb_ctx, NULL);
+       return;
+@@ -1331,7 +1351,7 @@ mtl_mako_enqueue_present(struct mtl_mako_session *s,
+       if (s->stopping) {
+          pthread_mutex_unlock(&s->mu);
+          if (local)
+-            __atomic_store_n(local->busy, 0, __ATOMIC_RELEASE);
++            mako_local_release(local);
+          if (on_real_drawable)
+             on_real_drawable(cb_ctx, NULL);
+          return;
+@@ -1347,9 +1367,7 @@ mtl_mako_enqueue_present(struct mtl_mako_session *s,
+          .hz_dt_s = hz_dt_s,
+          .real_min_dur_s = real_min_dur_s,
+          .allow_fg = allow_fg,
+-         .hudless = local ? [(id<MTLTexture>)local->hudless retain] : nil,
+-         .gen = local ? [(id<MTLTexture>)local->gen retain] : nil,
+-         .busy = local ? local->busy : NULL,
++         .local = local ? *local : (struct mtl_mako_local_frame){0},
+          .on_real_drawable = on_real_drawable,
+          .on_gen_drawable = on_gen_drawable,
+          .cb_ctx = cb_ctx,
+diff --git a/src/kosmickrisp/bridge/mtl_metalfx.h b/src/kosmickrisp/bridge/mtl_metalfx.h
+index e7518f35783..4e2123831f8 100644
+--- a/src/kosmickrisp/bridge/mtl_metalfx.h
++++ b/src/kosmickrisp/bridge/mtl_metalfx.h
+@@ -81,6 +81,28 @@ mtl_texture *mtl_mfxfg_new_texture(mtl_device *device, mtl_texture *like,
+ /* The texture as its gamma-encoded values, retained. */
+ mtl_texture *mtl_mfxfg_unorm_view(mtl_texture *texture);
+ 
++/* Runs MetalFX frame interpolation on a Metal 4 queue of its own, so it can
++ * overlap the game's work. The textures have to be in the residency set. Safe
++ * to call from any thread. */
++struct mtl_mfxfg_queue;
++struct mtl_mfxfg_queue *mtl_mfxfg_queue_create(mtl_device *device,
++                                               mtl_compiler *compiler,
++                                               mtl_residency_set *residency);
++/* Interpolates once wait_event reaches wait_value. Returns the value the done
++ * event gets when it has finished, or 0 if nothing was committed. A serial that
++ * doesn't follow the last one resets MetalFX's history. */
++uint64_t mtl_mfxfg_queue_run(struct mtl_mfxfg_queue *queue,
++                             const struct mtl_metalfx_interp_params *params,
++                             uint64_t serial, mtl_event *wait_event,
++                             uint64_t wait_value);
++mtl_event *mtl_mfxfg_queue_done_event(struct mtl_mfxfg_queue *queue);
++/* MetalFX can't interpolate these textures, so every later run fails too. */
++bool mtl_mfxfg_queue_failed(struct mtl_mfxfg_queue *queue);
++/* Mean time from GPU start to end of the runs since the last call. */
++double mtl_mfxfg_queue_take_ms(struct mtl_mfxfg_queue *queue);
++/* Waits for the runs in flight. */
++void mtl_mfxfg_queue_destroy(struct mtl_mfxfg_queue *queue);
++
+ /* Presents a drawable whose work the queue already committed and signalled. */
+ void mtl_metalfx_present_drawable(void *drawable);
+ 
+diff --git a/src/kosmickrisp/bridge/mtl_metalfx.m b/src/kosmickrisp/bridge/mtl_metalfx.m
+index 31db4c448dc..a4a10daf7f9 100644
+--- a/src/kosmickrisp/bridge/mtl_metalfx.m
++++ b/src/kosmickrisp/bridge/mtl_metalfx.m
+@@ -14,6 +14,7 @@
+ 
+ #include <dlfcn.h>
+ #include <math.h>
++#include <pthread.h>
+ #include <stddef.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -1114,6 +1115,241 @@ mtl_mfxfg_unorm_view(mtl_texture *texture)
+    }
+ }
+ 
++#define MFXFG_RUNS       4
++#define MFXFG_TIMEOUT_MS 2000
++
++struct mtl_mfxfg_queue {
++   id<MTLDevice> dev;
++   id<MTL4Compiler> compiler;
++   id<MTLResidencySet> game_set, own_set;
++   id<MTL4CommandQueue> queue;
++   id<MTLSharedEvent> done;
++   id<MTLFence> fence;
++   id<MTLBuffer> scratch;
++   struct {
++      id<MTL4CommandAllocator> alloc;
++      id<MTL4CommandBuffer> cmd;
++      uint64_t value;
++   } runs[MFXFG_RUNS];
++
++   pthread_mutex_t lock;
++   void *interp;
++   /* What interp was made for */
++   NSUInteger width, height, in_width, in_height;
++   MTLPixelFormat color_fmt, depth_fmt, motion_fmt;
++   uint64_t value, last_serial;
++
++   int failed;
++   dispatch_group_t feedback;
++   uint64_t gpu_ns;
++   uint32_t gpu_runs;
++};
++
++struct mtl_mfxfg_queue *
++mtl_mfxfg_queue_create(mtl_device *device, mtl_compiler *compiler,
++                       mtl_residency_set *residency)
++{
++   @autoreleasepool {
++      struct mtl_mfxfg_queue *q = calloc(1, sizeof(*q));
++      if (!q)
++         return NULL;
++      pthread_mutex_init(&q->lock, NULL);
++      q->feedback = dispatch_group_create();
++      q->dev = [(id<MTLDevice>)device retain];
++      q->compiler = [(id<MTL4Compiler>)compiler retain];
++      q->game_set = [(id<MTLResidencySet>)residency retain];
++      q->done = [q->dev newSharedEvent];
++      q->fence = [q->dev newFence];
++      q->scratch = [q->dev newBufferWithLength:16
++                                       options:MTLResourceStorageModePrivate];
++      q->queue = [q->dev newMTL4CommandQueue];
++      MTLResidencySetDescriptor *desc = [[MTLResidencySetDescriptor alloc] init];
++      q->own_set = [q->dev newResidencySetWithDescriptor:desc error:nil];
++      [desc release];
++      bool ok = q->done && q->fence && q->scratch && q->queue && q->own_set;
++      for (unsigned i = 0; i < MFXFG_RUNS; i++) {
++         q->runs[i].alloc = [q->dev newCommandAllocator];
++         q->runs[i].cmd = [q->dev newCommandBuffer];
++         ok = ok && q->runs[i].alloc && q->runs[i].cmd;
++      }
++      if (!ok) {
++         mtl_mfxfg_queue_destroy(q);
++         return NULL;
++      }
++      [q->own_set addAllocation:q->scratch];
++      [q->own_set commit];
++      [q->own_set requestResidency];
++      [q->queue addResidencySet:q->own_set];
++      [q->queue addResidencySet:q->game_set];
++      return q;
++   }
++}
++
++/* The interpolator and the allocators are only free once the GPU is done. */
++static bool
++mfxfg_queue_wait(struct mtl_mfxfg_queue *q, uint64_t value)
++{
++   if (!value || q->done.signaledValue >= value)
++      return true;
++   if ([q->done waitUntilSignaledValue:value timeoutMS:MFXFG_TIMEOUT_MS])
++      return true;
++   mesa_logw("frame interpolation %llu not finished after %d ms",
++             (unsigned long long)value, MFXFG_TIMEOUT_MS);
++   return false;
++}
++
++/* Returns false if this frame can't be interpolated. */
++static bool
++mfxfg_queue_prepare(struct mtl_mfxfg_queue *q,
++                    const struct mtl_metalfx_interp_params *p, bool *fresh)
++{
++   id<MTLTexture> output = (id<MTLTexture>)p->output;
++   id<MTLTexture> depth = (id<MTLTexture>)p->depth;
++   id<MTLTexture> motion = (id<MTLTexture>)p->motion;
++
++   if (q->width != output.width || q->height != output.height ||
++       q->in_width != depth.width || q->in_height != depth.height ||
++       q->color_fmt != output.pixelFormat ||
++       q->depth_fmt != depth.pixelFormat ||
++       q->motion_fmt != motion.pixelFormat) {
++      /* Prepare replaces the interpolator. */
++      if (!mfxfg_queue_wait(q, q->value))
++         return false;
++      q->width = output.width;
++      q->height = output.height;
++      q->in_width = depth.width;
++      q->in_height = depth.height;
++      q->color_fmt = output.pixelFormat;
++      q->depth_fmt = depth.pixelFormat;
++      q->motion_fmt = motion.pixelFormat;
++   }
++
++   uint64_t color_usage = 0, output_usage = 0;
++   if (mtl_metalfx_interp_prepare(&q->interp, q->dev, q->compiler, p->output,
++                                  p->depth, p->motion, fresh, &color_usage,
++                                  &output_usage) &&
++       mtl_metalfx_texture_matches(p->color, p->output, color_usage) &&
++       mtl_metalfx_texture_matches(p->prev_color, p->output, color_usage) &&
++       mtl_metalfx_texture_matches(p->output, p->output, output_usage))
++      return true;
++
++   mesa_logw("MetalFX can't interpolate these images, frame generation off");
++   __atomic_store_n(&q->failed, 1, __ATOMIC_RELEASE);
++   return false;
++}
++
++uint64_t
++mtl_mfxfg_queue_run(struct mtl_mfxfg_queue *q,
++                    const struct mtl_metalfx_interp_params *params,
++                    uint64_t serial, mtl_event *wait_event, uint64_t wait_value)
++{
++   uint64_t value = 0;
++
++   pthread_mutex_lock(&q->lock);
++   @autoreleasepool {
++      const unsigned i = (q->value + 1) % MFXFG_RUNS;
++      bool fresh = false;
++      if (q->failed || !mfxfg_queue_wait(q, q->runs[i].value) ||
++          !mfxfg_queue_prepare(q, params, &fresh))
++         goto out;
++
++      struct mtl_metalfx_interp_params p = *params;
++      p.reset = p.reset || fresh || serial != q->last_serial + 1;
++
++      id<MTL4CommandBuffer> cmd = q->runs[i].cmd;
++      [q->runs[i].alloc reset];
++      [cmd beginCommandBufferWithAllocator:q->runs[i].alloc];
++      /* MetalFX waits for the fence, which a non-empty encoder has to update. */
++      id<MTL4ComputeCommandEncoder> enc = [cmd computeCommandEncoder];
++      [enc fillBuffer:q->scratch range:NSMakeRange(0, 16) value:0];
++      [enc updateFence:q->fence afterEncoderStages:MTLStageAll];
++      [enc endEncoding];
++      mtl_metalfx_interp_encode(q->interp, q->dev, cmd, q->fence, &p);
++      [cmd endCommandBuffer];
++
++      dispatch_group_enter(q->feedback);
++      MTL4CommitOptions *options = [[MTL4CommitOptions alloc] init];
++      [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
++         if (feedback.error)
++            mesa_logw("frame interpolation: %s",
++                      feedback.error.localizedDescription.UTF8String);
++         const double s = feedback.GPUEndTime - feedback.GPUStartTime;
++         if (s > 0.0 && s < 1.0) {
++            __atomic_add_fetch(&q->gpu_ns, (uint64_t)(s * 1e9), __ATOMIC_RELAXED);
++            __atomic_add_fetch(&q->gpu_runs, 1, __ATOMIC_RELAXED);
++         }
++         dispatch_group_leave(q->feedback);
++      }];
++
++      /* The last run wrote MetalFX's history, and nothing else orders them. */
++      [q->queue waitForEvent:(id<MTLEvent>)wait_event value:wait_value];
++      if (q->value)
++         [q->queue waitForEvent:q->done value:q->value];
++      [q->queue commit:&cmd count:1 options:options];
++      value = ++q->value;
++      [q->queue signalEvent:q->done value:value];
++      [options release];
++      q->runs[i].value = value;
++      q->last_serial = serial;
++   out:;
++   }
++   pthread_mutex_unlock(&q->lock);
++   return value;
++}
++
++mtl_event *
++mtl_mfxfg_queue_done_event(struct mtl_mfxfg_queue *q)
++{
++   return (mtl_event *)q->done;
++}
++
++bool
++mtl_mfxfg_queue_failed(struct mtl_mfxfg_queue *q)
++{
++   return __atomic_load_n(&q->failed, __ATOMIC_ACQUIRE) != 0;
++}
++
++double
++mtl_mfxfg_queue_take_ms(struct mtl_mfxfg_queue *q)
++{
++   const uint64_t ns = __atomic_exchange_n(&q->gpu_ns, 0, __ATOMIC_RELAXED);
++   const uint32_t n = __atomic_exchange_n(&q->gpu_runs, 0, __ATOMIC_RELAXED);
++   return n ? ns * 1e-6 / n : 0.0;
++}
++
++void
++mtl_mfxfg_queue_destroy(struct mtl_mfxfg_queue *q)
++{
++   if (!q)
++      return;
++   @autoreleasepool {
++      if (!mfxfg_queue_wait(q, q->value) ||
++          dispatch_group_wait(q->feedback,
++                              dispatch_time(DISPATCH_TIME_NOW,
++                                            MFXFG_TIMEOUT_MS * NSEC_PER_MSEC)))
++         return; /* the GPU may still use all of it */
++      mtl_metalfx_interp_destroy(&q->interp, q->dev);
++      if (q->own_set)
++         [q->queue removeResidencySet:q->own_set];
++      [q->queue removeResidencySet:q->game_set];
++      for (unsigned i = 0; i < MFXFG_RUNS; i++) {
++         [q->runs[i].cmd release];
++         [q->runs[i].alloc release];
++      }
++      [q->own_set release];
++      [q->game_set release];
++      [q->queue release];
++      [q->scratch release];
++      [q->fence release];
++      [q->done release];
++      [q->compiler release];
++      [q->dev release];
++      dispatch_release(q->feedback);
++      pthread_mutex_destroy(&q->lock);
++      free(q);
++   }
++}
++
+ void
+ mtl_metalfx_present_drawable(void *drawable)
+ {
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_metalfx.c b/src/kosmickrisp/bridge/stubs/mtl_metalfx.c
+index 9f12ddc982b..5cbf13d33b1 100644
+--- a/src/kosmickrisp/bridge/stubs/mtl_metalfx.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_metalfx.c
+@@ -67,6 +67,44 @@ mtl_mfxfg_unorm_view(mtl_texture *texture)
+    return NULL;
+ }
+ 
++struct mtl_mfxfg_queue *
++mtl_mfxfg_queue_create(mtl_device *device, mtl_compiler *compiler,
++                       mtl_residency_set *residency)
++{
++   return NULL;
++}
++
++uint64_t
++mtl_mfxfg_queue_run(struct mtl_mfxfg_queue *queue,
++                    const struct mtl_metalfx_interp_params *params,
++                    uint64_t serial, mtl_event *wait_event, uint64_t wait_value)
++{
++   return 0;
++}
++
++mtl_event *
++mtl_mfxfg_queue_done_event(struct mtl_mfxfg_queue *queue)
++{
++   return NULL;
++}
++
++bool
++mtl_mfxfg_queue_failed(struct mtl_mfxfg_queue *queue)
++{
++   return true;
++}
++
++double
++mtl_mfxfg_queue_take_ms(struct mtl_mfxfg_queue *queue)
++{
++   return 0.0;
++}
++
++void
++mtl_mfxfg_queue_destroy(struct mtl_mfxfg_queue *queue)
++{
++}
++
+ void
+ mtl_metalfx_present_drawable(void *drawable)
+ {
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_mfxfg.c b/src/kosmickrisp/vulkan/kk_cmd_mfxfg.c
+index 8f478516625..4efd062e3ac 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_mfxfg.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_mfxfg.c
+@@ -9,13 +9,13 @@
+  *
+  * after the scale: keep copies of the depth and motion it used
+  * when a second render pass loads the swapchain image, or when the image goes
+- * to present without one: copy it to hudless[cur]; interpolate hudless[prev],
+- * hudless[cur] -> gen[cur]
+- * at present: the MAKO session adds the HUD to gen[cur] and presents it before
+- * the real image.
++ * to present without one: copy it to hudless[cur]
++ * at present: the MAKO session has MetalFX interpolate hudless[prev],
++ * hudless[cur] -> gen[cur] on a queue of its own, adds the HUD and presents it
++ * before the real image.
+  *
+- * Frames are recorded in the order they are presented. The encoders of a step
+- * are ordered by queue barriers, and MetalFX by its fence. */
++ * Frames are recorded in the order they are presented. The copies are ordered by
++ * queue barriers, and the interpolation by the session's event. */
+ 
+ #include "kk_cmd_mfxfg.h"
+ #include "kk_cmd_buffer.h"
+@@ -82,21 +82,28 @@ mfxfg_retire_slot(struct kk_device_mfxfg *fg, struct kk_mfxfg_slot *slot)
+    mfxfg_retire(fg, &slot->hudless_view);
+ }
+ 
++static void
++mfxfg_retire_copies(struct kk_device_mfxfg *fg, struct kk_mfxfg_slot *slot)
++{
++   mfxfg_retire(fg, &slot->depth);
++   mfxfg_retire(fg, &slot->motion);
++}
++
+ void
+ kk_device_mfxfg_finish(struct kk_device *dev)
+ {
+    struct kk_device_mfxfg *fg = &dev->mfxfg;
+-   for (unsigned i = 0; i < KK_MFXFG_SLOTS; i++)
++   mtl_mfxfg_queue_destroy(fg->queue);
++   fg->queue = NULL;
++   for (unsigned i = 0; i < KK_MFXFG_SLOTS; i++) {
+       mfxfg_retire_slot(fg, &fg->slots[i]);
+-   mfxfg_retire(fg, &fg->depth);
+-   mfxfg_retire(fg, &fg->motion);
++      mfxfg_retire_copies(fg, &fg->slots[i]);
++   }
+    util_dynarray_foreach(&fg->retired, mtl_texture *, texture) {
+       mfxfg_residency(dev, *texture, false);
+       mtl_release(*texture);
+    }
+    util_dynarray_fini(&fg->retired);
+-   if (fg->interpolator)
+-      mtl_metalfx_interp_destroy(&fg->interpolator, dev->mtl_handle);
+    fg->enabled = false;
+    simple_mtx_destroy(&fg->lock);
+ }
+@@ -158,15 +165,29 @@ mfxfg_log(struct kk_device_mfxfg *fg, int64_t now)
+    const double s = (now - fg->log_ns) * 1e-9;
+    fprintf(stderr,
+            "[kk-mfxfg] %.1f s: frames %u (%.1f/s) generated %u, no HUD pass %u, "
+-           "skips: first %u reset %u slow %u busy %u size %u\n",
++           "skips: first %u reset %u slow %u busy %u size %u, MetalFX %.2f ms\n",
+            s, fg->frames, fg->frames / s, fg->generated, fg->no_hud,
+            fg->skip_first, fg->skip_reset, fg->skip_slow, fg->skip_busy,
+-           fg->skip_size);
++           fg->skip_size, mtl_mfxfg_queue_take_ms(fg->queue));
+    fg->log_ns = now;
+    fg->frames = fg->generated = fg->no_hud = fg->skip_first = 0;
+    fg->skip_reset = fg->skip_slow = fg->skip_busy = fg->skip_size = 0;
+ }
+ 
++/* A slot that no frame in flight reads. */
++static bool
++mfxfg_pick_slot(struct kk_device_mfxfg *fg)
++{
++   for (unsigned i = 0; i < KK_MFXFG_SLOTS; i++) {
++      if (!p_atomic_read(&fg->slots[i].uses) &&
++          !(fg->have_prev && i == fg->cur)) {
++         fg->next = i;
++         return true;
++      }
++   }
++   return false;
++}
++
+ void
+ kk_cmd_mfxfg_after_scale(struct kk_cmd_buffer *cmd, struct kk_image *depth,
+                          struct kk_image *motion,
+@@ -192,22 +213,40 @@ kk_cmd_mfxfg_after_scale(struct kk_cmd_buffer *cmd, struct kk_image *depth,
+    if (fg->dt > 0.0 && fg->dt < 0.15)
+       fg->dt_ema = fg->dt_ema > 0.0 ? fg->dt_ema * 0.9 + fg->dt * 0.1 : fg->dt;
+ 
+-   if (!mfxfg_ensure_copy(dev, &fg->depth, params->depth) ||
+-       !mfxfg_ensure_copy(dev, &fg->motion, params->motion)) {
++   if (!fg->queue)
++      fg->queue = mtl_mfxfg_queue_create(dev->mtl_handle,
++                                         dev->mtl_compiler_handle,
++                                         dev->residency_set.handle);
++   if (!fg->queue || mtl_mfxfg_queue_failed(fg->queue)) {
++      fprintf(stderr, "[kk-mfxfg] can't interpolate, off\n");
++      fg->failed = true;
++      fg->have_prev = false;
++      goto out;
++   }
++
++   fg->frames++;
++   mfxfg_log(fg, now);
++   if (!mfxfg_pick_slot(fg)) {
++      fg->skip_busy++;
++      fg->have_prev = false;
++      goto out;
++   }
++   struct kk_mfxfg_slot *slot = &fg->slots[fg->next];
++   if (!mfxfg_ensure_copy(dev, &slot->depth, params->depth) ||
++       !mfxfg_ensure_copy(dev, &slot->motion, params->motion)) {
+       fprintf(stderr, "[kk-mfxfg] no depth or motion copy, off\n");
+       fg->failed = true;
++      fg->have_prev = false;
+       goto out;
+    }
+    kk_cmd_barrier(cmd, MTL_STAGE_ALL, MTL_STAGE_ALL);
+-   mfxfg_copy(cmd, params->depth, fg->depth, depth);
+-   mfxfg_copy(cmd, params->motion, fg->motion, motion);
++   mfxfg_copy(cmd, params->depth, slot->depth, depth);
++   mfxfg_copy(cmd, params->motion, slot->motion, motion);
+    kk_cmd_barrier(cmd, MTL_STAGE_ALL, MTL_STAGE_ALL);
+    cs_end(cmd);
+ 
+    fg->params = *params;
+    fg->scaled = true;
+-   fg->frames++;
+-   mfxfg_log(fg, now);
+ 
+ out:
+    simple_mtx_unlock(&fg->lock);
+@@ -234,48 +273,23 @@ mfxfg_generate(struct kk_cmd_buffer *cmd, struct kk_image *image)
+    /* An earlier recording of this image that was never presented. */
+    struct kk_mfxfg_slot *stale = kk_mfxfg_take(dev, image);
+    if (stale)
+-      p_atomic_set(&stale->busy, 0);
++      kk_mfxfg_release(stale);
+ 
+-   unsigned cur = KK_MFXFG_SLOTS;
+-   for (unsigned i = 0; i < KK_MFXFG_SLOTS; i++) {
+-      if (!p_atomic_read(&fg->slots[i].busy) &&
+-          !(fg->have_prev && i == fg->cur)) {
+-         cur = i;
+-         break;
+-      }
+-   }
+-   if (cur == KK_MFXFG_SLOTS) {
+-      fg->skip_busy++;
+-      fg->have_prev = false;
+-      return;
+-   }
+-
+-   struct kk_mfxfg_slot *slot = &fg->slots[cur];
+-   const struct kk_mfxfg_slot *prev = &fg->slots[fg->cur];
++   struct kk_mfxfg_slot *slot = &fg->slots[fg->next];
++   struct kk_mfxfg_slot *prev = &fg->slots[fg->cur];
+    if (fg->have_prev && !mtl_metalfx_texture_matches(prev->hudless, swap, 0))
+       fg->have_prev = false;
+ 
+-   bool fresh = false;
+-   uint64_t color_usage = 0, output_usage = 0;
+-   if (!mfxfg_ensure_slot(dev, slot, swap) ||
+-       !mtl_metalfx_interp_prepare(&fg->interpolator, dev->mtl_handle,
+-                                   dev->mtl_compiler_handle, slot->hudless_view,
+-                                   fg->depth, fg->motion, &fresh, &color_usage,
+-                                   &output_usage) ||
+-       !mtl_metalfx_texture_matches(slot->hudless, slot->hudless,
+-                                    color_usage) ||
+-       !mtl_metalfx_texture_matches(slot->gen, slot->gen, output_usage)) {
+-      fprintf(stderr, "[kk-mfxfg] can't interpolate, off\n");
++   if (!mfxfg_ensure_slot(dev, slot, swap)) {
++      fprintf(stderr, "[kk-mfxfg] no image copy, off\n");
+       fg->failed = true;
+       fg->have_prev = false;
+       return;
+    }
+ 
+-   /* MetalFX waits for the fence, which a non-empty encoder has to update. */
+    kk_cmd_barrier(cmd, MTL_STAGE_ALL, MTL_STAGE_ALL);
+    mfxfg_copy(cmd, swap, slot->hudless, image);
+    kk_cmd_barrier(cmd, MTL_STAGE_ALL, MTL_STAGE_ALL);
+-   mtl_update_fence(cs_get_compute(cmd), dev->mfx.fence, MTL_STAGE_ALL);
+    cs_end(cmd);
+ 
+    bool generate = false;
+@@ -289,11 +303,11 @@ mfxfg_generate(struct kk_cmd_buffer *cmd, struct kk_image *image)
+       generate = true;
+ 
+    if (generate) {
+-      const struct mtl_metalfx_interp_params interp = {
++      slot->interp = (struct mtl_metalfx_interp_params){
+          .color = slot->hudless_view,
+          .prev_color = prev->hudless_view,
+-         .depth = fg->depth,
+-         .motion = fg->motion,
++         .depth = slot->depth,
++         .motion = slot->motion,
+          .output = slot->gen,
+          .content_width = params->content_width,
+          .content_height = params->content_height,
+@@ -308,24 +322,18 @@ mfxfg_generate(struct kk_cmd_buffer *cmd, struct kk_image *image)
+          .fov = 60.0f,
+          .aspect = (float)params->out_width / (float)params->out_height,
+          .depth_reversed = params->depth_reversed,
+-         .reset = fg->reset_pending || fresh,
++         .reset = fg->reset_pending,
+       };
+-      mtl_metalfx_interp_encode(fg->interpolator, dev->mtl_handle,
+-                                cmd->metal.cmd_buf, dev->mfx.fence, &interp);
+-      mtl_wait_for_fence(cs_get_compute(cmd), dev->mfx.fence, MTL_STAGE_ALL);
+-      struct kk_ptr scratch = kk_pool_alloc(cmd, 4, 4);
+-      if (scratch.gpu)
+-         kk_cmd_write(cmd, (struct libkk_imm_write){scratch.gpu, 0});
+-      kk_cmd_barrier(cmd, MTL_STAGE_ALL, MTL_STAGE_ALL);
+-      cs_end(cmd);
+-
+-      p_atomic_set(&slot->busy, 1);
+-      p_atomic_set(&image->mfxfg_slot, cur + 1);
++      slot->serial = ++fg->serial;
++      slot->prev_uses = &prev->uses;
++      p_atomic_inc(&slot->uses);
++      p_atomic_inc(&prev->uses);
++      p_atomic_set(&image->mfxfg_slot, fg->next + 1);
+       fg->generated++;
+    }
+    fg->reset_pending = !generate;
+    fg->have_prev = true;
+-   fg->cur = cur;
++   fg->cur = fg->next;
+ }
+ 
+ void
+@@ -381,3 +389,11 @@ kk_mfxfg_take(struct kk_device *dev, struct kk_image *image)
+    const int slot = p_atomic_xchg(&image->mfxfg_slot, 0);
+    return slot ? &dev->mfxfg.slots[slot - 1] : NULL;
+ }
++
++void
++kk_mfxfg_release(struct kk_mfxfg_slot *slot)
++{
++   int *prev_uses = slot->prev_uses;
++   p_atomic_dec(&slot->uses);
++   p_atomic_dec(prev_uses);
++}
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_mfxfg.h b/src/kosmickrisp/vulkan/kk_cmd_mfxfg.h
+index ff1b8e3f10d..8537b931024 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_mfxfg.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_mfxfg.h
+@@ -19,15 +19,23 @@ struct kk_cmd_buffer;
+ struct kk_device;
+ struct kk_image;
+ 
+-/* One more than can be in use: the last frame, the new one and two that wait
+- * to be presented. */
+-#define KK_MFXFG_SLOTS 5
++/* The last frame, the new one, two that wait to be presented, the one being
++ * generated and the one before it. */
++#define KK_MFXFG_SLOTS 6
+ 
+ struct kk_mfxfg_slot {
+    mtl_texture *hudless;      /* the swapchain image before its HUD */
+    mtl_texture *hudless_view; /* its gamma-encoded values */
+    mtl_texture *gen;          /* the frame before it, generated */
+-   int busy;                  /* recorded or being presented */
++   mtl_texture *depth, *motion; /* copies: the game may reuse its own */
++   /* Frames to generate, recorded or being presented, that read the slot: its
++    * own and the next one. */
++   int uses;
++
++   /* Its own */
++   struct mtl_metalfx_interp_params interp;
++   uint64_t serial;
++   int *prev_uses; /* of the slot before it */
+ };
+ 
+ struct kk_device_mfxfg {
+@@ -35,9 +43,9 @@ struct kk_device_mfxfg {
+    bool failed;
+    simple_mtx_t lock;
+ 
+-   void *interpolator;
++   struct mtl_mfxfg_queue *queue;
++   uint64_t serial;
+    struct kk_mfxfg_slot slots[KK_MFXFG_SLOTS];
+-   mtl_texture *depth, *motion; /* copies: the game may reuse its own */
+    struct util_dynarray retired;
+ 
+    /* The scale of the frame being recorded */
+@@ -47,7 +55,8 @@ struct kk_device_mfxfg {
+    int64_t last_ns;
+    struct kk_image *target; /* the swapchain image it has rendered to */
+ 
+-   unsigned cur; /* slot of the last frame */
++   unsigned next; /* slot of the frame being recorded */
++   unsigned cur;  /* slot of the last frame */
+    bool have_prev;
+    bool reset_pending;
+ 
+@@ -69,9 +78,10 @@ void kk_cmd_mfxfg_begin_rendering(struct kk_cmd_buffer *cmd,
+ /* After a barrier, outside a render pass. */
+ void kk_cmd_mfxfg_barrier(struct kk_cmd_buffer *cmd,
+                           const VkDependencyInfo *dep);
+-/* The slot recorded for a swapchain image, or NULL. Its busy flag is the
+- * caller's to clear. */
++/* The slot recorded for a swapchain image, or NULL. Its uses are the caller's to
++ * count down, by kk_mfxfg_release if it isn't presented. */
+ struct kk_mfxfg_slot *kk_mfxfg_take(struct kk_device *dev,
+                                     struct kk_image *image);
++void kk_mfxfg_release(struct kk_mfxfg_slot *slot);
+ 
+ #endif /* KK_CMD_MFXFG_H */
+diff --git a/src/kosmickrisp/vulkan/kk_image.c b/src/kosmickrisp/vulkan/kk_image.c
+index af78e55f311..b133b301ae7 100644
+--- a/src/kosmickrisp/vulkan/kk_image.c
++++ b/src/kosmickrisp/vulkan/kk_image.c
+@@ -895,7 +895,7 @@ kk_DestroyImage(VkDevice device, VkImage _image,
+       p_atomic_dec(&dev->interp.hdr_images);
+    struct kk_mfxfg_slot *slot = kk_mfxfg_take(dev, image);
+    if (slot)
+-      p_atomic_set(&slot->busy, 0);
++      kk_mfxfg_release(slot);
+    kk_image_finish(dev, image, pAllocator);
+    vk_free2(&dev->vk.alloc, pAllocator, image);
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_wsi.c b/src/kosmickrisp/vulkan/kk_wsi.c
+index 0c0116ab9a3..737bd794260 100644
+--- a/src/kosmickrisp/vulkan/kk_wsi.c
++++ b/src/kosmickrisp/vulkan/kk_wsi.c
+@@ -322,11 +322,14 @@ kk_mako_enqueue_present(void *mako, VkDevice device, VkImage vk_image,
+    VK_FROM_HANDLE(kk_device, dev, device);
+    VK_FROM_HANDLE(kk_image, image, vk_image);
+    struct kk_mfxfg_slot *slot = kk_mfxfg_take(dev, image);
+-   const struct mtl_mako_local_frame local = {
+-      .hudless = slot ? slot->hudless_view : NULL,
+-      .gen = slot ? slot->gen : NULL,
+-      .busy = slot ? &slot->busy : NULL,
+-   };
++   struct mtl_mako_local_frame local = {0};
++   if (slot)
++      local = (struct mtl_mako_local_frame){
++         .queue = dev->mfxfg.queue,
++         .interp = slot->interp,
++         .serial = slot->serial,
++         .uses = {&slot->uses, slot->prev_uses},
++      };
+    mtl_mako_enqueue_present((struct mtl_mako_session *)mako,
+                             dev->queue.mtl_handle,
+                             image->planes[0].mtl_handle,
+-- 
+2.52.0
+

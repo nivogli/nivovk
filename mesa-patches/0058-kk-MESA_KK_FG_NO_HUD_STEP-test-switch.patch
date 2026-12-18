@@ -1,0 +1,55 @@
+From 364942882c97c842437ee0d9f4bf64674550e627 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 16:51:16 +0300
+Subject: [PATCH 58/63] kk: MESA_KK_FG_NO_HUD_STEP test switch
+
+Ignores HUD passes and HUD layers, so a known game can test the warp's
+still-pixel fallback as an unknown one would use it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/kosmickrisp/vulkan/kk_cmd_mfxfg.c | 5 ++++-
+ src/kosmickrisp/vulkan/kk_cmd_mfxfg.h | 4 ++++
+ 2 files changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_mfxfg.c b/src/kosmickrisp/vulkan/kk_cmd_mfxfg.c
+index b31957095a2..b5696d3aac1 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_mfxfg.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_mfxfg.c
+@@ -150,6 +150,9 @@ kk_device_mfxfg_init(struct kk_device *dev)
+    if (fg->enabled) {
+       fprintf(stderr, "[kk-mfxfg] on\n");
+       mfxfg_probe.on = debug_get_bool_option("MESA_KK_FG_PROBE", false);
++      fg->no_hud_step = debug_get_bool_option("MESA_KK_FG_NO_HUD_STEP", false);
++      if (fg->no_hud_step)
++         fprintf(stderr, "[kk-mfxfg] no HUD step (test)\n");
+       kk_mfxfg_diag_init(&fg->diag);
+       kk_fgcap_init(dev, &fg->cap);
+    }
+@@ -518,7 +521,7 @@ kk_cmd_mfxfg_begin_rendering(struct kk_cmd_buffer *cmd,
+ 
+    if (cmd->mfxfg.slot || info->colorAttachmentCount != 1 ||
+        cmd->metal.render || (info->flags & VK_RENDERING_RESUMING_BIT) ||
+-       !mfxfg_active(fg, cmd))
++       !mfxfg_active(fg, cmd) || fg->no_hud_step)
+       return;
+    VK_FROM_HANDLE(kk_image_view, view, info->pColorAttachments[0].imageView);
+    if (!view)
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_mfxfg.h b/src/kosmickrisp/vulkan/kk_cmd_mfxfg.h
+index 96bfc87ad06..7ad1b2a9a14 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_mfxfg.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_mfxfg.h
+@@ -90,6 +90,10 @@ struct kk_device_mfxfg {
+    int64_t recorded_ns; /* when a scale was last recorded */
+    uint32_t swap_width, swap_height; /* of the last presented image */
+    bool hud_layer_found;
++   /* MESA_KK_FG_NO_HUD_STEP (test only): ignore HUD passes and HUD layers, as
++    * in a game the driver knows nothing about, so hudless is taken at
++    * present and the warp's still-pixel fallback runs. */
++   bool no_hud_step;
+ 
+    /* In submission order */
+    uint64_t serial;
+-- 
+2.52.0
+

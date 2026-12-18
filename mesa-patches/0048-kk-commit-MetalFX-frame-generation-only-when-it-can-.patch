@@ -1,0 +1,64 @@
+From cbb4c1854ecdf41a6dac3ff99e517751f3ed52ee Mon Sep 17 00:00:00 2001
+From: nivogli <224451320+nivogli@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 12:43:43 +0300
+Subject: [PATCH 48/63] kk: commit MetalFX frame generation only when it can
+ start
+
+The presenter committed the interpolation with a wait for the game's frame.
+Now and then that stopped every queue, the game's included, until the
+kernel gave up on the wait after 4-5 s. Wait on the CPU instead.
+
+Assisted-by: LLM
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/kosmickrisp/bridge/mtl_mako_fg.m | 20 ++++++++++++++++++++
+ 1 file changed, 20 insertions(+)
+
+diff --git a/src/kosmickrisp/bridge/mtl_mako_fg.m b/src/kosmickrisp/bridge/mtl_mako_fg.m
+index 2a35f78f2a1..447876622ca 100644
+--- a/src/kosmickrisp/bridge/mtl_mako_fg.m
++++ b/src/kosmickrisp/bridge/mtl_mako_fg.m
+@@ -902,6 +902,18 @@ mako_slice_hold_s(const struct mtl_mako_session *s, double hz_dt_s, int factor)
+    return hold;
+ }
+ 
++#define MAKO_WAIT_MS 2000
++
++static bool
++mako_wait(id<MTLSharedEvent> event, uint64_t value, const char *what)
++{
++   if ([event waitUntilSignaledValue:value timeoutMS:MAKO_WAIT_MS])
++      return true;
++   fprintf(stderr, "[kk-mfxfg] %s not finished after %d ms\n", what,
++           MAKO_WAIT_MS);
++   return false;
++}
++
+ /* Generates, composites and presents a frame, then presents the real one. The
+  * generation has its own queue, so the game's next frame can run beside it.
+  * Returns false if there is nothing to generate it with. */
+@@ -909,6 +921,12 @@ static bool
+ mako_present_local(struct mtl_mako_session *s, const struct mako_job *j,
+                    uint64_t img_sig_val)
+ {
++   /* Work committed with a pending wait can stop the other queues, the one that
++    * would signal it included, until the kernel gives up on the wait after
++    * 4-5 s. So wait here, and commit only work that can start. */
++   if (!mako_wait(s->kk_done_event, j->copy_ready_val, "game"))
++      return false;
++
+    const uint64_t generated =
+       mtl_mfxfg_queue_run(j->local.queue, &j->local.interp, j->local.serial,
+                           s->kk_done_event, j->copy_ready_val);
+@@ -929,6 +947,8 @@ mako_present_local(struct mtl_mako_session *s, const struct mako_job *j,
+    [cmd encodeSignalEvent:s->img_done_event value:img_sig_val];
+    [cmd commit];
+ 
++   mako_wait((id<MTLSharedEvent>)mtl_mfxfg_queue_done_event(j->local.queue),
++             generated, "interpolation");
+    cmd = [s->blit_queue commandBuffer];
+    [cmd encodeWaitForEvent:(id<MTLEvent>)mtl_mfxfg_queue_done_event(j->local.queue)
+                      value:generated];
+-- 
+2.52.0
+

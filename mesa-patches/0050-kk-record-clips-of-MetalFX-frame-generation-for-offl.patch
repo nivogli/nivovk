@@ -1,0 +1,1125 @@
+From b5a11aeb6814b5c8b0ede902d464723ffa4238ec Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 08:42:13 +0300
+Subject: [PATCH 50/63] kk: record clips of MetalFX frame generation for
+ offline tests
+
+MESA_KK_FG_CAPTURE=<dir>, with MESA_KK_MFX_FG=1: creating <dir>/go records
+24 frames of what X25 works from (the image before and after its HUD
+pass, depth and motion after the DLSS scale, the frame's numbers) and the
+frame X25 generated, then a thread writes them as raw files and
+meta.json. The memory is taken and freed off the submission path and kept
+30 s after the clip is written, as late GPU copies may still reach it.
+
+Diagnostic builds only.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/kosmickrisp/bridge/mtl_mako_fg.m  |  16 +
+ src/kosmickrisp/bridge/mtl_metalfx.h  |   5 +
+ src/kosmickrisp/vulkan/kk_cmd_mfxfg.c |  54 ++-
+ src/kosmickrisp/vulkan/kk_cmd_mfxfg.h |   7 +
+ src/kosmickrisp/vulkan/kk_image.h     |   3 +
+ src/kosmickrisp/vulkan/kk_mfxfg_cap.c | 663 ++++++++++++++++++++++++++
+ src/kosmickrisp/vulkan/kk_mfxfg_cap.h | 154 ++++++
+ src/kosmickrisp/vulkan/meson.build    |   2 +
+ 8 files changed, 895 insertions(+), 9 deletions(-)
+ create mode 100644 src/kosmickrisp/vulkan/kk_mfxfg_cap.c
+ create mode 100644 src/kosmickrisp/vulkan/kk_mfxfg_cap.h
+
+diff --git a/src/kosmickrisp/bridge/mtl_mako_fg.m b/src/kosmickrisp/bridge/mtl_mako_fg.m
+index ee979061330..a946ca79573 100644
+--- a/src/kosmickrisp/bridge/mtl_mako_fg.m
++++ b/src/kosmickrisp/bridge/mtl_mako_fg.m
+@@ -989,6 +989,22 @@ mako_present_local(struct mtl_mako_session *s, const struct mako_job *j,
+           threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+       [enc endEncoding];
+    }
++   if (interp.capture) {
++      /* MESA_KK_FG_CAPTURE: the generated frame as it is, before the HUD. */
++      id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
++      [blit copyFromTexture:(id<MTLTexture>)interp.output
++                     sourceSlice:0
++                     sourceLevel:0
++                    sourceOrigin:MTLOriginMake(0, 0, 0)
++                      sourceSize:MTLSizeMake(interp.capture_width,
++                                             interp.capture_height, 1)
++                        toBuffer:(id<MTLBuffer>)interp.capture
++               destinationOffset:interp.capture_offset_B
++          destinationBytesPerRow:interp.capture_stride_B
++        destinationBytesPerImage:interp.capture_stride_B *
++                                 interp.capture_height];
++      [blit endEncoding];
++   }
+    [cmd encodeSignalEvent:s->local_ready value:seq];
+    const struct mtl_mako_local_frame local = j->local;
+    [cmd addCompletedHandler:^(id<MTLCommandBuffer> done) {
+diff --git a/src/kosmickrisp/bridge/mtl_metalfx.h b/src/kosmickrisp/bridge/mtl_metalfx.h
+index 22c5c1f64e2..f49a51c601a 100644
+--- a/src/kosmickrisp/bridge/mtl_metalfx.h
++++ b/src/kosmickrisp/bridge/mtl_metalfx.h
+@@ -54,6 +54,11 @@ struct mtl_metalfx_interp_params {
+     * presenter sets ui, which is NULL otherwise. */
+    bool ui_composited;
+    mtl_texture *ui;
++   /* MESA_KK_FG_CAPTURE: where the generated output is copied once it is
++    * made, rows of capture_width pixels without padding, or NULL. */
++   mtl_buffer *capture;
++   size_t capture_offset_B, capture_stride_B;
++   uint32_t capture_width, capture_height;
+ };
+ 
+ /* The frame interpolator (MESA_KK_MFX_INTERP=1). *interp is the caller's cache:
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_mfxfg.c b/src/kosmickrisp/vulkan/kk_cmd_mfxfg.c
+index d0eb8bb0e3d..1fcbdf8b1bf 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_mfxfg.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_mfxfg.c
+@@ -61,6 +61,7 @@ kk_device_mfxfg_init(struct kk_device *dev)
+    if (fg->enabled) {
+       fprintf(stderr, "[kk-mfxfg] on\n");
+       kk_mfxfg_diag_init(&fg->diag);
++      kk_fgcap_init(dev, &fg->cap);
+    }
+ }
+ 
+@@ -116,6 +117,7 @@ kk_device_mfxfg_finish(struct kk_device *dev)
+    }
+    util_dynarray_fini(&fg->retired);
+    kk_mfxfg_diag_finish(dev, &fg->diag);
++   kk_fgcap_finish(dev, &fg->cap);
+    fg->enabled = false;
+    simple_mtx_destroy(&fg->lock);
+ }
+@@ -278,6 +280,7 @@ kk_cmd_mfxfg_after_scale(struct kk_cmd_buffer *cmd, struct kk_image *depth,
+    mfxfg_copy(cmd, params->depth, scale->depth, depth);
+    mfxfg_copy(cmd, params->motion, scale->motion, motion);
+    kk_mfxfg_diag_copy_depth(cmd, &fg->diag, depth, params);
++   scale->cap = kk_fgcap_copy_scale(cmd, &fg->cap, depth, motion, params);
+    kk_cmd_barrier(cmd, MTL_STAGE_ALL, MTL_STAGE_ALL);
+    cs_end(cmd);
+ 
+@@ -285,9 +288,11 @@ out:
+    simple_mtx_unlock(&fg->lock);
+ }
+ 
+-/* Copies image, as it is now, to a slot for the submission of cmd. */
++/* Copies image, as it is now, to a slot for the submission of cmd. hud_pass:
++ * before the HUD pass, not at the present. */
+ static void
+-mfxfg_keep_image(struct kk_cmd_buffer *cmd, struct kk_image *image)
++mfxfg_keep_image(struct kk_cmd_buffer *cmd, struct kk_image *image,
++                 bool hud_pass)
+ {
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+    struct kk_device_mfxfg *fg = &dev->mfxfg;
+@@ -308,6 +313,14 @@ mfxfg_keep_image(struct kk_cmd_buffer *cmd, struct kk_image *image)
+ 
+    kk_cmd_barrier(cmd, MTL_STAGE_ALL, MTL_STAGE_ALL);
+    mfxfg_copy(cmd, swap, slot->hudless, image);
++   if (unlikely(fg->cap.dir)) {
++      simple_mtx_lock(&fg->lock);
++      cmd->mfxfg.cap_slot = kk_fgcap_copy_hudless(cmd, &fg->cap, image);
++      cmd->mfxfg.cap_hud_pass = hud_pass;
++      image->fgcap_piece = hud_pass ? cmd->mfxfg.cap_slot : NULL;
++      image->fgcap_clip = fg->cap.clip;
++      simple_mtx_unlock(&fg->lock);
++   }
+    kk_cmd_barrier(cmd, MTL_STAGE_ALL, MTL_STAGE_ALL);
+    cs_end(cmd);
+    cmd->mfxfg.slot = slot;
+@@ -348,7 +361,7 @@ kk_cmd_mfxfg_begin_rendering(struct kk_cmd_buffer *cmd,
+    cmd->mfxfg.target = NULL;
+    if (kk_cmd_wsi_filter_before_hud(cmd, image))
+       image->wsi_filtered = true;
+-   mfxfg_keep_image(cmd, image);
++   mfxfg_keep_image(cmd, image, true);
+    image->mfxfg_kept = cmd->mfxfg.slot != NULL;
+    cmd->mfxfg.target = image;
+ }
+@@ -360,6 +373,19 @@ kk_cmd_mfxfg_before_present(struct kk_cmd_buffer *cmd, struct kk_image *image)
+ 
+    const bool kept = image->mfxfg_kept;
+    image->mfxfg_kept = false;
++   struct kk_fgcap_piece *cap_piece = image->fgcap_piece;
++   image->fgcap_piece = NULL;
++   if (unlikely(cap_piece) && (kept || cmd->mfxfg.slot)) {
++      /* The image as it is presented, HUD included. The caller has put a
++       * barrier after the filter, if it ran. */
++      simple_mtx_lock(&fg->lock);
++      if (fg->cap.state == KK_FGCAP_ARMED) {
++         kk_cmd_barrier(cmd, MTL_STAGE_ALL, MTL_STAGE_ALL);
++         kk_fgcap_copy_hud(cmd, &fg->cap, cap_piece, image->fgcap_clip, image);
++         kk_cmd_barrier(cmd, MTL_STAGE_ALL, MTL_STAGE_ALL);
++      }
++      simple_mtx_unlock(&fg->lock);
++   }
+    if (kept || cmd->mfxfg.slot || !mfxfg_active(fg, cmd))
+       return;
+ 
+@@ -368,7 +394,7 @@ kk_cmd_mfxfg_before_present(struct kk_cmd_buffer *cmd, struct kk_image *image)
+    fg->no_hud += scaled;
+    simple_mtx_unlock(&fg->lock);
+    if (scaled)
+-      mfxfg_keep_image(cmd, image);
++      mfxfg_keep_image(cmd, image, false);
+ }
+ 
+ static void
+@@ -380,8 +406,9 @@ mfxfg_drop_prev(struct kk_device_mfxfg *fg)
+ }
+ 
+ static void
+-mfxfg_submit_scale(struct kk_device_mfxfg *fg, struct kk_mfxfg_scale *scale)
++mfxfg_submit_scale(struct kk_device *dev, struct kk_mfxfg_scale *scale)
+ {
++   struct kk_device_mfxfg *fg = &dev->mfxfg;
+    /* The last frame didn't reach a swapchain image. */
+    if (fg->scale) {
+       mfxfg_drop(&fg->scale->uses);
+@@ -398,11 +425,13 @@ mfxfg_submit_scale(struct kk_device_mfxfg *fg, struct kk_mfxfg_scale *scale)
+    mfxfg_log(fg, now);
+    if (kk_mfxfg_diag_poll(&fg->diag, now))
+       fg->reset_pending = true;
++   kk_fgcap_poll(dev, &fg->cap, now);
++   kk_fgcap_scale_submitted(&fg->cap, scale->cap);
+ }
+ 
+ static void
+-mfxfg_submit_slot(struct kk_device *dev, struct kk_mfxfg_slot *slot,
+-                  struct kk_image *image)
++mfxfg_submit_slot(struct kk_device *dev, struct kk_cmd_buffer *cmd,
++                  struct kk_mfxfg_slot *slot, struct kk_image *image)
+ {
+    struct kk_device_mfxfg *fg = &dev->mfxfg;
+    struct kk_mfxfg_scale *scale = fg->scale;
+@@ -458,6 +487,9 @@ mfxfg_submit_slot(struct kk_device *dev, struct kk_mfxfg_slot *slot,
+       };
+       kk_mfxfg_diag_apply(&fg->diag, &slot->interp);
+       slot->serial = ++fg->serial;
++      kk_fgcap_frame(&fg->cap, scale->cap, cmd->mfxfg.cap_slot, params, true,
++                     cmd->mfxfg.cap_hud_pass, &slot->interp, fg->dt,
++                     fg->dt_ema, os_time_get_nano());
+       /* Takes over the uses the device had. */
+       slot->prev = fg->prev;
+       slot->scale = scale;
+@@ -465,6 +497,10 @@ mfxfg_submit_slot(struct kk_device *dev, struct kk_mfxfg_slot *slot,
+       fg->prev = NULL;
+       fg->generated++;
+    } else {
++      if (scale)
++         kk_fgcap_frame(&fg->cap, scale->cap, cmd->mfxfg.cap_slot,
++                        &scale->params, false, cmd->mfxfg.cap_hud_pass,
++                        &slot->interp, fg->dt, fg->dt_ema, os_time_get_nano());
+       mfxfg_drop_prev(fg);
+       if (scale)
+          mfxfg_drop(&scale->uses);
+@@ -497,9 +533,9 @@ kk_cmd_mfxfg_submitted(struct kk_cmd_buffer *cmd)
+ 
+    simple_mtx_lock(&fg->lock);
+    if (cmd->mfxfg.scale)
+-      mfxfg_submit_scale(fg, cmd->mfxfg.scale);
++      mfxfg_submit_scale(dev, cmd->mfxfg.scale);
+    if (cmd->mfxfg.slot)
+-      mfxfg_submit_slot(dev, cmd->mfxfg.slot, cmd->mfxfg.slot_image);
++      mfxfg_submit_slot(dev, cmd, cmd->mfxfg.slot, cmd->mfxfg.slot_image);
+    simple_mtx_unlock(&fg->lock);
+    cmd->mfxfg = (struct kk_cmd_mfxfg){0};
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_mfxfg.h b/src/kosmickrisp/vulkan/kk_cmd_mfxfg.h
+index 648d3510f83..b023f4fa137 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_mfxfg.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_mfxfg.h
+@@ -9,6 +9,7 @@
+ #include "util/simple_mtx.h"
+ #include "util/u_dynarray.h"
+ 
++#include "kk_mfxfg_cap.h"
+ #include "kk_mfxfg_diag.h"
+ #include "kosmickrisp/bridge/mtl_metalfx.h"
+ #include "vulkan/vulkan_core.h"
+@@ -33,6 +34,7 @@ struct kk_mfxfg_scale {
+    mtl_texture *depth, *motion;
+    struct mtl_metalfx_params params;
+    int uses;
++   struct kk_fgcap_piece *cap; /* MESA_KK_FG_CAPTURE: its copies, or NULL */
+ };
+ 
+ /* A finished image. uses is as above, and also counts the next frame, which is
+@@ -61,6 +63,10 @@ struct kk_cmd_mfxfg {
+    struct kk_image *slot_image;
+    struct kk_image *target; /* the last swapchain image it has rendered to */
+    bool uses_filter_image;
++   /* MESA_KK_FG_CAPTURE: the copies of the slot's image, and whether it was
++    * kept before a HUD pass. */
++   struct kk_fgcap_piece *cap_slot;
++   bool cap_hud_pass;
+ };
+ 
+ struct kk_device_mfxfg {
+@@ -83,6 +89,7 @@ struct kk_device_mfxfg {
+    bool reset_pending;
+ 
+    struct kk_mfxfg_diag diag;
++   struct kk_fgcap cap;
+ 
+    int64_t log_ns;
+    unsigned frames, generated, skip_first, skip_reset, skip_slow, skip_busy,
+diff --git a/src/kosmickrisp/vulkan/kk_image.h b/src/kosmickrisp/vulkan/kk_image.h
+index 106fdb1a5d2..a974aec2d74 100644
+--- a/src/kosmickrisp/vulkan/kk_image.h
++++ b/src/kosmickrisp/vulkan/kk_image.h
+@@ -76,6 +76,9 @@ struct kk_image {
+    /* While it is recorded for its next present: kept for a slot already, and
+     * filtered already. Read and cleared when that present is recorded. */
+    bool mfxfg_kept;
++   /* MESA_KK_FG_CAPTURE: the copies of it kept with it, and their clip. */
++   struct kk_fgcap_piece *fgcap_piece;
++   uint32_t fgcap_clip;
+    bool wsi_filtered;
+    /* Was presented without a PQ conversion, so it can be filtered in place. */
+    bool wsi_in_place;
+diff --git a/src/kosmickrisp/vulkan/kk_mfxfg_cap.c b/src/kosmickrisp/vulkan/kk_mfxfg_cap.c
+new file mode 100644
+index 00000000000..f94e08681c4
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_mfxfg_cap.c
+@@ -0,0 +1,663 @@
++/*
++ * Copyright 2026 Sercan Firat, Nivogli
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "kk_mfxfg_cap.h"
++#include "kk_bo.h"
++#include "kk_cmd_buffer.h"
++#include "kk_device.h"
++#include "kk_image.h"
++
++#include "kosmickrisp/bridge/mtl_bridge.h"
++
++#include "util/format/u_format.h"
++#include "util/macros.h"
++#include "util/u_atomic.h"
++#include "vk_format.h"
++
++#include <errno.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <time.h>
++#include <unistd.h>
++
++#define CAP_POLL_NS  500000000ll
++/* By then the GPU is done with the last frame's copies. */
++#define CAP_DRAIN_NS 2000000000ll
++/* A clip that hasn't filled by then is written as it is. */
++#define CAP_ARMED_NS 10000000000ll
++/* A late present, or a command buffer of the clip submitted again, may still
++ * copy to the clip's memory until then. */
++#define CAP_KEEP_NS  30000000000ll
++
++/* Written at the end of every part before a clip, so a part that the GPU
++ * didn't write can be told apart: no 16 bytes of an image are this by
++ * chance. */
++static const uint32_t cap_unwritten[4] = {0x46474341, 0x50dead00, 0x55e1e55u,
++                                          0x7f800001};
++
++static const char *const cap_part_names[KK_FGCAP_PARTS] = {
++   [KK_FGCAP_HUDLESS] = "hudless",
++   [KK_FGCAP_HUD] = "hud",
++   [KK_FGCAP_GEN] = "gen",
++   [KK_FGCAP_DEPTH] = "depth",
++   [KK_FGCAP_MOTION] = "motion",
++};
++
++static bool
++cap_is_slot_part(enum kk_fgcap_part part)
++{
++   return part <= KK_FGCAP_GEN;
++}
++
++static uint64_t
++cap_part_size(const struct kk_fgcap_layout *l)
++{
++   return (uint64_t)l->width * l->height * l->bpp;
++}
++
++void
++kk_fgcap_init(struct kk_device *dev, struct kk_fgcap *cap)
++{
++   cap->dev = dev;
++   cap->dir = getenv("MESA_KK_FG_CAPTURE");
++   if (cap->dir && !cap->dir[0])
++      cap->dir = NULL;
++   if (cap->dir)
++      fprintf(stderr, "[kk-fgcap] create %s/go to record %u frames\n",
++              cap->dir, KK_FGCAP_FRAMES);
++}
++
++static void
++cap_free(struct kk_device *dev, struct kk_fgcap *cap)
++{
++   for (unsigned i = 0; i < KK_FGCAP_PIECES; i++) {
++      struct kk_fgcap_piece *pieces[2] = {&cap->scale_pieces[i],
++                                          &cap->slot_pieces[i]};
++      for (unsigned p = 0; p < 2; p++) {
++         if (pieces[p]->bo)
++            kk_destroy_bo(dev, pieces[p]->bo);
++         pieces[p]->bo = NULL;
++         pieces[p]->taken = false;
++         memset(pieces[p]->recorded, 0, sizeof(pieces[p]->recorded));
++      }
++   }
++   cap->scale_used = cap->slot_used = cap->frame_count = 0;
++}
++
++void
++kk_fgcap_finish(struct kk_device *dev, struct kk_fgcap *cap)
++{
++   if (cap->state == KK_FGCAP_ALLOC || cap->state == KK_FGCAP_WRITING ||
++       cap->state == KK_FGCAP_FREE)
++      thrd_join(cap->writer, NULL);
++   cap_free(dev, cap);
++   cap->state = KK_FGCAP_IDLE;
++}
++
++/* The bytes per pixel a part is copied with, or 0 if it can't be. */
++static uint32_t
++cap_bpp(VkFormat format, bool depth)
++{
++   if (depth) {
++      switch (format) {
++      case VK_FORMAT_D32_SFLOAT:
++      case VK_FORMAT_D32_SFLOAT_S8_UINT:
++      case VK_FORMAT_R32_SFLOAT:
++         return 4;
++      case VK_FORMAT_D16_UNORM:
++         return 2;
++      default:
++         return 0;
++      }
++   }
++   const enum pipe_format pf = vk_format_to_pipe_format(format);
++   if (pf == PIPE_FORMAT_NONE || util_format_is_compressed(pf) ||
++       util_format_is_depth_or_stencil(pf))
++      return 0;
++   return util_format_get_blocksize(pf);
++}
++
++static void
++cap_see(struct kk_fgcap *cap, enum kk_fgcap_part part, VkFormat format,
++        uint32_t width, uint32_t height)
++{
++   cap->seen[part] = (struct kk_fgcap_layout){
++      .format = format,
++      .width = width,
++      .height = height,
++      .bpp = cap_bpp(format, part == KK_FGCAP_DEPTH),
++   };
++}
++
++static void
++cap_mark_unwritten(struct kk_fgcap *cap, struct kk_fgcap_piece *piece,
++                   uint64_t offset[KK_FGCAP_PARTS], enum kk_fgcap_part part)
++{
++   const uint64_t end = offset[part] + cap_part_size(&cap->layout[part]);
++   memcpy((uint8_t *)piece->bo->cpu + end - sizeof(cap_unwritten),
++          cap_unwritten, sizeof(cap_unwritten));
++}
++
++static bool
++cap_written(const struct kk_fgcap *cap, const struct kk_fgcap_piece *piece,
++            const uint64_t offset[KK_FGCAP_PARTS], enum kk_fgcap_part part)
++{
++   const uint64_t end = offset[part] + cap_part_size(&cap->layout[part]);
++   return memcmp((const uint8_t *)piece->bo->cpu + end - sizeof(cap_unwritten),
++                 cap_unwritten, sizeof(cap_unwritten)) != 0;
++}
++
++/* Where each part of a piece starts in its buffer. Every offset is a multiple
++ * of 16, as the copies need a multiple of the pixel size. */
++static uint64_t
++cap_offsets(const struct kk_fgcap *cap, bool slot,
++            uint64_t offset[KK_FGCAP_PARTS])
++{
++   uint64_t size = 0;
++   for (unsigned p = 0; p < KK_FGCAP_PARTS; p++) {
++      offset[p] = 0;
++      if (cap_is_slot_part(p) != slot)
++         continue;
++      offset[p] = size;
++      size += align64(cap_part_size(&cap->layout[p]), 256);
++   }
++   return size;
++}
++
++static bool
++cap_alloc(struct kk_device *dev, struct kk_fgcap *cap)
++{
++   uint64_t offset[KK_FGCAP_PARTS];
++   for (unsigned s = 0; s < 2; s++) {
++      const bool slot = s == 1;
++      const uint64_t size = cap_offsets(cap, slot, offset);
++      for (unsigned i = 0; i < KK_FGCAP_PIECES; i++) {
++         struct kk_fgcap_piece *piece =
++            slot ? &cap->slot_pieces[i] : &cap->scale_pieces[i];
++         if (kk_alloc_bo(dev, &dev->vk.base, size, 256, &piece->bo) !=
++             VK_SUCCESS) {
++            piece->bo = NULL;
++            return false;
++         }
++         for (unsigned p = 0; p < KK_FGCAP_PARTS; p++) {
++            if (cap_is_slot_part(p) == slot)
++               cap_mark_unwritten(cap, piece, offset, p);
++         }
++      }
++   }
++   return true;
++}
++
++static void
++cap_read_name(struct kk_fgcap *cap, const char *go)
++{
++   char line[48] = "";
++   FILE *file = fopen(go, "r");
++   if (file) {
++      if (!fgets(line, sizeof(line), file))
++         line[0] = '\0';
++      fclose(file);
++   }
++   /* Only a plain name: it becomes a folder. */
++   size_t n = 0;
++   for (const char *c = line; *c && n < sizeof(cap->name) - 1; c++) {
++      if ((*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') ||
++          (*c >= '0' && *c <= '9') || *c == '-' || *c == '_')
++         cap->name[n++] = *c;
++      else if (*c == '\n' || *c == '\r')
++         break;
++   }
++   cap->name[n] = '\0';
++
++   char stamp[20];
++   const time_t t = time(NULL);
++   struct tm tm;
++   localtime_r(&t, &tm);
++   strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", &tm);
++   char name[sizeof(cap->name)];
++   snprintf(name, sizeof(name), "%s%s%s", stamp, n ? "-" : "", cap->name);
++   memcpy(cap->name, name, sizeof(name));
++}
++
++static int
++cap_alloc_thread(void *data)
++{
++   struct kk_fgcap *cap = data;
++   cap->alloc_ok = cap_alloc(cap->dev, cap);
++   if (!cap->alloc_ok)
++      cap_free(cap->dev, cap);
++   p_atomic_set(&cap->writer_done, 1);
++   return 0;
++}
++
++static int
++cap_free_thread(void *data)
++{
++   struct kk_fgcap *cap = data;
++   cap_free(cap->dev, cap);
++   p_atomic_set(&cap->writer_done, 1);
++   return 0;
++}
++
++/* Runs fn on the thread, or returns false. */
++static bool
++cap_thread(struct kk_fgcap *cap, thrd_start_t fn)
++{
++   p_atomic_set(&cap->writer_done, 0);
++   return thrd_create(&cap->writer, fn, cap) == thrd_success;
++}
++
++static void
++cap_start(struct kk_fgcap *cap, const char *go)
++{
++   for (unsigned p = 0; p < KK_FGCAP_PARTS; p++) {
++      const struct kk_fgcap_layout *l = &cap->seen[p];
++      if (p != KK_FGCAP_GEN && p != KK_FGCAP_HUD &&
++          (!l->bpp || !l->width || !l->height)) {
++         fprintf(stderr, "[kk-fgcap] can't record: no %s seen yet, or its "
++                         "format %d can't be copied\n",
++                 cap_part_names[p], l->format);
++         unlink(go);
++         return;
++      }
++   }
++   memcpy(cap->layout, cap->seen, sizeof(cap->layout));
++   /* The generated frame is an image like hudless. */
++   cap->layout[KK_FGCAP_GEN] = cap->layout[KK_FGCAP_HUDLESS];
++   cap->layout[KK_FGCAP_HUD] = cap->layout[KK_FGCAP_HUDLESS];
++
++   cap_read_name(cap, go);
++   if (!cap_thread(cap, cap_alloc_thread)) {
++      fprintf(stderr, "[kk-fgcap] can't start a thread, nothing recorded\n");
++      unlink(go);
++      return;
++   }
++   cap->state = KK_FGCAP_ALLOC;
++}
++
++static void
++cap_arm(struct kk_fgcap *cap, int64_t now)
++{
++   cap->scale_number = 0;
++   cap->clip++;
++   cap->missed_scale = cap->missed_slot = cap->size_changed = 0;
++   memset(cap->frames, 0, sizeof(cap->frames));
++   cap->drain_ns = now; /* when it was armed */
++   cap->state = KK_FGCAP_ARMED;
++   fprintf(stderr, "[kk-fgcap] recording %s: %u frames of %ux%u\n", cap->name,
++           KK_FGCAP_FRAMES, cap->layout[KK_FGCAP_HUDLESS].width,
++           cap->layout[KK_FGCAP_HUDLESS].height);
++}
++
++static void
++cap_format(FILE *f, const struct kk_fgcap_layout *l, enum kk_fgcap_part part)
++{
++   const char *name = util_format_name(vk_format_to_pipe_format(l->format));
++   fprintf(f,
++           "    \"%s\": {\"format\": \"%s\", \"vk_format\": %d, \"width\": %u, "
++           "\"height\": %u, \"bytes_per_pixel\": %u%s}",
++           cap_part_names[part], name, l->format, l->width, l->height, l->bpp,
++           part == KK_FGCAP_DEPTH &&
++                 l->format == VK_FORMAT_D32_SFLOAT_S8_UINT
++              ? ", \"note\": \"the depth part only\""
++              : "");
++}
++
++static const char *
++cap_write_part(const struct kk_fgcap *cap, const char *dir,
++               const struct kk_fgcap_frame *frame,
++               const struct kk_fgcap_piece *piece, enum kk_fgcap_part part)
++{
++   if (!piece)
++      return "no piece";
++   if (!piece->recorded[part])
++      return "not recorded";
++   uint64_t offset[KK_FGCAP_PARTS];
++   cap_offsets(cap, cap_is_slot_part(part), offset);
++   if (!cap_written(cap, piece, offset, part))
++      return "not written by the GPU";
++
++   char path[1024];
++   snprintf(path, sizeof(path), "%s/%03u-%s.raw", dir, (unsigned)frame->number,
++            cap_part_names[part]);
++   FILE *f = fopen(path, "wb");
++   if (!f)
++      return "can't write";
++   const uint64_t size = cap_part_size(&cap->layout[part]);
++   const bool ok =
++      fwrite((const uint8_t *)piece->bo->cpu + offset[part], 1, size, f) == size;
++   return fclose(f) || !ok ? "can't write" : "ok";
++}
++
++static int
++cap_writer(void *data)
++{
++   struct kk_fgcap *cap = data;
++   char dir[1024], path[1100];
++   snprintf(dir, sizeof(dir), "%s/%s", cap->dir, cap->name);
++   if (mkdir(dir, 0755) && errno != EEXIST) {
++      fprintf(stderr, "[kk-fgcap] can't make %s\n", dir);
++      goto out;
++   }
++
++   snprintf(path, sizeof(path), "%s/meta.json", dir);
++   FILE *f = fopen(path, "w");
++   if (!f) {
++      fprintf(stderr, "[kk-fgcap] can't write %s\n", path);
++      goto out;
++   }
++   fprintf(f, "{\n  \"clip\": \"%s\",\n  \"frames_wanted\": %u,\n", cap->name,
++           KK_FGCAP_FRAMES);
++   fprintf(f, "  \"missed\": {\"no_scale_piece\": %u, \"no_slot_piece\": %u, "
++              "\"size_changed\": %u},\n",
++           cap->missed_scale, cap->missed_slot, cap->size_changed);
++   fprintf(f, "  \"parts\": {\n");
++   for (unsigned p = 0; p < KK_FGCAP_PARTS; p++) {
++      cap_format(f, &cap->layout[p], p);
++      fprintf(f, "%s\n", p + 1 < KK_FGCAP_PARTS ? "," : "");
++   }
++   fprintf(f, "  },\n  \"frames\": [\n");
++
++   unsigned written = 0;
++   for (unsigned i = 0; i < cap->frame_count; i++) {
++      const struct kk_fgcap_frame *fr = &cap->frames[i];
++      const struct mtl_metalfx_params *pa = &fr->params;
++      const struct mtl_metalfx_interp_params *in = &fr->interp;
++      fprintf(f,
++              "    {\"number\": %u, \"submitted_ns\": %lld, \"dt\": %.6f, "
++              "\"dt_ema\": %.6f, \"hud_pass\": %s, \"generated\": %s,\n"
++              "     \"content\": [%u, %u], \"out\": [%u, %u], "
++              "\"jitter\": [%.6f, %.6f], \"motion_scale\": [%.6f, %.6f], "
++              "\"pre_exposure\": %.6f, \"reset\": %s, \"depth_reversed\": %s,\n",
++              (unsigned)fr->number, (long long)fr->ns, fr->dt, fr->dt_ema,
++              fr->hud_pass ? "true" : "false",
++              fr->generate ? "true" : "false", pa->content_width,
++              pa->content_height, pa->out_width, pa->out_height, pa->jitter_x,
++              pa->jitter_y, pa->motion_scale_x, pa->motion_scale_y,
++              pa->pre_exposure, pa->reset ? "true" : "false",
++              pa->depth_reversed ? "true" : "false");
++      if (fr->generate)
++         fprintf(f,
++                 "     \"x25\": {\"delta_time\": %.6f, \"near\": %g, "
++                 "\"far\": %g, \"fov\": %g, \"aspect\": %.6f, "
++                 "\"depth_reversed\": %s, \"reset\": %s, \"ui\": %s},\n",
++                 in->delta_time, in->near_plane, in->far_plane, in->fov,
++                 in->aspect, in->depth_reversed ? "true" : "false",
++                 in->reset ? "true" : "false",
++                 in->ui_composited ? "true" : "false");
++      fprintf(f, "     \"files\": {");
++      for (unsigned p = 0; p < KK_FGCAP_PARTS; p++) {
++         const struct kk_fgcap_piece *piece =
++            cap_is_slot_part(p) ? fr->slot : fr->scale;
++         const char *status =
++            p == KK_FGCAP_GEN && !fr->generate
++               ? "not generated"
++            : p == KK_FGCAP_HUD && !fr->hud_pass
++               ? "no HUD pass: hudless is the presented image"
++               : cap_write_part(cap, dir, fr, piece, p);
++         written += !strcmp(status, "ok");
++         fprintf(f, "%s\"%s\": \"%s\"", p ? ", " : "", cap_part_names[p],
++                 status);
++      }
++      fprintf(f, "}}%s\n", i + 1 < cap->frame_count ? "," : "");
++   }
++   fprintf(f, "  ]\n}\n");
++   if (fclose(f))
++      fprintf(stderr, "[kk-fgcap] can't write %s\n", path);
++   fprintf(stderr, "[kk-fgcap] wrote %s: %u frames, %u files\n", dir,
++           cap->frame_count, written);
++
++out:
++   snprintf(path, sizeof(path), "%s/go", cap->dir);
++   unlink(path);
++   p_atomic_set(&cap->writer_done, 1);
++   return 0;
++}
++
++void
++kk_fgcap_poll(struct kk_device *dev, struct kk_fgcap *cap, int64_t now)
++{
++   if (!cap->dir)
++      return;
++
++   switch (cap->state) {
++   case KK_FGCAP_IDLE: {
++      if (cap->poll_ns && now - cap->poll_ns < CAP_POLL_NS)
++         return;
++      cap->poll_ns = now;
++      char go[1024];
++      snprintf(go, sizeof(go), "%s/go", cap->dir);
++      struct stat st;
++      if (!stat(go, &st))
++         cap_start(cap, go);
++      return;
++   }
++   case KK_FGCAP_ALLOC:
++      if (!p_atomic_read(&cap->writer_done))
++         return;
++      thrd_join(cap->writer, NULL);
++      if (cap->alloc_ok) {
++         cap_arm(cap, now);
++      } else {
++         char go[1024];
++         snprintf(go, sizeof(go), "%s/go", cap->dir);
++         fprintf(stderr, "[kk-fgcap] not enough memory for a clip, nothing "
++                         "recorded\n");
++         unlink(go);
++         cap->state = KK_FGCAP_IDLE;
++         cap->poll_ns = now;
++      }
++      return;
++   case KK_FGCAP_ARMED:
++      if (cap->frame_count < KK_FGCAP_FRAMES &&
++          cap->scale_used < KK_FGCAP_PIECES &&
++          cap->slot_used < KK_FGCAP_PIECES &&
++          now - cap->drain_ns < CAP_ARMED_NS)
++         return;
++      cap->state = KK_FGCAP_DRAIN;
++      cap->drain_ns = now;
++      return;
++   case KK_FGCAP_DRAIN:
++      if (now - cap->drain_ns < CAP_DRAIN_NS)
++         return;
++      if (!cap_thread(cap, cap_writer)) {
++         char go[1024];
++         snprintf(go, sizeof(go), "%s/go", cap->dir);
++         fprintf(stderr, "[kk-fgcap] can't start the writer, clip dropped\n");
++         unlink(go);
++         cap->state = KK_FGCAP_KEEP;
++         cap->drain_ns = now;
++         return;
++      }
++      cap->state = KK_FGCAP_WRITING;
++      return;
++   case KK_FGCAP_WRITING:
++      if (!p_atomic_read(&cap->writer_done))
++         return;
++      thrd_join(cap->writer, NULL);
++      cap->state = KK_FGCAP_KEEP;
++      cap->drain_ns = now;
++      return;
++   case KK_FGCAP_KEEP:
++      if (now - cap->drain_ns < CAP_KEEP_NS)
++         return;
++      if (cap_thread(cap, cap_free_thread))
++         cap->state = KK_FGCAP_FREE;
++      return;
++   case KK_FGCAP_FREE:
++      if (!p_atomic_read(&cap->writer_done))
++         return;
++      thrd_join(cap->writer, NULL);
++      cap->state = KK_FGCAP_IDLE;
++      cap->poll_ns = now;
++      return;
++   }
++}
++
++void
++kk_fgcap_scale_submitted(struct kk_fgcap *cap, struct kk_fgcap_piece *piece)
++{
++   if (cap->state != KK_FGCAP_ARMED)
++      return;
++   /* Every scale counts, so a frame missed leaves a gap in the numbers. */
++   const uint64_t number = cap->scale_number++;
++   if (piece && piece->taken && piece->clip == cap->clip)
++      piece->number = number;
++}
++
++static struct kk_fgcap_piece *
++cap_take(struct kk_fgcap *cap, bool slot)
++{
++   unsigned *used = slot ? &cap->slot_used : &cap->scale_used;
++   if (cap->state != KK_FGCAP_ARMED || *used >= KK_FGCAP_PIECES) {
++      if (cap->state == KK_FGCAP_ARMED) {
++         if (slot)
++            cap->missed_slot++;
++         else
++            cap->missed_scale++;
++      }
++      return NULL;
++   }
++   struct kk_fgcap_piece *piece =
++      slot ? &cap->slot_pieces[*used] : &cap->scale_pieces[*used];
++   (*used)++;
++   piece->taken = true;
++   piece->clip = cap->clip;
++   return piece;
++}
++
++static bool
++cap_same(struct kk_fgcap *cap, enum kk_fgcap_part part)
++{
++   const struct kk_fgcap_layout *a = &cap->layout[part],
++                                *b = &cap->seen[part];
++   if (a->format == b->format && a->width == b->width &&
++       a->height == b->height)
++      return true;
++   cap->size_changed++;
++   return false;
++}
++
++static void
++cap_copy(struct kk_cmd_buffer *cmd, struct kk_fgcap *cap,
++         struct kk_fgcap_piece *piece, enum kk_fgcap_part part,
++         mtl_texture *texture, bool depth_of_ds)
++{
++   const struct kk_fgcap_layout *l = &cap->layout[part];
++   uint64_t offset[KK_FGCAP_PARTS];
++   cap_offsets(cap, cap_is_slot_part(part), offset);
++   struct mtl_buffer_image_copy copy = {
++      .image_size = {l->width, l->height, 1},
++      .image_origin = {0, 0, 0},
++      .buffer = piece->bo->map,
++      .image = texture,
++      .buffer_offset_B = offset[part],
++      .buffer_stride_B = l->width * l->bpp,
++      .buffer_2d_image_size_B = cap_part_size(l),
++      .options = depth_of_ds ? MTL_BLIT_OPTION_DEPTH_FROM_DEPTH_STENCIL
++                             : MTL_BLIT_OPTION_NONE,
++   };
++   mtl_copy_from_texture_to_buffer(cs_get_compute(cmd), &copy);
++   piece->recorded[part] = true;
++}
++
++struct kk_fgcap_piece *
++kk_fgcap_copy_scale(struct kk_cmd_buffer *cmd, struct kk_fgcap *cap,
++                    const struct kk_image *depth, const struct kk_image *motion,
++                    const struct mtl_metalfx_params *params)
++{
++   if (!cap->dir)
++      return NULL;
++   cap_see(cap, KK_FGCAP_DEPTH, depth->vk.format, params->content_width,
++           params->content_height);
++   cap_see(cap, KK_FGCAP_MOTION, motion->vk.format, params->content_width,
++           params->content_height);
++   if (cap->state != KK_FGCAP_ARMED)
++      return NULL;
++   if (!cap_same(cap, KK_FGCAP_DEPTH) || !cap_same(cap, KK_FGCAP_MOTION))
++      return NULL;
++
++   struct kk_fgcap_piece *piece = cap_take(cap, false);
++   if (!piece)
++      return NULL;
++   cap_copy(cmd, cap, piece, KK_FGCAP_DEPTH, params->depth,
++            depth->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT);
++   cap_copy(cmd, cap, piece, KK_FGCAP_MOTION, params->motion, false);
++   return piece;
++}
++
++struct kk_fgcap_piece *
++kk_fgcap_copy_hudless(struct kk_cmd_buffer *cmd, struct kk_fgcap *cap,
++                      const struct kk_image *image)
++{
++   if (!cap->dir)
++      return NULL;
++   cap_see(cap, KK_FGCAP_HUDLESS, image->vk.format, image->vk.extent.width,
++           image->vk.extent.height);
++   if (cap->state != KK_FGCAP_ARMED || !cap_same(cap, KK_FGCAP_HUDLESS))
++      return NULL;
++   struct kk_fgcap_piece *piece = cap_take(cap, true);
++   if (piece)
++      cap_copy(cmd, cap, piece, KK_FGCAP_HUDLESS, image->planes[0].mtl_handle,
++               false);
++   return piece;
++}
++
++void
++kk_fgcap_copy_hud(struct kk_cmd_buffer *cmd, struct kk_fgcap *cap,
++                  struct kk_fgcap_piece *piece, uint32_t clip,
++                  const struct kk_image *image)
++{
++   /* The piece may be from an earlier clip, freed or taken again since. */
++   if (cap->state != KK_FGCAP_ARMED || !piece->taken || !piece->bo ||
++       piece->clip != clip || clip != cap->clip)
++      return;
++   cap_copy(cmd, cap, piece, KK_FGCAP_HUD, image->planes[0].mtl_handle, false);
++}
++
++void
++kk_fgcap_frame(struct kk_fgcap *cap, struct kk_fgcap_piece *scale,
++               struct kk_fgcap_piece *slot,
++               const struct mtl_metalfx_params *params, bool generate,
++               bool hud_pass, struct mtl_metalfx_interp_params *interp,
++               double dt, double dt_ema, int64_t now)
++{
++   if (cap->state != KK_FGCAP_ARMED || cap->frame_count >= KK_FGCAP_FRAMES)
++      return;
++   /* A piece from an earlier clip has been freed, or taken again. */
++   if (scale && (!scale->taken || scale->clip != cap->clip))
++      scale = NULL;
++   if (slot && (!slot->taken || slot->clip != cap->clip))
++      slot = NULL;
++   if (!scale || !slot)
++      return;
++
++   struct kk_fgcap_frame *frame = &cap->frames[cap->frame_count++];
++   *frame = (struct kk_fgcap_frame){
++      .number = scale->number,
++      .ns = now,
++      .dt = dt,
++      .dt_ema = dt_ema,
++      .params = *params,
++      .generate = generate,
++      .hud_pass = hud_pass,
++      .scale = scale,
++      .slot = slot,
++   };
++   if (generate) {
++      const struct kk_fgcap_layout *l = &cap->layout[KK_FGCAP_GEN];
++      uint64_t offset[KK_FGCAP_PARTS];
++      cap_offsets(cap, true, offset);
++      interp->capture = slot->bo->map;
++      interp->capture_offset_B = offset[KK_FGCAP_GEN];
++      interp->capture_stride_B = l->width * l->bpp;
++      interp->capture_width = l->width;
++      interp->capture_height = l->height;
++      slot->recorded[KK_FGCAP_GEN] = true;
++      frame->interp = *interp;
++   }
++}
+diff --git a/src/kosmickrisp/vulkan/kk_mfxfg_cap.h b/src/kosmickrisp/vulkan/kk_mfxfg_cap.h
+new file mode 100644
+index 00000000000..d31ca1c4f9f
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_mfxfg_cap.h
+@@ -0,0 +1,154 @@
++/*
++ * Copyright 2026 Sercan Firat, Nivogli
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef KK_MFXFG_CAP_H
++#define KK_MFXFG_CAP_H 1
++
++#include "kosmickrisp/bridge/mtl_metalfx.h"
++#include "vulkan/vulkan_core.h"
++
++#include <stdbool.h>
++#include <stdint.h>
++#include "c11/threads.h"
++
++struct kk_bo;
++struct kk_cmd_buffer;
++struct kk_device;
++struct kk_image;
++
++/* Records short clips of what MetalFX frame generation works from, for testing
++ * frame generation offline: MESA_KK_FG_CAPTURE=<dir>, with MESA_KK_MFX_FG=1 and
++ * X25 generating frames. For diagnostic builds only.
++ *
++ * Creating <dir>/go starts a clip of KK_FGCAP_FRAMES frames; a name on its
++ * first line names the clip. The memory for the clip is taken first, then the
++ * frames are copied to it as they are recorded, and once the GPU is done with
++ * them a thread writes <dir>/<name>/ and deletes go. The memory is taken and
++ * freed off the submission path, and kept for a while after the clip is
++ * written, as the GPU may still be about to write to it:
++ *
++ * meta.json            sizes, formats and every frame's numbers
++ * NNN-hudless.raw      the swapchain image before the HUD pass
++ * NNN-hud.raw          the same image when it is presented, HUD included
++ * NNN-gen.raw          the frame X25 generated between NNN-1 and NNN
++ * NNN-depth.raw        depth after the DLSS scale, the depth part only
++ * NNN-motion.raw       motion after the DLSS scale
++ *
++ * Images are raw rows without padding, in the formats meta.json gives. NNN is
++ * the frame number in the clip: a missing number is a frame that wasn't
++ * captured, so frames are never taken for consecutive when they aren't. */
++
++#define KK_FGCAP_FRAMES 24
++/* Pieces recorded while the last frames are still being put together. */
++#define KK_FGCAP_PIECES (KK_FGCAP_FRAMES + 4)
++
++enum kk_fgcap_part {
++   KK_FGCAP_HUDLESS,
++   KK_FGCAP_HUD,
++   KK_FGCAP_GEN,
++   KK_FGCAP_DEPTH,
++   KK_FGCAP_MOTION,
++   KK_FGCAP_PARTS,
++};
++
++/* The layout of a part in every frame of a clip, from the frame before it. */
++struct kk_fgcap_layout {
++   VkFormat format;
++   uint32_t width, height, bpp;
++};
++
++/* Copies recorded together: the scale's depth and motion, or the image's
++ * hudless, HUD and generated versions. A piece is used once in a clip. */
++struct kk_fgcap_piece {
++   struct kk_bo *bo; /* every part of the piece, at its offset */
++   bool recorded[KK_FGCAP_PARTS];
++   bool taken;
++   uint32_t clip;   /* the clip it was taken for */
++   uint64_t number; /* scale pieces: the clip's frame number */
++};
++
++struct kk_fgcap_frame {
++   uint64_t number;
++   int64_t ns;
++   double dt, dt_ema;
++   struct mtl_metalfx_params params;
++   bool generate, hud_pass;
++   struct mtl_metalfx_interp_params interp;
++   struct kk_fgcap_piece *scale, *slot;
++};
++
++enum kk_fgcap_state {
++   KK_FGCAP_IDLE,
++   KK_FGCAP_ALLOC,   /* the thread takes the memory */
++   KK_FGCAP_ARMED,   /* copying frames */
++   KK_FGCAP_DRAIN,   /* waiting for the GPU */
++   KK_FGCAP_WRITING, /* the thread writes the clip */
++   KK_FGCAP_KEEP,    /* written, the memory not freed yet */
++   KK_FGCAP_FREE,    /* the thread frees the memory */
++};
++
++/* Guarded by the mfxfg lock, except what the thread owns while the state is
++ * KK_FGCAP_ALLOC, KK_FGCAP_WRITING or KK_FGCAP_FREE: the pieces and frames. */
++struct kk_fgcap {
++   const char *dir; /* NULL: off */
++   struct kk_device *dev;
++   enum kk_fgcap_state state;
++   uint32_t clip; /* counts clips, from 1 */
++   int64_t poll_ns, drain_ns;
++   char name[96];
++
++   /* From the last frame, whether a clip is being recorded or not. */
++   struct kk_fgcap_layout seen[KK_FGCAP_PARTS];
++
++   struct kk_fgcap_layout layout[KK_FGCAP_PARTS];
++   struct kk_fgcap_piece scale_pieces[KK_FGCAP_PIECES];
++   struct kk_fgcap_piece slot_pieces[KK_FGCAP_PIECES];
++   unsigned scale_used, slot_used;
++   uint64_t scale_number; /* scales submitted in this clip */
++   struct kk_fgcap_frame frames[KK_FGCAP_FRAMES];
++   unsigned frame_count;
++   unsigned missed_scale, missed_slot, size_changed;
++
++   thrd_t writer;
++   int writer_done;
++   bool alloc_ok;
++};
++
++void kk_fgcap_init(struct kk_device *dev, struct kk_fgcap *cap);
++/* Waits for a clip being written, and frees it. */
++void kk_fgcap_finish(struct kk_device *dev, struct kk_fgcap *cap);
++
++/* Once a frame, at the submission of a scale. */
++void kk_fgcap_poll(struct kk_device *dev, struct kk_fgcap *cap, int64_t now);
++/* At the submission of a scale, with its piece or NULL: numbers it. */
++void kk_fgcap_scale_submitted(struct kk_fgcap *cap,
++                              struct kk_fgcap_piece *piece);
++
++/* In the recording of a scale, between barriers: a piece for it, or NULL. */
++struct kk_fgcap_piece *kk_fgcap_copy_scale(struct kk_cmd_buffer *cmd,
++                                           struct kk_fgcap *cap,
++                                           const struct kk_image *depth,
++                                           const struct kk_image *motion,
++                                           const struct mtl_metalfx_params *params);
++/* When an image is kept for a slot, between barriers: a piece for it, or
++ * NULL. */
++struct kk_fgcap_piece *kk_fgcap_copy_hudless(struct kk_cmd_buffer *cmd,
++                                             struct kk_fgcap *cap,
++                                             const struct kk_image *image);
++/* Before the present of an image whose hudless copy is in piece, taken for
++ * clip, between barriers. */
++void kk_fgcap_copy_hud(struct kk_cmd_buffer *cmd, struct kk_fgcap *cap,
++                       struct kk_fgcap_piece *piece, uint32_t clip,
++                       const struct kk_image *image);
++
++/* When a scale and a slot are put together into a frame, at submission. Sets
++ * where the generated frame goes. */
++void kk_fgcap_frame(struct kk_fgcap *cap, struct kk_fgcap_piece *scale,
++                    struct kk_fgcap_piece *slot,
++                    const struct mtl_metalfx_params *params, bool generate,
++                    bool hud_pass, struct mtl_metalfx_interp_params *interp,
++                    double dt, double dt_ema, int64_t now);
++
++#endif /* KK_MFXFG_CAP_H */
+diff --git a/src/kosmickrisp/vulkan/meson.build b/src/kosmickrisp/vulkan/meson.build
+index a52a93f42b3..fdcfb6a0f61 100644
+--- a/src/kosmickrisp/vulkan/meson.build
++++ b/src/kosmickrisp/vulkan/meson.build
+@@ -69,6 +69,8 @@ kk_files = files(
+   'kk_cmd_metalfx.c',
+   'kk_cmd_mfxfg.c',
+   'kk_cmd_mfxfg.h',
++  'kk_mfxfg_cap.c',
++  'kk_mfxfg_cap.h',
+   'kk_mfxfg_diag.c',
+   'kk_mfxfg_diag.h',
+   'kk_cmd_pool.h',
+-- 
+2.52.0
+

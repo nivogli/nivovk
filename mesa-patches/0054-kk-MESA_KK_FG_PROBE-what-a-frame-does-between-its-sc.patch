@@ -1,0 +1,223 @@
+From b3e4a3c1602867bf3eb8adc44b00c658dc50473e Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 14:11:10 +0300
+Subject: [PATCH 54/63] kk: MESA_KK_FG_PROBE, what a frame does between its
+ scale and present
+
+Every 10 s, logs the render passes (attachments, size, format, swapchain,
+load op), draws per pass and compute dispatches of one frame, from its
+MetalFX scale to its present. Diagnostics for finding a game's HUD step.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/kosmickrisp/vulkan/kk_cmd_dispatch.c |  2 +
+ src/kosmickrisp/vulkan/kk_cmd_draw.c     |  3 +
+ src/kosmickrisp/vulkan/kk_cmd_mfxfg.c    | 90 ++++++++++++++++++++++++
+ src/kosmickrisp/vulkan/kk_cmd_mfxfg.h    | 21 ++++++
+ 4 files changed, 116 insertions(+)
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_dispatch.c b/src/kosmickrisp/vulkan/kk_cmd_dispatch.c
+index b80cdd1331e..e3fd943eeb5 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_dispatch.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_dispatch.c
+@@ -117,6 +117,8 @@ kk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX,
+       return;
+ 
+    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
++   KK_MFXFG_PROBE(cmd, KK_MFXFG_PROBE_DISPATCH,
++                  ((const uint32_t[]){groupCountX, groupCountY, groupCountZ}));
+ 
+    struct kk_descriptor_state *desc = &cmd->state.cs.descriptors;
+    desc->root_dirty |= desc->root.cs.base_group[0] != baseGroupX;
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index 5e07ce0cf5c..ed32a2baa0b 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -268,6 +268,7 @@ kk_CmdBeginRendering(VkCommandBuffer commandBuffer,
+ 
+    struct kk_rendering_state *render = &cmd->state.gfx.render;
+ 
++   KK_MFXFG_PROBE(cmd, KK_MFXFG_PROBE_PASS, pRenderingInfo);
+    if (unlikely(dev->mfxfg.enabled))
+       kk_cmd_mfxfg_begin_rendering(cmd, pRenderingInfo);
+ 
+@@ -565,6 +566,7 @@ kk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
+    struct kk_rendering_state *render = &cmd->state.gfx.render;
+    bool need_meta_resolve = false;
+    bool need_renderpass_resolve = false;
++   KK_MFXFG_PROBE(cmd, KK_MFXFG_PROBE_END_PASS, NULL);
+ 
+    /* Translate render state back to VK for meta */
+    VkRenderingAttachmentInfo vk_color_att[KK_MAX_RTS];
+@@ -1785,6 +1787,7 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
+ static void
+ kk_flush_gfx_state(struct kk_cmd_buffer *cmd)
+ {
++   KK_MFXFG_PROBE(cmd, KK_MFXFG_PROBE_DRAW, NULL);
+    struct kk_graphics_state *gfx = &cmd->state.gfx;
+    struct kk_descriptor_state *desc = &gfx->descriptors;
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_mfxfg.c b/src/kosmickrisp/vulkan/kk_cmd_mfxfg.c
+index 7f917e6a469..5bc82d68f8a 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_mfxfg.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_mfxfg.c
+@@ -51,6 +51,92 @@
+ /* MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget */
+ #define KK_MFXFG_COPY_USAGE 5ull
+ 
++int kk_mfxfg_probe_armed;
++static struct {
++   int on;
++   int64_t next_ns;
++   unsigned lines;
++} mfxfg_probe;
++
++static void
++mfxfg_probe_image(const char *what, struct kk_image *image,
++                  VkAttachmentLoadOp load)
++{
++   fprintf(stderr, " %s %ux%u f%d%s load%d", what, image->vk.extent.width,
++           image->vk.extent.height, image->vk.format,
++           image->wsi_interp_chain ? " SWAP" : "", load);
++}
++
++void
++kk_cmd_mfxfg_probe(struct kk_cmd_buffer *cmd, enum kk_mfxfg_probe what,
++                   const void *arg)
++{
++   struct kk_device_mfxfg *fg = &kk_cmd_buffer_device(cmd)->mfxfg;
++   simple_mtx_lock(&fg->lock);
++   if (what == KK_MFXFG_PROBE_SCALE) {
++      const int64_t now = os_time_get_nano();
++      if (now >= mfxfg_probe.next_ns) {
++         mfxfg_probe.next_ns = now + 10000000000ll;
++         mfxfg_probe.lines = 0;
++         p_atomic_set(&kk_mfxfg_probe_armed, 1);
++      }
++   }
++   if (kk_mfxfg_probe_armed && what != KK_MFXFG_PROBE_DRAW &&
++       ++mfxfg_probe.lines > 300)
++      p_atomic_set(&kk_mfxfg_probe_armed, 0);
++   if (!kk_mfxfg_probe_armed) {
++      simple_mtx_unlock(&fg->lock);
++      return;
++   }
++   switch (what) {
++   case KK_MFXFG_PROBE_SCALE: {
++      const struct mtl_metalfx_params *p = arg;
++      fprintf(stderr, "[kk-fgprobe] %p scale %ux%u -> %ux%u\n", (void *)cmd,
++              p->content_width, p->content_height, p->out_width, p->out_height);
++      break;
++   }
++   case KK_MFXFG_PROBE_PASS: {
++      const VkRenderingInfo *info = arg;
++      fprintf(stderr, "[kk-fgprobe] %p pass %ux%u", (void *)cmd,
++              info->renderArea.extent.width, info->renderArea.extent.height);
++      for (uint32_t i = 0; i < info->colorAttachmentCount; i++) {
++         VK_FROM_HANDLE(kk_image_view, view, info->pColorAttachments[i].imageView);
++         if (view)
++            mfxfg_probe_image("c", container_of(view->vk.image, struct kk_image, vk),
++                              info->pColorAttachments[i].loadOp);
++      }
++      if (info->pDepthAttachment && info->pDepthAttachment->imageView) {
++         VK_FROM_HANDLE(kk_image_view, view, info->pDepthAttachment->imageView);
++         mfxfg_probe_image("d", container_of(view->vk.image, struct kk_image, vk),
++                           info->pDepthAttachment->loadOp);
++      }
++      fprintf(stderr, "\n");
++      cmd->mfxfg.probe_draws = 0;
++      break;
++   }
++   case KK_MFXFG_PROBE_DRAW:
++      cmd->mfxfg.probe_draws++;
++      break;
++   case KK_MFXFG_PROBE_END_PASS:
++      fprintf(stderr, "[kk-fgprobe] %p end pass, %u draws\n", (void *)cmd,
++              cmd->mfxfg.probe_draws);
++      break;
++   case KK_MFXFG_PROBE_DISPATCH: {
++      const uint32_t *g = arg;
++      fprintf(stderr, "[kk-fgprobe] %p dispatch %ux%ux%u\n", (void *)cmd, g[0],
++              g[1], g[2]);
++      break;
++   }
++   case KK_MFXFG_PROBE_PRESENT:
++      fprintf(stderr, "[kk-fgprobe] %p present %ux%u\n", (void *)cmd,
++              ((struct kk_image *)arg)->vk.extent.width,
++              ((struct kk_image *)arg)->vk.extent.height);
++      p_atomic_set(&kk_mfxfg_probe_armed, 0);
++      break;
++   }
++   simple_mtx_unlock(&fg->lock);
++}
++
+ void
+ kk_device_mfxfg_init(struct kk_device *dev)
+ {
+@@ -62,6 +148,7 @@ kk_device_mfxfg_init(struct kk_device *dev)
+                  debug_get_bool_option("MESA_KK_MFX_FG", false);
+    if (fg->enabled) {
+       fprintf(stderr, "[kk-mfxfg] on\n");
++      mfxfg_probe.on = debug_get_bool_option("MESA_KK_FG_PROBE", false);
+       kk_mfxfg_diag_init(&fg->diag);
+       kk_fgcap_init(dev, &fg->cap);
+    }
+@@ -247,6 +334,8 @@ kk_cmd_mfxfg_after_scale(struct kk_cmd_buffer *cmd, struct kk_image *depth,
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+    struct kk_device_mfxfg *fg = &dev->mfxfg;
+ 
++   if (unlikely(mfxfg_probe.on))
++      kk_cmd_mfxfg_probe(cmd, KK_MFXFG_PROBE_SCALE, params);
+    if (!mfxfg_active(fg, cmd))
+       return;
+ 
+@@ -375,6 +464,7 @@ kk_cmd_mfxfg_before_present(struct kk_cmd_buffer *cmd, struct kk_image *image)
+ {
+    struct kk_device_mfxfg *fg = &kk_cmd_buffer_device(cmd)->mfxfg;
+ 
++   KK_MFXFG_PROBE(cmd, KK_MFXFG_PROBE_PRESENT, image);
+    const bool kept = image->mfxfg_kept;
+    image->mfxfg_kept = false;
+    struct kk_fgcap_piece *cap_piece = image->fgcap_piece;
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_mfxfg.h b/src/kosmickrisp/vulkan/kk_cmd_mfxfg.h
+index 75c238bfe0b..37c360b9c5a 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_mfxfg.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_mfxfg.h
+@@ -61,6 +61,8 @@ struct kk_mfxfg_slot {
+  * submitted. */
+ struct kk_cmd_mfxfg {
+    struct kk_mfxfg_scale *scale;
++   /* MESA_KK_FG_PROBE: draws in the current render pass. */
++   unsigned probe_draws;
+    struct kk_mfxfg_slot *slot;
+    struct kk_image *slot_image;
+    struct kk_image *target; /* the last swapchain image it has rendered to */
+@@ -113,6 +115,25 @@ void kk_cmd_mfxfg_begin_rendering(struct kk_cmd_buffer *cmd,
+ /* In the command buffer submitted with the present of image. */
+ void kk_cmd_mfxfg_before_present(struct kk_cmd_buffer *cmd,
+                                  struct kk_image *image);
++/* MESA_KK_FG_PROBE=1: what one frame does between its scale and its present,
++ * every 10 s. Diagnostics. */
++enum kk_mfxfg_probe {
++   KK_MFXFG_PROBE_SCALE,
++   KK_MFXFG_PROBE_PASS,
++   KK_MFXFG_PROBE_DRAW,
++   KK_MFXFG_PROBE_END_PASS,
++   KK_MFXFG_PROBE_DISPATCH,
++   KK_MFXFG_PROBE_PRESENT,
++};
++extern int kk_mfxfg_probe_armed;
++void kk_cmd_mfxfg_probe(struct kk_cmd_buffer *cmd, enum kk_mfxfg_probe what,
++                        const void *arg);
++#define KK_MFXFG_PROBE(cmd, what, arg)                                         \
++   do {                                                                        \
++      if (unlikely(kk_mfxfg_probe_armed))                                      \
++         kk_cmd_mfxfg_probe(cmd, what, arg);                                   \
++   } while (0)
++
+ /* After the first submission of cmd, in submission order. */
+ void kk_cmd_mfxfg_submitted(struct kk_cmd_buffer *cmd);
+ /* Gives up what cmd recorded and didn't submit. */
+-- 
+2.52.0
+

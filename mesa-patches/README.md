@@ -1,6 +1,6 @@
 # KosmicKrisp patches for NivoVK
 
-These 43 patches are the source of the KosmicKrisp Vulkan driver that ships in the NivoVK
+These 63 patches are the source of the KosmicKrisp Vulkan driver that ships in the NivoVK
 runtime (`share/nivovk/runtime/kk/lib/libvulkan_kosmickrisp.dylib`). They go on top of
 `athei/mesa` (`macos-patched`), which adds D3D12/`vkd3d-proton` support (sparse resources,
 64-bit atomics, custom border colors, device-generated commands, transform feedback) and
@@ -10,10 +10,11 @@ macOS 27 fixes on top of upstream Mesa:
 |---|---|
 | Mesa base commit | `9931d345cf3` (`athei/mesa@macos-patched`) |
 | Build recipe | `bin/build-mesa.sh` from [Mach9](https://github.com/allquixotic/mach9), tag `arm64-11.20-4` |
-| NivoVK runtime | 0.4.0 (`runtime/kk/BUILD-INFO.txt` names the commit and driver SHA-256) |
+| NivoVK runtime | 0.4.5 (`runtime/kk/BUILD-INFO.txt` names the commit and driver SHA-256) |
 
-`BUILD-INFO.txt` in runtime 0.4.0 names our local commit `d13024c774d`. Applying these 43 patches
-to the base commit gives exactly that commit's code.
+`BUILD-INFO.txt` in runtime 0.4.5 names our local commit `026455047e5`. Applying these 63 patches
+to the base commit gives exactly that commit's code. (Patches 0001-0043 alone give runtime 0.4.0's
+commit `d13024c774d`.)
 
 ## Apply
 
@@ -49,6 +50,16 @@ checkout.
   format directly instead of Metal source text. 0039 takes back the change made in 0038.
 - **0040-0042: disk cache for compiled shaders,** with a complete cache key.
 - **0043: shader correctness.** 8 and 16-bit shift counts, and NaNs in selects and bounded loads.
+- **0044: faster shader compiles.** Skips optimisation passes that have nothing left to do.
+- **0045-0050: MetalFX frame generation on the finished image,** on its own GPU queue, with the HUD
+  kept out of the generated frames, live diagnostics and a clip recorder for offline tests
+  (`MESA_KK_MFX_FG=1`).
+- **0051-0062: NivoFG 2x, our own frame generation warp** (`fg_engine=warp` in the panel's
+  settings). Uses the game's depth and motion, keeps the HUD out of the generated frame (through the
+  game's HUD step, a HUD-free input, or a mask of the screen parts that stay still), and keeps
+  8 bytes a pixel. 0054 and 0058 are test switches (`MESA_KK_FG_PROBE`, `MESA_KK_FG_NO_HUD_STEP`).
+- **0063: pipeline-cache identity** of the 0.4.5 driver, so it doesn't reuse an older driver's
+  cached pipelines.
 
 ## Licence
 

@@ -1,0 +1,1171 @@
+From d0b0e102c59423fc9c289860e77a2de23645095c Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 13:01:10 +0300
+Subject: [PATCH 51/63] kk: our own 2x frame generation warp (fg_engine=warp)
+
+Runs the warp tested offline in tools/fgoff (7 compute passes, soft
+block blend) on the frame generation queue instead of MetalFX frame
+interpolation, when ctrl.txt says fg_engine=warp. The kernels are in
+bridge/mtl_fgwarp_msl.h, which fgoff includes too. The previous
+frame's depth is kept alive for it (prev_scale), and MetalFX history
+is reset after the warp ran.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/kosmickrisp/bridge/meson.build         |   1 +
+ src/kosmickrisp/bridge/mtl_fgwarp.h        |  47 +++
+ src/kosmickrisp/bridge/mtl_fgwarp.m        | 368 +++++++++++++++++++++
+ src/kosmickrisp/bridge/mtl_fgwarp_msl.h    | 180 ++++++++++
+ src/kosmickrisp/bridge/mtl_mako_fg.h       |   4 +-
+ src/kosmickrisp/bridge/mtl_mako_fg.m       |  34 +-
+ src/kosmickrisp/bridge/mtl_metalfx.h       |  16 +-
+ src/kosmickrisp/bridge/mtl_metalfx.m       |  80 ++++-
+ src/kosmickrisp/bridge/stubs/mtl_mako_fg.c |   6 +
+ src/kosmickrisp/bridge/stubs/mtl_metalfx.c |   6 +
+ src/kosmickrisp/vulkan/kk_cmd_mfxfg.c      |  24 +-
+ src/kosmickrisp/vulkan/kk_cmd_mfxfg.h      |  14 +-
+ src/kosmickrisp/vulkan/kk_mfxfg_cap.c      |   6 +-
+ src/kosmickrisp/vulkan/kk_wsi.c            |   3 +-
+ 14 files changed, 759 insertions(+), 30 deletions(-)
+ create mode 100644 src/kosmickrisp/bridge/mtl_fgwarp.h
+ create mode 100644 src/kosmickrisp/bridge/mtl_fgwarp.m
+ create mode 100644 src/kosmickrisp/bridge/mtl_fgwarp_msl.h
+
+diff --git a/src/kosmickrisp/bridge/meson.build b/src/kosmickrisp/bridge/meson.build
+index a30858d58fd..9eec1c9d4f8 100644
+--- a/src/kosmickrisp/bridge/meson.build
++++ b/src/kosmickrisp/bridge/meson.build
+@@ -18,6 +18,7 @@ if host_machine.system() == 'darwin'
+     'mtl_compiler.m',
+     'mtl_device.m',
+     'mtl_encoder.m',
++    'mtl_fgwarp.m',
+     'mtl_heap.m',
+     'mtl_mako_fg.m',
+     'mtl_metalfx.m',
+diff --git a/src/kosmickrisp/bridge/mtl_fgwarp.h b/src/kosmickrisp/bridge/mtl_fgwarp.h
+new file mode 100644
+index 00000000000..be0e6d80ee6
+--- /dev/null
++++ b/src/kosmickrisp/bridge/mtl_fgwarp.h
+@@ -0,0 +1,47 @@
++/*
++ * Copyright 2026 Sercan Firat, Nivogli
++ * SPDX-License-Identifier: MIT
++ */
++
++/* Our own 2x frame generation (fg_engine=warp), on the frame generation queue
++ * in place of MetalFX: the kernels of mtl_fgwarp_msl.h, encoded as fgoff runs
++ * them. reports/claude-fg2x-step6-design.md. */
++
++#ifndef MTL_FGWARP_H
++#define MTL_FGWARP_H 1
++
++#include "mtl_metalfx.h"
++#include "mtl_types.h"
++
++#include <stdbool.h>
++
++struct mtl_fgwarp;
++
++/* Compiles the kernels. NULL, logged, if they can't be made. */
++struct mtl_fgwarp *mtl_fgwarp_create(mtl_device *device, mtl_compiler *compiler,
++                                     unsigned runs);
++
++enum mtl_fgwarp_check {
++   MTL_FGWARP_SKIP,    /* this frame can't be warped */
++   MTL_FGWARP_READY,
++   MTL_FGWARP_REALLOC, /* the work memory has to be remade for these sizes */
++};
++enum mtl_fgwarp_check mtl_fgwarp_check(struct mtl_fgwarp *warp,
++                                       const struct mtl_metalfx_interp_params *p);
++
++/* Remakes the work memory for p, in residency (committed). The runs that used
++ * the old memory have to be finished. If it fails, check skips these sizes
++ * until they change. */
++bool mtl_fgwarp_alloc(struct mtl_fgwarp *warp,
++                      const struct mtl_metalfx_interp_params *p,
++                      mtl_residency_set *residency);
++
++/* Encodes the passes into cmd (an MTL4CommandBuffer) with the constants of
++ * run, which the GPU has to be done with. */
++void mtl_fgwarp_encode(struct mtl_fgwarp *warp, void *cmd, unsigned run,
++                       const struct mtl_metalfx_interp_params *p);
++
++/* The GPU has to be done with it. */
++void mtl_fgwarp_destroy(struct mtl_fgwarp *warp, mtl_residency_set *residency);
++
++#endif /* MTL_FGWARP_H */
+diff --git a/src/kosmickrisp/bridge/mtl_fgwarp.m b/src/kosmickrisp/bridge/mtl_fgwarp.m
+new file mode 100644
+index 00000000000..f9ebddef2c9
+--- /dev/null
++++ b/src/kosmickrisp/bridge/mtl_fgwarp.m
+@@ -0,0 +1,368 @@
++/*
++ * Copyright 2026 Sercan Firat, Nivogli
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "mtl_fgwarp.h"
++#include "mtl_fgwarp_msl.h"
++
++#include "util/log.h"
++#include "util/macros.h"
++
++#include <Metal/MTL4ArgumentTable.h>
++#include <Metal/MTL4CommandBuffer.h>
++#include <Metal/MTL4ComputeCommandEncoder.h>
++#include <Metal/MTL4ComputePipeline.h>
++#include <Metal/MTL4LibraryFunctionDescriptor.h>
++#include <Metal/Metal.h>
++
++#include <stdlib.h>
++#include <string.h>
++
++enum {
++   K_CLEAR,
++   K_DILATE,
++   K_SPLAT,
++   K_SPLAT2,
++   K_FILL,
++   K_RESOLVE,
++   K_FXMIX,
++   K_COUNT,
++};
++
++static const char *const fgwarp_names[K_COUNT] = {
++   "wclear", "wdilate", "wsplat", "wsplat2", "wfill", "wresolve", "wfxmix",
++};
++
++/* Each run's constants in wp, apart by more than the 256 B constant alignment. */
++#define FGWARP_WP_STRIDE 256
++
++struct mtl_fgwarp {
++   id<MTLComputePipelineState> pso[K_COUNT];
++   id<MTL4ArgumentTable> table;
++   id<MTLDevice> dev;
++   id<MTLBuffer> wp; /* shared, one per run */
++   unsigned runs;
++
++   /* Work memory, for these sizes */
++   uint32_t w, h, W, H;
++   MTLPixelFormat out_fmt;
++   id<MTLBuffer> key, dil, mid, ip;
++   id<MTLTexture> tmp, fxm;
++
++   bool warned_format;
++   /* The sizes the work memory couldn't be made for: skipped until they change */
++   uint32_t fail_w, fail_h, fail_W, fail_H;
++};
++
++/* wresolve writes tmp and wfxmix the output only with the soft block blend. */
++_Static_assert(MTL_FGWARP_FX >= 2, "the encode needs wfxmix");
++
++struct mtl_fgwarp *
++mtl_fgwarp_create(mtl_device *device, mtl_compiler *compiler, unsigned runs)
++{
++   @autoreleasepool {
++      id<MTLDevice> dev = (id<MTLDevice>)device;
++      id<MTL4Compiler> comp = (id<MTL4Compiler>)compiler;
++      struct mtl_fgwarp *warp = calloc(1, sizeof(*warp));
++      if (!warp)
++         return NULL;
++      warp->dev = [dev retain];
++      warp->runs = runs;
++
++      NSError *err = nil;
++      id<MTLLibrary> lib =
++         [dev newLibraryWithSource:@(mtl_fgwarp_msl) options:nil error:&err];
++      if (!lib) {
++         mesa_logw("frame generation warp: %s",
++                   err.localizedDescription.UTF8String);
++         mtl_fgwarp_destroy(warp, NULL);
++         return NULL;
++      }
++      for (unsigned k = 0; k < K_COUNT; k++) {
++         MTL4LibraryFunctionDescriptor *fn =
++            [[MTL4LibraryFunctionDescriptor new] autorelease];
++         fn.name = @(fgwarp_names[k]);
++         fn.library = lib;
++         MTL4ComputePipelineDescriptor *desc =
++            [[MTL4ComputePipelineDescriptor new] autorelease];
++         desc.computeFunctionDescriptor = fn;
++         desc.maxTotalThreadsPerThreadgroup = 256;
++         warp->pso[k] = [comp newComputePipelineStateWithDescriptor:desc
++                                                compilerTaskOptions:nil
++                                                              error:&err];
++         if (!warp->pso[k] || warp->pso[k].maxTotalThreadsPerThreadgroup < 256) {
++            mesa_logw("frame generation warp: %s: %s", fgwarp_names[k],
++                      warp->pso[k] ? "groups under 256 threads"
++                                   : err.localizedDescription.UTF8String);
++            [lib release];
++            mtl_fgwarp_destroy(warp, NULL);
++            return NULL;
++         }
++      }
++      [lib release];
++
++      MTL4ArgumentTableDescriptor *td = [[MTL4ArgumentTableDescriptor new] autorelease];
++      td.maxBufferBindCount = 5;
++      td.maxTextureBindCount = 6;
++      warp->table = [dev newArgumentTableWithDescriptor:td error:&err];
++      warp->wp = [dev newBufferWithLength:FGWARP_WP_STRIDE * runs
++                                  options:MTLResourceStorageModeShared];
++      if (!warp->table || !warp->wp) {
++         mesa_logw("frame generation warp: no argument table or constants");
++         mtl_fgwarp_destroy(warp, NULL);
++         return NULL;
++      }
++      return warp;
++   }
++}
++
++static bool
++fgwarp_depth_format(MTLPixelFormat f)
++{
++   return f == MTLPixelFormatDepth32Float ||
++          f == MTLPixelFormatDepth32Float_Stencil8 ||
++          f == MTLPixelFormatDepth16Unorm;
++}
++
++static bool
++fgwarp_motion_format(MTLPixelFormat f)
++{
++   return f == MTLPixelFormatRG16Float || f == MTLPixelFormatRG32Float;
++}
++
++enum mtl_fgwarp_check
++mtl_fgwarp_check(struct mtl_fgwarp *warp,
++                 const struct mtl_metalfx_interp_params *p)
++{
++   id<MTLTexture> color = (id<MTLTexture>)p->color;
++   id<MTLTexture> prev = (id<MTLTexture>)p->prev_color;
++   id<MTLTexture> out = (id<MTLTexture>)p->output;
++   id<MTLTexture> depth = (id<MTLTexture>)p->depth;
++   id<MTLTexture> pdepth = (id<MTLTexture>)p->prev_depth;
++   id<MTLTexture> motion = (id<MTLTexture>)p->motion;
++
++   if (!color || !prev || !out || !depth || !pdepth || !motion)
++      return MTL_FGWARP_SKIP;
++   /* The last frame's depth from before a size change. */
++   if (pdepth.width != depth.width || pdepth.height != depth.height ||
++       pdepth.pixelFormat != depth.pixelFormat ||
++       motion.width != depth.width || motion.height != depth.height ||
++       color.width != out.width || color.height != out.height ||
++       prev.width != out.width || prev.height != out.height ||
++       depth.width > out.width || depth.height > out.height)
++      return MTL_FGWARP_SKIP;
++   /* Dynamic resolution: the scale used part of the depth image only. */
++   if (p->content_width < depth.width || p->content_height < depth.height)
++      return MTL_FGWARP_SKIP;
++   if (!fgwarp_depth_format(depth.pixelFormat) ||
++       !fgwarp_motion_format(motion.pixelFormat)) {
++      if (!warp->warned_format)
++         mesa_logw("frame generation warp: can't read depth format %u or "
++                   "motion format %u",
++                   (unsigned)depth.pixelFormat, (unsigned)motion.pixelFormat);
++      warp->warned_format = true;
++      return MTL_FGWARP_SKIP;
++   }
++
++   if (warp->fail_w == depth.width && warp->fail_h == depth.height &&
++       warp->fail_W == out.width && warp->fail_H == out.height)
++      return MTL_FGWARP_SKIP;
++   if (warp->w != depth.width || warp->h != depth.height ||
++       warp->W != out.width || warp->H != out.height ||
++       warp->out_fmt != out.pixelFormat || !warp->tmp)
++      return MTL_FGWARP_REALLOC;
++   return MTL_FGWARP_READY;
++}
++
++static void
++fgwarp_free(struct mtl_fgwarp *warp, id<MTLResidencySet> set)
++{
++   id<MTLAllocation> all[] = {warp->key, warp->dil, warp->mid,
++                              warp->ip,  warp->tmp, warp->fxm};
++   for (unsigned i = 0; i < ARRAY_SIZE(all); i++) {
++      if (all[i] && set)
++         [set removeAllocation:all[i]];
++      [all[i] release];
++   }
++   warp->key = warp->dil = warp->mid = warp->ip = nil;
++   warp->tmp = warp->fxm = nil;
++   warp->w = warp->h = warp->W = warp->H = 0;
++}
++
++static id<MTLTexture>
++fgwarp_texture(id<MTLDevice> dev, MTLPixelFormat format, NSUInteger width,
++               NSUInteger height)
++{
++   MTLTextureDescriptor *td =
++      [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
++                                                         width:width
++                                                        height:height
++                                                     mipmapped:NO];
++   td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
++   td.storageMode = MTLStorageModePrivate;
++   return [dev newTextureWithDescriptor:td];
++}
++
++bool
++mtl_fgwarp_alloc(struct mtl_fgwarp *warp,
++                 const struct mtl_metalfx_interp_params *p,
++                 mtl_residency_set *residency)
++{
++   @autoreleasepool {
++      id<MTLResidencySet> set = (id<MTLResidencySet>)residency;
++      id<MTLTexture> out = (id<MTLTexture>)p->output;
++      id<MTLTexture> depth = (id<MTLTexture>)p->depth;
++      fgwarp_free(warp, set);
++
++      const size_t n = depth.width * depth.height;
++      const MTLResourceOptions po = MTLResourceStorageModePrivate;
++      warp->key = [warp->dev newBufferWithLength:n * 4 options:po];
++      warp->dil = [warp->dev newBufferWithLength:n * 16 options:po];
++      warp->mid = [warp->dev newBufferWithLength:n * 8 options:po];
++      warp->ip = [warp->dev newBufferWithLength:n * 16 options:po];
++      warp->tmp = fgwarp_texture(warp->dev, out.pixelFormat, out.width, out.height);
++      warp->fxm = fgwarp_texture(warp->dev, MTLPixelFormatR16Float,
++                                 (out.width + 7) / 8, (out.height + 7) / 8);
++      if (!warp->key || !warp->dil || !warp->mid || !warp->ip || !warp->tmp ||
++          !warp->fxm) {
++         mesa_logw("frame generation warp: no work memory for %lux%lu",
++                   (unsigned long)out.width, (unsigned long)out.height);
++         fgwarp_free(warp, nil);
++         [set commit];
++         warp->fail_w = depth.width;
++         warp->fail_h = depth.height;
++         warp->fail_W = out.width;
++         warp->fail_H = out.height;
++         return false;
++      }
++      id<MTLAllocation> all[] = {warp->key, warp->dil, warp->mid,
++                                 warp->ip,  warp->tmp, warp->fxm, warp->wp};
++      for (unsigned i = 0; i < ARRAY_SIZE(all); i++)
++         [set addAllocation:all[i]];
++      [set commit];
++
++      warp->w = depth.width;
++      warp->h = depth.height;
++      warp->W = out.width;
++      warp->H = out.height;
++      warp->out_fmt = out.pixelFormat;
++      warp->fail_w = warp->fail_h = warp->fail_W = warp->fail_H = 0;
++      return true;
++   }
++}
++
++static void
++fgwarp_barrier(id<MTL4ComputeCommandEncoder> enc)
++{
++   /* Dispatches in a Metal 4 encoder may run at the same time. */
++   [enc barrierAfterEncoderStages:MTLStageDispatch
++              beforeEncoderStages:MTLStageDispatch
++                visibilityOptions:MTL4VisibilityOptionDevice];
++}
++
++static void
++fgwarp_tex(struct mtl_fgwarp *warp, mtl_texture *texture, unsigned index)
++{
++   [warp->table setTexture:((id<MTLTexture>)texture).gpuResourceID
++                   atIndex:index];
++}
++
++static void
++fgwarp_buf(struct mtl_fgwarp *warp, id<MTLBuffer> buffer, unsigned index)
++{
++   [warp->table setAddress:buffer.gpuAddress atIndex:index];
++}
++
++void
++mtl_fgwarp_encode(struct mtl_fgwarp *warp, void *cmd_buf, unsigned run,
++                  const struct mtl_metalfx_interp_params *p)
++{
++   @autoreleasepool {
++      id<MTL4CommandBuffer> cmd = (id<MTL4CommandBuffer>)cmd_buf;
++      const struct mtl_fgwarp_wp wp = {
++         .scale_x = p->motion_scale_x,
++         .scale_y = p->motion_scale_y,
++         .w = warp->w,
++         .h = warp->h,
++         .W = warp->W,
++         .H = warp->H,
++         .rev = p->depth_reversed,
++         .tol = MTL_FGWARP_TOL,
++         .fx = MTL_FGWARP_FX,
++         .fxk = MTL_FGWARP_FXK,
++      };
++      const size_t wp_off = (size_t)(run % warp->runs) * FGWARP_WP_STRIDE;
++      memcpy((char *)warp->wp.contents + wp_off, &wp, sizeof(wp));
++
++      const MTLSize lo = MTLSizeMake(warp->w, warp->h, 1);
++      const MTLSize hi = MTLSizeMake(warp->W, warp->H, 1);
++      const MTLSize g16 = MTLSizeMake(16, 16, 1);
++
++      id<MTL4ComputeCommandEncoder> enc = [cmd computeCommandEncoder];
++      [enc setArgumentTable:warp->table];
++      [warp->table setAddress:warp->wp.gpuAddress + wp_off atIndex:1];
++
++      /* Render size. wclear and wdilate touch different memory. */
++      fgwarp_buf(warp, warp->key, 0);
++      [enc setComputePipelineState:warp->pso[K_CLEAR]];
++      [enc dispatchThreads:lo threadsPerThreadgroup:g16];
++
++      fgwarp_buf(warp, warp->dil, 0);
++      fgwarp_buf(warp, warp->key, 2);
++      fgwarp_buf(warp, warp->mid, 3);
++      fgwarp_buf(warp, warp->ip, 4);
++      fgwarp_tex(warp, p->motion, 0);
++      fgwarp_tex(warp, p->depth, 1);
++      [enc setComputePipelineState:warp->pso[K_DILATE]];
++      [enc dispatchThreads:lo threadsPerThreadgroup:g16];
++
++      for (unsigned k = K_SPLAT; k <= K_FILL; k++) {
++         fgwarp_barrier(enc);
++         [enc setComputePipelineState:warp->pso[k]];
++         [enc dispatchThreads:lo threadsPerThreadgroup:g16];
++      }
++
++      /* Output size. wresolve sums 8x8 blocks, so it needs whole groups. */
++      fgwarp_barrier(enc);
++      fgwarp_buf(warp, warp->ip, 0);
++      fgwarp_tex(warp, p->prev_color, 0);
++      fgwarp_tex(warp, p->color, 1);
++      fgwarp_tex(warp, p->prev_depth, 2);
++      fgwarp_tex(warp, p->depth, 3);
++      [warp->table setTexture:warp->tmp.gpuResourceID atIndex:4];
++      [warp->table setTexture:warp->fxm.gpuResourceID atIndex:5];
++      [enc setComputePipelineState:warp->pso[K_RESOLVE]];
++      [enc dispatchThreadgroups:MTLSizeMake((warp->W + 7) / 8, (warp->H + 7) / 8, 1)
++          threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
++
++      fgwarp_barrier(enc);
++      [warp->table setTexture:warp->fxm.gpuResourceID atIndex:2];
++      [warp->table setTexture:warp->tmp.gpuResourceID atIndex:3];
++      fgwarp_tex(warp, p->output, 4);
++      [enc setComputePipelineState:warp->pso[K_FXMIX]];
++      [enc dispatchThreads:hi threadsPerThreadgroup:g16];
++      [enc endEncoding];
++   }
++}
++
++void
++mtl_fgwarp_destroy(struct mtl_fgwarp *warp, mtl_residency_set *residency)
++{
++   if (!warp)
++      return;
++   @autoreleasepool {
++      id<MTLResidencySet> set = (id<MTLResidencySet>)residency;
++      fgwarp_free(warp, set);
++      if (warp->wp && set)
++         [set removeAllocation:warp->wp];
++      if (set)
++         [set commit];
++      for (unsigned k = 0; k < K_COUNT; k++)
++         [warp->pso[k] release];
++      [warp->table release];
++      [warp->wp release];
++      [warp->dev release];
++      free(warp);
++   }
++}
+diff --git a/src/kosmickrisp/bridge/mtl_fgwarp_msl.h b/src/kosmickrisp/bridge/mtl_fgwarp_msl.h
+new file mode 100644
+index 00000000000..b070615ae5f
+--- /dev/null
++++ b/src/kosmickrisp/bridge/mtl_fgwarp_msl.h
+@@ -0,0 +1,180 @@
++/*
++ * Copyright 2026 Sercan Firat, Nivogli
++ * SPDX-License-Identifier: MIT
++ */
++
++/* Our own 2x frame generation warp (reports/claude-fg2x-design.md, step 5):
++ * Metal source for KK's frame generation (mtl_fgwarp.m) and for the offline
++ * test tools/fgoff, which includes this file, so both run the same kernels.
++ *
++ * Passes, in order, with a barrier between each:
++ *   wclear, wdilate, wsplat, wsplat2, wfill  render size, any group size
++ *   wresolve                                 output size, whole 8x8 groups
++ *   wfxmix                                   output size (fx 2 and 3)
++ * Buffers per render pixel: key 4 B (0: wclear; 2: wsplat..wfill), dil 16 B,
++ * mid 8 B, ip 16 B. Depth is read as depth2d (Depth32Float or its stencil
++ * format). */
++
++#ifndef MTL_FGWARP_MSL_H
++#define MTL_FGWARP_MSL_H 1
++
++#include <stdint.h>
++
++/* The kernels' constants (WP in the source). */
++struct mtl_fgwarp_wp {
++   float scale_x, scale_y; /* motion to render pixels */
++   uint32_t w, h;          /* render size */
++   uint32_t W, H;          /* output size */
++   uint32_t rev;           /* depth reversed */
++   float tol;              /* how much nearer a side's surface may be */
++   uint32_t fx;            /* 0 none, 1 hard block switch, 2 and 3 with wfxmix */
++   float fxk;              /* block blend threshold */
++};
++
++#define MTL_FGWARP_TOL 0.03f
++#define MTL_FGWARP_FX 3
++#define MTL_FGWARP_FXK 0.7f
++
++static const char mtl_fgwarp_msl[] =
++"#include <metal_stdlib>\n"
++"using namespace metal;\n"
++"// Own 2x warp (design 6). Render size unless noted. Motion d points from C (newer)\n"
++"// to its place in P (older); the middle frame is at C + d/2.\n"
++"struct WP { float2 scale; uint w, h, W, H, rev; float tol; uint fx; float fxk; };\n"
++"inline float near_of(float d, uint rev) { return max(rev ? d : 1.0f - d, 1e-30f); }\n"
++"kernel void wclear(device atomic_uint *key [[buffer(0)]], constant WP &p [[buffer(1)]],\n"
++"                   uint2 id [[thread_position_in_grid]]) {\n"
++"  if (id.x >= p.w || id.y >= p.h) return;\n"
++"  atomic_store_explicit(&key[id.y * p.w + id.x], 0u, memory_order_relaxed);\n"
++"}\n"
++"// Pass 1: motion and depth of the nearest surface in each 3x3 area, in render pixels.\n"
++"kernel void wdilate(texture2d<float, access::read> mv [[texture(0)]],\n"
++"                    depth2d<float, access::read> dep [[texture(1)]],\n"
++"                    device float4 *dil [[buffer(0)]], constant WP &p [[buffer(1)]],\n"
++"                    uint2 id [[thread_position_in_grid]]) {\n"
++"  if (id.x >= p.w || id.y >= p.h) return;\n"
++"  int2 best = int2(id); float bn = -1.0f;\n"
++"  for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {\n"
++"    int2 q = clamp(int2(id) + int2(dx, dy), int2(0), int2(p.w - 1, p.h - 1));\n"
++"    float n = near_of(dep.read(uint2(q)), p.rev);\n"
++"    if (n > bn) { bn = n; best = q; }\n"
++"  }\n"
++"  dil[id.y * p.w + id.x] = float4(mv.read(uint2(best)).xy * p.scale, bn, 0);\n"
++"}\n"
++"// Pass 2a: push depth to the middle, nearest wins (2x2 footprint against cracks).\n"
++"kernel void wsplat(device const float4 *dil [[buffer(0)]], constant WP &p [[buffer(1)]],\n"
++"                   device atomic_uint *key [[buffer(2)]], uint2 id [[thread_position_in_grid]]) {\n"
++"  if (id.x >= p.w || id.y >= p.h) return;\n"
++"  float4 v = dil[id.y * p.w + id.x];\n"
++"  int2 b = int2(floor(float2(id) + v.xy * 0.5f));\n"
++"  uint k = as_type<uint>(v.z);\n"
++"  for (int j = 0; j < 4; j++) {\n"
++"    int2 q = b + int2(j & 1, j >> 1);\n"
++"    if (q.x < 0 || q.y < 0 || q.x >= int(p.w) || q.y >= int(p.h)) continue;\n"
++"    atomic_fetch_max_explicit(&key[q.y * p.w + q.x], k, memory_order_relaxed);\n"
++"  }\n"
++"}\n"
++"// Pass 2b: the winners write their motion.\n"
++"kernel void wsplat2(device const float4 *dil [[buffer(0)]], constant WP &p [[buffer(1)]],\n"
++"                    device atomic_uint *key [[buffer(2)]], device float2 *mid [[buffer(3)]],\n"
++"                    uint2 id [[thread_position_in_grid]]) {\n"
++"  if (id.x >= p.w || id.y >= p.h) return;\n"
++"  float4 v = dil[id.y * p.w + id.x];\n"
++"  int2 b = int2(floor(float2(id) + v.xy * 0.5f));\n"
++"  uint k = as_type<uint>(v.z);\n"
++"  for (int j = 0; j < 4; j++) {\n"
++"    int2 q = b + int2(j & 1, j >> 1);\n"
++"    if (q.x < 0 || q.y < 0 || q.x >= int(p.w) || q.y >= int(p.h)) continue;\n"
++"    uint i = q.y * p.w + q.x;\n"
++"    if (atomic_load_explicit(&key[i], memory_order_relaxed) == k) mid[i] = v.xy;\n"
++"  }\n"
++"}\n"
++"// Pass 2c: holes (areas uncovered at the middle) take the farthest surface nearby.\n"
++"kernel void wfill(device const float4 *dil [[buffer(0)]], constant WP &p [[buffer(1)]],\n"
++"                  device atomic_uint *key [[buffer(2)]], device const float2 *mid [[buffer(3)]],\n"
++"                  device float4 *ip [[buffer(4)]], uint2 id [[thread_position_in_grid]]) {\n"
++"  if (id.x >= p.w || id.y >= p.h) return;\n"
++"  uint i = id.y * p.w + id.x;\n"
++"  uint k = atomic_load_explicit(&key[i], memory_order_relaxed);\n"
++"  if (k) { ip[i] = float4(mid[i], as_type<float>(k), 0); return; }\n"
++"  float bn = INFINITY; float2 bm = 0;\n"
++"  for (int dy = -4; dy <= 4; dy++) for (int dx = -4; dx <= 4; dx++) {\n"
++"    int2 q = int2(id) + int2(dx, dy);\n"
++"    if (q.x < 0 || q.y < 0 || q.x >= int(p.w) || q.y >= int(p.h)) continue;\n"
++"    uint j = q.y * p.w + q.x;\n"
++"    uint kk = atomic_load_explicit(&key[j], memory_order_relaxed);\n"
++"    if (kk && as_type<float>(kk) < bn) { bn = as_type<float>(kk); bm = mid[j]; }\n"
++"  }\n"
++"  ip[i] = isinf(bn) ? float4(dil[i].xy, dil[i].z, 2) : float4(bm, bn, 1);\n"
++"}\n"
++"// Pass 4 (output size): one sample from each frame; a side whose surface is nearer\n"
++"// than the middle frame's surface is hidden there and left out. With fx, an 8x8\n"
++"// block where the frames agree better without motion (effects the motion vectors\n"
++"// don't describe) takes the plain blend instead. Threadgroups must be 8x8.\n"
++"kernel void wresolve(texture2d<float> P [[texture(0)]], texture2d<float> C [[texture(1)]],\n"
++"                     depth2d<float, access::read> dP [[texture(2)]],\n"
++"                     depth2d<float, access::read> dC [[texture(3)]],\n"
++"                     texture2d<float, access::write> o [[texture(4)]],\n"
++"                     texture2d<float, access::write> fm [[texture(5)]],\n"
++"                     device const float4 *ip [[buffer(0)]], constant WP &p [[buffer(1)]],\n"
++"                     uint2 id [[thread_position_in_grid]],\n"
++"                     uint2 tg [[threadgroup_position_in_grid]],\n"
++"                     uint li [[thread_index_in_threadgroup]]) {\n"
++"  threadgroup float sw[64], sz[64];\n"
++"  threadgroup float flat;\n"
++"  constexpr sampler s(filter::linear, address::clamp_to_edge, coord::pixel);\n"
++"  const bool live = id.x < p.W && id.y < p.H;\n"
++"  float2 r = float2(p.w, p.h) / float2(p.W, p.H);\n"
++"  float2 lo = float2(p.w - 1, p.h - 1);\n"
++"  float2 yo = float2(min(id, uint2(p.W - 1, p.H - 1))) + 0.5f;\n"
++"  uint2 ir = uint2(min(floor(yo * r), lo));\n"
++"  float4 iv = ip[ir.y * p.w + ir.x];\n"
++"  float2 mo = iv.xy / r;\n"
++"  float2 pc = yo - mo * 0.5f, pp = yo + mo * 0.5f;\n"
++"  float2 sz2 = float2(p.W, p.H);\n"
++"  bool inC = all(pc >= 0.0f) && all(pc < sz2), inP = all(pp >= 0.0f) && all(pp < sz2);\n"
++"  float nC = near_of(dC.read(uint2(clamp(floor(pc * r), 0.0f, lo))), p.rev);\n"
++"  float nP = near_of(dP.read(uint2(clamp(floor(pp * r), 0.0f, lo))), p.rev);\n"
++"  float lim = iv.z * (1.0f + p.tol);\n"
++"  bool vC = inC && nC <= lim, vP = inP && nP <= lim;\n"
++"  float wc = vC == vP ? 0.5f : (vC ? 1.0f : 0.0f);\n"
++"  float4 cP = P.sample(s, pp), cC = C.sample(s, pc);\n"
++"  float4 out = mix(cP, cC, wc);\n"
++"  if (p.fx) {\n"
++"    bool both = live && vC && vP;\n"
++"    float4 zP = P.sample(s, yo), zC = C.sample(s, yo);\n"
++"    sw[li] = both ? dot(abs(cP - cC).rgb, float3(1)) : 0.0f;\n"
++"    sz[li] = both ? dot(abs(zP - zC).rgb, float3(1)) : 0.0f;\n"
++"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
++"    if (li == 0) {\n"
++"      float a = 0, b = 0;\n"
++"      for (int i = 0; i < 64; i++) { a += sw[i]; b += sz[i]; }\n"
++"      float qq = a > 0.0f ? b / (a * p.fxk) : 2.0f;\n"
++"      flat = p.fx == 3 ? 1.0f - smoothstep(0.7f, 1.3f, qq) : (b < a * p.fxk ? 1.0f : 0.0f);\n"
++"      if (p.fx >= 2) fm.write(float4(flat), tg);\n"
++"    }\n"
++"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
++"    if (p.fx >= 2) out.a = both ? 1.0f : 0.0f;\n"
++"    else if (flat > 0.5f && both) out = (zP + zC) * 0.5f;\n"
++"  }\n"
++"  if (live) o.write(out, id);\n"
++"}\n"
++"// Pass 5 (fx 2/3): the per-block blend weight is interpolated between block\n"
++"// centres, so neighbouring blocks that decide differently fade over 8 pixels\n"
++"// instead of meeting at a seam. Alpha of the warp output marks where both\n"
++"// frames saw the surface (the only pixels the blend may replace).\n"
++"kernel void wfxmix(texture2d<float> P [[texture(0)]], texture2d<float> C [[texture(1)]],\n"
++"                   texture2d<float> F [[texture(2)]],\n"
++"                   texture2d<float, access::read> wi [[texture(3)]],\n"
++"                   texture2d<float, access::write> o [[texture(4)]],\n"
++"                   constant WP &p [[buffer(1)]], uint2 id [[thread_position_in_grid]]) {\n"
++"  if (id.x >= p.W || id.y >= p.H) return;\n"
++"  constexpr sampler s(filter::linear, address::clamp_to_edge, coord::pixel);\n"
++"  float2 yo = float2(id) + 0.5f;\n"
++"  float4 w = wi.read(id);\n"
++"  float f = F.sample(s, yo * 0.125f).x * w.a;\n"
++"  float4 bl = (P.sample(s, yo) + C.sample(s, yo)) * 0.5f;\n"
++"  o.write(float4(mix(w.rgb, bl.rgb, f), 1.0f), id);\n"
++"}\n";
++
++#endif /* MTL_FGWARP_MSL_H */
+diff --git a/src/kosmickrisp/bridge/mtl_mako_fg.h b/src/kosmickrisp/bridge/mtl_mako_fg.h
+index 819d63abf01..638d223ecbb 100644
+--- a/src/kosmickrisp/bridge/mtl_mako_fg.h
++++ b/src/kosmickrisp/bridge/mtl_mako_fg.h
+@@ -21,6 +21,8 @@ bool mtl_mako_enabled(void);
+ /* The panel picked an engine other than MAKO: the driver generates the frame
+  * itself, and the session composites and presents it. */
+ bool mtl_mako_want_local(void);
++/* Which engine generates the frame then (fg_engine in ctrl.txt). */
++enum mtl_fg_engine mtl_mako_local_engine(void);
+ 
+ /* A frame for the driver to generate. interp.color is the presented image before
+  * its HUD was drawn, interp.output the frame between the last such image and this
+@@ -31,7 +33,7 @@ struct mtl_mako_local_frame {
+    struct mtl_mfxfg_queue *queue;
+    struct mtl_metalfx_interp_params interp;
+    uint64_t serial;
+-   int *uses[3];
++   int *uses[4]; /* NULL where unused */
+ };
+ 
+ struct mtl_mako_session *
+diff --git a/src/kosmickrisp/bridge/mtl_mako_fg.m b/src/kosmickrisp/bridge/mtl_mako_fg.m
+index a946ca79573..673cdd00111 100644
+--- a/src/kosmickrisp/bridge/mtl_mako_fg.m
++++ b/src/kosmickrisp/bridge/mtl_mako_fg.m
+@@ -10,6 +10,8 @@
+ 
+ #include "mtl_mako_fg.h"
+ 
++#include "util/macros.h"
++
+ #import <Foundation/Foundation.h>
+ #import <IOSurface/IOSurface.h>
+ #import <IOSurface/IOSurfaceObjC.h>
+@@ -246,7 +248,7 @@ struct mako_job {
+ static void
+ mako_local_release(const struct mtl_mako_local_frame *local)
+ {
+-   for (unsigned i = 0; i < 3; i++) {
++   for (unsigned i = 0; i < ARRAY_SIZE(local->uses); i++) {
+       if (local->uses[i])
+          __atomic_sub_fetch(local->uses[i], 1, __ATOMIC_RELEASE);
+    }
+@@ -261,6 +263,16 @@ mtl_mako_want_local(void)
+    return __atomic_load_n(&mako_want_local, __ATOMIC_RELAXED) != 0;
+ }
+ 
++/* fg_engine when it isn't mako: metalfx (or any other value) or warp. */
++static int mako_local_engine = MTL_FG_ENGINE_METALFX;
++
++enum mtl_fg_engine
++mtl_mako_local_engine(void)
++{
++   return (enum mtl_fg_engine)__atomic_load_n(&mako_local_engine,
++                                              __ATOMIC_RELAXED);
++}
++
+ struct mtl_mako_session {
+    id<MTLDevice> dev;
+    id<MTLCommandQueue> blit_queue;
+@@ -796,6 +808,7 @@ mako_poll_ctrl(struct mtl_mako_session *s)
+ 
+    bool fg_on = true;
+    bool eng_mako = true;
++   int engine = MTL_FG_ENGINE_METALFX;
+    int new_factor = s->factor;
+    int new_period = s->period;
+    float new_flow = s->flow;
+@@ -818,8 +831,11 @@ mako_poll_ctrl(struct mtl_mako_session *s)
+ 
+       if (strcmp(k, "fg") == 0)
+          fg_on = !(strcmp(v, "off") == 0 || strcmp(v, "0") == 0);
+-      else if (strcmp(k, "fg_engine") == 0)
++      else if (strcmp(k, "fg_engine") == 0) {
+          eng_mako = (strcmp(v, "mako") == 0);
++         engine = strcmp(v, "warp") == 0 ? MTL_FG_ENGINE_WARP
++                                         : MTL_FG_ENGINE_METALFX;
++      }
+       else if (strcmp(k, "mako_factor") == 0) {
+          int f = atoi(v);
+          if (f == 2 || f == 4)
+@@ -838,8 +854,12 @@ mako_poll_ctrl(struct mtl_mako_session *s)
+ 
+    bool want_active = fg_on && eng_mako;
+    const int want_local = fg_on && !eng_mako;
+-   if (want_local != __atomic_exchange_n(&mako_want_local, want_local, __ATOMIC_RELAXED))
+-      fprintf(stderr, "[kk-mako-fg] ctrl.txt: MetalFX frame generation %s\n",
++   const int old_engine =
++      __atomic_exchange_n(&mako_local_engine, engine, __ATOMIC_RELAXED);
++   if (want_local != __atomic_exchange_n(&mako_want_local, want_local, __ATOMIC_RELAXED) ||
++       (want_local && engine != old_engine))
++      fprintf(stderr, "[kk-mako-fg] ctrl.txt: %s frame generation %s\n",
++              engine == MTL_FG_ENGINE_WARP ? "warp" : "MetalFX",
+               want_local ? "on" : "off");
+    bool need_reopen = (new_factor != s->factor) || (fabsf(new_flow - s->flow) > 0.005f);
+    if (want_active != s->ctrl_active || need_reopen || new_period != s->period) {
+@@ -935,6 +955,12 @@ mako_present_local(struct mtl_mako_session *s, const struct mako_job *j,
+    id<MTLTexture> real = s->tex[slot];
+    id<MTLTexture> out = s->tex[2];
+    struct mtl_metalfx_interp_params interp = j->local.interp;
++   interp.engine = mtl_mako_local_engine();
++   if (interp.engine == MTL_FG_ENGINE_WARP) {
++      /* The warp doesn't keep the HUD still: local_composite adds it. The
++       * queue skips, and counts, a frame without prev_depth. */
++      interp.ui_composited = false;
++   }
+ 
+    id<MTLCommandBuffer> cmd = nil;
+    if (interp.ui_composited) {
+diff --git a/src/kosmickrisp/bridge/mtl_metalfx.h b/src/kosmickrisp/bridge/mtl_metalfx.h
+index f49a51c601a..7052fb1b0a4 100644
+--- a/src/kosmickrisp/bridge/mtl_metalfx.h
++++ b/src/kosmickrisp/bridge/mtl_metalfx.h
+@@ -38,10 +38,16 @@ bool mtl_metalfx_temporal_encode(struct mtl_metalfx_cache **cache,
+ 
+ void mtl_metalfx_cache_destroy(struct mtl_metalfx_cache **cache);
+ 
++enum mtl_fg_engine {
++   MTL_FG_ENGINE_METALFX,
++   MTL_FG_ENGINE_WARP, /* our own, mtl_fgwarp.h */
++};
++
+ struct mtl_metalfx_interp_params {
+    mtl_texture *color;
+    mtl_texture *prev_color;
+    mtl_texture *depth;
++   mtl_texture *prev_depth; /* prev_color's depth, for the warp; may be NULL */
+    mtl_texture *motion;
+    mtl_texture *output;
+    uint32_t content_width, content_height;
+@@ -50,6 +56,9 @@ struct mtl_metalfx_interp_params {
+    float delta_time, near_plane, far_plane, fov, aspect;
+    bool depth_reversed;
+    bool reset;
++   /* Set by the presenter. The warp uses color, prev_color, depth, prev_depth,
++    * motion, output, motion_scale and depth_reversed only. */
++   enum mtl_fg_engine engine;
+    /* MetalFX keeps the HUD still itself, from ui: color with the HUD on it. The
+     * presenter sets ui, which is NULL otherwise. */
+    bool ui_composited;
+@@ -90,7 +99,7 @@ mtl_texture *mtl_mfxfg_new_texture(mtl_device *device, mtl_texture *like,
+ /* The texture as its gamma-encoded values, retained. */
+ mtl_texture *mtl_mfxfg_unorm_view(mtl_texture *texture);
+ 
+-/* Runs MetalFX frame interpolation on a Metal 4 queue of its own, so it can
++/* Runs frame interpolation (MetalFX or our warp) on a Metal 4 queue of its own, so it can
+  * overlap the game's work. The textures have to be in the residency set. Safe
+  * to call from any thread. */
+ struct mtl_mfxfg_queue;
+@@ -105,8 +114,11 @@ uint64_t mtl_mfxfg_queue_run(struct mtl_mfxfg_queue *queue,
+                              uint64_t serial, mtl_event *wait_event,
+                              uint64_t wait_value);
+ mtl_event *mtl_mfxfg_queue_done_event(struct mtl_mfxfg_queue *queue);
+-/* MetalFX can't interpolate these textures, so every later run fails too. */
++/* MetalFX can't interpolate these textures, so every later run fails too.
++ * The warp failing doesn't set it: then only the warp's runs fail. */
+ bool mtl_mfxfg_queue_failed(struct mtl_mfxfg_queue *queue);
++/* Warp runs that couldn't be made since the last call. */
++unsigned mtl_mfxfg_queue_take_warp_skips(struct mtl_mfxfg_queue *queue);
+ /* Mean time from GPU start to end of the runs since the last call. */
+ double mtl_mfxfg_queue_take_ms(struct mtl_mfxfg_queue *queue);
+ /* Waits for the runs in flight. */
+diff --git a/src/kosmickrisp/bridge/mtl_metalfx.m b/src/kosmickrisp/bridge/mtl_metalfx.m
+index 2c3cf77db0c..8f3fa9d9c31 100644
+--- a/src/kosmickrisp/bridge/mtl_metalfx.m
++++ b/src/kosmickrisp/bridge/mtl_metalfx.m
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include "mtl_metalfx.h"
++#include "mtl_fgwarp.h"
+ 
+ #define MESA_LOG_TAG "kk-metalfx"
+ #include "util/log.h"
+@@ -1153,6 +1154,13 @@ struct mtl_mfxfg_queue {
+ 
+    int failed;
+    bool ui_failed;
++   /* fg_engine=warp: made on its first run. warp_failed stops only the warp. */
++   struct mtl_fgwarp *warp;
++   bool warp_failed;
++   uint32_t warp_skips;
++   /* The engine of the last committed run: MetalFX's history is stale after
++    * the warp ran. */
++   enum mtl_fg_engine last_engine;
+    dispatch_group_t feedback;
+    uint64_t gpu_ns;
+    uint32_t gpu_runs;
+@@ -1282,6 +1290,37 @@ mfxfg_queue_prepare(struct mtl_mfxfg_queue *q,
+    return false;
+ }
+ 
++/* Returns false if the warp can't run this frame. */
++static bool
++mfxfg_queue_warp_prepare(struct mtl_mfxfg_queue *q,
++                         const struct mtl_metalfx_interp_params *p)
++{
++   if (q->warp_failed)
++      return false;
++   if (!q->warp) {
++      const CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
++      q->warp = mtl_fgwarp_create(q->dev, q->compiler, MFXFG_RUNS);
++      if (!q->warp) {
++         mesa_logw("frame generation warp can't be made, warp off");
++         q->warp_failed = true;
++         return false;
++      }
++      fprintf(stderr, "[kk-mfxfg] warp kernels made in %.0f ms\n",
++              (CFAbsoluteTimeGetCurrent() - t0) * 1e3);
++   }
++   switch (mtl_fgwarp_check(q->warp, p)) {
++   case MTL_FGWARP_READY:
++      return true;
++   case MTL_FGWARP_REALLOC:
++      /* The runs in flight use the work memory. */
++      if (!mfxfg_queue_wait(q, q->value))
++         return false;
++      return mtl_fgwarp_alloc(q->warp, p, (mtl_residency_set *)q->own_set);
++   default:
++      return false;
++   }
++}
++
+ uint64_t
+ mtl_mfxfg_queue_run(struct mtl_mfxfg_queue *q,
+                     const struct mtl_metalfx_interp_params *params,
+@@ -1292,23 +1331,35 @@ mtl_mfxfg_queue_run(struct mtl_mfxfg_queue *q,
+    pthread_mutex_lock(&q->lock);
+    @autoreleasepool {
+       const unsigned i = (q->value + 1) % MFXFG_RUNS;
++      const bool warp = params->engine == MTL_FG_ENGINE_WARP;
+       bool fresh = false;
+-      if (q->failed || !mfxfg_queue_wait(q, q->runs[i].value) ||
+-          !mfxfg_queue_prepare(q, params, &fresh))
++      if (!mfxfg_queue_wait(q, q->runs[i].value))
++         goto out;
++      if (warp && !mfxfg_queue_warp_prepare(q, params)) {
++         __atomic_add_fetch(&q->warp_skips, 1, __ATOMIC_RELAXED);
++         goto out;
++      }
++      if (!warp && (q->failed || !mfxfg_queue_prepare(q, params, &fresh)))
+          goto out;
+ 
+       struct mtl_metalfx_interp_params p = *params;
+-      p.reset = p.reset || fresh || serial != q->last_serial + 1;
++      p.reset = p.reset || fresh || serial != q->last_serial + 1 ||
++                q->last_engine != MTL_FG_ENGINE_METALFX;
+ 
+       id<MTL4CommandBuffer> cmd = q->runs[i].cmd;
+       [q->runs[i].alloc reset];
+       [cmd beginCommandBufferWithAllocator:q->runs[i].alloc];
+-      /* MetalFX waits for the fence, which a non-empty encoder has to update. */
+-      id<MTL4ComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+-      [enc fillBuffer:q->scratch range:NSMakeRange(0, 16) value:0];
+-      [enc updateFence:q->fence afterEncoderStages:MTLStageAll];
+-      [enc endEncoding];
+-      mtl_metalfx_interp_encode(q->interp, q->dev, cmd, q->fence, &p);
++      if (warp) {
++         mtl_fgwarp_encode(q->warp, cmd, i, &p);
++      } else {
++         /* MetalFX waits for the fence, which a non-empty encoder has to
++          * update. */
++         id<MTL4ComputeCommandEncoder> enc = [cmd computeCommandEncoder];
++         [enc fillBuffer:q->scratch range:NSMakeRange(0, 16) value:0];
++         [enc updateFence:q->fence afterEncoderStages:MTLStageAll];
++         [enc endEncoding];
++         mtl_metalfx_interp_encode(q->interp, q->dev, cmd, q->fence, &p);
++      }
+       [cmd endCommandBuffer];
+ 
+       dispatch_group_enter(q->feedback);
+@@ -1325,7 +1376,8 @@ mtl_mfxfg_queue_run(struct mtl_mfxfg_queue *q,
+          dispatch_group_leave(q->feedback);
+       }];
+ 
+-      /* The last run wrote MetalFX's history, and nothing else orders them. */
++      /* The last run wrote MetalFX's history or the warp's work memory, and
++       * nothing else orders them. */
+       [q->queue waitForEvent:(id<MTLEvent>)wait_event value:wait_value];
+       if (q->value)
+          [q->queue waitForEvent:q->done value:q->value];
+@@ -1335,6 +1387,7 @@ mtl_mfxfg_queue_run(struct mtl_mfxfg_queue *q,
+       [options release];
+       q->runs[i].value = value;
+       q->last_serial = serial;
++      q->last_engine = params->engine;
+    out:;
+    }
+    pthread_mutex_unlock(&q->lock);
+@@ -1353,6 +1406,12 @@ mtl_mfxfg_queue_failed(struct mtl_mfxfg_queue *q)
+    return __atomic_load_n(&q->failed, __ATOMIC_ACQUIRE) != 0;
+ }
+ 
++unsigned
++mtl_mfxfg_queue_take_warp_skips(struct mtl_mfxfg_queue *q)
++{
++   return q ? __atomic_exchange_n(&q->warp_skips, 0, __ATOMIC_RELAXED) : 0;
++}
++
+ double
+ mtl_mfxfg_queue_take_ms(struct mtl_mfxfg_queue *q)
+ {
+@@ -1373,6 +1432,7 @@ mtl_mfxfg_queue_destroy(struct mtl_mfxfg_queue *q)
+                                             MFXFG_TIMEOUT_MS * NSEC_PER_MSEC)))
+          return; /* the GPU may still use all of it */
+       mtl_metalfx_interp_destroy(&q->interp, q->dev);
++      mtl_fgwarp_destroy(q->warp, (mtl_residency_set *)q->own_set);
+       if (q->own_set)
+          [q->queue removeResidencySet:q->own_set];
+       [q->queue removeResidencySet:q->game_set];
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_mako_fg.c b/src/kosmickrisp/bridge/stubs/mtl_mako_fg.c
+index 3bc93794c44..c476e6ae682 100644
+--- a/src/kosmickrisp/bridge/stubs/mtl_mako_fg.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_mako_fg.c
+@@ -19,6 +19,12 @@ mtl_mako_want_local(void)
+    return false;
+ }
+ 
++enum mtl_fg_engine
++mtl_mako_local_engine(void)
++{
++   return MTL_FG_ENGINE_METALFX;
++}
++
+ struct mtl_mako_session *
+ mtl_mako_create(mtl_device *device, uint32_t width, uint32_t height,
+                 uint32_t vk_format, uint32_t vk_colorspace, float pq_scale,
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_metalfx.c b/src/kosmickrisp/bridge/stubs/mtl_metalfx.c
+index fe366db6eeb..3d46edb8f2e 100644
+--- a/src/kosmickrisp/bridge/stubs/mtl_metalfx.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_metalfx.c
+@@ -95,6 +95,12 @@ mtl_mfxfg_queue_failed(struct mtl_mfxfg_queue *queue)
+    return true;
+ }
+ 
++unsigned
++mtl_mfxfg_queue_take_warp_skips(struct mtl_mfxfg_queue *queue)
++{
++   return 0;
++}
++
+ double
+ mtl_mfxfg_queue_take_ms(struct mtl_mfxfg_queue *queue)
+ {
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_mfxfg.c b/src/kosmickrisp/vulkan/kk_cmd_mfxfg.c
+index 1fcbdf8b1bf..9473638d4c2 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_mfxfg.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_mfxfg.c
+@@ -179,10 +179,12 @@ mfxfg_log(struct kk_device_mfxfg *fg, int64_t now)
+    const double s = (now - fg->log_ns) * 1e-9;
+    fprintf(stderr,
+            "[kk-mfxfg] %.1f s: frames %u (%.1f/s) generated %u, no HUD pass %u, "
+-           "skips: first %u reset %u slow %u busy %u size %u, MetalFX %.2f ms\n",
++           "skips: first %u reset %u slow %u busy %u size %u warp %u, "
++           "generation %.2f ms\n",
+            s, fg->frames, fg->frames / s, fg->generated, fg->no_hud,
+            fg->skip_first, fg->skip_reset, fg->skip_slow, fg->skip_busy,
+-           fg->skip_size, mtl_mfxfg_queue_take_ms(fg->queue));
++           fg->skip_size, mtl_mfxfg_queue_take_warp_skips(fg->queue),
++           mtl_mfxfg_queue_take_ms(fg->queue));
+    fg->log_ns = now;
+    fg->frames = fg->generated = fg->no_hud = fg->skip_first = 0;
+    fg->skip_reset = fg->skip_slow = fg->skip_busy = fg->skip_size = 0;
+@@ -402,7 +404,10 @@ mfxfg_drop_prev(struct kk_device_mfxfg *fg)
+ {
+    if (fg->prev)
+       mfxfg_drop(&fg->prev->uses);
++   if (fg->prev_scale)
++      mfxfg_drop(&fg->prev_scale->uses);
+    fg->prev = NULL;
++   fg->prev_scale = NULL;
+ }
+ 
+ static void
+@@ -468,6 +473,7 @@ mfxfg_submit_slot(struct kk_device *dev, struct kk_cmd_buffer *cmd,
+          .color = slot->hudless_view,
+          .prev_color = fg->prev->hudless_view,
+          .depth = scale->depth,
++         .prev_depth = fg->prev_scale->depth,
+          .motion = scale->motion,
+          .output = slot->gen,
+          .content_width = params->content_width,
+@@ -484,17 +490,23 @@ mfxfg_submit_slot(struct kk_device *dev, struct kk_cmd_buffer *cmd,
+          .aspect = (float)params->out_width / (float)params->out_height,
+          .depth_reversed = params->depth_reversed,
+          .reset = fg->reset_pending,
++         /* The presenter decides when it presents; this is for the
++          * capture, and can be wrong on the frame of a live switch. */
++         .engine = mtl_mako_local_engine(),
+       };
+       kk_mfxfg_diag_apply(&fg->diag, &slot->interp);
+       slot->serial = ++fg->serial;
+       kk_fgcap_frame(&fg->cap, scale->cap, cmd->mfxfg.cap_slot, params, true,
+                      cmd->mfxfg.cap_hud_pass, &slot->interp, fg->dt,
+                      fg->dt_ema, os_time_get_nano());
+-      /* Takes over the uses the device had. */
++      /* Takes over the uses the device had, and one of scale's. */
+       slot->prev = fg->prev;
++      slot->prev_scale = fg->prev_scale;
+       slot->scale = scale;
+       slot->generate = true;
+       fg->prev = NULL;
++      fg->prev_scale = NULL;
++      p_atomic_inc(&scale->uses);
+       fg->generated++;
+    } else {
+       if (scale)
+@@ -502,13 +514,14 @@ mfxfg_submit_slot(struct kk_device *dev, struct kk_cmd_buffer *cmd,
+                         &scale->params, false, cmd->mfxfg.cap_hud_pass,
+                         &slot->interp, fg->dt, fg->dt_ema, os_time_get_nano());
+       mfxfg_drop_prev(fg);
+-      if (scale)
+-         mfxfg_drop(&scale->uses);
+    }
+    fg->reset_pending = !generate;
+    if (scale) {
++      /* The next frame is generated from this one: the device keeps a use of
++       * both, scale's being the one this frame had. */
+       p_atomic_inc(&slot->uses);
+       fg->prev = slot;
++      fg->prev_scale = scale;
+    }
+    p_atomic_set(&image->mfxfg_slot, (int)(slot - fg->slots) + 1);
+ }
+@@ -564,6 +577,7 @@ kk_mfxfg_release(struct kk_mfxfg_slot *slot)
+    if (slot->generate) {
+       mfxfg_drop(&slot->prev->uses);
+       mfxfg_drop(&slot->scale->uses);
++      mfxfg_drop(&slot->prev_scale->uses);
+    }
+    mfxfg_drop(&slot->uses);
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_mfxfg.h b/src/kosmickrisp/vulkan/kk_cmd_mfxfg.h
+index b023f4fa137..75c238bfe0b 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_mfxfg.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_mfxfg.h
+@@ -21,9 +21,10 @@ struct kk_cmd_buffer;
+ struct kk_device;
+ struct kk_image;
+ 
+-/* Two being recorded, one submitted and waiting for its swapchain image, two
+- * being generated from, and a spare. */
+-#define KK_MFXFG_SCALES 6
++/* Two being recorded, one submitted and waiting for its swapchain image, the
++ * last frame's (prev_scale), and up to three more held by frames being
++ * generated (each holds its own and its last frame's), and a spare. */
++#define KK_MFXFG_SCALES 8
+ /* Two being recorded, two that wait to be presented, the last frame, the one
+  * being generated and the one before it, and a spare. */
+ #define KK_MFXFG_SLOTS 8
+@@ -46,12 +47,13 @@ struct kk_mfxfg_slot {
+    int uses;
+ 
+    /* Set when it is submitted, if there is a frame to generate. It then holds
+-    * a use of prev and scale. */
++    * a use of prev, scale and prev_scale (prev's scale, for the warp's depth
++    * of prev). */
+    bool generate;
+    struct mtl_metalfx_interp_params interp;
+    uint64_t serial;
+    struct kk_mfxfg_slot *prev;
+-   struct kk_mfxfg_scale *scale;
++   struct kk_mfxfg_scale *scale, *prev_scale;
+ };
+ 
+ /* What a command buffer has recorded. Command buffers may be recorded in any
+@@ -84,6 +86,8 @@ struct kk_device_mfxfg {
+    uint64_t serial;
+    struct kk_mfxfg_scale *scale; /* of the frame without a slot yet */
+    struct kk_mfxfg_slot *prev;   /* the last frame */
++   /* prev's scale, with a use of its own: set exactly when prev is */
++   struct kk_mfxfg_scale *prev_scale;
+    double dt, dt_ema;
+    int64_t last_ns;
+    bool reset_pending;
+diff --git a/src/kosmickrisp/vulkan/kk_mfxfg_cap.c b/src/kosmickrisp/vulkan/kk_mfxfg_cap.c
+index f94e08681c4..350805967d4 100644
+--- a/src/kosmickrisp/vulkan/kk_mfxfg_cap.c
++++ b/src/kosmickrisp/vulkan/kk_mfxfg_cap.c
+@@ -384,11 +384,13 @@ cap_writer(void *data)
+          fprintf(f,
+                  "     \"x25\": {\"delta_time\": %.6f, \"near\": %g, "
+                  "\"far\": %g, \"fov\": %g, \"aspect\": %.6f, "
+-                 "\"depth_reversed\": %s, \"reset\": %s, \"ui\": %s},\n",
++                 "\"depth_reversed\": %s, \"reset\": %s, \"ui\": %s, "
++                 "\"engine\": \"%s\"},\n",
+                  in->delta_time, in->near_plane, in->far_plane, in->fov,
+                  in->aspect, in->depth_reversed ? "true" : "false",
+                  in->reset ? "true" : "false",
+-                 in->ui_composited ? "true" : "false");
++                 in->ui_composited ? "true" : "false",
++                 in->engine == MTL_FG_ENGINE_WARP ? "warp" : "metalfx");
+       fprintf(f, "     \"files\": {");
+       for (unsigned p = 0; p < KK_FGCAP_PARTS; p++) {
+          const struct kk_fgcap_piece *piece =
+diff --git a/src/kosmickrisp/vulkan/kk_wsi.c b/src/kosmickrisp/vulkan/kk_wsi.c
+index fccecfea79e..ccf41379477 100644
+--- a/src/kosmickrisp/vulkan/kk_wsi.c
++++ b/src/kosmickrisp/vulkan/kk_wsi.c
+@@ -411,7 +411,8 @@ kk_mako_enqueue_present(void *mako, VkDevice device, VkImage vk_image,
+          .queue = dev->mfxfg.queue,
+          .interp = slot->interp,
+          .serial = slot->serial,
+-         .uses = {&slot->uses, &slot->prev->uses, &slot->scale->uses},
++         .uses = {&slot->uses, &slot->prev->uses, &slot->scale->uses,
++                  &slot->prev_scale->uses},
+       };
+    mtl_mako_enqueue_present((struct mtl_mako_session *)mako,
+                             dev->queue.mtl_handle,
+-- 
+2.52.0
+

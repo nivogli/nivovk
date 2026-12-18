@@ -1,0 +1,53 @@
+From e59017348392060b2a124b5b164dd4fdf51756db Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 23:23:41 +0300
+Subject: [PATCH 61/63] kk: frame generation warp: blend in place when a warp
+ sample is HUD (X28 6d)
+
+In fast camera turns a pixel next to the HUD can have both samples, or
+one sample and an unusable other side, inside the HUD mask, and then
+draws a shifted copy of the HUD. Blend the two frames in place there
+instead.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/kosmickrisp/bridge/mtl_fgwarp_msl.h | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/src/kosmickrisp/bridge/mtl_fgwarp_msl.h b/src/kosmickrisp/bridge/mtl_fgwarp_msl.h
+index 1981d94331b..bc010429f65 100644
+--- a/src/kosmickrisp/bridge/mtl_fgwarp_msl.h
++++ b/src/kosmickrisp/bridge/mtl_fgwarp_msl.h
+@@ -208,22 +208,27 @@ static const char mtl_fgwarp_msl[] =
+ "  float lim = iv.z * (1.0f + p.tol);\n"
+ "  bool vC = inC && nC <= lim, vP = inP && nP <= lim;\n"
+ "  float wc = vC == vP ? 0.5f : (vC ? 1.0f : 0.0f);\n"
++"  bool bothhud = false;\n"
+ "  if (p.st > 0.0f && live) {\n"
+ "    // A sample from a still pixel at a pixel that moves is likely the HUD\n"
+ "    // dragged along: take the other side if it is seen and moves.\n"
+ "    uint2 mx = uint2(p.W - 1, p.H - 1);\n"
+ "    uint2 qC = min(uint2(max(pc, 0.0f)), mx), qP = min(uint2(max(pp, 0.0f)), mx);\n"
+ "    bool sC = still(P, C, qC, p.st), sP = still(P, C, qP, p.st);\n"
++"    bool hC = false, hP = false;\n"
+ "    if (p.t2 > 0.0f) {\n"
+ "      // and never from the HUD mask (6d part B)\n"
+-"      sC = sC || hudm(P, C, hs, mk, qC, p.t2);\n"
+-"      sP = sP || hudm(P, C, hs, mk, qP, p.t2);\n"
++"      hC = hudm(P, C, hs, mk, qC, p.t2); hP = hudm(P, C, hs, mk, qP, p.t2);\n"
++"      sC = sC || hC; sP = sP || hP;\n"
+ "    }\n"
+ "    if (sC && !sP && vP) wc = 0.0f;\n"
+ "    else if (sP && !sC && vC) wc = 1.0f;\n"
++"    // a HUD sample with no usable other side: blend in place (6d)\n"
++"    else if (hC || hP) bothhud = true;\n"
+ "  }\n"
+ "  float4 cP = P.sample(s, pp), cC = C.sample(s, pc);\n"
+ "  float4 out = mix(cP, cC, wc);\n"
++"  if (bothhud) { cP = P.read(id); cC = C.read(id); out = (cP + cC) * 0.5f; }\n"
+ "  if (p.fx) {\n"
+ "    bool both = live && vC && vP;\n"
+ "    float4 zP = P.sample(s, yo), zC = C.sample(s, yo);\n"
+-- 
+2.52.0
+

@@ -1,0 +1,154 @@
+From 3fce1c07739e7c90300762c09faf85821f1a2a8d Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 16:35:45 +0300
+Subject: [PATCH 57/63] kk: frame generation keeps still pixels in place
+ without a HUD pass
+
+In a game whose HUD the driver can't separate (no HUD pass, no HUD
+layer), hudless is the presented image and the warp drags the HUD along
+with the scene. With hud_in_color, pixels whose colour is the same in
+both frames (within 1.5/255) keep the newer frame's colour, and a warp
+sample taken from a still pixel at a moving one switches to the other
+side when that side sees it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/kosmickrisp/bridge/mtl_fgwarp.m     |  1 +
+ src/kosmickrisp/bridge/mtl_fgwarp_msl.h | 26 +++++++++++++++++++++++--
+ src/kosmickrisp/bridge/mtl_metalfx.h    |  3 +++
+ src/kosmickrisp/vulkan/kk_cmd_mfxfg.c   |  2 ++
+ src/kosmickrisp/vulkan/kk_cmd_mfxfg.h   |  1 +
+ 5 files changed, 31 insertions(+), 2 deletions(-)
+
+diff --git a/src/kosmickrisp/bridge/mtl_fgwarp.m b/src/kosmickrisp/bridge/mtl_fgwarp.m
+index 59f2a489cea..df8e8229cd6 100644
+--- a/src/kosmickrisp/bridge/mtl_fgwarp.m
++++ b/src/kosmickrisp/bridge/mtl_fgwarp.m
+@@ -317,6 +317,7 @@ mtl_fgwarp_encode(struct mtl_fgwarp *warp, void *cmd_buf, unsigned run,
+          .tol = MTL_FGWARP_TOL,
+          .fx = MTL_FGWARP_FX,
+          .fxk = MTL_FGWARP_FXK,
++         .st = p->hud_in_color ? MTL_FGWARP_ST : 0.0f,
+       };
+       const size_t wp_off = (size_t)(run % warp->runs) * FGWARP_WP_STRIDE;
+       memcpy((char *)warp->wp.contents + wp_off, &wp, sizeof(wp));
+diff --git a/src/kosmickrisp/bridge/mtl_fgwarp_msl.h b/src/kosmickrisp/bridge/mtl_fgwarp_msl.h
+index 589c4a4fc71..1f52c13a6af 100644
+--- a/src/kosmickrisp/bridge/mtl_fgwarp_msl.h
++++ b/src/kosmickrisp/bridge/mtl_fgwarp_msl.h
+@@ -30,11 +30,17 @@ struct mtl_fgwarp_wp {
+    float tol;              /* how much nearer a side's surface may be */
+    uint32_t fx;            /* 0 none, 1 hard block switch, 2 and 3 with wfxmix */
+    float fxk;              /* block blend threshold */
++   /* With the HUD in the colour (no HUD pass): a pixel whose colour changes
++    * by at most st in every channel between the two frames is still, and
++    * stays where it is; 0 off. */
++   float st;
++   uint32_t pad; /* to the MSL struct's 48 bytes (float2 alignment) */
+ };
+ 
+ #define MTL_FGWARP_TOL 0.03f
+ #define MTL_FGWARP_FX 3
+ #define MTL_FGWARP_FXK 0.7f
++#define MTL_FGWARP_ST (1.5f / 255.0f)
+ 
+ static const char mtl_fgwarp_msl[] =
+ "#include <metal_stdlib>\n"
+@@ -48,8 +54,12 @@ static const char mtl_fgwarp_msl[] =
+ "#define DTEX depth2d<float, access::read>\n"
+ "#define DREAD(t, c) (t).read(c)\n"
+ "#endif\n"
+-"struct WP { float2 scale; uint w, h, W, H, rev; float tol; uint fx; float fxk; };\n"
++"struct WP { float2 scale; uint w, h, W, H, rev; float tol; uint fx; float fxk; float st; };\n"
+ "inline float near_of(float d, uint rev) { return max(rev ? d : 1.0f - d, 1e-30f); }\n"
++"// Still pixels (WP.st): the same colour in both frames, most likely the HUD.\n"
++"inline bool still(texture2d<float> P, texture2d<float> C, uint2 c, float t) {\n"
++"  return all(abs(P.read(c).rgb - C.read(c).rgb) <= t);\n"
++"}\n"
+ "kernel void wclear(device atomic_uint *key [[buffer(0)]], constant WP &p [[buffer(1)]],\n"
+ "                   uint2 id [[thread_position_in_grid]]) {\n"
+ "  if (id.x >= p.w || id.y >= p.h) return;\n"
+@@ -146,6 +156,15 @@ static const char mtl_fgwarp_msl[] =
+ "  float lim = iv.z * (1.0f + p.tol);\n"
+ "  bool vC = inC && nC <= lim, vP = inP && nP <= lim;\n"
+ "  float wc = vC == vP ? 0.5f : (vC ? 1.0f : 0.0f);\n"
++"  if (p.st > 0.0f && live) {\n"
++"    // A sample from a still pixel at a pixel that moves is likely the HUD\n"
++"    // dragged along: take the other side if it is seen and moves.\n"
++"    uint2 mx = uint2(p.W - 1, p.H - 1);\n"
++"    bool sC = still(P, C, min(uint2(max(pc, 0.0f)), mx), p.st);\n"
++"    bool sP = still(P, C, min(uint2(max(pp, 0.0f)), mx), p.st);\n"
++"    if (sC && !sP && vP) wc = 0.0f;\n"
++"    else if (sP && !sC && vC) wc = 1.0f;\n"
++"  }\n"
+ "  float4 cP = P.sample(s, pp), cC = C.sample(s, pc);\n"
+ "  float4 out = mix(cP, cC, wc);\n"
+ "  if (p.fx) {\n"
+@@ -165,6 +184,7 @@ static const char mtl_fgwarp_msl[] =
+ "    if (p.fx >= 2) out.a = both ? 1.0f : 0.0f;\n"
+ "    else if (flat > 0.5f && both) out = (zP + zC) * 0.5f;\n"
+ "  }\n"
++"  if (p.fx < 2 && p.st > 0.0f && live && still(P, C, id, p.st)) out = C.read(id);\n"
+ "  if (live) o.write(out, id);\n"
+ "}\n"
+ "// Pass 5 (fx 2/3): the per-block blend weight is interpolated between block\n"
+@@ -182,7 +202,9 @@ static const char mtl_fgwarp_msl[] =
+ "  float4 w = wi.read(id);\n"
+ "  float f = F.sample(s, yo * 0.125f).x * w.a;\n"
+ "  float4 bl = (P.sample(s, yo) + C.sample(s, yo)) * 0.5f;\n"
+-"  o.write(float4(mix(w.rgb, bl.rgb, f), 1.0f), id);\n"
++"  float3 out = mix(w.rgb, bl.rgb, f);\n"
++"  if (p.st > 0.0f && still(P, C, id, p.st)) out = C.read(id).rgb;\n"
++"  o.write(float4(out, 1.0f), id);\n"
+ "}\n";
+ 
+ #endif /* MTL_FGWARP_MSL_H */
+diff --git a/src/kosmickrisp/bridge/mtl_metalfx.h b/src/kosmickrisp/bridge/mtl_metalfx.h
+index 44aedeee2db..735b0b8a8b3 100644
+--- a/src/kosmickrisp/bridge/mtl_metalfx.h
++++ b/src/kosmickrisp/bridge/mtl_metalfx.h
+@@ -63,6 +63,9 @@ struct mtl_metalfx_interp_params {
+     * upscaled image again when it draws the HUD). Only the warp, which reads
+     * motion in render pixels, can generate such a frame. */
+    bool warp_only;
++   /* The colour has the HUD on it (no HUD pass): the warp keeps still pixels
++    * where they are. */
++   bool hud_in_color;
+    /* MetalFX keeps the HUD still itself, from ui: color with the HUD on it. The
+     * presenter sets ui, which is NULL otherwise. */
+    bool ui_composited;
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_mfxfg.c b/src/kosmickrisp/vulkan/kk_cmd_mfxfg.c
+index 84d934979ca..b31957095a2 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_mfxfg.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_mfxfg.c
+@@ -407,6 +407,7 @@ mfxfg_keep_image(struct kk_cmd_buffer *cmd, struct kk_image *image,
+    if (!slot)
+       return;
+ 
++   slot->hud_pass = hud_pass;
+    kk_cmd_barrier(cmd, MTL_STAGE_ALL, MTL_STAGE_ALL);
+    mfxfg_copy(cmd, swap, slot->hudless, image);
+    if (unlikely(fg->cap.dir)) {
+@@ -692,6 +693,7 @@ mfxfg_submit_slot(struct kk_device *dev, struct kk_cmd_buffer *cmd,
+           * capture, and can be wrong on the frame of a live switch. */
+          .engine = mtl_mako_local_engine(),
+          .warp_only = resized,
++         .hud_in_color = !slot->hud_pass || !fg->prev->hud_pass,
+       };
+       kk_mfxfg_diag_apply(&fg->diag, &slot->interp);
+       slot->serial = ++fg->serial;
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_mfxfg.h b/src/kosmickrisp/vulkan/kk_cmd_mfxfg.h
+index 359abab2da0..96bfc87ad06 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_mfxfg.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_mfxfg.h
+@@ -47,6 +47,7 @@ struct kk_mfxfg_slot {
+    mtl_texture *hudless_view; /* its gamma-encoded values */
+    mtl_texture *gen;          /* the frame before it, generated */
+    int uses;
++   bool hud_pass; /* hudless was kept before the HUD, not at present */
+ 
+    /* Set when it is submitted, if there is a frame to generate. It then holds
+     * a use of prev, scale and prev_scale (prev's scale, for the warp's depth
+-- 
+2.52.0
+

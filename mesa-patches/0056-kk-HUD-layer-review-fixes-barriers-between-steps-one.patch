@@ -1,0 +1,101 @@
+From 73b3924f220af83c60cbae8f0178daa5d745d6bc Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 14:35:17 +0300
+Subject: [PATCH 56/63] kk: HUD layer review fixes: barriers between steps, one
+ candidate per command buffer, no replay of a dispatch with other image writes
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/kosmickrisp/vulkan/kk_cmd_interp.c | 16 +++++++++++-----
+ src/kosmickrisp/vulkan/kk_cmd_mfxfg.c  | 14 ++++++++------
+ 2 files changed, 19 insertions(+), 11 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_interp.c b/src/kosmickrisp/vulkan/kk_cmd_interp.c
+index b1d313d49f1..5ea13527a0f 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_interp.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_interp.c
+@@ -484,7 +484,8 @@ kk_interp_reads(const struct kk_interp_bound *bound, const struct kk_image *imag
+ }
+ 
+ /* Frame generation (kk_cmd_mfxfg.c): the swapchain image the dispatch writes,
+- * if it also reads layer, else NULL. */
++ * if it also reads layer and writes no other image, else NULL: it runs twice.
++ * Storage buffers it may write aren't seen. */
+ struct kk_image *
+ kk_cmd_interp_hud_composite(struct kk_cmd_buffer *cmd,
+                             const struct kk_shader *shader,
+@@ -499,12 +500,17 @@ kk_cmd_interp_hud_composite(struct kk_cmd_buffer *cmd,
+    bool reads = kk_interp_reads(&bound, layer);
+    struct kk_image *target = NULL;
+    for (unsigned i = 0; i < bound.storage_count; i++) {
+-      if (bound.storage[i] == layer)
++      struct kk_image *image = bound.storage[i];
++      if (image == layer)
+          reads = true;
+-      else if (bound.storage[i]->wsi_interp_chain && !target)
+-         target = bound.storage[i];
++      else if (!image->wsi_interp_chain || (target && target != image))
++         return NULL;
++      else
++         target = image;
+    }
+-   return reads ? target : NULL;
++   if (!reads || !target || kk_interp_reads(&bound, target))
++      return NULL;
++   return target;
+ }
+ 
+ static void
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_mfxfg.c b/src/kosmickrisp/vulkan/kk_cmd_mfxfg.c
+index 4a866807fb3..84d934979ca 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_mfxfg.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_mfxfg.c
+@@ -427,7 +427,7 @@ mfxfg_keep_image(struct kk_cmd_buffer *cmd, struct kk_image *image,
+  * into, and that a compute pass then puts together with the scene into the
+  * swapchain image (Enshrouded). A render pass that keeps its contents may be
+  * one: they are copied, still without the HUD, for kk_cmd_mfxfg_dispatch. The
+- * first such pass of an image counts. */
++ * first such pass of the command buffer counts. */
+ static void
+ mfxfg_hud_layer(struct kk_cmd_buffer *cmd, struct kk_image *image,
+                 const VkRenderingAttachmentInfo *att)
+@@ -436,7 +436,7 @@ mfxfg_hud_layer(struct kk_cmd_buffer *cmd, struct kk_image *image,
+    struct kk_device_mfxfg *fg = &dev->mfxfg;
+    struct kk_mfxfg_scale *scale = cmd->mfxfg.scale;
+ 
+-   if (!scale || cmd->mfxfg.hud_layer == image ||
++   if (!scale || cmd->mfxfg.hud_layer ||
+        att->loadOp != VK_ATTACHMENT_LOAD_OP_LOAD || image->plane_count != 1 ||
+        !image->planes[0].mtl_handle || image->vk.mip_levels != 1 ||
+        image->vk.array_layers != 1 || image->vk.samples != 1)
+@@ -461,8 +461,8 @@ mfxfg_hud_layer(struct kk_cmd_buffer *cmd, struct kk_image *image,
+ 
+ /* The dispatch that puts the HUD layer together with the scene runs once more
+  * first, with the layer as it was before the HUD, and its swapchain image is
+- * kept as hudless. Each step has its own encoder: the end of one orders it
+- * before the next. */
++ * kept as hudless. Ending an encoder orders nothing: each step that depends on
++ * the one before has a barrier. */
+ void
+ kk_cmd_mfxfg_dispatch(struct kk_cmd_buffer *cmd, const struct kk_shader *shader,
+                       const struct kk_interp_dispatch *dispatch)
+@@ -483,12 +483,14 @@ kk_cmd_mfxfg_dispatch(struct kk_cmd_buffer *cmd, const struct kk_shader *shader,
+ 
+    kk_cmd_barrier(cmd, MTL_STAGE_ALL, MTL_STAGE_ALL);
+    mfxfg_copy(cmd, layer, scale->hud_save, image);
+-   cs_end(cmd);
++   kk_cmd_barrier(cmd, MTL_STAGE_ALL, MTL_STAGE_ALL);
+    mfxfg_copy(cmd, scale->hud_pre, layer, image);
+-   cs_end(cmd);
++   kk_cmd_barrier(cmd, MTL_STAGE_ALL, MTL_STAGE_ALL);
+    kk_cmd_interp_replay(cmd, dispatch);
++   kk_cmd_barrier(cmd, MTL_STAGE_ALL, MTL_STAGE_ALL);
+    cs_end(cmd);
+    mfxfg_keep_image(cmd, swap, true);
++   kk_cmd_barrier(cmd, MTL_STAGE_ALL, MTL_STAGE_ALL);
+    mfxfg_copy(cmd, scale->hud_save, layer, image);
+    kk_cmd_barrier(cmd, MTL_STAGE_ALL, MTL_STAGE_ALL);
+    cs_end(cmd);
+-- 
+2.52.0
+

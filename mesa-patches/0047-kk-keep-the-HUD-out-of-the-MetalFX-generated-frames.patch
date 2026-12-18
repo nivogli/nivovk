@@ -1,0 +1,1063 @@
+From 0daa0268f484adbc20ed1ab1a80ca893d27c6da5 Mon Sep 17 00:00:00 2001
+From: nivogli <224451320+nivogli@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 11:42:40 +0300
+Subject: [PATCH 47/63] kk: keep the HUD out of the MetalFX generated frames
+
+The HUD-free copy was made in the present blit's own pass, after the HUD was
+drawn, so the HUD was interpolated with the scene and smeared. Copy the
+swapchain image before the second pass that loads it in the same command
+buffer instead, and run the present-time filter there too: otherwise the
+filtered real image differs from the copy everywhere.
+
+Command buffers are recorded in parallel and in any order, so put the frames
+together from the scale and the copy when they are submitted.
+
+Assisted-by: LLM
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/kosmickrisp/bridge/mtl_mako_fg.h   |   2 +-
+ src/kosmickrisp/bridge/mtl_mako_fg.m   |   2 +-
+ src/kosmickrisp/vulkan/kk_cmd_buffer.c |   4 +-
+ src/kosmickrisp/vulkan/kk_cmd_buffer.h |   1 +
+ src/kosmickrisp/vulkan/kk_cmd_mfxfg.c  | 385 ++++++++++++++++---------
+ src/kosmickrisp/vulkan/kk_cmd_mfxfg.h  |  70 +++--
+ src/kosmickrisp/vulkan/kk_device.h     |   1 +
+ src/kosmickrisp/vulkan/kk_image.h      |   6 +
+ src/kosmickrisp/vulkan/kk_queue.c      |   2 +
+ src/kosmickrisp/vulkan/kk_wsi.c        | 205 +++++++++----
+ src/kosmickrisp/vulkan/kk_wsi.h        |   9 +
+ src/vulkan/wsi/wsi_common_metal.c      |   4 +-
+ 12 files changed, 474 insertions(+), 217 deletions(-)
+
+diff --git a/src/kosmickrisp/bridge/mtl_mako_fg.h b/src/kosmickrisp/bridge/mtl_mako_fg.h
+index 9d89110df89..819d63abf01 100644
+--- a/src/kosmickrisp/bridge/mtl_mako_fg.h
++++ b/src/kosmickrisp/bridge/mtl_mako_fg.h
+@@ -31,7 +31,7 @@ struct mtl_mako_local_frame {
+    struct mtl_mfxfg_queue *queue;
+    struct mtl_metalfx_interp_params interp;
+    uint64_t serial;
+-   int *uses[2];
++   int *uses[3];
+ };
+ 
+ struct mtl_mako_session *
+diff --git a/src/kosmickrisp/bridge/mtl_mako_fg.m b/src/kosmickrisp/bridge/mtl_mako_fg.m
+index 22e55c6c40f..2a35f78f2a1 100644
+--- a/src/kosmickrisp/bridge/mtl_mako_fg.m
++++ b/src/kosmickrisp/bridge/mtl_mako_fg.m
+@@ -246,7 +246,7 @@ struct mako_job {
+ static void
+ mako_local_release(const struct mtl_mako_local_frame *local)
+ {
+-   for (unsigned i = 0; i < 2; i++) {
++   for (unsigned i = 0; i < 3; i++) {
+       if (local->uses[i])
+          __atomic_sub_fetch(local->uses[i], 1, __ATOMIC_RELEASE);
+    }
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index 6e33b81cea0..098449e2de8 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -119,6 +119,7 @@ kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
+    struct kk_cmd_buffer *cmd =
+       container_of(vk_cmd_buffer, struct kk_cmd_buffer, vk);
+    kk_cmd_interp_reset(cmd);
++   kk_cmd_mfxfg_reset(cmd);
+    struct kk_cmd_pool *pool = kk_cmd_buffer_pool(cmd);
+ 
+    if (cmd->drawable)
+@@ -211,6 +212,7 @@ static void
+ kk_reset_cmd_buffer_internal(struct kk_cmd_buffer *cmd)
+ {
+    kk_cmd_interp_reset(cmd);
++   kk_cmd_mfxfg_reset(cmd);
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+ 
+    /* Ensure closed command buffer so we can start it again */
+@@ -928,8 +930,6 @@ kk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
+       }
+    } else {
+       kk_cmd_barrier(cmd, after_stages, before_stages);
+-      if (unlikely(dev->mfxfg.enabled))
+-         kk_cmd_mfxfg_barrier(cmd, pDependencyInfo);
+    }
+ }
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+index 1a8edf3cd57..5a571ce4525 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -367,6 +367,7 @@ struct kk_cmd_buffer {
+    bool interp_history;
+    bool interp_recorded;
+    bool interp_replay;
++   struct kk_cmd_mfxfg mfxfg;
+    mtl_argument_table *argument_table;
+ 
+    struct {
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_mfxfg.c b/src/kosmickrisp/vulkan/kk_cmd_mfxfg.c
+index 4efd062e3ac..782205d6c55 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_mfxfg.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_mfxfg.c
+@@ -4,24 +4,30 @@
+  */
+ 
+ /* MetalFX frame generation on the finished image, MESA_KK_MFX_FG=1 with
+- * MESA_KK_MFX=1 and MESA_KK_MAKO_FG=1, for games that draw their HUD in a
+- * render pass of its own over the finished scene:
++ * MESA_KK_MFX=1 and MESA_KK_MAKO_FG=1, for games that draw the finished scene
++ * to the swapchain image in one render pass and their HUD in the next one:
+  *
+  * after the scale: keep copies of the depth and motion it used
+- * when a second render pass loads the swapchain image, or when the image goes
+- * to present without one: copy it to hudless[cur]
+- * at present: the MAKO session has MetalFX interpolate hudless[prev],
+- * hudless[cur] -> gen[cur] on a queue of its own, adds the HUD and presents it
+- * before the real image.
++ * before the HUD pass: run the neural/color filter that otherwise runs at
++ * present, and copy the image to hudless
++ * at present, if there was no HUD pass: copy the image to hudless
++ * at submission: put the frame together from the scale and the hudless image
++ * at present: the MAKO session has MetalFX interpolate the last hudless and
++ * this one to gen on a queue of its own, adds the HUD and presents it before
++ * the real image.
+  *
+- * Frames are recorded in the order they are presented. The copies are ordered by
+- * queue barriers, and the interpolation by the session's event. */
++ * The filter has to run before the HUD is drawn, because the HUD is found as
++ * the difference between the real image and hudless.
++ *
++ * The copies are ordered by queue barriers, and the interpolation by the
++ * session's event. */
+ 
+ #include "kk_cmd_mfxfg.h"
+ #include "kk_cmd_buffer.h"
+ #include "kk_device.h"
+ #include "kk_image.h"
+ #include "kk_image_view.h"
++#include "kk_wsi.h"
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+ #include "kosmickrisp/bridge/mtl_mako_fg.h"
+@@ -37,6 +43,9 @@
+ 
+ #define KK_MFXFG_LOG_NS 5000000000ll
+ 
++/* A game that hasn't scaled for this long is in a menu or loading. */
++#define KK_MFXFG_IDLE_NS 1000000000ll
++
+ /* MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget */
+ #define KK_MFXFG_COPY_USAGE 5ull
+ 
+@@ -83,10 +92,10 @@ mfxfg_retire_slot(struct kk_device_mfxfg *fg, struct kk_mfxfg_slot *slot)
+ }
+ 
+ static void
+-mfxfg_retire_copies(struct kk_device_mfxfg *fg, struct kk_mfxfg_slot *slot)
++mfxfg_retire_scale(struct kk_device_mfxfg *fg, struct kk_mfxfg_scale *scale)
+ {
+-   mfxfg_retire(fg, &slot->depth);
+-   mfxfg_retire(fg, &slot->motion);
++   mfxfg_retire(fg, &scale->depth);
++   mfxfg_retire(fg, &scale->motion);
+ }
+ 
+ void
+@@ -95,10 +104,10 @@ kk_device_mfxfg_finish(struct kk_device *dev)
+    struct kk_device_mfxfg *fg = &dev->mfxfg;
+    mtl_mfxfg_queue_destroy(fg->queue);
+    fg->queue = NULL;
+-   for (unsigned i = 0; i < KK_MFXFG_SLOTS; i++) {
++   for (unsigned i = 0; i < KK_MFXFG_SLOTS; i++)
+       mfxfg_retire_slot(fg, &fg->slots[i]);
+-      mfxfg_retire_copies(fg, &fg->slots[i]);
+-   }
++   for (unsigned i = 0; i < KK_MFXFG_SCALES; i++)
++      mfxfg_retire_scale(fg, &fg->scales[i]);
+    util_dynarray_foreach(&fg->retired, mtl_texture *, texture) {
+       mfxfg_residency(dev, *texture, false);
+       mtl_release(*texture);
+@@ -174,18 +183,51 @@ mfxfg_log(struct kk_device_mfxfg *fg, int64_t now)
+    fg->skip_reset = fg->skip_slow = fg->skip_busy = fg->skip_size = 0;
+ }
+ 
+-/* A slot that no frame in flight reads. */
+-static bool
++static void
++mfxfg_drop(int *uses)
++{
++   ASSERTED const int left = p_atomic_dec_return(uses);
++   assert(left >= 0);
++}
++
++static struct kk_mfxfg_scale *
++mfxfg_pick_scale(struct kk_device_mfxfg *fg)
++{
++   for (unsigned i = 0; i < KK_MFXFG_SCALES; i++) {
++      if (!p_atomic_read(&fg->scales[i].uses)) {
++         p_atomic_set(&fg->scales[i].uses, 1);
++         return &fg->scales[i];
++      }
++   }
++   return NULL;
++}
++
++static struct kk_mfxfg_slot *
+ mfxfg_pick_slot(struct kk_device_mfxfg *fg)
+ {
+    for (unsigned i = 0; i < KK_MFXFG_SLOTS; i++) {
+-      if (!p_atomic_read(&fg->slots[i].uses) &&
+-          !(fg->have_prev && i == fg->cur)) {
+-         fg->next = i;
+-         return true;
++      if (!p_atomic_read(&fg->slots[i].uses)) {
++         p_atomic_set(&fg->slots[i].uses, 1);
++         fg->slots[i].generate = false;
++         return &fg->slots[i];
+       }
+    }
+-   return false;
++   return NULL;
++}
++
++static bool
++mfxfg_active(const struct kk_device_mfxfg *fg, const struct kk_cmd_buffer *cmd)
++{
++   return !p_atomic_read(&fg->failed) && !cmd->interp_replay &&
++          cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
++          mtl_mako_want_local();
++}
++
++static void
++mfxfg_fail(struct kk_device_mfxfg *fg, const char *why)
++{
++   fprintf(stderr, "[kk-mfxfg] %s, off\n", why);
++   p_atomic_set(&fg->failed, true);
+ }
+ 
+ void
+@@ -196,118 +238,202 @@ kk_cmd_mfxfg_after_scale(struct kk_cmd_buffer *cmd, struct kk_image *depth,
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+    struct kk_device_mfxfg *fg = &dev->mfxfg;
+ 
++   if (!mfxfg_active(fg, cmd))
++      return;
++
+    simple_mtx_lock(&fg->lock);
+-   /* The last frame didn't reach the swapchain image. */
+-   if (fg->scaled)
+-      fg->have_prev = false;
+-   fg->scaled = false;
+-   fg->target = NULL;
+-   if (fg->failed || cmd->interp_replay || !mtl_mako_want_local()) {
+-      fg->have_prev = false;
+-      goto out;
++   fg->recorded_ns = os_time_get_nano();
++   if (cmd->mfxfg.scale) {
++      mfxfg_drop(&cmd->mfxfg.scale->uses);
++      cmd->mfxfg.scale = NULL;
+    }
+ 
+-   const int64_t now = os_time_get_nano();
+-   fg->dt = fg->last_ns ? (now - fg->last_ns) * 1e-9 : 0.0;
+-   fg->last_ns = now;
+-   if (fg->dt > 0.0 && fg->dt < 0.15)
+-      fg->dt_ema = fg->dt_ema > 0.0 ? fg->dt_ema * 0.9 + fg->dt * 0.1 : fg->dt;
+-
+    if (!fg->queue)
+       fg->queue = mtl_mfxfg_queue_create(dev->mtl_handle,
+                                          dev->mtl_compiler_handle,
+                                          dev->residency_set.handle);
+    if (!fg->queue || mtl_mfxfg_queue_failed(fg->queue)) {
+-      fprintf(stderr, "[kk-mfxfg] can't interpolate, off\n");
+-      fg->failed = true;
+-      fg->have_prev = false;
++      mfxfg_fail(fg, "can't interpolate");
+       goto out;
+    }
+ 
+-   fg->frames++;
+-   mfxfg_log(fg, now);
+-   if (!mfxfg_pick_slot(fg)) {
++   struct kk_mfxfg_scale *scale = mfxfg_pick_scale(fg);
++   if (!scale) {
+       fg->skip_busy++;
+-      fg->have_prev = false;
+       goto out;
+    }
+-   struct kk_mfxfg_slot *slot = &fg->slots[fg->next];
+-   if (!mfxfg_ensure_copy(dev, &slot->depth, params->depth) ||
+-       !mfxfg_ensure_copy(dev, &slot->motion, params->motion)) {
+-      fprintf(stderr, "[kk-mfxfg] no depth or motion copy, off\n");
+-      fg->failed = true;
+-      fg->have_prev = false;
++   if (!mfxfg_ensure_copy(dev, &scale->depth, params->depth) ||
++       !mfxfg_ensure_copy(dev, &scale->motion, params->motion)) {
++      mfxfg_drop(&scale->uses);
++      mfxfg_fail(fg, "no depth or motion copy");
+       goto out;
+    }
++   scale->params = *params;
++   cmd->mfxfg.scale = scale;
++
+    kk_cmd_barrier(cmd, MTL_STAGE_ALL, MTL_STAGE_ALL);
+-   mfxfg_copy(cmd, params->depth, slot->depth, depth);
+-   mfxfg_copy(cmd, params->motion, slot->motion, motion);
++   mfxfg_copy(cmd, params->depth, scale->depth, depth);
++   mfxfg_copy(cmd, params->motion, scale->motion, motion);
+    kk_cmd_barrier(cmd, MTL_STAGE_ALL, MTL_STAGE_ALL);
+    cs_end(cmd);
+ 
+-   fg->params = *params;
+-   fg->scaled = true;
+-
+ out:
+    simple_mtx_unlock(&fg->lock);
+ }
+ 
++/* Copies image, as it is now, to a slot for the submission of cmd. */
+ static void
+-mfxfg_generate(struct kk_cmd_buffer *cmd, struct kk_image *image)
++mfxfg_keep_image(struct kk_cmd_buffer *cmd, struct kk_image *image)
+ {
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+    struct kk_device_mfxfg *fg = &dev->mfxfg;
+-   const struct mtl_metalfx_params *params = &fg->params;
+    mtl_texture *swap = image->planes[0].mtl_handle;
+ 
+-   fg->scaled = false;
+-   fg->target = NULL;
++   simple_mtx_lock(&fg->lock);
++   struct kk_mfxfg_slot *slot = mfxfg_pick_slot(fg);
++   if (!slot) {
++      fg->skip_busy++;
++   } else if (!mfxfg_ensure_slot(dev, slot, swap)) {
++      mfxfg_drop(&slot->uses);
++      slot = NULL;
++      mfxfg_fail(fg, "no image copy");
++   }
++   simple_mtx_unlock(&fg->lock);
++   if (!slot)
++      return;
+ 
+-   if (image->vk.extent.width != params->out_width ||
+-       image->vk.extent.height != params->out_height) {
+-      fg->skip_size++;
+-      fg->have_prev = false;
++   kk_cmd_barrier(cmd, MTL_STAGE_ALL, MTL_STAGE_ALL);
++   mfxfg_copy(cmd, swap, slot->hudless, image);
++   kk_cmd_barrier(cmd, MTL_STAGE_ALL, MTL_STAGE_ALL);
++   cs_end(cmd);
++   cmd->mfxfg.slot = slot;
++   cmd->mfxfg.slot_image = image;
++}
++
++void
++kk_cmd_mfxfg_begin_rendering(struct kk_cmd_buffer *cmd,
++                             const VkRenderingInfo *info)
++{
++   struct kk_device_mfxfg *fg = &kk_cmd_buffer_device(cmd)->mfxfg;
++
++   if (cmd->mfxfg.slot || info->colorAttachmentCount != 1 ||
++       cmd->metal.render || (info->flags & VK_RENDERING_RESUMING_BIT) ||
++       !mfxfg_active(fg, cmd))
++      return;
++   VK_FROM_HANDLE(kk_image_view, view, info->pColorAttachments[0].imageView);
++   if (!view)
++      return;
++   struct kk_image *image = container_of(view->vk.image, struct kk_image, vk);
++   if (!image->wsi_interp_chain)
+       return;
+-   }
+ 
+-   /* An earlier recording of this image that was never presented. */
+-   struct kk_mfxfg_slot *stale = kk_mfxfg_take(dev, image);
+-   if (stale)
+-      kk_mfxfg_release(stale);
++   const bool second = cmd->mfxfg.target == image;
++   cmd->mfxfg.target = image;
++   if (!second ||
++       info->pColorAttachments[0].loadOp != VK_ATTACHMENT_LOAD_OP_LOAD)
++      return;
++
++   simple_mtx_lock(&fg->lock);
++   const bool idle =
++      !fg->recorded_ns || os_time_get_nano() - fg->recorded_ns > KK_MFXFG_IDLE_NS;
++   simple_mtx_unlock(&fg->lock);
++   if (idle)
++      return;
+ 
+-   struct kk_mfxfg_slot *slot = &fg->slots[fg->next];
+-   struct kk_mfxfg_slot *prev = &fg->slots[fg->cur];
+-   if (fg->have_prev && !mtl_metalfx_texture_matches(prev->hudless, swap, 0))
+-      fg->have_prev = false;
++   /* The filter draws to the image, which comes back here. */
++   cmd->mfxfg.target = NULL;
++   if (kk_cmd_wsi_filter_before_hud(cmd, image))
++      image->wsi_filtered = true;
++   mfxfg_keep_image(cmd, image);
++   image->mfxfg_kept = cmd->mfxfg.slot != NULL;
++   cmd->mfxfg.target = image;
++}
+ 
+-   if (!mfxfg_ensure_slot(dev, slot, swap)) {
+-      fprintf(stderr, "[kk-mfxfg] no image copy, off\n");
+-      fg->failed = true;
+-      fg->have_prev = false;
++void
++kk_cmd_mfxfg_before_present(struct kk_cmd_buffer *cmd, struct kk_image *image)
++{
++   struct kk_device_mfxfg *fg = &kk_cmd_buffer_device(cmd)->mfxfg;
++
++   const bool kept = image->mfxfg_kept;
++   image->mfxfg_kept = false;
++   if (kept || cmd->mfxfg.slot || !mfxfg_active(fg, cmd))
+       return;
++
++   simple_mtx_lock(&fg->lock);
++   const bool scaled = fg->scale != NULL;
++   fg->no_hud += scaled;
++   simple_mtx_unlock(&fg->lock);
++   if (scaled)
++      mfxfg_keep_image(cmd, image);
++}
++
++static void
++mfxfg_drop_prev(struct kk_device_mfxfg *fg)
++{
++   if (fg->prev)
++      mfxfg_drop(&fg->prev->uses);
++   fg->prev = NULL;
++}
++
++static void
++mfxfg_submit_scale(struct kk_device_mfxfg *fg, struct kk_mfxfg_scale *scale)
++{
++   /* The last frame didn't reach a swapchain image. */
++   if (fg->scale) {
++      mfxfg_drop(&fg->scale->uses);
++      mfxfg_drop_prev(fg);
+    }
++   fg->scale = scale;
+ 
+-   kk_cmd_barrier(cmd, MTL_STAGE_ALL, MTL_STAGE_ALL);
+-   mfxfg_copy(cmd, swap, slot->hudless, image);
+-   kk_cmd_barrier(cmd, MTL_STAGE_ALL, MTL_STAGE_ALL);
+-   cs_end(cmd);
++   const int64_t now = os_time_get_nano();
++   fg->dt = fg->last_ns ? (now - fg->last_ns) * 1e-9 : 0.0;
++   fg->last_ns = now;
++   if (fg->dt > 0.0 && fg->dt < 0.15)
++      fg->dt_ema = fg->dt_ema > 0.0 ? fg->dt_ema * 0.9 + fg->dt * 0.1 : fg->dt;
++   fg->frames++;
++   mfxfg_log(fg, now);
++}
++
++static void
++mfxfg_submit_slot(struct kk_device *dev, struct kk_mfxfg_slot *slot,
++                  struct kk_image *image)
++{
++   struct kk_device_mfxfg *fg = &dev->mfxfg;
++   struct kk_mfxfg_scale *scale = fg->scale;
++   fg->scale = NULL;
++
++   /* A submission of this image that was never presented. */
++   struct kk_mfxfg_slot *stale = kk_mfxfg_take(dev, image);
++   if (stale)
++      kk_mfxfg_release(stale);
++
++   if (fg->prev && !mtl_metalfx_texture_matches(fg->prev->hudless,
++                                                slot->hudless, 0))
++      mfxfg_drop_prev(fg);
+ 
+    bool generate = false;
+-   if (!fg->have_prev)
++   if (!scale) {
++      /* No depth and motion, so the next frame has nothing to start from. */
++   } else if (image->vk.extent.width != scale->params.out_width ||
++              image->vk.extent.height != scale->params.out_height) {
++      fg->skip_size++;
++   } else if (!fg->prev) {
+       fg->skip_first++;
+-   else if (params->reset)
++   } else if (scale->params.reset) {
+       fg->skip_reset++;
+-   else if (fg->dt > mtl_nr_fg_slow_s())
++   } else if (fg->dt > mtl_nr_fg_slow_s()) {
+       fg->skip_slow++;
+-   else
++   } else {
+       generate = true;
++   }
+ 
+    if (generate) {
++      const struct mtl_metalfx_params *params = &scale->params;
+       slot->interp = (struct mtl_metalfx_interp_params){
+          .color = slot->hudless_view,
+-         .prev_color = prev->hudless_view,
+-         .depth = slot->depth,
+-         .motion = slot->motion,
++         .prev_color = fg->prev->hudless_view,
++         .depth = scale->depth,
++         .motion = scale->motion,
+          .output = slot->gen,
+          .content_width = params->content_width,
+          .content_height = params->content_height,
+@@ -325,62 +451,61 @@ mfxfg_generate(struct kk_cmd_buffer *cmd, struct kk_image *image)
+          .reset = fg->reset_pending,
+       };
+       slot->serial = ++fg->serial;
+-      slot->prev_uses = &prev->uses;
+-      p_atomic_inc(&slot->uses);
+-      p_atomic_inc(&prev->uses);
+-      p_atomic_set(&image->mfxfg_slot, fg->next + 1);
++      /* Takes over the uses the device had. */
++      slot->prev = fg->prev;
++      slot->scale = scale;
++      slot->generate = true;
++      fg->prev = NULL;
+       fg->generated++;
++   } else {
++      mfxfg_drop_prev(fg);
++      if (scale)
++         mfxfg_drop(&scale->uses);
+    }
+    fg->reset_pending = !generate;
+-   fg->have_prev = true;
+-   fg->cur = fg->next;
++   if (scale) {
++      p_atomic_inc(&slot->uses);
++      fg->prev = slot;
++   }
++   p_atomic_set(&image->mfxfg_slot, (int)(slot - fg->slots) + 1);
++}
++
++static void
++mfxfg_leave_filter_image(struct kk_cmd_buffer *cmd)
++{
++   if (cmd->mfxfg.uses_filter_image)
++      p_atomic_dec(&kk_cmd_buffer_device(cmd)->mfx.gen_users);
++   cmd->mfxfg.uses_filter_image = false;
+ }
+ 
+ void
+-kk_cmd_mfxfg_begin_rendering(struct kk_cmd_buffer *cmd,
+-                             const VkRenderingInfo *info)
++kk_cmd_mfxfg_submitted(struct kk_cmd_buffer *cmd)
+ {
+-   struct kk_device_mfxfg *fg = &kk_cmd_buffer_device(cmd)->mfxfg;
++   struct kk_device *dev = kk_cmd_buffer_device(cmd);
++   struct kk_device_mfxfg *fg = &dev->mfxfg;
+ 
+-   if (info->colorAttachmentCount != 1 || cmd->metal.render ||
+-       (info->flags & VK_RENDERING_RESUMING_BIT))
+-      return;
+-   VK_FROM_HANDLE(kk_image_view, view, info->pColorAttachments[0].imageView);
+-   if (!view)
+-      return;
+-   struct kk_image *image = container_of(view->vk.image, struct kk_image, vk);
+-   if (!image->wsi_interp_chain)
++   mfxfg_leave_filter_image(cmd);
++   if (!cmd->mfxfg.scale && !cmd->mfxfg.slot)
+       return;
+ 
+    simple_mtx_lock(&fg->lock);
+-   if (fg->scaled && !cmd->interp_replay) {
+-      if (fg->target == image &&
+-          info->pColorAttachments[0].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD)
+-         mfxfg_generate(cmd, image);
+-      else
+-         fg->target = image;
+-   }
++   if (cmd->mfxfg.scale)
++      mfxfg_submit_scale(fg, cmd->mfxfg.scale);
++   if (cmd->mfxfg.slot)
++      mfxfg_submit_slot(dev, cmd->mfxfg.slot, cmd->mfxfg.slot_image);
+    simple_mtx_unlock(&fg->lock);
++   cmd->mfxfg = (struct kk_cmd_mfxfg){0};
+ }
+ 
+ void
+-kk_cmd_mfxfg_barrier(struct kk_cmd_buffer *cmd, const VkDependencyInfo *dep)
++kk_cmd_mfxfg_reset(struct kk_cmd_buffer *cmd)
+ {
+-   struct kk_device_mfxfg *fg = &kk_cmd_buffer_device(cmd)->mfxfg;
+-
+-   for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; i++) {
+-      const VkImageMemoryBarrier2 *b = &dep->pImageMemoryBarriers[i];
+-      if (b->newLayout != VK_IMAGE_LAYOUT_PRESENT_SRC_KHR ||
+-          b->oldLayout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)
+-         continue;
+-      VK_FROM_HANDLE(kk_image, image, b->image);
+-      simple_mtx_lock(&fg->lock);
+-      if (fg->scaled && fg->target == image && !cmd->interp_replay) {
+-         fg->no_hud++;
+-         mfxfg_generate(cmd, image);
+-      }
+-      simple_mtx_unlock(&fg->lock);
+-   }
++   mfxfg_leave_filter_image(cmd);
++   if (cmd->mfxfg.scale)
++      mfxfg_drop(&cmd->mfxfg.scale->uses);
++   if (cmd->mfxfg.slot)
++      mfxfg_drop(&cmd->mfxfg.slot->uses);
++   cmd->mfxfg = (struct kk_cmd_mfxfg){0};
+ }
+ 
+ struct kk_mfxfg_slot *
+@@ -393,7 +518,9 @@ kk_mfxfg_take(struct kk_device *dev, struct kk_image *image)
+ void
+ kk_mfxfg_release(struct kk_mfxfg_slot *slot)
+ {
+-   int *prev_uses = slot->prev_uses;
+-   p_atomic_dec(&slot->uses);
+-   p_atomic_dec(prev_uses);
++   if (slot->generate) {
++      mfxfg_drop(&slot->prev->uses);
++      mfxfg_drop(&slot->scale->uses);
++   }
++   mfxfg_drop(&slot->uses);
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_mfxfg.h b/src/kosmickrisp/vulkan/kk_cmd_mfxfg.h
+index 8537b931024..1bce6ba78b9 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_mfxfg.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_mfxfg.h
+@@ -19,23 +19,47 @@ struct kk_cmd_buffer;
+ struct kk_device;
+ struct kk_image;
+ 
+-/* The last frame, the new one, two that wait to be presented, the one being
+- * generated and the one before it. */
+-#define KK_MFXFG_SLOTS 6
++/* Two being recorded, one submitted and waiting for its swapchain image, two
++ * being generated from, and a spare. */
++#define KK_MFXFG_SCALES 6
++/* Two being recorded, two that wait to be presented, the last frame, the one
++ * being generated and the one before it, and a spare. */
++#define KK_MFXFG_SLOTS 8
++
++/* Copies of what the MetalFX scale of a frame used: the game may reuse its
++ * own. uses counts what holds it: a command buffer, the device or a frame. */
++struct kk_mfxfg_scale {
++   mtl_texture *depth, *motion;
++   struct mtl_metalfx_params params;
++   int uses;
++};
+ 
++/* A finished image. uses is as above, and also counts the next frame, which is
++ * generated from it too. */
+ struct kk_mfxfg_slot {
+    mtl_texture *hudless;      /* the swapchain image before its HUD */
+    mtl_texture *hudless_view; /* its gamma-encoded values */
+    mtl_texture *gen;          /* the frame before it, generated */
+-   mtl_texture *depth, *motion; /* copies: the game may reuse its own */
+-   /* Frames to generate, recorded or being presented, that read the slot: its
+-    * own and the next one. */
+    int uses;
+ 
+-   /* Its own */
++   /* Set when it is submitted, if there is a frame to generate. It then holds
++    * a use of prev and scale. */
++   bool generate;
+    struct mtl_metalfx_interp_params interp;
+    uint64_t serial;
+-   int *prev_uses; /* of the slot before it */
++   struct kk_mfxfg_slot *prev;
++   struct kk_mfxfg_scale *scale;
++};
++
++/* What a command buffer has recorded. Command buffers may be recorded in any
++ * order and on any thread, so frames are put together when they are
++ * submitted. */
++struct kk_cmd_mfxfg {
++   struct kk_mfxfg_scale *scale;
++   struct kk_mfxfg_slot *slot;
++   struct kk_image *slot_image;
++   struct kk_image *target; /* the last swapchain image it has rendered to */
++   bool uses_filter_image;
+ };
+ 
+ struct kk_device_mfxfg {
+@@ -44,20 +68,17 @@ struct kk_device_mfxfg {
+    simple_mtx_t lock;
+ 
+    struct mtl_mfxfg_queue *queue;
+-   uint64_t serial;
++   struct kk_mfxfg_scale scales[KK_MFXFG_SCALES];
+    struct kk_mfxfg_slot slots[KK_MFXFG_SLOTS];
+    struct util_dynarray retired;
++   int64_t recorded_ns; /* when a scale was last recorded */
+ 
+-   /* The scale of the frame being recorded */
+-   bool scaled;
+-   struct mtl_metalfx_params params;
++   /* In submission order */
++   uint64_t serial;
++   struct kk_mfxfg_scale *scale; /* of the frame without a slot yet */
++   struct kk_mfxfg_slot *prev;   /* the last frame */
+    double dt, dt_ema;
+    int64_t last_ns;
+-   struct kk_image *target; /* the swapchain image it has rendered to */
+-
+-   unsigned next; /* slot of the frame being recorded */
+-   unsigned cur;  /* slot of the last frame */
+-   bool have_prev;
+    bool reset_pending;
+ 
+    int64_t log_ns;
+@@ -75,11 +96,16 @@ void kk_cmd_mfxfg_after_scale(struct kk_cmd_buffer *cmd, struct kk_image *depth,
+ /* Before a render pass starts. */
+ void kk_cmd_mfxfg_begin_rendering(struct kk_cmd_buffer *cmd,
+                                   const VkRenderingInfo *info);
+-/* After a barrier, outside a render pass. */
+-void kk_cmd_mfxfg_barrier(struct kk_cmd_buffer *cmd,
+-                          const VkDependencyInfo *dep);
+-/* The slot recorded for a swapchain image, or NULL. Its uses are the caller's to
+- * count down, by kk_mfxfg_release if it isn't presented. */
++/* In the command buffer submitted with the present of image. */
++void kk_cmd_mfxfg_before_present(struct kk_cmd_buffer *cmd,
++                                 struct kk_image *image);
++/* After the first submission of cmd, in submission order. */
++void kk_cmd_mfxfg_submitted(struct kk_cmd_buffer *cmd);
++/* Gives up what cmd recorded and didn't submit. */
++void kk_cmd_mfxfg_reset(struct kk_cmd_buffer *cmd);
++
++/* The slot submitted for a swapchain image, or NULL. Its uses are the caller's
++ * to count down, by kk_mfxfg_release if it isn't generated. */
+ struct kk_mfxfg_slot *kk_mfxfg_take(struct kk_device *dev,
+                                     struct kk_image *image);
+ void kk_mfxfg_release(struct kk_mfxfg_slot *slot);
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+index a302405b97c..1746901a050 100644
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -204,6 +204,7 @@ struct kk_device {
+       VkImage gen_img;
+       VkDeviceMemory gen_mem;
+       uint32_t gen_w, gen_h;
++      int gen_users; /* command buffers not submitted yet */
+    } mfx;
+ };
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_image.h b/src/kosmickrisp/vulkan/kk_image.h
+index 7f8dffa5f51..106fdb1a5d2 100644
+--- a/src/kosmickrisp/vulkan/kk_image.h
++++ b/src/kosmickrisp/vulkan/kk_image.h
+@@ -73,6 +73,12 @@ struct kk_image {
+    /* With MESA_KK_MFX_FG=1: 1 + the slot of the frame generated for the next
+     * present of this image, or 0. */
+    int mfxfg_slot;
++   /* While it is recorded for its next present: kept for a slot already, and
++    * filtered already. Read and cleared when that present is recorded. */
++   bool mfxfg_kept;
++   bool wsi_filtered;
++   /* Was presented without a PQ conversion, so it can be filtered in place. */
++   bool wsi_in_place;
+    uint8_t plane_count;
+    struct kk_image_plane planes[3];
+ };
+diff --git a/src/kosmickrisp/vulkan/kk_queue.c b/src/kosmickrisp/vulkan/kk_queue.c
+index 99bb020e91e..ab8bd94180f 100644
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -544,6 +544,8 @@ kk_queue_submit_locked(struct kk_queue *queue, struct vk_queue_submit *submit)
+ 
+       if (unlikely(dev->interp.enabled))
+          kk_cmd_interp_submitted(cmd_buffer, cmd_buffer->submitted);
++      if (unlikely(dev->mfxfg.enabled) && !cmd_buffer->submitted)
++         kk_cmd_mfxfg_submitted(cmd_buffer);
+       cmd_buffer->submitted = true;
+ 
+       if (cmd_buffer->drawable) {
+diff --git a/src/kosmickrisp/vulkan/kk_wsi.c b/src/kosmickrisp/vulkan/kk_wsi.c
+index 737bd794260..fccecfea79e 100644
+--- a/src/kosmickrisp/vulkan/kk_wsi.c
++++ b/src/kosmickrisp/vulkan/kk_wsi.c
+@@ -75,12 +75,18 @@ kk_bind_drawable_to_vkimage(VkImage vk_image, void *drawable)
+ }
+ 
+ static bool
+-kk_wsi_ensure_gen_nr_image(struct kk_device *dev, uint32_t w, uint32_t h)
++kk_wsi_ensure_gen_nr_image(struct kk_device *dev, uint32_t w, uint32_t h,
++                           bool resize)
+ {
+    if (dev->mfx.gen_img != VK_NULL_HANDLE &&
+        dev->mfx.gen_w == w && dev->mfx.gen_h == h)
+       return true;
+ 
++   /* A command buffer that isn't submitted yet may use the old one. */
++   if (dev->mfx.gen_img != VK_NULL_HANDLE &&
++       (!resize || p_atomic_read(&dev->mfx.gen_users)))
++      return false;
++
+    VkDevice vk_dev = kk_device_to_handle(dev);
+    if (dev->mfx.gen_img != VK_NULL_HANDLE) {
+       if (dev->has_queue) {
+@@ -168,80 +174,153 @@ kk_wsi_ensure_gen_nr_image(struct kk_device *dev, uint32_t w, uint32_t h)
+    return true;
+ }
+ 
++/* Blits through Open NivoANE / Color / LUTs. Returns false and does nothing if
++ * they are off or can't take the image. */
++static bool
++kk_wsi_cmd_filter(struct kk_cmd_buffer *cmd, const VkBlitImageInfo2 *blit_info,
++                  bool opaque_alpha, float pq_scale, uint64_t seq, bool resize)
++{
++   VK_FROM_HANDLE(kk_image, dst, blit_info->dstImage);
++   VkCommandBuffer vk_cmd = kk_cmd_buffer_to_handle(cmd);
++   struct kk_device *dev = kk_cmd_buffer_device(cmd);
++
++   uint64_t last_mfx = p_atomic_read(&dev->mfx.last_mfx_present_seq);
++   const bool in_place = (blit_info->srcImage == blit_info->dstImage);
++   if (!dev->mfx.nr_generic || seq <= 8 || (seq - last_mfx) <= 8 ||
++       (in_place && pq_scale > 0.0f) || blit_info->regionCount != 1 ||
++       dst->vk.extent.width < 64 || dst->vk.extent.height < 64)
++      return false;
++
++   const uint32_t w = dst->vk.extent.width;
++   const uint32_t h = dst->vk.extent.height;
++   simple_mtx_lock(&dev->mfx.lock);
++   if (kk_wsi_ensure_gen_nr_image(dev, w, h, resize)) {
++      VK_FROM_HANDLE(kk_image, gen_img, dev->mfx.gen_img);
++      gen_img->wsi_opaque_alpha = opaque_alpha;
++
++      /* Pass 1: decode/blit swapchain src -> linear FP16 intermediate. */
++      VkBlitImageInfo2 to_gen = *blit_info;
++      to_gen.dstImage = dev->mfx.gen_img;
++      to_gen.dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++      if (pq_scale > 0.0f)
++         kk_cmd_blit_image_pq_to_linear(vk_cmd, &to_gen, pq_scale);
++      else
++         kk_CmdBlitImage2(vk_cmd, &to_gen);
++
++      /* Pass 2: run Open NivoANE / Color / LUTs in place on FP16 intermediate. */
++      cs_end(cmd);
++      float pw = dev->mfx.nr_paper_white;
++      if (pq_scale > 0.0f && pw <= 1.0f)
++         pw = 2.5f;
++      struct mtl_nr_params nr_params = {
++         .paper_white = pw,
++         .strength = dev->mfx.nr_strength,
++         .pre_exposure = 1.0f,
++         .seed = (unsigned)seq,
++         .reset = !dev->mfx.last_nr_was_generic,
++         .content_width = w,
++         .content_height = h,
++      };
++      dev->mfx.last_nr_was_generic = true;
++      mtl_nr_encode(&dev->mfx.nr, dev->mtl_handle, cmd->metal.cmd_buf,
++                    gen_img->planes[0].mtl_handle, NULL, NULL,
++                    w, h, &nr_params, dev->mfx.log);
++
++      /* Pass 3: KK meta fullscreen draw from FP16 intermediate -> drawable. */
++      VkImageBlit2 from_reg = blit_info->pRegions[0];
++      from_reg.srcSubresource = from_reg.dstSubresource;
++      from_reg.srcOffsets[0] = from_reg.dstOffsets[0];
++      from_reg.srcOffsets[1] = from_reg.dstOffsets[1];
++      VkBlitImageInfo2 from_gen = *blit_info;
++      from_gen.srcImage = dev->mfx.gen_img;
++      from_gen.srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++      from_gen.pRegions = &from_reg;
++      kk_CmdBlitImage2(vk_cmd, &from_gen);
++
++      simple_mtx_unlock(&dev->mfx.lock);
++      return true;
++   }
++   simple_mtx_unlock(&dev->mfx.lock);
++   return false;
++}
++
++bool
++kk_cmd_wsi_filter_before_hud(struct kk_cmd_buffer *cmd, struct kk_image *image)
++{
++   struct kk_device *dev = kk_cmd_buffer_device(cmd);
++   if (!image->wsi_in_place)
++      return false;
++
++   const VkImageSubresourceLayers sub = {
++      .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
++      .layerCount = 1,
++   };
++   const VkOffset3D ext = {image->vk.extent.width, image->vk.extent.height, 1};
++   const VkImageBlit2 region = {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2,
++      .srcSubresource = sub,
++      .srcOffsets = {{0, 0, 0}, ext},
++      .dstSubresource = sub,
++      .dstOffsets = {{0, 0, 0}, ext},
++   };
++   const VkBlitImageInfo2 in_place = {
++      .sType = VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2,
++      .srcImage = kk_image_to_handle(image),
++      .srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++      .dstImage = kk_image_to_handle(image),
++      .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++      .regionCount = 1,
++      .pRegions = &region,
++      .filter = VK_FILTER_NEAREST,
++   };
++
++   /* The HUD may still blend with the alpha the game wrote. */
++   image->wsi_opaque_alpha = false;
++   kk_cmd_barrier(cmd, MTL_STAGE_ALL, MTL_STAGE_ALL);
++   /* Counted until cmd is submitted or reset, so a present on another thread
++    * can't replace the intermediate image. */
++   if (!cmd->mfxfg.uses_filter_image)
++      p_atomic_inc(&dev->mfx.gen_users);
++   cmd->mfxfg.uses_filter_image = true;
++   const bool filtered =
++      kk_wsi_cmd_filter(cmd, &in_place, false, 0.0f,
++                        p_atomic_read(&dev->mfx.present_seq), false);
++   if (filtered)
++      kk_cmd_barrier(cmd, MTL_STAGE_ALL, MTL_STAGE_ALL);
++   return filtered;
++}
++
+ static void
+ kk_wsi_cmd_blit_image(VkCommandBuffer vk_cmd, const VkBlitImageInfo2 *blit_info,
+                       bool opaque_alpha, float pq_scale)
+ {
+    VK_FROM_HANDLE(kk_cmd_buffer, cmd, vk_cmd);
+    VK_FROM_HANDLE(kk_image, src, blit_info->srcImage);
+-   VK_FROM_HANDLE(kk_image, dst, blit_info->dstImage);
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+ 
+    /* The blit samples the source through a view the meta path creates for
+     * itself, and that view is where the alpha gets dropped. The value is a
+-    * property of the swapchain, so it never changes for a given image. */
++    * property of the swapchain, so it never changes while a present is
++    * recorded. */
+    src->wsi_opaque_alpha = opaque_alpha;
+ 
+-   uint64_t seq = p_atomic_inc_return(&dev->mfx.present_seq);
+-   uint64_t last_mfx = p_atomic_read(&dev->mfx.last_mfx_present_seq);
++   const uint64_t seq = p_atomic_inc_return(&dev->mfx.present_seq);
+    const bool in_place = (blit_info->srcImage == blit_info->dstImage);
+-   if (dev->mfx.nr_generic && seq > 8 && (seq - last_mfx) > 8 &&
+-       !(in_place && pq_scale > 0.0f) &&
+-       blit_info->regionCount == 1 &&
+-       dst->vk.extent.width >= 64 && dst->vk.extent.height >= 64) {
+-      const uint32_t w = dst->vk.extent.width;
+-      const uint32_t h = dst->vk.extent.height;
+-      simple_mtx_lock(&dev->mfx.lock);
+-      if (kk_wsi_ensure_gen_nr_image(dev, w, h)) {
+-         VK_FROM_HANDLE(kk_image, gen_img, dev->mfx.gen_img);
+-         gen_img->wsi_opaque_alpha = opaque_alpha;
+-
+-         /* Pass 1: decode/blit swapchain src -> linear FP16 intermediate. */
+-         VkBlitImageInfo2 to_gen = *blit_info;
+-         to_gen.dstImage = dev->mfx.gen_img;
+-         to_gen.dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+-         if (pq_scale > 0.0f)
+-            kk_cmd_blit_image_pq_to_linear(vk_cmd, &to_gen, pq_scale);
+-         else
+-            kk_CmdBlitImage2(vk_cmd, &to_gen);
+-
+-         /* Pass 2: run Open NivoANE / Color / LUTs in place on FP16 intermediate. */
+-         cs_end(cmd);
+-         float pw = dev->mfx.nr_paper_white;
+-         if (pq_scale > 0.0f && pw <= 1.0f)
+-            pw = 2.5f;
+-         struct mtl_nr_params nr_params = {
+-            .paper_white = pw,
+-            .strength = dev->mfx.nr_strength,
+-            .pre_exposure = 1.0f,
+-            .seed = (unsigned)seq,
+-            .reset = !dev->mfx.last_nr_was_generic,
+-            .content_width = w,
+-            .content_height = h,
+-         };
+-         dev->mfx.last_nr_was_generic = true;
+-         mtl_nr_encode(&dev->mfx.nr, dev->mtl_handle, cmd->metal.cmd_buf,
+-                       gen_img->planes[0].mtl_handle, NULL, NULL,
+-                       w, h, &nr_params, dev->mfx.log);
+-
+-         /* Pass 3: KK meta fullscreen draw from FP16 intermediate -> drawable. */
+-         VkImageBlit2 from_reg = blit_info->pRegions[0];
+-         from_reg.srcSubresource = from_reg.dstSubresource;
+-         from_reg.srcOffsets[0] = from_reg.dstOffsets[0];
+-         from_reg.srcOffsets[1] = from_reg.dstOffsets[1];
+-         VkBlitImageInfo2 from_gen = *blit_info;
+-         from_gen.srcImage = dev->mfx.gen_img;
+-         from_gen.srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+-         from_gen.pRegions = &from_reg;
+-         kk_CmdBlitImage2(vk_cmd, &from_gen);
+-
+-         simple_mtx_unlock(&dev->mfx.lock);
+-         return;
++   const bool filtered = src->wsi_filtered;
++   src->wsi_filtered = false;
++   src->wsi_in_place = in_place && pq_scale <= 0.0f;
++
++   const bool done = !filtered && kk_wsi_cmd_filter(cmd, blit_info, opaque_alpha,
++                                                    pq_scale, seq, true);
++   if (in_place) {
++      if (unlikely(dev->mfxfg.enabled)) {
++         if (done)
++            kk_cmd_barrier(cmd, MTL_STAGE_ALL, MTL_STAGE_ALL);
++         kk_cmd_mfxfg_before_present(cmd, src);
+       }
+-      simple_mtx_unlock(&dev->mfx.lock);
++      return;
+    }
+-
+-   if (in_place)
++   if (done)
+       return;
+ 
+    if (pq_scale > 0.0f) {
+@@ -323,12 +402,16 @@ kk_mako_enqueue_present(void *mako, VkDevice device, VkImage vk_image,
+    VK_FROM_HANDLE(kk_image, image, vk_image);
+    struct kk_mfxfg_slot *slot = kk_mfxfg_take(dev, image);
+    struct mtl_mako_local_frame local = {0};
++   if (slot && !slot->generate) {
++      kk_mfxfg_release(slot);
++      slot = NULL;
++   }
+    if (slot)
+       local = (struct mtl_mako_local_frame){
+          .queue = dev->mfxfg.queue,
+          .interp = slot->interp,
+          .serial = slot->serial,
+-         .uses = {&slot->uses, slot->prev_uses},
++         .uses = {&slot->uses, &slot->prev->uses, &slot->scale->uses},
+       };
+    mtl_mako_enqueue_present((struct mtl_mako_session *)mako,
+                             dev->queue.mtl_handle,
+diff --git a/src/kosmickrisp/vulkan/kk_wsi.h b/src/kosmickrisp/vulkan/kk_wsi.h
+index fbe2dd1075a..1bd7f46f3ac 100644
+--- a/src/kosmickrisp/vulkan/kk_wsi.h
++++ b/src/kosmickrisp/vulkan/kk_wsi.h
+@@ -18,4 +18,13 @@ void kk_cmd_blit_image_pq_to_linear(VkCommandBuffer cmd,
+                                     const VkBlitImageInfo2 *blit_info,
+                                     float scale);
+ 
++struct kk_cmd_buffer;
++struct kk_image;
++
++/* Runs the filter of the present blit on a swapchain image now, outside a
++ * render pass, and returns whether it did. Its present then has to skip it:
++ * the caller sets wsi_filtered. */
++bool kk_cmd_wsi_filter_before_hud(struct kk_cmd_buffer *cmd,
++                                  struct kk_image *image);
++
+ #endif /* KK_WSI_H */
+diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
+index 3c43ea493ea..1d69ed522ee 100644
+--- a/src/vulkan/wsi/wsi_common_metal.c
++++ b/src/vulkan/wsi/wsi_common_metal.c
+@@ -744,7 +744,9 @@ wsi_cmd_blit_image_to_image(const struct wsi_swapchain *chain,
+       wsi->BeginCommandBuffer(image->blit.cmd_buffers[i], &begin_info);
+       if (metal_chain->mako_enabled) {
+          const char *nr_gen = getenv("MESA_KK_NR_GENERIC");
+-         if (nr_gen && atoi(nr_gen) && wsi->metal.cmd_blit_image) {
++         const char *mfx_fg = getenv("MESA_KK_MFX_FG");
++         if (((nr_gen && atoi(nr_gen)) || (mfx_fg && atoi(mfx_fg))) &&
++             wsi->metal.cmd_blit_image) {
+             VkImageMemoryBarrier nr_barrier = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .srcAccessMask = 0,
+-- 
+2.52.0
+

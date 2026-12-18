@@ -1,0 +1,265 @@
+From 2e340a7f4662d9c3b083a874b8c371bf814caaf9 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 23:46:22 +0300
+Subject: [PATCH 62/63] kk: frame generation warp: update the HUD history in
+ wresolve (X28 6d)
+
+wresolve already reads both frames at every output pixel, so it now
+writes the still history (into a second texture) and the 8x8 block
+marks itself, and wmask widens them after wfxmix. The pair uses the
+mask of the pair before, which covers the same places since the HUD
+doesn't move. This drops the separate full-size whist pass: about
+0.06-0.1 ms less per generated frame at 3024x1964 with the mask, the
+same picture (Enshrouded clip HUD 28.20 vs 28.18 dB). The still test
+at the output pixel runs only where it is used.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/kosmickrisp/bridge/mtl_fgwarp.m     | 54 +++++++++++++------------
+ src/kosmickrisp/bridge/mtl_fgwarp_msl.h | 52 ++++++++++++------------
+ 2 files changed, 55 insertions(+), 51 deletions(-)
+
+diff --git a/src/kosmickrisp/bridge/mtl_fgwarp.m b/src/kosmickrisp/bridge/mtl_fgwarp.m
+index 34f98f0d5a1..ed51466d201 100644
+--- a/src/kosmickrisp/bridge/mtl_fgwarp.m
++++ b/src/kosmickrisp/bridge/mtl_fgwarp.m
+@@ -27,14 +27,13 @@ enum {
+    K_FILL,
+    K_RESOLVE,
+    K_FXMIX,
+-   K_HIST,
+    K_MASK,
+    K_COUNT,
+ };
+ 
+ static const char *const fgwarp_names[K_COUNT] = {
+    "wclear", "wdilate", "wsplat", "wsplat2", "wfill", "wresolve", "wfxmix",
+-   "whist", "wmask",
++   "wmask",
+ };
+ 
+ /* Each run's constants in wp, apart by more than the 256 B constant alignment. */
+@@ -54,10 +53,12 @@ struct mtl_fgwarp {
+    MTLPixelFormat out_fmt;
+    id<MTLBuffer> key, dil, ip;
+    id<MTLTexture> tmp, fxm;
+-   /* HUD mask (6d): per pixel which of the last 8 pairs were still, 8x8
+-    * blocks with a HUD pixel, and those widened */
+-   id<MTLTexture> hs, bc, mk;
+-   bool hist_ok; /* hs holds the pairs before this one */
++   /* HUD mask (6d): per pixel which of the last 8 pairs were still (two,
++    * wresolve reads hs[hcur] and writes the other), 8x8 blocks with a HUD
++    * pixel, and those widened */
++   id<MTLTexture> hs[2], bc, mk;
++   unsigned hcur;
++   bool hist_ok; /* hs[hcur] and mk hold the pairs before this one */
+ 
+    bool warned_format;
+    /* The sizes the work memory couldn't be made for: skipped until they change */
+@@ -137,7 +138,7 @@ mtl_fgwarp_create(mtl_device *device, mtl_compiler *compiler, unsigned runs)
+ 
+       MTL4ArgumentTableDescriptor *td = [[MTL4ArgumentTableDescriptor new] autorelease];
+       td.maxBufferBindCount = 5;
+-      td.maxTextureBindCount = 8;
++      td.maxTextureBindCount = 10;
+       warp->table = [dev newArgumentTableWithDescriptor:td error:&err];
+       warp->wp = [dev newBufferWithLength:FGWARP_WP_STRIDE * runs
+                                   options:MTLResourceStorageModeShared];
+@@ -212,14 +213,15 @@ static void
+ fgwarp_free(struct mtl_fgwarp *warp, id<MTLResidencySet> set)
+ {
+    id<MTLAllocation> all[] = {warp->key, warp->dil, warp->ip, warp->tmp,
+-                              warp->fxm, warp->hs, warp->bc, warp->mk};
++                              warp->fxm, warp->hs[0], warp->hs[1], warp->bc,
++                              warp->mk};
+    for (unsigned i = 0; i < ARRAY_SIZE(all); i++) {
+       if (all[i] && set)
+          [set removeAllocation:all[i]];
+       [all[i] release];
+    }
+    warp->key = warp->dil = warp->ip = nil;
+-   warp->tmp = warp->fxm = warp->hs = warp->bc = warp->mk = nil;
++   warp->tmp = warp->fxm = warp->hs[0] = warp->hs[1] = warp->bc = warp->mk = nil;
+    warp->hist_ok = false;
+    warp->w = warp->h = warp->W = warp->H = 0;
+ }
+@@ -258,13 +260,15 @@ mtl_fgwarp_alloc(struct mtl_fgwarp *warp,
+       warp->tmp = fgwarp_texture(warp->dev, out.pixelFormat, out.width, out.height);
+       warp->fxm = fgwarp_texture(warp->dev, MTLPixelFormatR16Float,
+                                  (out.width + 7) / 8, (out.height + 7) / 8);
+-      warp->hs = fgwarp_texture(warp->dev, MTLPixelFormatR8Uint, out.width, out.height);
++      for (unsigned i = 0; i < 2; i++)
++         warp->hs[i] = fgwarp_texture(warp->dev, MTLPixelFormatR8Uint,
++                                      out.width, out.height);
+       warp->bc = fgwarp_texture(warp->dev, MTLPixelFormatR8Uint,
+                                 (out.width + 7) / 8, (out.height + 7) / 8);
+       warp->mk = fgwarp_texture(warp->dev, MTLPixelFormatR8Uint,
+                                 (out.width + 7) / 8, (out.height + 7) / 8);
+       if (!warp->key || !warp->dil || !warp->ip || !warp->tmp ||
+-          !warp->fxm || !warp->hs || !warp->bc || !warp->mk) {
++          !warp->fxm || !warp->hs[0] || !warp->hs[1] || !warp->bc || !warp->mk) {
+          mesa_logw("frame generation warp: no work memory for %lux%lu",
+                    (unsigned long)out.width, (unsigned long)out.height);
+          fgwarp_free(warp, nil);
+@@ -276,8 +280,8 @@ mtl_fgwarp_alloc(struct mtl_fgwarp *warp,
+          return false;
+       }
+       id<MTLAllocation> all[] = {warp->key, warp->dil, warp->ip,
+-                                 warp->tmp, warp->fxm, warp->hs,
+-                                 warp->bc, warp->mk, warp->wp};
++                                 warp->tmp, warp->fxm, warp->hs[0],
++                                 warp->hs[1], warp->bc, warp->mk, warp->wp};
+       for (unsigned i = 0; i < ARRAY_SIZE(all); i++)
+          [set addAllocation:all[i]];
+       [set commit];
+@@ -377,20 +381,10 @@ mtl_fgwarp_encode(struct mtl_fgwarp *warp, void *cmd_buf, unsigned run,
+        * whole groups. */
+       const MTLSize g8n = MTLSizeMake((warp->W + 7) / 8, (warp->H + 7) / 8, 1);
+       const MTLSize g8 = MTLSizeMake(8, 8, 1);
+-      [warp->table setTexture:warp->hs.gpuResourceID atIndex:6];
++      [warp->table setTexture:warp->hs[warp->hcur].gpuResourceID atIndex:6];
+       [warp->table setTexture:warp->mk.gpuResourceID atIndex:7];
+-      if (wp.t2 > 0.0f) {
+-         /* Doesn't touch the render-size buffers: runs beside them. */
+-         fgwarp_tex(warp, p->prev_color, 0);
+-         fgwarp_tex(warp, p->color, 1);
+-         [warp->table setTexture:warp->bc.gpuResourceID atIndex:5];
+-         [enc setComputePipelineState:warp->pso[K_HIST]];
+-         [enc dispatchThreadgroups:g8n threadsPerThreadgroup:g8];
+-         fgwarp_barrier(enc);
+-         [warp->table setTexture:warp->bc.gpuResourceID atIndex:0];
+-         [enc setComputePipelineState:warp->pso[K_MASK]];
+-         [enc dispatchThreads:g8n threadsPerThreadgroup:g16];
+-      }
++      [warp->table setTexture:warp->hs[warp->hcur ^ 1].gpuResourceID atIndex:8];
++      [warp->table setTexture:warp->bc.gpuResourceID atIndex:9];
+       fgwarp_barrier(enc);
+       fgwarp_buf(warp, warp->ip, 0);
+       fgwarp_tex(warp, p->prev_color, 0);
+@@ -409,6 +403,14 @@ mtl_fgwarp_encode(struct mtl_fgwarp *warp, void *cmd_buf, unsigned run,
+       fgwarp_tex(warp, p->output, 4);
+       [enc setComputePipelineState:warp->pso[K_FXMIX]];
+       [enc dispatchThreads:hi threadsPerThreadgroup:g16];
++      if (wp.t2 > 0.0f) {
++         /* The next pair's mask, after wfxmix has read this one's. */
++         fgwarp_barrier(enc);
++         [warp->table setTexture:warp->bc.gpuResourceID atIndex:0];
++         [enc setComputePipelineState:warp->pso[K_MASK]];
++         [enc dispatchThreads:g8n threadsPerThreadgroup:g16];
++         warp->hcur ^= 1;
++      }
+       [enc endEncoding];
+    }
+ }
+diff --git a/src/kosmickrisp/bridge/mtl_fgwarp_msl.h b/src/kosmickrisp/bridge/mtl_fgwarp_msl.h
+index bc010429f65..98e63e2c065 100644
+--- a/src/kosmickrisp/bridge/mtl_fgwarp_msl.h
++++ b/src/kosmickrisp/bridge/mtl_fgwarp_msl.h
+@@ -71,7 +71,9 @@ static const char mtl_fgwarp_msl[] =
+ "  return all(abs(P.read(c).rgb - C.read(c).rgb) <= t);\n"
+ "}\n"
+ "// HUD mask (WP.t2): hs holds which of the last 8 pairs a pixel was still in,\n"
+-"// mk (8x8 blocks) where a HUD pixel is within 3 blocks.\n"
++"// mk (8x8 blocks) where a HUD pixel is within 3 blocks. wresolve updates the\n"
++"// history (into a second hs) and the block marks; wmask widens them after\n"
++"// it, so the mask a pair uses is one pair old: the HUD doesn't move.\n"
+ "#define HM_NEED 6\n"
+ "inline bool hudm(texture2d<float> P, texture2d<float> C,\n"
+ "                 texture2d<uint, access::read> hs, texture2d<uint, access::read> mk,\n"
+@@ -79,25 +81,6 @@ static const char mtl_fgwarp_msl[] =
+ "  if (!mk.read(c / 8).x) return false;\n"
+ "  return popcount(hs.read(c).x) >= HM_NEED || still(P, C, c, t2);\n"
+ "}\n"
+-"kernel void whist(texture2d<float> P [[texture(0)]], texture2d<float> C [[texture(1)]],\n"
+-"                  texture2d<uint, access::write> bc [[texture(5)]],\n"
+-"                  texture2d<uint, access::read_write> hs [[texture(6)]],\n"
+-"                  constant WP &p [[buffer(1)]],\n"
+-"                  uint2 id [[thread_position_in_grid]],\n"
+-"                  uint2 tg [[threadgroup_position_in_grid]],\n"
+-"                  uint li [[thread_index_in_threadgroup]]) {\n"
+-"  threadgroup atomic_uint any;\n"
+-"  if (li == 0) atomic_store_explicit(&any, 0u, memory_order_relaxed);\n"
+-"  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+-"  if (id.x < p.W && id.y < p.H) {\n"
+-"    uint h = p.hreset ? 0u : hs.read(id).x;\n"
+-"    h = ((h << 1) | (still(P, C, id, p.st) ? 1u : 0u)) & 0xffu;\n"
+-"    hs.write(uint4(h), id);\n"
+-"    if (popcount(h) >= HM_NEED) atomic_fetch_or_explicit(&any, 1u, memory_order_relaxed);\n"
+-"  }\n"
+-"  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+-"  if (li == 0) bc.write(uint4(atomic_load_explicit(&any, memory_order_relaxed)), tg);\n"
+-"}\n"
+ "kernel void wmask(texture2d<uint, access::read> bc [[texture(0)]],\n"
+ "                  texture2d<uint, access::write> mk [[texture(7)]],\n"
+ "                  uint2 id [[thread_position_in_grid]]) {\n"
+@@ -185,14 +168,29 @@ static const char mtl_fgwarp_msl[] =
+ "                     texture2d<float, access::write> fm [[texture(5)]],\n"
+ "                     texture2d<uint, access::read> hs [[texture(6)]],\n"
+ "                     texture2d<uint, access::read> mk [[texture(7)]],\n"
++"                     texture2d<uint, access::write> hso [[texture(8)]],\n"
++"                     texture2d<uint, access::write> bc [[texture(9)]],\n"
+ "                     device const float2 *ip [[buffer(0)]], constant WP &p [[buffer(1)]],\n"
+ "                     uint2 id [[thread_position_in_grid]],\n"
+ "                     uint2 tg [[threadgroup_position_in_grid]],\n"
+ "                     uint li [[thread_index_in_threadgroup]]) {\n"
+ "  threadgroup float sw[64], sz[64];\n"
+ "  threadgroup float flat;\n"
++"  threadgroup atomic_uint anyh;\n"
+ "  constexpr sampler s(filter::linear, address::clamp_to_edge, coord::pixel);\n"
+ "  const bool live = id.x < p.W && id.y < p.H;\n"
++"  const bool sI = live && p.st > 0.0f && (p.t2 > 0.0f || p.fx < 2) && still(P, C, id, p.st);\n"
++"  const float t2 = p.hreset ? 0.0f : p.t2; // no history yet: no mask\n"
++"  if (p.t2 > 0.0f) {\n"
++"    if (li == 0) atomic_store_explicit(&anyh, 0u, memory_order_relaxed);\n"
++"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
++"    if (live) {\n"
++"      uint h = p.hreset ? 0u : hs.read(id).x;\n"
++"      h = ((h << 1) | (sI ? 1u : 0u)) & 0xffu;\n"
++"      hso.write(uint4(h), id);\n"
++"      if (popcount(h) >= HM_NEED) atomic_fetch_or_explicit(&anyh, 1u, memory_order_relaxed);\n"
++"    }\n"
++"  }\n"
+ "  float2 r = float2(p.w, p.h) / float2(p.W, p.H);\n"
+ "  float2 lo = float2(p.w - 1, p.h - 1);\n"
+ "  float2 yo = float2(min(id, uint2(p.W - 1, p.H - 1))) + 0.5f;\n"
+@@ -216,9 +214,9 @@ static const char mtl_fgwarp_msl[] =
+ "    uint2 qC = min(uint2(max(pc, 0.0f)), mx), qP = min(uint2(max(pp, 0.0f)), mx);\n"
+ "    bool sC = still(P, C, qC, p.st), sP = still(P, C, qP, p.st);\n"
+ "    bool hC = false, hP = false;\n"
+-"    if (p.t2 > 0.0f) {\n"
++"    if (t2 > 0.0f) {\n"
+ "      // and never from the HUD mask (6d part B)\n"
+-"      hC = hudm(P, C, hs, mk, qC, p.t2); hP = hudm(P, C, hs, mk, qP, p.t2);\n"
++"      hC = hudm(P, C, hs, mk, qC, t2); hP = hudm(P, C, hs, mk, qP, t2);\n"
+ "      sC = sC || hC; sP = sP || hP;\n"
+ "    }\n"
+ "    if (sC && !sP && vP) wc = 0.0f;\n"
+@@ -247,10 +245,14 @@ static const char mtl_fgwarp_msl[] =
+ "    else if (flat > 0.5f && both) out = (zP + zC) * 0.5f;\n"
+ "  }\n"
+ "  if (p.fx < 2 && p.st > 0.0f && live) {\n"
+-"    if (still(P, C, id, p.st)) out = C.read(id);\n"
+-"    else if (p.t2 > 0.0f && hudm(P, C, hs, mk, id, p.t2)) out = (P.read(id) + C.read(id)) * 0.5f;\n"
++"    if (sI) out = C.read(id);\n"
++"    else if (t2 > 0.0f && hudm(P, C, hs, mk, id, t2)) out = (P.read(id) + C.read(id)) * 0.5f;\n"
+ "  }\n"
+ "  if (live) o.write(out, id);\n"
++"  if (p.t2 > 0.0f) {\n"
++"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
++"    if (li == 0) bc.write(uint4(atomic_load_explicit(&anyh, memory_order_relaxed)), tg);\n"
++"  }\n"
+ "}\n"
+ "// Pass 5 (fx 2/3): the per-block blend weight is interpolated between block\n"
+ "// centres, so neighbouring blocks that decide differently fade over 8 pixels\n"
+@@ -271,7 +273,7 @@ static const char mtl_fgwarp_msl[] =
+ "  float4 bl = (P.sample(s, yo) + C.sample(s, yo)) * 0.5f;\n"
+ "  float3 out = mix(w.rgb, bl.rgb, f);\n"
+ "  if (p.st > 0.0f && still(P, C, id, p.st)) out = C.read(id).rgb;\n"
+-"  else if (p.t2 > 0.0f && hudm(P, C, hs, mk, id, p.t2)) out = bl.rgb;\n"
++"  else if (p.t2 > 0.0f && !p.hreset && hudm(P, C, hs, mk, id, p.t2)) out = bl.rgb;\n"
+ "  o.write(float4(out, 1.0f), id);\n"
+ "}\n";
+ 
+-- 
+2.52.0
+
