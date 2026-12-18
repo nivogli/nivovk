@@ -9,6 +9,7 @@
  */
 
 #include "mtl_mako_fg.h"
+#include "d3dm_fgwarp.h"
 
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
@@ -220,6 +221,7 @@ struct mako_job {
    mtl_mako_drawable_cb on_real_drawable;
    mtl_mako_drawable_cb on_gen_drawable;
    void *cb_ctx;
+   int fgw_slot; /* d3dm_fgw_take() + 1; 0: none */
 };
 
 struct mtl_mako_session {
@@ -250,6 +252,7 @@ struct mtl_mako_session {
    /* Live ~/nr-local/ctrl.txt polling */
    char ctrl_path[512];
    bool ctrl_active;
+   bool warp_active; /* fg on with fg_engine=warp: NivoFG (d3dm_fgwarp.m) */
    bool ctrl_force;
    ino_t ctrl_ino;
    time_t ctrl_mtime_sec;
@@ -751,6 +754,7 @@ mako_poll_ctrl(struct mtl_mako_session *s)
 
    bool fg_on = true;
    bool eng_mako = true;
+   bool eng_warp = false;
    int new_factor = s->factor;
    int new_period = s->period;
    float new_flow = s->flow;
@@ -774,8 +778,10 @@ mako_poll_ctrl(struct mtl_mako_session *s)
       if (strcmp(k, "fg") == 0)
          fg_on = !(strcmp(v, "off") == 0 || strcmp(v, "0") == 0);
       else if (strcmp(k, "fg_engine") == 0)
+      {
          eng_mako = (strcmp(v, "mako") == 0);
-      else if (strcmp(k, "mako_factor") == 0) {
+         eng_warp = (strcmp(v, "warp") == 0);
+      } else if (strcmp(k, "mako_factor") == 0) {
          int f = atoi(v);
          if (f == 2 || f == 4)
             new_factor = f;
@@ -798,6 +804,9 @@ mako_poll_ctrl(struct mtl_mako_session *s)
               (int)want_active, new_factor, new_flow, new_period);
    }
    s->ctrl_active = want_active;
+   if ((fg_on && eng_warp) != s->warp_active)
+      fprintf(stderr, "[kk-mako-fg] ctrl.txt: NivoFG %s\n", (fg_on && eng_warp) ? "on" : "off");
+   s->warp_active = fg_on && eng_warp;
    s->factor = new_factor;
    s->period = new_period;
    s->flow = new_flow;
@@ -829,6 +838,36 @@ mako_process_job(struct mtl_mako_session *s, struct mako_job *j)
       uint64_t img_sig_val = ++s->img_done_seq;
       s->img_done_val[img] = img_sig_val;
       pthread_mutex_unlock(&s->mu);
+
+      if (j->allow_fg && s->warp_active && !j->keep_drawable) {
+         struct d3dm_fgw_out o;
+         if (d3dm_fgw_frame(j->fgw_slot - 1, j->src_tex, s->kk_done_event, j->copy_ready_val,
+                            s->img_done_event, img_sig_val, &o)) {
+            pthread_mutex_lock(&s->mu);
+            if (s->img_pending[img] > 0)
+               s->img_pending[img]--;
+            pthread_mutex_unlock(&s->mu);
+            double hold = j->real_min_dur_s;
+            if (o.gen) {
+               const double hz_dt = (j->hz_dt_s > 0.002) ? j->hz_dt_s : (1.0 / 60.0);
+               hold = hz_dt * 0.80;
+               if (s->dt_ema_s > 0.0) {
+                  hold = (s->dt_ema_s / 2.0) * 0.80;
+                  if (hold < 0.003) hold = 0.003;
+                  if (hold > 0.04) hold = 0.04;
+               }
+               s->stat_gen++;
+               mako_present_one(s, j->layer, o.gen, o.gen_ev, o.gen_val,
+                                o.gen_free, o.gen_free_val, 0.0, j->on_gen_drawable, j->cb_ctx);
+            }
+            s->stat_real++;
+            mako_present_one(s, j->layer, o.real, o.real_ev, o.real_val,
+                             o.real_free, o.real_free_val, hold, j->on_real_drawable, j->cb_ctx);
+            return;
+         }
+      } else if (j->fgw_slot) {
+         d3dm_fgw_drop(j->fgw_slot - 1);
+      }
 
       bool can_fg = j->allow_fg && s->ctrl_active && mako_stream_ready_or_start_open(s);
       if (!can_fg) {
@@ -1200,8 +1239,8 @@ mtl_mako_image_busy(struct mtl_mako_session *s, uint32_t image_index)
    return need > 0 && s->img_done_event.signaledValue < need;
 }
 
-void
-mtl_mako_enqueue_present_ext(struct mtl_mako_session *s,
+static void
+mako_enqueue_present_fgw(struct mtl_mako_session *s,
                              void *queue_or_cmdbuf,
                              bool is_mtl4_queue,
                              mtl_texture *src_tex,
@@ -1213,10 +1252,14 @@ mtl_mako_enqueue_present_ext(struct mtl_mako_session *s,
                              double real_min_dur_s,
                              bool allow_fg,
                              mtl_mako_drawable_cb on_real_drawable,
-                             void *cb_ctx)
+                             void *cb_ctx,
+                             int fgw_entry)
 {
-   if (!s || !queue_or_cmdbuf || !src_tex || !ca_metal_layer)
+   if (!s || !queue_or_cmdbuf || !src_tex || !ca_metal_layer) {
+      if (fgw_entry >= 0)
+         d3dm_fgw_drop(fgw_entry);
       return;
+   }
 
    @autoreleasepool {
       uint64_t ready_val = ++s->kk_done_seq;
@@ -1233,6 +1276,8 @@ mtl_mako_enqueue_present_ext(struct mtl_mako_session *s,
          pthread_cond_wait(&s->cv_space, &s->mu);
       if (s->stopping) {
          pthread_mutex_unlock(&s->mu);
+         if (fgw_entry >= 0)
+            d3dm_fgw_drop(fgw_entry);
          return;
       }
 
@@ -1250,6 +1295,7 @@ mtl_mako_enqueue_present_ext(struct mtl_mako_session *s,
          .on_real_drawable = on_real_drawable,
          .on_gen_drawable = NULL,
          .cb_ctx = cb_ctx,
+         .fgw_slot = fgw_entry + 1,
       };
       s->tail = (s->tail + 1) % MAKO_QUEUE_CAP;
       s->count++;
@@ -1257,6 +1303,29 @@ mtl_mako_enqueue_present_ext(struct mtl_mako_session *s,
       pthread_mutex_unlock(&s->mu);
    }
 }
+
+void
+mtl_mako_enqueue_present_ext(struct mtl_mako_session *s, void *queue_or_cmdbuf, bool is_mtl4_queue,
+                             mtl_texture *src_tex, void *keep_drawable, uint32_t image_index,
+                             void *ca_metal_layer, double dt_s, double hz_dt_s, double real_min_dur_s,
+                             bool allow_fg, mtl_mako_drawable_cb on_real_drawable, void *cb_ctx)
+{
+   mako_enqueue_present_fgw(s, queue_or_cmdbuf, is_mtl4_queue, src_tex, keep_drawable, image_index,
+                            ca_metal_layer, dt_s, hz_dt_s, real_min_dur_s, allow_fg,
+                            on_real_drawable, cb_ctx, -1);
+}
+
+void
+mtl_mako_enqueue_present_nivofg(struct mtl_mako_session *s, void *queue_or_cmdbuf, bool is_mtl4_queue,
+                                mtl_texture *src_tex, uint32_t image_index, void *ca_metal_layer,
+                                double dt_s, double hz_dt_s, double real_min_dur_s, bool allow_fg,
+                                mtl_mako_drawable_cb on_real_drawable, void *cb_ctx, int fgw_entry)
+{
+   mako_enqueue_present_fgw(s, queue_or_cmdbuf, is_mtl4_queue, src_tex, NULL, image_index,
+                            ca_metal_layer, dt_s, hz_dt_s, real_min_dur_s, allow_fg,
+                            on_real_drawable, cb_ctx, fgw_entry);
+}
+
 
 void
 mtl_mako_enqueue_present(struct mtl_mako_session *s,

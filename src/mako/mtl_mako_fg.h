@@ -51,6 +51,22 @@ void mtl_mako_enqueue_present_ext(struct mtl_mako_session *session,
                                   mtl_mako_drawable_cb on_real_drawable,
                                   void *cb_ctx);
 
+/* As _ext, with NivoFG's entry for this present (d3dm_fgw_take, -1 none),
+ * which the session hands back to d3dm_fgwarp.m whatever happens. */
+void mtl_mako_enqueue_present_nivofg(struct mtl_mako_session *session,
+                                     void *queue_or_cmdbuf,
+                                     bool is_mtl4_queue,
+                                     mtl_texture *src_tex,
+                                     uint32_t image_index,
+                                     void *ca_metal_layer,
+                                     double dt_s,
+                                     double hz_dt_s,
+                                     double real_min_dur_s,
+                                     bool allow_fg,
+                                     mtl_mako_drawable_cb on_real_drawable,
+                                     void *cb_ctx,
+                                     int fgw_entry);
+
 void mtl_mako_destroy(struct mtl_mako_session *session);
 
 #endif /* MTL_MAKO_FG_H */

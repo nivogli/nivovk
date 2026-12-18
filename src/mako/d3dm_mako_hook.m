@@ -30,6 +30,7 @@
 #import <unistd.h>
 
 #include "d3dm_fg_probe.h"
+#include "d3dm_fgwarp.h"
 #include "mtl_mako_fg.h"
 
 /* Frozen FSR 4.1.2 live-frame ABI v2 (matches KosmicKrisp mtl_metalfx.m & libfsr4_kk.dylib). */
@@ -390,6 +391,10 @@ static double display_refresh_period_s(void) {
   return cached;
 }
 
+/* Panel fg_engine=warp: NivoFG (d3dm_fgwarp.m). It takes the same offscreen
+ * proxy and presenter as MAKO, so *out_mako below is "MAKO or NivoFG". */
+static bool g_want_warp = false;
+
 static void d3dm_poll_ctrl_flags(bool *out_mako, bool *out_nr, bool *out_fsr4) {
   static bool c_mako = false, c_nr = false, c_fsr4 = false;
   static uint64_t last_ns = 0;
@@ -404,6 +409,8 @@ static void d3dm_poll_ctrl_flags(bool *out_mako, bool *out_nr, bool *out_fsr4) {
   const char *p = getenv("MESA_KK_NR_CTRL");
   if (!p || !p[0]) {
     c_mako = mtl_mako_enabled();
+    g_want_warp = false;
+    d3dm_fgw_set_active(false);
     c_nr = false;
     c_fsr4 = false;
     if (out_mako) *out_mako = c_mako;
@@ -414,12 +421,14 @@ static void d3dm_poll_ctrl_flags(bool *out_mako, bool *out_nr, bool *out_fsr4) {
   FILE *fp = fopen(p, "r");
   if (!fp) {
     c_mako = false; c_nr = false; c_fsr4 = false;
+    g_want_warp = false;
+    d3dm_fgw_set_active(false);
     if (out_mako) *out_mako = false;
     if (out_nr) *out_nr = false;
     if (out_fsr4) *out_fsr4 = false;
     return;
   }
-  bool fg_on = false, eng_mako = false, ane_on = false, color_mod = false, want_fsr4 = false;
+  bool fg_on = false, eng_mako = false, eng_warp = false, ane_on = false, color_mod = false, want_fsr4 = false;
   char line[256];
   while (fgets(line, sizeof(line), fp)) {
     char *eq = strchr(line, '=');
@@ -429,7 +438,10 @@ static void d3dm_poll_ctrl_flags(bool *out_mako, bool *out_nr, bool *out_fsr4) {
     char *nl = strpbrk(v, "\r\n");
     if (nl) *nl = '\0';
     if (strcmp(line, "fg") == 0) fg_on = (strcmp(v, "on") == 0 || atoi(v) != 0);
-    else if (strcmp(line, "fg_engine") == 0) eng_mako = (strcmp(v, "mako") == 0);
+    else if (strcmp(line, "fg_engine") == 0) {
+      eng_mako = (strcmp(v, "mako") == 0);
+      eng_warp = (strcmp(v, "warp") == 0);
+    }
     else if (strcmp(line, "mode") == 0) ane_on = (strcmp(v, "on") == 0);
     else if (strcmp(line, "upscaler") == 0) want_fsr4 = (strcmp(v, "fsr4") == 0);
     else if (strcmp(line, "lut") == 0 && strcmp(v, "off") != 0 && v[0] != '\0') color_mod = true;
@@ -437,7 +449,9 @@ static void d3dm_poll_ctrl_flags(bool *out_mako, bool *out_nr, bool *out_fsr4) {
     else if (strcmp(line, "detail") == 0 && fabs(atof(v) - 1.0) > 0.01) color_mod = true;
   }
   fclose(fp);
-  c_mako = mtl_mako_enabled() && fg_on && eng_mako;
+  g_want_warp = mtl_mako_enabled() && fg_on && eng_warp;
+  d3dm_fgw_set_active(g_want_warp);
+  c_mako = mtl_mako_enabled() && fg_on && (eng_mako || eng_warp);
   const char *nrLib = getenv("MESA_KK_NR_LIB");
   const char *nrDir = getenv("MESA_KK_NR_DIR");
   c_nr = (nrLib && nrLib[0] && nrDir && nrDir[0]) && (ane_on || color_mod);
@@ -520,6 +534,7 @@ static void hook_fx4_encode(id<MTL4FXTemporalScaler> self, SEL _cmd, id<MTL4Comm
         }
         d3dm_probe_upscale(self, true, true);
         d3dm_cap_upscale(self, cb);
+        d3dm_fgw_upscale(self, cb);
         return;
       }
     }
@@ -534,6 +549,7 @@ static void hook_fx4_encode(id<MTL4FXTemporalScaler> self, SEL _cmd, id<MTL4Comm
   d3dm_probe_upscale(self, true, false);
   ((void (*)(id, SEL, id<MTL4CommandBuffer>))g_orig_fx4_encode)(self, _cmd, cb);
   d3dm_cap_upscale(self, cb);
+  d3dm_fgw_upscale(self, cb);
 }
 
 static id<MTL4FXTemporalScaler> hook_fx_new_mtl4(MTLFXTemporalScalerDescriptor *self, SEL _cmd,
@@ -1028,14 +1044,30 @@ static bool enqueue_proxy_present(void *queue_or_cb, bool is_mtl4, id drawable, 
 
   /* Hand offscreen texture to mtl_mako_fg.m (exact KosmicKrisp path: MAKO worker has
    * exclusive ownership of CAMetalLayer's real 3-drawable pool). */
-  mtl_mako_enqueue_present_ext(sess, queue_or_cb, is_mtl4,
-                               (__bridge mtl_texture *)tex,
-                               NULL,
-                               proxy.imgIdx, (__bridge void *)layer,
-                               dt_s, display_refresh_period_s(), min_dur_s, want_mako,
-                               proxy_on_real_drawable,
-                               (void *)[proxy retain]);
+  /* NivoFG: the oldest upscale not yet used belongs to this present. */
+  int fgw_entry = (want_mako && g_want_warp) ? d3dm_fgw_take() : -1;
+  mtl_mako_enqueue_present_nivofg(sess, queue_or_cb, is_mtl4,
+                                  (__bridge mtl_texture *)tex,
+                                  proxy.imgIdx, (__bridge void *)layer,
+                                  dt_s, display_refresh_period_s(), min_dur_s, want_mako,
+                                  proxy_on_real_drawable,
+                                  (void *)[proxy retain], fgw_entry);
   return true;
+}
+
+/* NivoFG: the game's commits, to know when an upscale's command buffer is
+ * on the queue (d3dm_fgw_commit signals the upscale's serial after it). */
+static IMP g_orig_q4_commit = NULL;
+static IMP g_orig_q4_commit_opt = NULL;
+
+static void hook_q4_commit(id self, SEL _cmd, id const *cbs, NSUInteger n) {
+  ((void (*)(id, SEL, id const *, NSUInteger))g_orig_q4_commit)(self, _cmd, cbs, n);
+  if (!g_nivovk_mako_internal_thread) d3dm_fgw_commit(self, cbs, n);
+}
+
+static void hook_q4_commit_opt(id self, SEL _cmd, id const *cbs, NSUInteger n, id opt) {
+  ((void (*)(id, SEL, id const *, NSUInteger, id))g_orig_q4_commit_opt)(self, _cmd, cbs, n, opt);
+  if (!g_nivovk_mako_internal_thread) d3dm_fgw_commit(self, cbs, n);
 }
 
 static void hook_q4_wait_drawable(id self, SEL _cmd, id<MTLDrawable> drawable) {
@@ -1129,6 +1161,10 @@ void nivovk_d3dm_mako_init(void) {
       id q4 = [dev newMTL4CommandQueue];
       if (q4) {
         Class q4Cls = object_getClass(q4);
+        Method mc = class_getInstanceMethod(q4Cls, @selector(commit:count:));
+        if (mc) g_orig_q4_commit = method_setImplementation(mc, (IMP)hook_q4_commit);
+        Method mco = class_getInstanceMethod(q4Cls, @selector(commit:count:options:));
+        if (mco) g_orig_q4_commit_opt = method_setImplementation(mco, (IMP)hook_q4_commit_opt);
         Method mw = class_getInstanceMethod(q4Cls, @selector(waitForDrawable:));
         if (mw) g_orig_q4_wait_drawable = method_setImplementation(mw, (IMP)hook_q4_wait_drawable);
         Method ms = class_getInstanceMethod(q4Cls, @selector(signalDrawable:));
