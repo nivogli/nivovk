@@ -5,6 +5,7 @@
 // grows and shrinks with them. Controls:
 //   - Upscaler:         MetalFX | FSR 4.1.2 (unlocked after Get FSR 4… in the Launcher)
 //   - Frame Gen:        Off | MFX 2× | ANR 2× | MAKO FG (MAKO FG by Eugenio Segala, optional download)
+//                       | NivoFG 2× (NivoVK's own frame generation, fg_engine=warp; drivers without it run MetalFX)
 //   - Open NivoANE v1.0: Off | On + Strength, Tone, GI/AO, Specular
 //   - Color & Clarity:  Saturation, Contrast, Detail (+ Reset)
 //   - LUT (.cube):      Picker + Open Folder + Strength
@@ -305,6 +306,7 @@
   if (!fgOn) [popFg selectItemAtIndex:0];
   else if ([fgEngVal isEqualToString:@"mako"] && hasMako) [popFg selectItemAtIndex:3];
   else if ([fgEngVal isEqualToString:@"anr"] && hasAnr) [popFg selectItemAtIndex:2];
+  else if ([fgEngVal isEqualToString:@"warp"]) [popFg selectItemAtIndex:4];
   else [popFg selectItemAtIndex:1];
   [self updateLabels];
   loading = NO;
@@ -321,6 +323,7 @@
   NSString *fgEng = @"metalfx";
   if (popFg.indexOfSelectedItem == 3 && hasMako) fgEng = @"mako";
   else if (popFg.indexOfSelectedItem == 2 && hasAnr) fgEng = @"anr";
+  else if (popFg.indexOfSelectedItem == 4) fgEng = @"warp";
   NSString *upscaler = (segUpscaler.selectedSegment == 1 && hasFsr4) ? @"fsr4" : @"metalfx";
   NSInteger li = popLut.indexOfSelectedItem;
   NSString *lval = (li >= 0 && li < (NSInteger)lutNames.count) ? lutNames[li] : @"off";
@@ -513,9 +516,11 @@
   // Performance
   segUpscaler = [self segments:@[@"MetalFX", @"FSR 4"]];
   segUpscaler.toolTip = hasFsr4 ? nil : @"Download FSR 4 in the NivoVK Launcher: Settings, Add-ons.";
-  popFg = [self popup:@[@"Off", @"MetalFX 2×", hasAnr ? @"ANR 2×" : @"ANR 2× (not installed)", hasMako ? @"MAKO" : @"MAKO (not installed)"]];
+  popFg = [self popup:@[@"Off", @"MetalFX 2×", hasAnr ? @"ANR 2×" : @"ANR 2× (not installed)", hasMako ? @"MAKO" : @"MAKO (not installed)",
+                        @"NivoFG 2×"]];
   [popFg itemAtIndex:2].enabled = hasAnr;
   [popFg itemAtIndex:3].enabled = hasMako;
+  [popFg itemAtIndex:4].toolTip = @"NivoFG: NivoVK's own frame generation, the cheapest on the GPU. Drivers that don't have it run MetalFX 2× instead.";
   popFg.toolTip = hasMako ? @"MAKO FG is by Eugenio Segala. Turn it on for the game in the Launcher before you press Play."
                           : @"Download MAKO FG in the NivoVK Launcher: Settings, Add-ons.";
   segMakoFactor = [self segments:@[@"2×", @"4×"]];
