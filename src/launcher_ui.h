@@ -54,7 +54,7 @@ static NSString *nivoSteamArtPath(NSString *appid, NSString *name) {
   return nil;
 }
 
-static NSToolbarItemIdentifier const kTbSteam = @"steam", kTbPanel = @"panel", kTbStop = @"stop", kTbSupport = @"support";
+static NSToolbarItemIdentifier const kTbSteam = @"steam", kTbPanel = @"panel", kTbStop = @"stop", kTbSupport = @"support", kTbSettings = @"settings";
 
 @interface NivoLauncherApp : NSObject <NSApplicationDelegate, NSTableViewDataSource, NSTableViewDelegate,
                                        NSToolbarDelegate, NSTextFieldDelegate, NSMenuItemValidation, NSToolbarItemValidation> {
@@ -1214,7 +1214,7 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
 - (NSArray *)toolbarDefaultItemIdentifiers:(NSToolbar *)t {
   (void)t;
   return @[NSToolbarFlexibleSpaceItemIdentifier, NSToolbarToggleSidebarItemIdentifier, NSToolbarSidebarTrackingSeparatorItemIdentifier,
-           NSToolbarFlexibleSpaceItemIdentifier, kTbSteam, kTbPanel, kTbStop, kTbSupport];
+           NSToolbarFlexibleSpaceItemIdentifier, kTbSteam, kTbPanel, kTbSettings, kTbStop, kTbSupport];
 }
 - (NSArray *)toolbarAllowedItemIdentifiers:(NSToolbar *)t { return [self toolbarDefaultItemIdentifiers:t]; }
 
@@ -1228,10 +1228,14 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
     i.toolTip = @"Open Steam to download, update or sign in";
     i.action = @selector(onLaunchSteam:);
   } else if ([k isEqualToString:kTbPanel]) {
-    i.label = @"Control Panel";
-    i.image = nuiSymbol(@"slider.horizontal.3", @"Control Panel");
+    i.label = i.title = @"Control Panel";
     i.toolTip = @"Open the control panel for upscaling, frame generation and colour";
     i.action = @selector(onOpenPanel:);
+  } else if ([k isEqualToString:kTbSettings]) {
+    i.label = @"Settings";
+    i.image = nuiSymbol(@"gearshape", @"Settings");
+    i.toolTip = @"NivoVK settings: Steam, add-ons and updates";
+    i.action = @selector(onSettings:);
   } else if ([k isEqualToString:kTbSupport]) {
     i.label = @"Support";
     i.image = nuiSymbol(@"heart", @"Support NivoVK on Ko-fi");
