@@ -4,9 +4,18 @@
 
 # NivoVK — Vulkan Gaming on Apple Silicon (Metal 4)
 
-**NivoVK** is an open-source, Homebrew-distributed launcher and live control panel for running Windows **Vulkan and DX12/DX11** games on Apple Silicon Macs using **KosmicKrisp**, **Mach9 Wine** (**FEX** or optional Apple **CrossArchitecture**), **MetalFX**, **Open NivoANE v1.0**, optional **D3DMetal 4** (via Apple's newest **GPTK 4** BYO DMG), and optional **FSR 4.1.2** and **MAKO FG** (1-click downloads).
+<p align="center"><a href="https://ko-fi.com/nivogli"><img src="https://img.shields.io/badge/Support%20NivoVK-Ko--fi-FF5E5B?logo=ko-fi&logoColor=white" alt="Support NivoVK on Ko-fi"></a></p>
 
-> **Status: `v0.4.1`**
+**NivoVK** is an open-source, Homebrew-distributed launcher and live control panel for running Windows **Vulkan and DX12/DX11** games on Apple Silicon Macs using **KosmicKrisp**, **Mach9 Wine** (**FEX** or optional Apple **CrossArchitecture**), **MetalFX**, **Open NivoANE v1.0**, optional **D3DMetal 4** (via Apple's newest **GPTK 4** BYO DMG), **NivoFG 2×** (NivoVK's own frame generation), and optional **FSR 4.1.2** and **MAKO FG** (1-click downloads).
+
+> **Status: `v0.4.5`**
+> **What’s new in `v0.4.5`:**
+> - **NivoFG 2×, NivoVK's own frame generation:** a new **Frame gen** choice in the control panel. It uses the game's depth and motion to place each generated frame, and costs about 1.5 ms of GPU time per generated frame at 3024×1964 on an M5 Pro, much less than the other frame generators. It works in Vulkan games on KosmicKrisp and in DX12 games on D3DMetal 4 when the game's DLSS is on. It's open source (Apache-2.0) like the rest of NivoVK. Tested in Path of Exile 2 (Vulkan and DX12) and Enshrouded.
+> - **Open NivoANE in Path of Exile 2 on Vulkan:** it was skipped on every frame there, because the game's image uses a packed HDR format. It now runs.
+> - **Steam's black window (issue #2):** before each Steam start the Launcher turns Steam's GPU web-view setting back on if it was turned off, and ignores `-cef-disable-gpu` in a game's launch options. **Settings → Steam → Reinstall…** (or `nivovk reinstall-steam`) puts a fresh Steam in place and keeps your installed games, their settings and saves, and your library folders.
+> - **Force Quit:** the Launcher's Stop button is now called **Force Quit** and says that unsaved game progress is lost.
+> - **ANR 2×** is no longer in the panel's frame gen list. ANR is Apex Compute's add-on and has no open-source licence.
+>
 > **What’s new in `v0.4.1`:**
 > - **Enshrouded starts again:** it crashed a second or two after launch when DLSS was on. NivoVK told the game that NVIDIA Reflex 2 was available, but didn't list the display modes the game then asked for.
 > - **Fewer repeated shader compiles:** all games share the driver's shader cache, and its limit is now 4 GB instead of 1 GB, so they no longer push out each other's shaders as quickly. To use another limit, set `MESA_SHADER_CACHE_MAX_SIZE` yourself.
@@ -22,6 +31,8 @@
 > - **Driver fixes:** shader results with 8 and 16-bit shifts and NaNs, and graphics shaders that could be mixed up in the pipeline cache.
 > - **Open NivoANE on D3DMetal 4 without MAKO FG:** runs directly on the game's image when macOS allows it, and no longer reuses or frees memory the GPU is still working on. Tested in Path of Exile 2 (DX12, SDR); HDR is not tested yet.
 >
+<details><summary>Older release notes (v0.3.0 – v0.3.2)</summary>
+
 > **What’s new in `v0.3.2`:**
 > - **Full NivoVK stack on D3DMetal 4 (DX12/DX11) & DXMT (DX10/11):** Standalone Apache-2.0 Metal 4 interposer (`libnivovk_d3dm_mako.dylib`) adds **MAKO FG 2×/4×** (offscreen proxy drawable ring), **Open NivoANE v1.0 + Color/Clarity/LUTs** (SDR + HDR10 PQ + scRGB FP16), and **FSR 4.1.2** (via `MTL4FXTemporalScaler` hook) on top of Apple's D3DMetal 4 + MetalFX DLSS translation — verified live together in Path of Exile 2 DX12.
 > - **D3DMetal 4 NVIDIA DLSS & Reflex unlocking:** Automatically configures `D3DM_MTL4=1`, `D3DM_ENABLE_METALFX=1`, and Apple's `nvngx.dll` + `nvapi64.dll` in the prefix when launching with **D3DMetal 4 + DLSS Hook**, and cleans them up when switching back to Vulkan/DXMT.
@@ -39,6 +50,9 @@
 > - **Built-in Update Checker:** Optional 24-hour auto-check plus a single **Check Updates / Update / Update Wine** button (`nivovk check-update`).
 > - **Streamline DLSS support:** Clean-room Apache-2.0 `nvapi64.dll` and Vulkan `VK_NV_low_latency`/`VK_NV_low_latency2` stubs for Streamline DLSS games (verified in Path of Exile 2).
 >
+
+</details>
+
 > **Updating from an older version:** Run `brew update && brew upgrade nivovk` (or click **Check Updates → Update** in the Launcher). Your Wine prefix, Steam games, saves, settings, FSR 4, MAKO FG, and LUTs in `~/Library/Application Support/NivoVK/` stay untouched.
 
 > **Why Homebrew (no `.app` bundle)?**
@@ -99,7 +113,12 @@ Do not use sudo and do not modify any existing CrossOver bottles or Steam instal
 ## What’s Included
 
 ### 1. Launcher (`nivovk`)
-Native macOS app that follows your light or dark appearance, plus a CLI (`nivovk setup | doctor | steam | play <appid> | check-update | get-fsr4 | get-mako | remove-mako | import-gptk4 <dmg> | panel | dlss <on|off>`):
+<p align="center">
+  <img src="assets/screenshots/launcher.png" alt="NivoVK Launcher" width="62%">
+  <img src="assets/screenshots/settings.png" alt="NivoVK Settings" width="36%">
+</p>
+
+Native macOS app that follows your light or dark appearance, plus a CLI (`nivovk setup | doctor | steam | play <appid> | check-update | get-fsr4 | get-mako | remove-mako | import-gptk4 <dmg> | reinstall-steam | panel | dlss <on|off>`):
 - **Isolated Steam Prefix:** Creates a clean Wine prefix at `~/Library/Application Support/NivoVK/prefix/` (never touches CrossOver bottles or existing Steam installs).
 - **Auto-Detected Game Library:** Scans `steamapps/appmanifest_*.acf` and `libraryfolders.vdf` (automatically finds games on external SSDs too).
 - **Display (per game):** `Full Retina resolution`, `HDR`, and the `Performance overlay` (`Off` | `FPS` | `Full`; `Shift+F9` toggles it in the game).
@@ -111,18 +130,20 @@ Native macOS app that follows your light or dark appearance, plus a CLI (`nivovk
   - **Shader compiler:** `Standard (MSL)` (default) | `Fast (AIR)` *(experimental, shorter first loads)*
   - **Processor translation:** `FEX` (default) | `CrossArch` *(after GPTK 4 import)*
   - **Launch arguments**
-- **Settings (`⌘,`):** the FSR 4, MAKO FG and Game Porting Toolkit 4 add-ons, and the daily update check. While an add-on is missing or older than the version this NivoVK uses, the Launcher offers it when it opens; **Don't show this again** turns that off until a newer version of an add-on you have comes out.
+- **Settings (`⌘,`):** the FSR 4, MAKO FG and Game Porting Toolkit 4 add-ons, the daily update check, and **Steam → Reinstall…** for a Steam that stays black or won't start. While an add-on is missing or older than the version this NivoVK uses, the Launcher offers it when it opens; **Don't show this again** turns that off until a newer version of an add-on you have comes out.
 
 ### 2. Live Control Panel (`nivovk-panel`)
+<p align="center"><img src="assets/screenshots/panel.png" alt="NivoVK control panel with NivoFG 2× and NivoANE" width="320"></p>
+
 Small floating window that stays above the game, shows which game it controls, and hides options that don't apply. Double-click a slider to reset it.
 - **Upscaler:** `MetalFX` | `FSR 4`
-- **Frame gen:** `Off` | `MetalFX 2×` | **`MAKO`** *(with `Frames` `2×`/`4×`, `Motion detail` `50%`/`80%`/`100%` and `Mode` `Quality`/`Balanced`/`Performance`/`Extra Performance`; default `2× · 100% · Quality`)*
+- **Frame gen:** `Off` | `MetalFX 2×` | **`MAKO`** | **`NivoFG 2×`** *(NivoVK's own; Vulkan games, and DX12 games on D3DMetal 4 with DLSS on)* *(MAKO with `Frames` `2×`/`4×`, `Motion detail` `50%`/`80%`/`100%` and `Mode` `Quality`/`Balanced`/`Performance`/`Extra Performance`; default `2× · 100% · Quality`)*
 - **Open NivoANE v1.0:** on/off + `Strength`, `Tone`, `Shading` (GI and AO), `Highlights` (specular). It runs **100% on the idle Apple Neural Engine** at near-zero GPU cost ([read how it works & how to build on it →](docs/OPEN_NIVOANE_ARCHITECTURE.md))
 - **Picture:** `Saturation`, `Contrast`, `Detail`
 - **LUTs (`.cube`):** picker, `LUT strength` and a button that opens `~/Library/Application Support/NivoVK/luts/`
 
 ## How the DLSS option works
-With **DLSS upscaling** turned on, the game's DLSS calls are answered by NivoVK's own open-source NGX stand-in (`dlss/ngxcore/ngxcore.c`), which hands the frame to MetalFX, FSR 4 or ANR. No NVIDIA software is used or shipped.
+With **DLSS upscaling** turned on, the game's DLSS calls are answered by NivoVK's own open-source NGX stand-in (`dlss/ngxcore/ngxcore.c`), which hands the frame to MetalFX or FSR 4. No NVIDIA software is used or shipped.
 
 The game only loads a stand-in that carries a trusted code signature, so on the first DLSS launch NivoVK:
 1. Creates a **signing certificate on your Mac** (`~/Library/Application Support/NivoVK/dlss/sign/`). The root key is deleted right after use, and nothing is downloaded or uploaded.
@@ -190,7 +211,6 @@ Open **Settings → Add-ons** in the Launcher and get **FSR 4** (or run `nivovk 
 
 > **Licence note (FSR 4):** NivoVK does not bundle or host FSR 4, and its Apache-2.0 licence does not cover it. The download comes straight from omniscale's release on your click. The model data in it is AMD's, as that project ships it. omniscale has no licence file for the project as a whole; its FSR parts carry AMD's MIT licence text in [`third_party/fsr411`](https://github.com/mfxswitch/omniscale/tree/crossover-v4.8.3/third_party/fsr411).
 
-**ANR 2×** (Apex Compute's frame generation add-on, github.com/apex-compute/ANR, no open-source licence) is no longer in the control panel's frame gen list.
 
 > **Why no BYO DLSS 5 DLL?** Heavy Tensor-Core neural-rendering models have a huge GPU performance cost on Apple Silicon, and distilling them to smaller models loses quality while still taxing the GPU. That’s why NivoVK uses **Open NivoANE v1.0** — built from scratch for the idle Apple Neural Engine at near-zero GPU cost ([details →](docs/OPEN_NIVOANE_ARCHITECTURE.md)).
 
@@ -200,8 +220,8 @@ Open **Settings → Add-ons** in the Launcher and get **FSR 4** (or run `nivovk 
 
 | Game | API | Status | Notes |
 |---|---|---|---|
-| **Enshrouded** | Vulkan | Verified | Full KosmicKrisp + MetalFX / FSR 4.1.2 + MAKO FG 2×/4× + Open NivoANE v1.0 (FEX & CrossArch) |
-| **Path of Exile 2** | Vulkan & DX12 | Verified | Vulkan: DLSS (Streamline) → MetalFX + HDR + MAKO FG. DX12: D3DMetal 4 + CrossArch (BYO GPTK 4) | 
+| **Enshrouded** | Vulkan | Verified | Full KosmicKrisp + MetalFX / FSR 4.1.2 + MAKO FG 2×/4× or NivoFG 2× + Open NivoANE v1.0 (FEX & CrossArch) |
+| **Path of Exile 2** | Vulkan & DX12 | Verified | Vulkan: DLSS (Streamline) → MetalFX + HDR + MAKO FG or NivoFG 2× + Open NivoANE. DX12: D3DMetal 4 + CrossArch (BYO GPTK 4) + NivoFG 2× (with DLSS on) | 
 | **Windrose** | DX12 | Verified | DX12: D3DMetal 4 + CrossArch (BYO GPTK 4) + MAKO FG + Open NivoANE + FSR 4.1.2 |
 
 *Tested another Vulkan game on NivoVK? Open an issue or discussion to add it to the table.*
@@ -210,6 +230,7 @@ Open **Settings → Add-ons** in the Launcher and get **FSR 4** (or run `nivovk 
 
 ## Troubleshooting & Uninstall
 - **First launch & shader caching:** The first time you load into a game (or enter a new zone), KosmicKrisp compiles and caches Vulkan → Metal shaders on the fly. Depending on the game, this first load can take **1–5 minutes** with high CPU usage — this is normal. Subsequent launches and zones load much faster from the local shader cache.
+- **Steam window stays black or Steam won't start:** NivoVK turns Steam's GPU web views back on before each start. If it still happens, use **Settings → Steam → Reinstall…**; your games, their settings and saves stay.
 - **Health check:** Run `nivovk doctor` to inspect macOS version, Apple GPU model, KosmicKrisp ICD, Mach9 Wine, Open NivoANE v1.0, the DLSS stand-in, and detected Steam games.
 - **Toggle Metal HUD in-game:** Press `Shift+F9` (when **Performance overlay** is `FPS` or `Full` in the Launcher).
 - **User data location:** Everything lives in `~/Library/Application Support/NivoVK/` (`prefix/`, `config.json`, `ctrl.txt`, `luts/`, `fsr4/`).
@@ -222,7 +243,7 @@ Open **Settings → Add-ons** in the Launcher and get **FSR 4** (or run `nivovk 
 ---
 
 ## Credits, Licenses & Clean-Room Provenance
-- **NivoVK Launcher, Panel, Open NivoANE runtime and DLSS stand-in** (`nvngx.dll`, Vulkan layer, `ngxtrust.exe`): Apache-2.0 (`Copyright 2026 Sercan Firat, Nivogli`). The stand-in is NivoVK's own code; no NVIDIA code or SDK file is included.
+- **NivoVK Launcher, Panel, NivoFG 2×, Open NivoANE runtime and DLSS stand-in** (`nvngx.dll`, Vulkan layer, `ngxtrust.exe`): Apache-2.0 (`Copyright 2026 Sercan Firat, Nivogli`). The stand-in is NivoVK's own code; no NVIDIA code or SDK file is included.
 - **Open NivoANE v1.0 model:** CC0 1.0 (full text in `share/nivovk/models/open-nivoane-v1/LICENSE-CC0.txt`). A 100% clean-room neural model trained exclusively on synthetic Blender 5.3 EEVEE Next + Cycles scenes built from CC0 Poly Haven PBR assets (zero game frames or proprietary assets).
 - **`.cube` LUTs:** CC0 1.0, generated by `scripts/gen_luts.py`.
 - **KosmicKrisp:** built from Mesa (upstream `main` plus open merge requests and NivoVK patches). The patches and the base commit are in [`mesa-patches/`](mesa-patches/). Mostly MIT; the licence texts ship in `share/nivovk/runtime/licenses/`.
