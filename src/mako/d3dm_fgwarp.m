@@ -29,7 +29,7 @@
 #include "d3dm_fgwarp.h"
 #include "../fgwarp/mtl_fgwarp.h"
 
-#define FGW_RING 4
+#define FGW_RING 6
 #define FGW_FIFO 8
 #define FGW_RUNS 3
 
