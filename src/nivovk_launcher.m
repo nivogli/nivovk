@@ -2200,6 +2200,8 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
   if ([profile[@"mako_fg"] boolValue] && makoHost) {
     if (nivoEnsureMakoAgent(makoHost)) {
       env[@"MESA_KK_MAKO_FG"] = @"1";
+      // NivoFG 2x in KosmicKrisp (panel fg_engine=warp) runs on the same frame generation path.
+      if (!getenv("MESA_KK_MFX_FG")) env[@"MESA_KK_MFX_FG"] = @"1";
       env[@"MESA_KK_MAKO_SERVICE"] = kMakoServiceName;
       if (getenv("NIVOVK_DEBUG")) env[@"MESA_KK_MAKO_LOG"] = @"1";
       env[@"NIVOVK_MAKO_HOST"] = makoHost;
