@@ -11,6 +11,12 @@
  * Diagnostic only: the depth and motion copies are encoded into the game's
  * own command buffer after the upscale, the colour copy on the game's queue
  * just before the present. No image is changed.
+ *
+ * Pairing: the upscale runs on another thread than the present and can come
+ * one frame early. A clip starts only after 10 presents in a row that each
+ * had exactly one upscale since the last, then pairs upscales and presents
+ * first in, first out; a present with no upscale waiting, or a third
+ * upscale waiting, drops the clip.
  */
 
 #import <Metal/Metal.h>
@@ -44,11 +50,12 @@ static struct {
    pthread_mutex_t mu;
    bool on;
    char dir[900];
-   int state; /* 0 idle, 1 recording, 2 writing */
+   int state; /* 0 idle, 3 armed (waiting for steady pairing), 1 recording, 2 writing */
    char clip[256];
-   unsigned n;   /* frames whose colour copy is encoded */
-   bool pending; /* frame n's upscale copies are encoded, its present not yet */
-   unsigned missed_double_up, missed_no_up;
+   unsigned n;    /* frames whose colour copy is encoded */
+   unsigned up_n; /* frames whose depth and motion copies are encoded */
+   unsigned up_since, streak; /* upscales since the last present; presents in a row with one */
+   unsigned ahead; /* times two upscales were waiting */
    uint32_t rw0, rh0, cw0, ch0;
    struct cap_frame f[CAP_N];
    id<MTLDevice> dev;
@@ -121,7 +128,6 @@ static void cap_abort(const char *why)
 {
    fprintf(stderr, "[nivovk-fgcap] %s: clip %s dropped\n", why, C.clip);
    C.state = 0;
-   C.pending = false;
 }
 
 static void cap_poll_go(void)
@@ -160,12 +166,8 @@ static void cap_poll_go(void)
       fprintf(stderr, "[nivovk-fgcap] cannot create %s\n", path);
       return;
    }
-   C.state = 1;
-   C.n = 0;
-   C.pending = false;
-   C.missed_double_up = C.missed_no_up = 0;
-   C.ev_base = C.ev ? C.ev.signaledValue : 0;
-   fprintf(stderr, "[nivovk-fgcap] recording %s\n", C.clip);
+   C.state = 3;
+   fprintf(stderr, "[nivovk-fgcap] armed %s\n", C.clip);
 }
 
 void d3dm_cap_upscale(id scaler, id cmdbuf)
@@ -173,7 +175,13 @@ void d3dm_cap_upscale(id scaler, id cmdbuf)
    if (!C.on || !cmdbuf)
       return;
    pthread_mutex_lock(&C.mu);
-   if (C.state != 1 || C.n >= CAP_N) {
+   C.up_since++;
+   if (C.state != 1 || C.up_n >= CAP_N) {
+      pthread_mutex_unlock(&C.mu);
+      return;
+   }
+   if (C.up_n - C.n >= 2) {
+      cap_abort("three upscales waiting for presents");
       pthread_mutex_unlock(&C.mu);
       return;
    }
@@ -194,7 +202,7 @@ void d3dm_cap_upscale(id scaler, id cmdbuf)
       pthread_mutex_unlock(&C.mu);
       return;
    }
-   if (C.n == 0) {
+   if (C.up_n == 0) {
       C.rw0 = rw;
       C.rh0 = rh;
    } else if (rw != C.rw0 || rh != C.rh0) {
@@ -202,9 +210,9 @@ void d3dm_cap_upscale(id scaler, id cmdbuf)
       pthread_mutex_unlock(&C.mu);
       return;
    }
-   if (C.pending)
-      C.missed_double_up++; /* two upscales before one present: keep the later */
-   struct cap_frame *f = &C.f[C.n];
+   if (C.up_n > C.n)
+      C.ahead++;
+   struct cap_frame *f = &C.f[C.up_n];
    size_t len = (size_t)rw * rh * 4;
    if (!cap_buffer(&f->dep, len) || !cap_buffer(&f->mot, len)) {
       cap_abort("out of memory");
@@ -239,7 +247,7 @@ destinationBytesPerRow:rw * 4 destinationBytesPerImage:len
    /* The game's later work (the next frame's depth clear) waits for the copies. */
    [ce barrierAfterStages:MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:MTL4VisibilityOptionDevice];
    [ce endEncoding];
-   C.pending = true;
+   C.up_n++;
    pthread_mutex_unlock(&C.mu);
 }
 
@@ -320,8 +328,7 @@ static void *cap_writer(void *arg)
    if (m) {
       const struct cap_frame *f0 = &C.f[0];
       fprintf(m, "{\n  \"clip\": \"%s\",\n  \"frames_wanted\": %d,\n  \"source\": \"nivovk-d3dm\",\n", C.clip, CAP_N);
-      fprintf(m, "  \"missed\": {\"double_upscale\": %u, \"present_without_upscale\": %u},\n",
-              C.missed_double_up, C.missed_no_up);
+      fprintf(m, "  \"pairing\": {\"upscale_one_frame_early\": %u},\n", C.ahead);
       fprintf(m, "  \"parts\": {\n");
       fprintf(m, "    \"hud\": {\"format\": \"PIPE_FORMAT_B8G8R8A8_UNORM\", \"width\": %u, \"height\": %u, \"bytes_per_pixel\": 4, "
                  "\"note\": \"the presented drawable, converted from MTLPixelFormat %lu\"},\n",
@@ -349,8 +356,8 @@ static void *cap_writer(void *arg)
    } else {
       ok = false;
    }
-   fprintf(stderr, "[nivovk-fgcap] %s %s (missed: double upscale %u, present without upscale %u)\n",
-           ok ? "wrote" : "FAILED to write", C.clip, C.missed_double_up, C.missed_no_up);
+   fprintf(stderr, "[nivovk-fgcap] %s %s (upscale one frame early %u times)\n",
+           ok ? "wrote" : "FAILED to write", C.clip, C.ahead);
    pthread_mutex_lock(&C.mu);
    C.state = 0;
    pthread_mutex_unlock(&C.mu);
@@ -362,15 +369,25 @@ void d3dm_cap_present(id queue, id<MTLDrawable> drawable)
    if (!C.on || !queue || ![drawable conformsToProtocol:@protocol(CAMetalDrawable)])
       return;
    pthread_mutex_lock(&C.mu);
+   C.streak = C.up_since == 1 ? C.streak + 1 : 0;
+   C.up_since = 0;
    if (C.state == 0)
       cap_poll_go();
+   if (C.state == 3 && C.streak >= 10) {
+      /* Recording starts with the next upscale. */
+      C.state = 1;
+      C.n = C.up_n = C.ahead = 0;
+      C.ev_base = C.ev ? C.ev.signaledValue : 0;
+      fprintf(stderr, "[nivovk-fgcap] recording %s\n", C.clip);
+      pthread_mutex_unlock(&C.mu);
+      return;
+   }
    if (C.state != 1) {
       pthread_mutex_unlock(&C.mu);
       return;
    }
-   if (!C.pending) {
-      /* Only frames with an upscale before them; the clip waits for the next. */
-      C.missed_no_up++;
+   if (C.up_n == C.n) {
+      cap_abort("a present without its upscale");
       pthread_mutex_unlock(&C.mu);
       return;
    }
@@ -450,7 +467,6 @@ destinationBytesPerRow:cw * 4 destinationBytesPerImage:len options:MTLBlitOption
    f->ch = ch;
    f->cfmt = pf;
    f->pr_ns = cap_ns();
-   C.pending = false;
    C.n++;
    if (C.n == CAP_N) {
       C.state = 2;
