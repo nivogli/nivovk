@@ -519,6 +519,7 @@ static void hook_fx4_encode(id<MTL4FXTemporalScaler> self, SEL _cmd, id<MTL4Comm
           fprintf(stderr, "[nivovk-d3dm-fsr4] FSR 4.1.2 active on D3DMetal 4 (%ux%u -> %ux%u)\n", rw, rh, uw, uh);
         }
         d3dm_probe_upscale(self, true, true);
+        d3dm_cap_upscale(self, cb);
         return;
       }
     }
@@ -532,6 +533,7 @@ static void hook_fx4_encode(id<MTL4FXTemporalScaler> self, SEL _cmd, id<MTL4Comm
   }
   d3dm_probe_upscale(self, true, false);
   ((void (*)(id, SEL, id<MTL4CommandBuffer>))g_orig_fx4_encode)(self, _cmd, cb);
+  d3dm_cap_upscale(self, cb);
 }
 
 static id<MTL4FXTemporalScaler> hook_fx_new_mtl4(MTLFXTemporalScalerDescriptor *self, SEL _cmd,
@@ -1075,6 +1077,7 @@ static void hook_q4_signal_drawable(id self, SEL _cmd, id<MTLDrawable> drawable)
       }
     }
   }
+  if (!g_nivovk_mako_internal_thread) d3dm_cap_present(self, drawable);
   ((void (*)(id, SEL, id<MTLDrawable>))g_orig_q4_signal_drawable)(self, _cmd, drawable);
 }
 
@@ -1098,7 +1101,8 @@ void nivovk_d3dm_mako_init(void) {
   const char *fsrEnv = getenv("MESA_KK_FSR4");
   bool fsrAvail = (fsrEnv && fsrEnv[0] && strcmp(fsrEnv, "0") != 0);
   const char *probeEnv = getenv("NIVOVK_FG_PROBE");
-  bool probe = probeEnv && probeEnv[0] && strcmp(probeEnv, "0") != 0;
+  const char *capEnv = getenv("NIVOVK_FG_CAPTURE");
+  bool probe = (probeEnv && probeEnv[0] && strcmp(probeEnv, "0") != 0) || (capEnv && capEnv[0]);
   if (!mtl_mako_enabled() && !nrAvail && !fsrAvail && !probe) return;
   pthread_mutex_lock(&g_mu);
   if (g_hooked) {
@@ -1154,6 +1158,7 @@ void nivovk_d3dm_mako_init(void) {
     }
     [dev release];
     d3dm_probe_init();
+    d3dm_cap_init();
 
     fprintf(stderr, "[nivovk-d3dm-mako] proxy-ring active: Metal4=%s Metal3=%s\n", q4Name, cb3Name);
   }
