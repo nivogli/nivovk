@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="en">
+<!-- Copyright 2026 Sercan Firat, Nivogli. Apache-2.0 -->
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>NivoVK</title>
+<meta name="description" content="Windows games on Apple silicon. A free, open-source launcher with its own frame generation.">
+<meta property="og:title" content="NivoVK">
+<meta property="og:description" content="Windows games on Apple silicon. Free and open source.">
+<meta property="og:image" content="https://nivogli.github.io/nivovk/poster.jpg">
+<meta name="theme-color" content="#ffffff">
+<link rel="icon" href="icon.png">
+<style>
+:root{color-scheme:light;--ink:#1d1d1f;--soft:#6e6e73;--paper:#fff;--mist:#f5f5f7;--ember:#e8402f;--line:#d2d2d7}
+*{box-sizing:border-box;min-width:0;margin:0}
+html{scroll-behavior:smooth;-webkit-text-size-adjust:100%}
+body{background:var(--paper);color:var(--ink);font:19px/1.5 -apple-system,BlinkMacSystemFont,"SF Pro Text","Helvetica Neue",Helvetica,Arial,sans-serif;-webkit-font-smoothing:antialiased;overflow-x:clip}
+a{color:inherit}
+img,video{display:block;max-width:100%;height:auto}
+h1,h2{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","Helvetica Neue",Helvetica,Arial,sans-serif;font-weight:600;letter-spacing:-.025em;line-height:1.06;text-wrap:balance}
+h1{font-size:clamp(44px,7.4vw,92px)}
+h2{font-size:clamp(36px,5.2vw,64px)}
+p{color:var(--soft);text-wrap:pretty}
+:focus-visible{outline:3px solid var(--ember);outline-offset:4px;border-radius:8px}
+.in{width:min(1180px,100% - 44px);margin-inline:auto}
+
+nav{display:flex;align-items:center;gap:28px;height:64px;font-size:15px}
+nav .name{display:flex;align-items:center;gap:10px;font-weight:600;margin-right:auto;text-decoration:none}
+nav img{width:28px;height:28px;border-radius:7px}
+nav a{text-decoration:none;line-height:44px}
+nav a:not(.name):hover{color:var(--ember)}
+
+.hero{text-align:center;padding-top:clamp(48px,8vw,104px)}
+.hero p{max-width:33em;margin:24px auto 0;font-size:clamp(19px,2vw,23px);line-height:1.42}
+.go{display:flex;justify-content:center;align-items:center;flex-wrap:wrap;gap:12px 28px;margin-top:32px;font-size:18px}
+.btn{background:var(--ink);color:#fff;text-decoration:none;border-radius:99px;padding:11px 26px}
+.btn:hover{background:#000}
+.txt{text-decoration:none;line-height:44px}
+.txt:hover{text-decoration:underline;text-underline-offset:4px}
+.film{position:relative;margin-top:clamp(48px,6vw,80px)}
+.film video{width:100%;aspect-ratio:1920/1246;object-fit:cover;background:#0c0908;border-radius:clamp(14px,2vw,26px)}
+.film button{position:absolute;left:18px;bottom:18px;width:44px;height:44px;border:0;border-radius:50%;background:rgba(20,18,17,.62);color:#fff;cursor:pointer;display:grid;place-items:center}
+.film svg{width:16px;height:16px;fill:currentColor}
+.hero .cap{font-size:14px;line-height:1.5;margin-top:16px;max-width:46em}
+
+section{padding-block:clamp(96px,14vw,190px)}
+.lead{max-width:30em;font-size:clamp(19px,1.8vw,21px);margin-top:22px}
+
+#motion{display:block;width:100%;height:clamp(200px,20vw,260px);margin-top:clamp(36px,5vw,64px)}
+.facts{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:40px;margin-top:clamp(40px,5vw,64px)}
+.facts b{display:block;color:var(--ink);font-weight:600}
+.facts p{font-size:17px}
+
+.mist{background:var(--mist)}
+.mist .in{display:grid;justify-items:center;text-align:center}
+.mist img{width:min(860px,100%);margin-top:clamp(44px,6vw,80px);filter:drop-shadow(0 30px 50px rgba(0,0,0,.22))}
+
+.pair{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,400px);gap:clamp(48px,9vw,130px);align-items:center}
+.pair img{width:100%;filter:drop-shadow(0 26px 44px rgba(0,0,0,.28))}
+dl{margin-top:36px;display:grid;gap:18px}
+dt{font-weight:600}
+dd{margin:0;color:var(--soft);font-size:17px}
+
+.games{border-top:1px solid var(--line)}
+.games ul{list-style:none;padding:0;margin-top:clamp(36px,5vw,60px)}
+.games li{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 24px;align-items:baseline;padding:22px 0;border-top:1px solid var(--line)}
+.games li:last-child{border-bottom:1px solid var(--line)}
+.games strong{font-size:clamp(22px,2.6vw,30px);font-weight:600;letter-spacing:-.015em}
+.games span{color:var(--soft);font-size:17px}
+.games p{font-size:17px;margin-top:24px;max-width:38em}
+
+.get{background:#100e0d;color:#f5f5f7;text-align:center}
+.get p{color:#a1a1a6}
+.get .lead{margin-inline:auto}
+.code{position:relative;max-width:640px;margin:44px auto 0;text-align:left;background:#211e1c;border-radius:18px}
+pre{overflow-x:auto;padding:26px 28px;font:15px/1.9 ui-monospace,"SF Mono",Menlo,monospace}
+.copy{display:block;margin:20px auto 0;border:0;border-radius:99px;background:#f5f5f7;color:#100e0d;font:inherit;font-size:17px;padding:10px 24px;min-height:44px;cursor:pointer}
+.copy:hover{background:#fff}
+.need{font-size:15px;margin-top:28px}
+footer{background:#100e0d;color:#a1a1a6;font-size:14px;padding-bottom:max(40px,env(safe-area-inset-bottom))}
+footer .in{border-top:1px solid #35302d;padding-top:24px}
+footer p{color:inherit;max-width:64em}
+footer div div{display:flex;flex-wrap:wrap;gap:0 28px;margin-bottom:10px}
+footer a{text-decoration:none;line-height:44px;color:#f5f5f7}
+footer a:hover{text-decoration:underline;text-underline-offset:4px}
+
+@media(max-width:760px){
+ body{font-size:17px}
+ nav{gap:18px}
+ .facts{grid-template-columns:minmax(0,1fr);gap:24px}
+ .pair{grid-template-columns:minmax(0,1fr)}
+ .pair img{max-width:340px;margin-inline:auto}
+ .games li{grid-template-columns:minmax(0,1fr)}
+ pre{font-size:13px;padding:20px}
+}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+</style>
+</head>
+<body>
+
+<nav class="in" aria-label="Main">
+  <a class="name" href="#top"><img src="icon.png" alt="">NivoVK</a>
+  <a href="https://github.com/nivogli/nivovk">GitHub</a>
+  <a href="https://ko-fi.com/nivogli">Support</a>
+  <a href="#get">Install</a>
+</nav>
+
+<main id="top">
+<header class="hero in">
+  <h1>Windows games.<br>On your Mac.</h1>
+  <p>NivoVK opens your Steam games on Apple silicon and lets you tune the picture while you play. It’s free and open source.</p>
+  <div class="go"><a class="btn" href="#get">Install</a><a class="txt" href="https://github.com/nivogli/nivovk">View on GitHub</a></div>
+  <div class="film">
+    <video id="film" poster="poster.jpg" width="1920" height="1246" muted loop playsinline preload="metadata" aria-label="Path of Exile 2 running on a Mac with the NivoVK control panel open"><source src="showcase-small.mp4" type="video/mp4" media="(max-width:760px)"><source src="showcase.mp4" type="video/mp4"></video>
+    <button id="play" type="button" aria-label="Play video"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 1.5v13l11-6.5z"/></svg></button>
+  </div>
+  <p class="cap">Path of Exile 2 with FSR 4 and NivoFG 2×. Recorded on a MacBook Pro with M5 Pro. The video plays at 60 frames per second.</p>
+</header>
+
+<section class="in">
+  <h2>One frame from the game.<br>One from NivoFG.</h2>
+  <p class="lead">NivoFG is our own frame generation. It reads the game’s depth and motion, then draws the frame that belongs in between.</p>
+  <canvas id="motion" role="img" aria-label="Two balls crossing the screen. The upper one moves in large steps. The lower one, with NivoFG, has an extra position between every step and moves smoothly."></canvas>
+  <div class="facts">
+    <p><b>About 1.5 ms per generated frame</b>GPU time at 3024 × 1964 on an M5 Pro.</p>
+    <p><b>The HUD stays sharp</b>Health bars, maps and text hold still while the world moves.</p>
+    <p><b>Open source</b>Works in Vulkan games, and in DirectX 12 games on D3DMetal when DLSS is on.</p>
+  </div>
+</section>
+
+<section class="mist">
+  <div class="in">
+    <h2>Pick a game. Press Play.</h2>
+    <p class="lead">NivoVK sets up Steam in its own space and finds the games you install. Each game keeps its own settings.</p>
+    <img src="launcher.webp" width="1720" height="1560" loading="lazy" alt="The NivoVK Launcher showing Enshrouded, with a Play button and switches for Retina resolution, HDR and upscaling">
+  </div>
+</section>
+
+<section class="in pair">
+  <div>
+    <h2>Change the picture, not the game.</h2>
+    <p class="lead">The control panel floats above the game. Move a slider and you see it right away.</p>
+    <dl>
+      <div><dt>Upscaling</dt><dd>MetalFX, or FSR 4 as a one-click add-on.</dd></div>
+      <div><dt>NivoANE</dt><dd>Refines light and shading with a model that runs on the Neural Engine.</dd></div>
+      <div><dt>Colour</dt><dd>Saturation, contrast, detail and your own LUTs.</dd></div>
+    </dl>
+  </div>
+  <img src="panel.webp" width="639" height="729" loading="lazy" alt="The NivoVK control panel with FSR 4, NivoFG 2× and NivoANE turned on">
+</section>
+
+<section class="games in">
+  <h2>Tested so far.</h2>
+  <ul>
+    <li><strong>Path of Exile 2</strong><span>Vulkan and DirectX 12</span></li>
+    <li><strong>Enshrouded</strong><span>Vulkan</span></li>
+    <li><strong>Windrose</strong><span>DirectX 12</span></li>
+  </ul>
+  <p>Other games may work too. Keep DLSS upscaling off in games with anti-cheat. Tried one that isn’t here? <a href="https://github.com/nivogli/nivovk/issues">Tell us how it went</a>.</p>
+</section>
+
+<section class="get" id="get">
+  <div class="in">
+    <h2>Yours in a few lines.</h2>
+    <p class="lead">Paste this into Terminal. You need <a href="https://brew.sh">Homebrew</a> first.</p>
+    <div class="code"><pre id="cmd">brew tap nivogli/tap
+brew trust --formula nivogli/tap/nivovk
+brew install nivovk
+nivovk setup
+nivovk</pre></div>
+    <button class="copy" id="copy" type="button">Copy</button>
+    <p class="need">Apple silicon, M3 or later recommended. macOS 26 or later.<br>DirectX 12 through D3DMetal needs Apple’s Game Porting Toolkit 4, which you add yourself.</p>
+  </div>
+</section>
+</main>
+
+<footer><div class="in">
+  <div><a href="https://github.com/nivogli/nivovk">GitHub</a><a href="https://github.com/nivogli/nivovk/releases">Releases</a><a href="https://github.com/nivogli/nivovk/issues">Report a problem</a><a href="https://ko-fi.com/nivogli">Support on Ko-fi</a></div>
+  <p>NivoVK is open source under Apache 2.0. Add-ons have their own licences. It isn’t affiliated with Apple, Valve, AMD, NVIDIA or the makers of the games shown. Game images and names belong to their owners.</p>
+</div></footer>
+
+<script>
+{
+const $=id=>document.getElementById(id), calm=matchMedia('(prefers-reduced-motion:reduce)');
+
+// Video: plays while it's on screen, unless the visitor paused it or prefers less motion.
+const film=$('film'), btn=$('play'); let held=calm.matches;
+const icon=()=>{const p=film.paused;btn.setAttribute('aria-label',p?'Play video':'Pause video');
+  btn.querySelector('path').setAttribute('d',p?'M3 1.5v13l11-6.5z':'M3 2h3.5v12H3zM9.5 2H13v12H9.5z')};
+film.onplay=film.onpause=icon;
+btn.onclick=()=>{held=!film.paused;held?film.pause():film.play()};
+const seen=new IntersectionObserver(([e])=>{if(e.isIntersecting&&!held)film.play().catch(()=>{});else film.pause()},{threshold:.25});
+seen.observe(film);
+
+// Motion picture: the same path, slowed down: 5 steps a second against 10.
+const cv=$('motion'), c=cv.getContext('2d'), INK='#1d1d1f', EMBER='#e8402f'; let w=0,h=0,on=false;
+const size=()=>{const r=devicePixelRatio||1;w=cv.clientWidth;h=cv.clientHeight;cv.width=w*r;cv.height=h*r;c.setTransform(r,0,0,r,0,0);draw(calm.matches?2400:performance.now())};
+const ball=(x,y,r,col,a)=>{c.globalAlpha=a;c.fillStyle=col;c.beginPath();c.arc(x,y,r,0,7);c.fill()};
+const lane=(y,step,n,t,gen)=>{
+  const r=Math.max(6,Math.min(17,w*.0145)), pad=r+2, run=3600, k=Math.floor((t%(run+500))/step);
+  for(let i=n;i>=0;i--){
+    const j=k-i, p=j*step/run; if(p<0||p>1)continue;
+    const x=pad+(w-2*pad)*p, mine=gen&&i&&j%2, a=i?(mine?.85:.42)*(1-i/(n+1)):1;
+    ball(x,y-Math.sin(p*Math.PI)*h*.16,r,mine?EMBER:INK,a);
+  }
+  c.globalAlpha=1};
+const draw=t=>{c.clearRect(0,0,w,h);c.textBaseline='alphabetic';
+  c.font='15px -apple-system,BlinkMacSystemFont,"Helvetica Neue",Arial,sans-serif';c.fillStyle='#6e6e73';
+  c.fillText('Game only',0,h*.48);c.fillText('With NivoFG',0,h-4);
+  lane(h*.28,200,5,t,false);lane(h*.8,100,10,t,true)};
+const tick=t=>{if(!on)return;draw(t);requestAnimationFrame(tick)};
+new ResizeObserver(size).observe(cv);
+new IntersectionObserver(([e])=>{const was=on;on=e.isIntersecting&&!calm.matches;if(on&&!was)requestAnimationFrame(tick)}).observe(cv);
+
+$('copy').onclick=async()=>{let ok=true;try{await navigator.clipboard.writeText($('cmd').textContent)}catch{ok=false;getSelection().selectAllChildren($('cmd'))}
+  $('copy').textContent=ok?'Copied':'Press ⌘C';setTimeout(()=>$('copy').textContent='Copy',1800)};
+}
+</script>
+</body>
+</html>
