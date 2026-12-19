@@ -81,9 +81,10 @@
 brew tap nivogli/tap
 brew trust --formula nivogli/tap/nivovk   # Homebrew 7+: allow this one formula from the tap
 brew install nivovk
-nivovk setup
-nivovk          # Run from any Terminal folder, or open "NivoVK" from Spotlight / ~/Applications
+nivovk
 ```
+Click **Set Up NivoVK** in the window: it downloads Wine, then opens Steam's installer. From then on, open "NivoVK" from Spotlight. Games you already have in CrossOver can be copied over with **Import…** at the bottom left. (`nivovk setup` still does the Wine step in Terminal.)
+
 If `brew install` says your Command Line Tools are outdated, update them in System Settings → General → Software Update (or remove and reinstall them with `xcode-select --install`), then run `brew install nivovk` again.
 
 ### Option B — Verify Security First with AI

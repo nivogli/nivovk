@@ -580,11 +580,29 @@ static BOOL nivoSteamInstalled(void) {
   return [[NSFileManager defaultManager] fileExistsAtPath:steamExe];
 }
 
+static NSString *nivoShortcutApp(void) { return [NSHomeDirectory() stringByAppendingPathComponent:@"Applications/NivoVK.app"]; }
+
+// Homebrew deletes <prefix>/Cellar/nivovk/<version> at the next upgrade; <prefix>/bin/nivovk stays.
+static NSString *nivoStableBinary(NSString *bin) {
+  NSRange r = [bin rangeOfString:@"/Cellar/nivovk/"];
+  if (r.location == NSNotFound) return bin;
+  NSString *link = [[bin substringToIndex:r.location] stringByAppendingString:@"/bin/nivovk"];
+  return [NSFileManager.defaultManager isExecutableFileAtPath:link] ? link : bin;
+}
+
+// The program a shortcut script starts, or nil.
+static NSString *nivoShortcutTarget(NSString *script) {
+  NSRange a = [script rangeOfString:@"exec \""];
+  NSRange b = [script rangeOfString:@"\" ui"];
+  if (a.location == NSNotFound || b.location == NSNotFound || b.location <= NSMaxRange(a)) return nil;
+  return [script substringWithRange:NSMakeRange(NSMaxRange(a), b.location - NSMaxRange(a))];
+}
+
 static void nivoCreateSpotlightShortcut(void) {
-  NSString *selfBin = [[[NSBundle mainBundle] executablePath] stringByResolvingSymlinksInPath];
+  NSString *selfBin = nivoStableBinary([[[NSBundle mainBundle] executablePath] stringByResolvingSymlinksInPath]);
   if (!selfBin.length) return;
 
-  NSString *appDir = [NSHomeDirectory() stringByAppendingPathComponent:@"Applications/NivoVK.app"];
+  NSString *appDir = nivoShortcutApp();
   NSString *macDir = [appDir stringByAppendingPathComponent:@"Contents/MacOS"];
   NSString *resDir = [appDir stringByAppendingPathComponent:@"Contents/Resources"];
   NSFileManager *fm = [NSFileManager defaultManager];
@@ -598,19 +616,19 @@ static void nivoCreateSpotlightShortcut(void) {
     [fm copyItemAtPath:icnsSrc toPath:icnsDst error:nil];
   }
 
-  NSString *plist =
+  NSString *plist = [NSString stringWithFormat:
     @"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
     @"<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
     @"<plist version=\"1.0\"><dict>\n"
     @"  <key>CFBundleName</key><string>NivoVK</string>\n"
     @"  <key>CFBundleDisplayName</key><string>NivoVK</string>\n"
     @"  <key>CFBundleIdentifier</key><string>com.nivogli.nivovk.launcher</string>\n"
-    @"  <key>CFBundleVersion</key><string>0.3.0</string>\n"
+    @"  <key>CFBundleVersion</key><string>%@</string>\n"
     @"  <key>CFBundleExecutable</key><string>nivovk-launch</string>\n"
     @"  <key>CFBundleIconFile</key><string>NivoVK</string>\n"
     @"  <key>CFBundlePackageType</key><string>APPL</string>\n"
     @"  <key>NSHighResolutionCapable</key><true/>\n"
-    @"</dict></plist>\n";
+    @"</dict></plist>\n", kNivoVKVersion];
   [plist writeToFile:[appDir stringByAppendingPathComponent:@"Contents/Info.plist"]
           atomically:YES encoding:NSUTF8StringEncoding error:nil];
 
@@ -622,6 +640,14 @@ static void nivoCreateSpotlightShortcut(void) {
   [script writeToFile:execPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
   chmod(execPath.UTF8String, 0755);
   printf("Spotlight / Dock shortcut created at: %s\n", appDir.UTF8String);
+}
+
+// Shortcuts made before 0.5 start a version that Homebrew has removed since: point them here again.
+static void nivoRepairSpotlightShortcut(void) {
+  NSString *script = [NSString stringWithContentsOfFile:[nivoShortcutApp() stringByAppendingPathComponent:@"Contents/MacOS/nivovk-launch"]
+                                               encoding:NSUTF8StringEncoding error:nil];
+  NSString *target = nivoShortcutTarget(script ?: @"");
+  if (target && ![NSFileManager.defaultManager isExecutableFileAtPath:target]) nivoCreateSpotlightShortcut();
 }
 
 static void nivoInstallDefaultLuts(void) {
@@ -730,6 +756,7 @@ static BOOL nivoUseMacOS27Wine(void) {
   return [NSProcessInfo processInfo].operatingSystemVersion.majorVersion >= 27;
 }
 
+static int nivoWineMegabytes(void) { return nivoUseMacOS27Wine() ? 115 : 132; }   // size of the download
 static NSString *nivoWineTag(void) { return nivoUseMacOS27Wine() ? kWine27Tag : kWine26Tag; }
 static NSString *nivoWineUrl(void) { return nivoUseMacOS27Wine() ? kWine27Url : kWine26Url; }
 static NSString *nivoWineSha(void) { return nivoUseMacOS27Wine() ? kWine27Sha : kWine26Sha; }
@@ -1707,9 +1734,13 @@ static NSArray<NSDictionary *> *nivoScanSteamGames(void) {
 
 // --- Read-Only CrossOver Steam Game Scanner + APFS Clone Importer ---
 
+static NSString *nivoCrossOverBottles(void) {
+  return [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/CrossOver/Bottles"];
+}
+
 static NSArray<NSDictionary *> *nivoScanCrossOverGames(void) {
   NSMutableArray<NSDictionary *> *found = [NSMutableArray array];
-  NSString *bottlesRoot = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/CrossOver/Bottles"];
+  NSString *bottlesRoot = nivoCrossOverBottles();
   NSFileManager *fm = [NSFileManager defaultManager];
   NSArray<NSString *> *bottles = [fm contentsOfDirectoryAtPath:bottlesRoot error:nil];
 
@@ -2677,7 +2708,7 @@ int main(int argc, const char *argv[]) {
       } else if ([cmd isEqualToString:@"setup"]) {
         nivoEnsureDirs();
         if (!nivoInstalledWineIsCurrent()) {
-          printf("Downloading Mach9 Wine %s (about 130 MB)…\n", nivoWineTag().UTF8String);
+          printf("Downloading Mach9 Wine %s (about %d MB)…\n", nivoWineTag().UTF8String, nivoWineMegabytes());
           fflush(stdout);
           NSString *msg = nil;
           BOOL ok = nivoDownloadWine(&msg);

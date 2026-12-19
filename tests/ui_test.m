@@ -122,7 +122,7 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
   OK(!nivoImportGameFromCrossOver(imp, NULL) && ![fm fileExistsAtPath:dst] && ![fm fileExistsAtPath:partial]);   // no manifest
   [@"\"AppState\" {}" writeToFile:imp[@"acf_path"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
   OK(nivoImportGameFromCrossOver(imp, NULL) && [fm fileExistsAtPath:[dst stringByAppendingPathComponent:@"a.txt"]] && ![fm fileExistsAtPath:partial]);
-  [fm removeItemAtPath:src error:nil]; [fm removeItemAtPath:dst error:nil];
+  [fm removeItemAtPath:src error:nil]; [fm removeItemAtPath:dst error:nil]; [fm removeItemAtPath:[common.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"appmanifest_99.acf"] error:nil];
   // The add-ons sheet: only while something is missing, and gone for good once turned down
   if (offerSheet) [self onCloseOffer:nil];
   NSMutableArray<NSArray *> *put = [NSMutableArray array];
@@ -226,6 +226,48 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
   [sc.contentView scrollToPoint:NSMakePoint(0, -sc.contentInsets.top)]; shot(win, @"launcher-light");
   // No games
   games = @[]; [tblGames reloadData]; [self showSelectedGame]; OK(!emptyPane.hidden && detailPane.hidden); shot(win, @"launcher-empty");
+  OK([btnEmpty.title isEqual:@"Open Steam"] && setupList.hidden && btnEmpty.keyEquivalent.length == 0);
+  BOOL co = [fm fileExistsAtPath:nivoCrossOverBottles()];
+  OK(btnImport.hidden == !co && btnEmptyImport.hidden == !co && btnImport.enabled && btnEmptyImport.enabled);
+  OK(btnImport.action == @selector(onImportGame:) && btnEmptyImport.action == @selector(onImportGame:));
+  importing = @"Some Game"; [self refreshSubtitle]; OK(!btnImport.enabled && !btnEmptyImport.enabled); importing = nil; [self refreshSubtitle]; OK(btnImport.enabled);
+  // First start, in a folder of its own: nothing there, a download that is not the pinned file, then each part arriving
+  const char *homeWas = strdup(getenv("NIVOVK_HOME"));
+  NSString *fresh = [NSTemporaryDirectory() stringByAppendingPathComponent:@"nivovk-first-start"], *bogus = [fresh stringByAppendingPathComponent:@"bogus"];
+  [fm removeItemAtPath:fresh error:nil]; [fm createDirectoryAtPath:fresh withIntermediateDirectories:YES attributes:nil error:nil];
+  [@"not wine" writeToFile:bogus atomically:YES encoding:NSUTF8StringEncoding error:nil];
+  setenv("NIVOVK_HOME", fresh.UTF8String, 1); setenv("NIVOVK_WINE_TARBALL", bogus.UTF8String, 1);
+  [self showSelectedGame];
+  OK(setupPending && !setupList.hidden && btnEmptyImport.hidden && !btnImport.enabled && [btnEmpty.title isEqual:@"Set Up NivoVK"] && btnEmpty.enabled);
+  OK([lbEmptyTitle.stringValue isEqual:@"Welcome to NivoVK"] && ![self canDo:@selector(onImportGame:)]);
+  shot(win, @"first-start-light"); NSApp.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua]; shot(win, @"first-start");
+  [self onLaunchSteam:nil];
+  OK(gettingWine && !btnEmpty.enabled && [self hasUnfinishedWork] && ![self canDo:@selector(onLaunchSteam:)] && ![self canDo:@selector(onCheckUpdates:)] && [win.subtitle containsString:@"Downloading Wine"]);
+  spinFor(1.5);
+  OK(!gettingWine && !wineTimer && !launching && btnEmpty.enabled && win.attachedSheet && [fm fileExistsAtPath:bogus] && !nivoFindWine());
+  shot(win, @"first-start-failed"); [win endSheet:win.attachedSheet]; spinFor(0.5);
+  unsetenv("NIVOVK_WINE_TARBALL");
+  [fm createDirectoryAtPath:[fresh stringByAppendingPathComponent:@"runtime"] withIntermediateDirectories:YES attributes:nil error:nil];
+  NSMutableData *half = [NSMutableData dataWithLength:45000000];
+  [half writeToFile:[fresh stringByAppendingPathComponent:@"runtime/wine.tar.xz.part"] atomically:YES];
+  gettingWine = YES; [self refreshState]; OK([capWine.stringValue hasPrefix:@"Downloading… 45 of "]); shot(win, @"first-start-downloading"); gettingWine = NO;
+  NSString *wineBin = [fresh stringByAppendingPathComponent:@"runtime/wine/bin/wine"], *steamExe = [nivoPrefixDir() stringByAppendingPathComponent:@"drive_c/Program Files (x86)/Steam/steam.exe"];
+  for (NSString *f in @[wineBin, steamExe]) {
+    [fm createDirectoryAtPath:f.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+    if (f == steamExe) {
+      launching = YES; [self refreshState]; OK(!btnEmpty.enabled); shot(win, @"first-start-steam-busy");
+      launching = NO; installerOpened = YES; [self refreshState]; OK([btnEmpty.title isEqual:@"Install Steam"] && btnEmpty.enabled); shot(win, @"first-start-steam");
+    }
+    [fm createFileAtPath:f contents:[NSData data] attributes:@{NSFilePosixPermissions: @0755}];
+  }
+  [cfg removeObjectForKey:@"addons_hidden"]; [self refreshAddons];
+  [self pollState]; OK(!setupPending && setupList.hidden && [btnEmpty.title isEqual:@"Open Steam"] && btnEmptyImport.hidden == !co);
+  spinFor(1); OK(offerSheet && win.attachedSheet == offerSheet); [self onCloseOffer:nil]; spinFor(0.5);   // the add-ons follow by themselves
+  setenv("NIVOVK_HOME", homeWas, 1); [fm removeItemAtPath:fresh error:nil]; installerOpened = NO; [self refreshAddons]; [self showSelectedGame];
+  // The app in ~/Applications starts the link Homebrew keeps, not the version folder it deletes
+  OK([nivoStableBinary(@"/nowhere/Cellar/nivovk/0.1/bin/nivovk") isEqual:@"/nowhere/Cellar/nivovk/0.1/bin/nivovk"] && [nivoStableBinary(@"/x/nivovk") isEqual:@"/x/nivovk"]);
+  if ([fm isExecutableFileAtPath:@"/opt/homebrew/bin/nivovk"]) OK([nivoStableBinary(@"/opt/homebrew/Cellar/nivovk/0.1/bin/nivovk") isEqual:@"/opt/homebrew/bin/nivovk"]);
+  OK([nivoShortcutTarget(@"#!/bin/zsh\nexec \"/a b/nivovk\" ui\n") isEqual:@"/a b/nivovk"] && !nivoShortcutTarget(@"") && !nivoShortcutTarget(@"exec \"\" ui"));
   for (NSMenuItem *top in NSApp.mainMenu.itemArray) for (NSMenuItem *i in top.submenu.itemArray)
     if (i.target == self && ![self respondsToSelector:i.action]) { fails++; fprintf(stderr, "FAIL menu: %s\n", i.title.UTF8String); }
   fprintf(stderr, "%s (%d failures)\n", fails ? "FAILED" : "PASS", fails); exit(fails != 0);
