@@ -897,7 +897,7 @@ static int nivoSavedFpsCapFor(NSString *appid) {
         [tips addObject:@{@"id": @"pre_vk_auto", @"action": @"gfx", @"value": @"auto", @"apply": @"Apply",
                           @"text": @"Detected from game files: this game uses Vulkan. Switch Graphics to Vulkan / DX 11 & 12."}];
       }
-      if ([probe[@"dx12"] boolValue] && ![probe[@"vulkan"] boolValue] && [gfx isEqualToString:@"auto"] && ![dis containsObject:@"pre_dx12_d3dmetal"]) {
+      if ([probe[@"dx12"] boolValue] && [gfx isEqualToString:@"auto"] && ![dis containsObject:@"pre_dx12_d3dmetal"]) {
         if (nivoHasGptk4D3DMetal())
           [tips addObject:@{@"id": @"pre_dx12_d3dmetal", @"action": @"gfx", @"value": @"d3dmetal", @"apply": @"Apply",
                             @"text": @"Detected from game files: this game may use DirectX 12. Try D3DMetal 4 (DX12)."}];
