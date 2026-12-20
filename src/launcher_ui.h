@@ -1403,11 +1403,17 @@ static int nivoSavedFpsCapFor(NSString *appid) {
   [al beginSheetModalForWindow:win completionHandler:^(NSModalResponse r) {
     if (r != NSAlertFirstButtonReturn) return;
     BOOL delGames = (delCheck && delCheck.state == NSControlStateValueOn);
+    self->installing = YES;
+    nivoStoreDownload = [NSString stringWithFormat:@"Uninstalling %@…", name];
+    [self refreshSubtitle];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
       if (!nivoFindGame(@"")) nivoQuitWine(NULL);
       NSString *err = nil;
       BOOL ok = nivoUninstallStore(appid, delGames, &err);
       dispatch_async(dispatch_get_main_queue(), ^{
+        self->installing = NO;
+        nivoStoreDownload = nil;
+        [self refreshSubtitle];
         [self refreshGamesSelecting:nil automatic:NO];
         if (!ok && err) [self showError:err title:[NSString stringWithFormat:@"Could not uninstall %@", name] in:self->win];
       });

@@ -3335,6 +3335,69 @@ static NSString *nivoGetStoreInstaller(int kind, NSString * __autoreleasing *out
   return nil;
 }
 
+// Finds Windows Installer ProductCode GUIDs registered for "Epic Games Launcher" in system.reg.
+static NSArray<NSString *> *nivoFindEpicMsiGuids(void) {
+  NSString *regPath = [nivoPrefixDir() stringByAppendingPathComponent:@"system.reg"];
+  NSString *txt = [NSString stringWithContentsOfFile:regPath encoding:NSUTF8StringEncoding error:nil];
+  if (!txt) txt = [NSString stringWithContentsOfFile:regPath encoding:NSISOLatin1StringEncoding error:nil];
+  if (!txt.length) return @[];
+  NSMutableOrderedSet<NSString *> *guids = [NSMutableOrderedSet orderedSet];
+  NSRegularExpression *reGuid = [NSRegularExpression regularExpressionWithPattern:@"\\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\\}" options:0 error:nil];
+  __block NSString *sectionHeader = @"";
+  __block BOOL isEpic = NO;
+  NSMutableArray<NSString *> *sectionGuids = [NSMutableArray array];
+  void (^flushSection)(void) = ^{
+    if (isEpic) {
+      if (sectionGuids.count) [guids addObjectsFromArray:sectionGuids];
+      else {
+        NSTextCheckingResult *m = [reGuid firstMatchInString:sectionHeader options:0 range:NSMakeRange(0, sectionHeader.length)];
+        if (m) [guids addObject:[sectionHeader substringWithRange:m.range]];
+      }
+    }
+  };
+  for (NSString *line in [txt componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
+    if ([line hasPrefix:@"["]) {
+      flushSection();
+      sectionHeader = line;
+      isEpic = NO;
+      [sectionGuids removeAllObjects];
+    } else if ([line rangeOfString:@"\"DisplayName\"=\"Epic Games Launcher\"" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+      isEpic = YES;
+    } else if ([line rangeOfString:@"\"ModifyPath\"=" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+               [line rangeOfString:@"\"UninstallString\"=" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+      NSTextCheckingResult *m = [reGuid firstMatchInString:line options:0 range:NSMakeRange(0, line.length)];
+      if (m) [sectionGuids addObject:[line substringWithRange:m.range]];
+    }
+  }
+  flushSection();
+  return guids.array;
+}
+
+// Silently unregisters Epic Games Launcher from Windows Installer so a reinstall does a clean install
+// instead of showing the MSI "Repair / Remove" dialog.
+static void nivoUninstallEpicMsi(NSString *wine) {
+  if (!wine.length) return;
+  NSArray<NSString *> *guids = nivoFindEpicMsiGuids();
+  if (!guids.count) return;
+  nivoStartWineServer(wine);
+  NSMutableDictionary *env = [NSProcessInfo.processInfo.environment mutableCopy];
+  env[@"WINEPREFIX"] = nivoPrefixDir();
+  env[@"WINEDEBUG"] = @"-all";
+  for (NSString *guid in guids) {
+    NSTask *t = [[NSTask alloc] init];
+    t.executableURL = [NSURL fileURLWithPath:wine];
+    t.arguments = @[@"msiexec", @"/x", guid, @"/qn"];
+    t.environment = env;
+    t.standardOutput = [NSFileHandle fileHandleWithNullDevice];
+    t.standardError = [NSFileHandle fileHandleWithNullDevice];
+    if ([t launchAndReturnError:nil]) {
+      NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:60];
+      while (t.running && [deadline timeIntervalSinceNow] > 0) usleep(100000);
+      if (t.running) [t terminate];
+    }
+  }
+}
+
 // Safely removes a store client (store-epic, store-gog, store-battlenet) inside the prefix.
 // Only deletes installed games when deleteGames is YES (and only paths inside drive_c).
 static BOOL nivoUninstallStore(NSString *appid, BOOL deleteGames, NSString * __autoreleasing *outErr) {
@@ -3343,6 +3406,8 @@ static BOOL nivoUninstallStore(NSString *appid, BOOL deleteGames, NSString * __a
   NSString *c = [[nivoPrefixDir() stringByAppendingPathComponent:@"drive_c"] stringByResolvingSymlinksInPath];
   NSString *cPrefix = [c stringByAppendingString:@"/"];
   if ([appid isEqualToString:@"store-epic"]) {
+    // Run silent MSI uninstall first so Windows Installer clears its registry entry.
+    nivoUninstallEpicMsi(nivoFindWine());
     if (deleteGames) {
       for (NSDictionary *g in nivoScanEpicGames()) {
         NSString *d = [g[@"dir"] stringByResolvingSymlinksInPath];
@@ -3351,7 +3416,9 @@ static BOOL nivoUninstallStore(NSString *appid, BOOL deleteGames, NSString * __a
       [fm removeItemAtPath:[c stringByAppendingPathComponent:@"ProgramData/Epic/EpicGamesLauncher/Data/Manifests"] error:nil];
     }
     for (NSString *rel in @[@"Program Files/Epic Games/Launcher", @"Program Files (x86)/Epic Games/Launcher",
-                            @"Program Files (x86)/Epic Games/Epic Online Services"])
+                            @"Program Files (x86)/Epic Games/Epic Online Services",
+                            @"users/Public/Desktop/Epic Games Launcher.lnk",
+                            @"ProgramData/Microsoft/Windows/Start Menu/Programs/Epic Games Launcher.lnk"])
       [fm removeItemAtPath:[c stringByAppendingPathComponent:rel] error:nil];
     for (NSString *parent in @[@"Program Files/Epic Games", @"Program Files (x86)/Epic Games"]) {
       NSString *p = [c stringByAppendingPathComponent:parent];
@@ -3372,11 +3439,16 @@ static BOOL nivoUninstallStore(NSString *appid, BOOL deleteGames, NSString * __a
         }
       }
     }
+    for (NSString *rel in @[@"users/Public/Desktop/GOG GALAXY.lnk",
+                            @"ProgramData/Microsoft/Windows/Start Menu/Programs/GOG.com"])
+      [fm removeItemAtPath:[c stringByAppendingPathComponent:rel] error:nil];
     if (deleteGames) [fm removeItemAtPath:[c stringByAppendingPathComponent:@"GOG Games"] error:nil];
     return YES;
   }
   if ([appid isEqualToString:@"store-battlenet"]) {
-    for (NSString *rel in @[@"Program Files (x86)/Battle.net", @"Program Files/Battle.net"])
+    for (NSString *rel in @[@"Program Files (x86)/Battle.net", @"Program Files/Battle.net",
+                            @"users/Public/Desktop/Battle.net.lnk",
+                            @"ProgramData/Microsoft/Windows/Start Menu/Programs/Battle.net"])
       [fm removeItemAtPath:[c stringByAppendingPathComponent:rel] error:nil];
     return YES;
   }
@@ -3406,6 +3478,9 @@ static BOOL nivoRunInstaller(NSString *exe, NSString * __autoreleasing *outErr) 
   }
   if (!nivoFindStoreApp()) [NSFileManager.defaultManager removeItemAtPath:nivoStoreEnvFile() error:nil];   // the installer may start one
   nivoInstallingBattleNet = [name containsString:@"battle.net"];
+  if (msi && [name containsString:@"epic"] && nivoFindEpicMsiGuids().count > 0) {
+    nivoUninstallEpicMsi(wine);   // clear existing/stale MSI registration so Epic does a clean install
+  }
   if (!nivoEnsureMono(wine, &why)) fprintf(stderr, "nivovk: %s\n", why.UTF8String);   // many installers run without it
   nivoMonoProblem = why;
   nivoStartWineServer(wine);

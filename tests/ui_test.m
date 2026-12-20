@@ -564,6 +564,16 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
   [fm removeItemAtPath:capPreset error:nil];
   cfg[@"last_run"] = lrWas ?: @{};
   [fm removeItemAtPath:probeDir error:nil];
+  // Epic MSI ProductCode GUID extraction from system.reg (used to unregister before reinstall/uninstall)
+  NSString *regPath = [nivoPrefixDir() stringByAppendingPathComponent:@"system.reg"];
+  NSData *regWas = [NSData dataWithContentsOfFile:regPath];
+  NSString *fakeReg = @"[Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Uninstall\\\\{0716D12C-C7A6-4C1B-A5BB-E23B7160250D}]\n"
+                      @"\"DisplayName\"=\"Epic Games Launcher\"\n"
+                      @"\"ModifyPath\"=str(2):\"MsiExec.exe /X{0716D12C-C7A6-4C1B-A5BB-E23B7160250D}\"\n";
+  [fakeReg writeToFile:regPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+  NSArray<NSString *> *epicGuids = nivoFindEpicMsiGuids();
+  OK(epicGuids.count == 1 && [epicGuids[0] isEqual:@"{0716D12C-C7A6-4C1B-A5BB-E23B7160250D}"]);
+  if (regWas) [regWas writeToFile:regPath atomically:YES]; else [fm removeItemAtPath:regPath error:nil];
   // Wine's lost floating-point mode: corrected once, in place, only where the code is as expected
   NSString *nt = [nivoInstalledWineDir() stringByAppendingPathComponent:@"lib/wine/aarch64-unix/ntdll.so"];
   NSData *ntWas = [NSData dataWithContentsOfFile:nt]; nivoFixWineNtdll(); NSData *ntNow = [NSData dataWithContentsOfFile:nt];
