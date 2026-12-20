@@ -262,14 +262,17 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
         OK(!tipBox.hidden && [lbTip.stringValue containsString:@"D3DMetal 4"]);
       } else { [self onDismissTip:nil]; }
       [self profile][@"gfx_backend"] = @"auto"; nivoSaveConfig(cfg); [self showSelectedGame];
-      // Low FPS at full Retina: only suggested after 3 min (>=180 s) of play
+      // Low FPS at full Retina: only suggested after 3 min (>=180 s) of play (when uncapped)
       [cfg removeObjectForKey:@"dismissed_tips"];
+      NSString *actSaved = [NSString stringWithContentsOfFile:[nivoSupportDir() stringByAppendingPathComponent:@"active_appid"] encoding:NSUTF8StringEncoding error:nil];
+      [@"" writeToFile:[nivoSupportDir() stringByAppendingPathComponent:@"active_appid"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
       [self profile][@"retina"] = @YES;
       cfg[@"last_run"] = @{gid: @{@"fps": @"30", @"play_s": @"60"}}; [self refreshRating]; OK(tipBox.hidden);
       cfg[@"last_run"] = @{gid: @{@"fps": @"30", @"play_s": @"240"}}; [self refreshRating];
       OK(!tipBox.hidden && [lbTip.stringValue containsString:@"Retina"]);
       [self onApplyTip:nil]; OK(![saved(gid)[@"retina"] boolValue] && tipBox.hidden);
       [self profile][@"retina"] = @YES;
+      if (actSaved) [actSaved writeToFile:[nivoSupportDir() stringByAppendingPathComponent:@"active_appid"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
       // Start failure suggests trying the other graphics option
       [cfg removeObjectForKey:@"dismissed_tips"];
       cfg[@"last_run"] = @{gid: @{@"start_failed": @YES}}; [self refreshRating];
@@ -446,7 +449,7 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
   BOOL co = [fm fileExistsAtPath:nivoCrossOverBottles()];
   OK(!btnAdd.hidden && btnAdd.enabled && !btnEmptyAdd.hidden && btnEmptyImport.hidden == !co && btnEmptyImport.enabled);
   OK(btnAdd.action == @selector(onAddMenu:) && btnEmptyAdd.action == @selector(onAddGame:) && btnEmptyImport.action == @selector(onImportGame:));
-  OK([self addMenu].numberOfItems == (co ? 3 : 2) + ![[games valueForKey:@"appid"] containsObject:@"store-epic"] + ![[games valueForKey:@"appid"] containsObject:@"store-gog"]);
+  OK([self addMenu].numberOfItems == (co ? 3 : 2) + ![[games valueForKey:@"appid"] containsObject:@"store-epic"] + ![[games valueForKey:@"appid"] containsObject:@"store-gog"] + ![[games valueForKey:@"appid"] containsObject:@"store-battlenet"]);
   importing = @"Some Game"; [self refreshSubtitle]; OK(!btnEmptyImport.enabled && btnAdd.enabled); importing = nil; [self refreshSubtitle]; OK(btnEmptyImport.enabled);
   // First start, in a folder of its own: nothing there, a download that is not the pinned file, then each part arriving
   const char *homeWas = strdup(getenv("NIVOVK_HOME"));

@@ -890,6 +890,55 @@ static int nivoSavedFpsCapFor(NSString *appid) {
   NSString *up = [l[@"upscale"] isKindOfClass:NSString.class] ? l[@"upscale"] : @"";
   BOOL hasObsUp = ([up isEqualToString:@"yes"] || [up isEqualToString:@"no"]);
 
+  if (l) {
+    BOOL retinaOn = (p[@"retina"] == nil || [p[@"retina"] boolValue]);
+    BOOL makoOn = [p[@"mako_fg"] boolValue];
+    int playS = [l[@"play_s"] intValue], fps = [l[@"fps"] intValue];
+    int fpsCap = nivoSavedFpsCapFor(appid);
+
+    if ([l[@"start_failed"] boolValue] && ![dis containsObject:@"start_failed"]) {
+      NSString *alt = [gfx isEqualToString:@"auto"] ? (nivoHasGptk4D3DMetal() ? @"d3dmetal" : @"wined3d") : @"auto";
+      NSString *altName = [alt isEqualToString:@"d3dmetal"] ? @"D3DMetal 4 (DX12)"
+                        : [alt isEqualToString:@"wined3d"] ? @"Legacy (WineD3D)"
+                        : @"Vulkan / DX 11 & 12";
+      [tips addObject:@{@"id": @"start_failed", @"action": @"gfx", @"value": alt, @"apply": @"Apply",
+                        @"text": [NSString stringWithFormat:@"This game didn't start last time. Try switching Graphics to %@ (takes effect next launch).", altName]}];
+    }
+    if ([api isEqualToString:@"vulkan"] && [gfx isEqualToString:@"d3dmetal"] && ![dis containsObject:@"vk_auto"]) {
+      [tips addObject:@{@"id": @"vk_auto", @"action": @"gfx", @"value": @"auto", @"apply": @"Apply",
+                        @"text": @"This game uses Vulkan. Switch Graphics to Vulkan / DX 11 & 12 (takes effect next launch)."}];
+    }
+    if ([api isEqualToString:@"dx12"] && [gfx isEqualToString:@"auto"] && ![route isEqualToString:@"d3dmetal"] && ![dis containsObject:@"dx12_d3dmetal"]) {
+      if (nivoHasGptk4D3DMetal())
+        [tips addObject:@{@"id": @"dx12_d3dmetal", @"action": @"gfx", @"value": @"d3dmetal", @"apply": @"Apply",
+                          @"text": @"This game uses DirectX 12. Try D3DMetal 4 for this game (takes effect next launch)."}];
+      else
+        [tips addObject:@{@"id": @"dx12_d3dmetal", @"action": @"settings", @"apply": @"Open Settings",
+                          @"text": @"This game uses DirectX 12. Add the Game Porting Toolkit in Settings to try D3DMetal 4."}];
+    }
+    if (playS >= 180 && fps > 0 && fps < 45 && (fpsCap <= 0 || fpsCap > 45) && retinaOn && ![dis containsObject:@"low_fps_retina"]) {
+      NSString *msg = dlssOn
+        ? [NSString stringWithFormat:@"Frame rate was around %d FPS at full Retina. Turn off Full Retina resolution for more speed (takes effect next launch).", fps]
+        : [NSString stringWithFormat:@"Frame rate was around %d FPS at full Retina. Turn off Full Retina resolution or enable DLSS in the game (takes effect next launch).", fps];
+      [tips addObject:@{@"id": @"low_fps_retina", @"action": @"retina_off", @"apply": @"Apply", @"text": msg}];
+    }
+    if ([up isEqualToString:@"yes"] && ![dis containsObject:@"upscale_yes"]) {
+      if (!dlssOn)
+        [tips addObject:@{@"id": @"upscale_yes", @"action": @"dlss_on", @"apply": @"Apply",
+                          @"text": @"Upscaling was seen. Turn on DLSS upscaling to use NivoFG, MetalFX, or FSR 4 (takes effect next launch)."}];
+      else
+        [tips addObject:@{@"id": @"upscale_yes", @"action": @"panel", @"apply": @"Open Panel",
+                          @"text": @"Upscaling was seen. You can pick NivoFG, MetalFX, or FSR 4 in the Control Panel."}];
+    }
+    if ([up isEqualToString:@"no"] && ![dis containsObject:@"upscale_no"]) {
+      if (hasMako && !makoOn)
+        [tips addObject:@{@"id": @"upscale_no", @"action": @"mako_on", @"apply": @"Apply",
+                          @"text": @"No upscaler was seen. Check DLSS in the game's menu, or turn on MAKO frame generation (takes effect next launch)."}];
+      else
+        [tips addObject:@{@"id": @"upscale_no", @"action": @"none",
+                          @"text": @"No upscaler was seen. Check DLSS in the game's own settings if it has one."}];
+    }
+  }
   if (!api.length || !hasObsUp) {
     NSDictionary *probe = nivoProbeGameFiles(g[@"dir"]);
     if (!api.length) {
@@ -910,55 +959,6 @@ static int nivoSavedFpsCapFor(NSString *appid) {
       [tips addObject:@{@"id": @"pre_dlss", @"action": @"dlss_on", @"apply": @"Apply",
                         @"text": @"Detected from game files: this game may support DLSS. Turn on DLSS upscaling to use MetalFX, FSR 4, or NivoFG."}];
     }
-  }
-  if (!l) return tips;
-
-  BOOL retinaOn = (p[@"retina"] == nil || [p[@"retina"] boolValue]);
-  BOOL makoOn = [p[@"mako_fg"] boolValue];
-  int playS = [l[@"play_s"] intValue], fps = [l[@"fps"] intValue];
-  int fpsCap = nivoSavedFpsCapFor(appid);
-
-  if ([l[@"start_failed"] boolValue] && ![dis containsObject:@"start_failed"]) {
-    NSString *alt = [gfx isEqualToString:@"auto"] ? (nivoHasGptk4D3DMetal() ? @"d3dmetal" : @"wined3d") : @"auto";
-    NSString *altName = [alt isEqualToString:@"d3dmetal"] ? @"D3DMetal 4 (DX12)"
-                      : [alt isEqualToString:@"wined3d"] ? @"Legacy (WineD3D)"
-                      : @"Vulkan / DX 11 & 12";
-    [tips addObject:@{@"id": @"start_failed", @"action": @"gfx", @"value": alt, @"apply": @"Apply",
-                      @"text": [NSString stringWithFormat:@"This game didn't start last time. Try switching Graphics to %@ (takes effect next launch).", altName]}];
-  }
-  if ([api isEqualToString:@"vulkan"] && [gfx isEqualToString:@"d3dmetal"] && ![dis containsObject:@"vk_auto"]) {
-    [tips addObject:@{@"id": @"vk_auto", @"action": @"gfx", @"value": @"auto", @"apply": @"Apply",
-                      @"text": @"This game uses Vulkan. Switch Graphics to Vulkan / DX 11 & 12 (takes effect next launch)."}];
-  }
-  if ([api isEqualToString:@"dx12"] && [gfx isEqualToString:@"auto"] && ![route isEqualToString:@"d3dmetal"] && ![dis containsObject:@"dx12_d3dmetal"]) {
-    if (nivoHasGptk4D3DMetal())
-      [tips addObject:@{@"id": @"dx12_d3dmetal", @"action": @"gfx", @"value": @"d3dmetal", @"apply": @"Apply",
-                        @"text": @"This game uses DirectX 12. Try D3DMetal 4 for this game (takes effect next launch)."}];
-    else
-      [tips addObject:@{@"id": @"dx12_d3dmetal", @"action": @"settings", @"apply": @"Open Settings",
-                        @"text": @"This game uses DirectX 12. Add the Game Porting Toolkit in Settings to try D3DMetal 4."}];
-  }
-  if (playS >= 180 && fps > 0 && fps < 45 && (fpsCap <= 0 || fpsCap > 45) && retinaOn && ![dis containsObject:@"low_fps_retina"]) {
-    NSString *msg = dlssOn
-      ? [NSString stringWithFormat:@"Frame rate was around %d FPS at full Retina. Turn off Full Retina resolution for more speed (takes effect next launch).", fps]
-      : [NSString stringWithFormat:@"Frame rate was around %d FPS at full Retina. Turn off Full Retina resolution or enable DLSS in the game (takes effect next launch).", fps];
-    [tips addObject:@{@"id": @"low_fps_retina", @"action": @"retina_off", @"apply": @"Apply", @"text": msg}];
-  }
-  if ([up isEqualToString:@"yes"] && ![dis containsObject:@"upscale_yes"]) {
-    if (!dlssOn)
-      [tips addObject:@{@"id": @"upscale_yes", @"action": @"dlss_on", @"apply": @"Apply",
-                        @"text": @"Upscaling was seen. Turn on DLSS upscaling to use NivoFG, MetalFX, or FSR 4 (takes effect next launch)."}];
-    else
-      [tips addObject:@{@"id": @"upscale_yes", @"action": @"panel", @"apply": @"Open Panel",
-                        @"text": @"Upscaling was seen. You can pick NivoFG, MetalFX, or FSR 4 in the Control Panel."}];
-  }
-  if ([up isEqualToString:@"no"] && ![dis containsObject:@"upscale_no"]) {
-    if (hasMako && !makoOn)
-      [tips addObject:@{@"id": @"upscale_no", @"action": @"mako_on", @"apply": @"Apply",
-                        @"text": @"No upscaler was seen. Check DLSS in the game's menu, or turn on MAKO frame generation (takes effect next launch)."}];
-    else
-      [tips addObject:@{@"id": @"upscale_no", @"action": @"none",
-                        @"text": @"No upscaler was seen. Check DLSS in the game's own settings if it has one."}];
   }
   return tips;
 }
@@ -1266,6 +1266,7 @@ static int nivoSavedFpsCapFor(NSString *appid) {
   NSArray *have = [games valueForKey:@"appid"];
   if (![have containsObject:@"store-epic"]) nuiItem(m, @"Get Epic Games…", @selector(onGetEpic:), nil, 0, self);
   if (![have containsObject:@"store-gog"]) nuiItem(m, @"Get GOG Galaxy…", @selector(onGetGog:), nil, 0, self);
+  if (![have containsObject:@"store-battlenet"]) nuiItem(m, @"Get Battle.net…", @selector(onGetBattleNet:), nil, 0, self);
   if ([NSFileManager.defaultManager fileExistsAtPath:nivoCrossOverBottles()])
     nuiItem(m, @"Import from CrossOver…", @selector(onImportGame:), nil, 0, self);
   return m;
@@ -1360,29 +1361,76 @@ static int nivoSavedFpsCapFor(NSString *appid) {
             from:nil in:win then:^(NSString *path) { [self runInstaller:path]; }];
 }
 
-- (void)onGetEpic:(id)sender { (void)sender; [self getStore:NO]; }
-- (void)onGetGog:(id)sender { (void)sender; [self getStore:YES]; }
+- (void)onGetEpic:(id)sender { (void)sender; [self getStore:kStoreEpic]; }
+- (void)onGetGog:(id)sender { (void)sender; [self getStore:kStoreGog]; }
+- (void)onGetBattleNet:(id)sender { (void)sender; [self getStore:kStoreBattleNet]; }
 
-- (void)getStore:(BOOL)gog {
+- (void)getStore:(int)kind {
   if (![self canDo:@selector(onRunInstaller:)] || win.attachedSheet) return;
+  BOOL gog = (kind == kStoreGog), bnet = (kind == kStoreBattleNet);
+  NSString *storeName = gog ? @"GOG Galaxy" : bnet ? @"Battle.net" : @"Epic Games";
+  NSString *vendor = gog ? @"GOG" : bnet ? @"Blizzard" : @"Epic";
+  NSString *mbText = gog ? @"340" : bnet ? @"5" : @"260";
+  int totalMB = gog ? 342 : bnet ? 5 : 264;
   NSAlert *al = [[NSAlert alloc] init];
-  al.messageText = gog ? @"Get GOG Galaxy?" : @"Get Epic Games?";
+  al.messageText = [NSString stringWithFormat:@"Get %@?", storeName];
   al.informativeText = [NSString stringWithFormat:@"NivoVK downloads the newest installer from %@, about %@ MB, and opens it. Wine Mono (.NET) comes with it if it's missing, about 170 MB.",
-                                                  gog ? @"GOG" : @"Epic", gog ? @"340" : @"260"];
+                                                  vendor, mbText];
   [al addButtonWithTitle:@"Download"];
   [al addButtonWithTitle:@"Cancel"];
   [al beginSheetModalForWindow:win completionHandler:^(NSModalResponse r) {
     if (r != NSAlertFirstButtonReturn || ![self canDo:@selector(onRunInstaller:)]) return;
     self->installing = YES;
-    nivoStoreDownload = gog ? @"GOG Galaxy" : @"Epic Games";
+    nivoStoreDownload = storeName;
     [self refreshSubtitle];
+
+    // Live download progress sheet (MB downloaded + progress bar)
+    NSWindow *dlSheet = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 360, 108)
+                                                    styleMask:NSWindowStyleMaskTitled
+                                                      backing:NSBackingStoreBuffered defer:NO];
+    NSTextField *lbTitle = nuiLabel([NSString stringWithFormat:@"Downloading %@…", storeName], 13, NSFontWeightSemibold, nil);
+    NSProgressIndicator *bar = [[NSProgressIndicator alloc] init];
+    bar.style = NSProgressIndicatorStyleBar;
+    bar.indeterminate = YES;
+    bar.minValue = 0;
+    bar.maxValue = totalMB;
+    [bar startAnimation:nil];
+    NSTextField *lbProg = nuiCaption([NSString stringWithFormat:@"0 of %d MB", totalMB]);
+    NSStackView *box = nuiStack(NSUserInterfaceLayoutOrientationVertical, 8, @[lbTitle, bar, lbProg]);
+    box.edgeInsets = NSEdgeInsetsMake(18, 20, 18, 20);
+    dlSheet.contentView = box;
+    [bar.widthAnchor constraintEqualToConstant:320].active = YES;
+    [self->win beginSheet:dlSheet completionHandler:nil];
+
+    NSTimer *progTimer = [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *t) {
+      (void)t;
+      if (nivoStoreDownloadVerifying) {
+        bar.indeterminate = YES;
+        [bar startAnimation:nil];
+        lbProg.stringValue = @"Verifying download…";
+        return;
+      }
+      NSString *p = nivoStoreDownloadFile;
+      struct stat st;
+      if (p.length && stat(p.fileSystemRepresentation, &st) == 0 && st.st_size > 0) {
+        double mb = (double)st.st_size / 1048576.0;
+        if (bar.indeterminate) { [bar stopAnimation:nil]; bar.indeterminate = NO; }
+        bar.doubleValue = MIN((double)totalMB, mb);
+        lbProg.stringValue = totalMB < 20
+          ? [NSString stringWithFormat:@"%.1f of %d MB", mb, totalMB]
+          : [NSString stringWithFormat:@"%d of %d MB", (int)mb, totalMB];
+      }
+    }];
+
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-      NSString *err = nil, *file = nivoGetStoreInstaller(gog, &err);
+      NSString *err = nil, *file = nivoGetStoreInstaller(kind, &err);
       dispatch_async(dispatch_get_main_queue(), ^{
+        [progTimer invalidate];
+        [self->win endSheet:dlSheet];
         self->installing = NO;
         [self refreshSubtitle];
         if (file) [self runInstaller:file];
-        else [self showError:err title:gog ? @"GOG Galaxy could not be downloaded" : @"Epic Games could not be downloaded" in:self->win];
+        else [self showError:err title:[NSString stringWithFormat:@"%@ could not be downloaded", storeName] in:self->win];
       });
     });
   }];
@@ -2118,6 +2166,7 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   nuiItem(m, @"Run Installer…", @selector(onRunInstaller:), nil, 0, self);
   nuiItem(m, @"Get Epic Games…", @selector(onGetEpic:), nil, 0, self);
   nuiItem(m, @"Get GOG Galaxy…", @selector(onGetGog:), nil, 0, self);
+  nuiItem(m, @"Get Battle.net…", @selector(onGetBattleNet:), nil, 0, self);
   nuiItem(m, @"Import from CrossOver…", @selector(onImportGame:), @"i", cmd | shift, self);
   nuiItem(m, @"Refresh Games", @selector(onRefresh:), @"r", cmd, self);
   [m addItem:NSMenuItem.separatorItem];
@@ -2151,7 +2200,7 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
 - (BOOL)canDo:(SEL)a {
   BOOL busy = gettingWine || launching || stopping || askingStop;
   if (a == @selector(onImportGame:)) return !importing && !scanningCrossOver && nivoSteamInstalled();   // the copy goes into Steam's folder
-  if (a == @selector(onRunInstaller:) || a == @selector(onGetEpic:) || a == @selector(onGetGog:)) return !busy && !installing && !updating && nivoFindWine() != nil;
+  if (a == @selector(onRunInstaller:) || a == @selector(onGetEpic:) || a == @selector(onGetGog:) || a == @selector(onGetBattleNet:)) return !busy && !installing && !updating && nivoFindWine() != nil;
   if (a == @selector(onRemoveGame:)) return nivoIsCustomGame(cfg, [self selectedAppId]);
   if (a == @selector(onPlayGame:)) return btnPlay.enabled;
   if (a == @selector(onLaunchSteam:) || a == @selector(onQuitWine:)) return !busy;

@@ -1992,6 +1992,7 @@ static NSString *nivoGroupFor(NSDictionary *g) {
   NSString *exe = [[g[@"exe"] lastPathComponent] lowercaseString];
   if ([g[@"appid"] hasPrefix:@"epic-"] || [exe isEqualToString:@"epicgameslauncher.exe"]) return @"Epic";
   if ([g[@"appid"] hasPrefix:@"gog-"] || [exe isEqualToString:@"galaxyclient.exe"]) return @"GOG";
+  if ([g[@"appid"] isEqualToString:@"store-battlenet"] || [exe hasPrefix:@"battle.net"]) return @"Battle.net";
   return @"Other";
 }
 
@@ -2145,12 +2146,16 @@ static NSArray<NSDictionary *> *nivoScanLocalGames(void) {
     }
   }
   NSString *epic = nivoEpicExe(), *galaxy = nivoFindInDriveC(@[@"Program Files (x86)/GOG Galaxy/GalaxyClient.exe", @"Program Files/GOG Galaxy/GalaxyClient.exe"]);
+  NSString *bnet = nivoFindInDriveC(@[@"Program Files (x86)/Battle.net/Battle.net Launcher.exe", @"Program Files (x86)/Battle.net/Battle.net.exe", @"Program Files/Battle.net/Battle.net Launcher.exe"]);
   if (epic && ![exes containsObject:epic.lowercaseString])
     [games addObject:@{@"appid": @"store-epic", @"name": @"Epic Games", @"installdir": @"", @"exe": epic, @"icon": @"", @"args": @"",
                        @"dir": epic.stringByDeletingLastPathComponent, @"workdir": epic.stringByDeletingLastPathComponent}];
   if (galaxy && ![exes containsObject:galaxy.lowercaseString])
     [games addObject:@{@"appid": @"store-gog", @"name": @"GOG Galaxy", @"installdir": @"", @"exe": galaxy, @"icon": @"", @"args": @"",
                        @"dir": galaxy.stringByDeletingLastPathComponent, @"workdir": galaxy.stringByDeletingLastPathComponent}];
+  if (bnet && ![exes containsObject:bnet.lowercaseString])
+    [games addObject:@{@"appid": @"store-battlenet", @"name": @"Battle.net", @"installdir": @"", @"exe": bnet, @"icon": @"", @"args": @"",
+                       @"dir": bnet.stringByDeletingLastPathComponent, @"workdir": bnet.stringByDeletingLastPathComponent}];
   for (NSDictionary *g in epic ? nivoScanEpicGames() : @[])
     if (![ids containsObject:g[@"appid"]] && ![exes containsObject:[g[@"exe"] lowercaseString]]) { [ids addObject:g[@"appid"]]; [games addObject:g]; }
   return games;
@@ -2165,7 +2170,7 @@ static NSDictionary *nivoLocalGame(NSString *appid) {
 static NSArray<NSDictionary *> *nivoScanGames(void) {
   return [[nivoScanSteamGames() arrayByAddingObjectsFromArray:nivoScanLocalGames()]
     sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {   // by store, the store app itself first
-      NSArray *order = @[@"Steam", @"Epic", @"GOG", @"Other"];
+      NSArray *order = @[@"Steam", @"Epic", @"GOG", @"Battle.net", @"Other"];
       NSUInteger ga = [order indexOfObject:nivoGroupFor(a)], gb = [order indexOfObject:nivoGroupFor(b)];
       if (ga != gb) return ga < gb ? NSOrderedAscending : NSOrderedDescending;
       BOOL sa = nivoIsStoreApp(a), sb = nivoIsStoreApp(b);
@@ -3262,25 +3267,38 @@ static NSString *nivoInstallDirFor(NSString *appid) {
 }
 
 // --- The stores' own installers ---
-// Both stores say which version is newest, so nothing here needs an update. Returns the file, or nil. The caller deletes it.
-static NSString *nivoStoreDownload;   // "Epic Games" while one is downloading, for the window
+// Each store says which version is newest, so nothing here needs an update. Returns the file, or nil. The caller deletes it.
+enum { kStoreEpic = 0, kStoreGog = 1, kStoreBattleNet = 2 };
+static NSString *nivoStoreDownload;       // "Epic Games" while one is downloading, for the window
+static NSString *nivoStoreDownloadFile;   // file path currently being downloaded (for live MB progress)
+static int nivoStoreDownloadTotalMB;
+static BOOL nivoStoreDownloadVerifying;
 
 static int nivoCurlTo(NSString *url, NSString *file) {
   return nivoRunTask(@"/usr/bin/curl", @[@"-fsSL", @"--proto", @"=https", @"--proto-redir", @"=https", @"--retry", @"2", @"-o", file, url], nil, nil);
 }
 
-static NSString *nivoGetStoreInstaller(BOOL gog, NSString * __autoreleasing *outErr) {
-  NSString *name = gog ? @"GOG Galaxy" : @"Epic Games", *err = nil, *md5 = nil;
-  NSString *url = @"https://launcher-public-service-prod06.ol.epicgames.com/launcher/api/installer/download/EpicGamesLauncherInstaller.msi";
+static NSString *nivoGetStoreInstaller(int kind, NSString * __autoreleasing *outErr) {
+  BOOL gog = (kind == kStoreGog), bnet = (kind == kStoreBattleNet);
+  NSString *name = gog ? @"GOG Galaxy" : bnet ? @"Battle.net" : @"Epic Games", *err = nil, *md5 = nil;
+  NSString *url = bnet
+    ? @"https://downloader.battle.net/download/getInstaller?os=win&installer=Battle.net-Setup.exe"
+    : @"https://launcher-public-service-prod06.ol.epicgames.com/launcher/api/installer/download/EpicGamesLauncherInstaller.msi";
   NSString *dir = [nivoSupportDir() stringByAppendingPathComponent:@"installers"];
-  NSString *file = [dir stringByAppendingPathComponent:gog ? @"setup_galaxy.exe" : @"EpicGamesLauncherInstaller.msi"];
+  NSString *file = [dir stringByAppendingPathComponent:gog ? @"setup_galaxy.exe" : bnet ? @"Battle.net-Setup.exe" : @"EpicGamesLauncherInstaller.msi"];
   NSFileManager *fm = [NSFileManager defaultManager];
   [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+  [fm removeItemAtPath:file error:nil];
   nivoStoreDownload = name;
+  nivoStoreDownloadFile = file;
+  nivoStoreDownloadTotalMB = gog ? 342 : bnet ? 5 : 264;
+  nivoStoreDownloadVerifying = NO;
   int rc = 0;
   if (gog) {   // what GOG's small web installer asks too
-    rc = nivoCurlTo(@"https://remote-config.gog.com/components/webinstaller/clients/46899977096215655?component_version=2.0.0", file);
-    NSData *d = rc == 0 ? [NSData dataWithContentsOfFile:file] : nil;
+    NSString *metaFile = [dir stringByAppendingPathComponent:@"gog_meta.json"];
+    rc = nivoCurlTo(@"https://remote-config.gog.com/components/webinstaller/clients/46899977096215655?component_version=2.0.0", metaFile);
+    NSData *d = rc == 0 ? [NSData dataWithContentsOfFile:metaFile] : nil;
+    [fm removeItemAtPath:metaFile error:nil];
     id j = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
     for (NSString *key in @[@"content", @"windows"]) j = [j isKindOfClass:NSDictionary.class] ? j[key] : nil;
     url = [j isKindOfClass:NSDictionary.class] ? j[@"downloadLink"] : nil;
@@ -3291,8 +3309,9 @@ static NSString *nivoGetStoreInstaller(BOOL gog, NSString * __autoreleasing *out
   }
   if (!err && rc == 0) rc = nivoCurlTo(url, file);
   if (!err && rc != 0)
-    err = [NSString stringWithFormat:@"%@ could not be downloaded (curl %d). Check the internet connection, then try again.", name, rc];
+    err = [NSString stringWithFormat:@"%@ could not be downloaded. Check your internet connection, then try again.", name];
   if (!err && gog) {
+    nivoStoreDownloadVerifying = YES;
     NSTask *t = [[NSTask alloc] init];
     NSPipe *out = [NSPipe pipe];
     t.executableURL = [NSURL fileURLWithPath:@"/sbin/md5"];
@@ -3307,6 +3326,9 @@ static NSString *nivoGetStoreInstaller(BOOL gog, NSString * __autoreleasing *out
       err = @"The downloaded GOG Galaxy installer is damaged. Try again.";
   }
   nivoStoreDownload = nil;
+  nivoStoreDownloadFile = nil;
+  nivoStoreDownloadTotalMB = 0;
+  nivoStoreDownloadVerifying = NO;
   if (!err) return file;
   [fm removeItemAtPath:file error:nil];
   if (outErr) *outErr = err;
