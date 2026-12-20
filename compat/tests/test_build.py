@@ -11,10 +11,10 @@ def issue(n, game="Über Quest", rating="Runs well", chip="Apple M5 Pro", ident=
 
 class Test(unittest.TestCase):
     def test_groups_and_counts(self):
-        g = build.data(build.collect([issue(1), issue(2, ident="epic:abc", game="UBER quest!", rating="doesn’t start", chip="M3"), issue(3, ident=""), issue(4, game="Other", ident="steam:2")]))["games"]
-        self.assertEqual([(x["name"], x["reports"], x["ids"]) for x in g], [("Other", 1, ["steam:2"]), ("Über Quest", 3, ["steam:1", "epic:abc"])])
-        self.assertEqual(g[1]["verdict"], "good")
-        self.assertEqual(g[1]["chips"], {"M3": {"reports": 1, "verdict": "none"}, "M5": {"reports": 2, "verdict": "good"}})
+        g = build.data(build.collect([issue(1), issue(2, ident="epic:abc", game="UBER quest!", rating="doesn’t start", chip="M3"), issue(3, ident=""), issue(4, game="Other", ident="steam:2"), issue(5, game="Hearthstone", ident="bnet:hs_beta")]))["games"]
+        self.assertEqual([(x["name"], x["reports"], x["ids"]) for x in g], [("Hearthstone", 1, ["bnet:hs_beta"]), ("Other", 1, ["steam:2"]), ("Über Quest", 3, ["steam:1", "epic:abc"])])
+        self.assertEqual(g[2]["verdict"], "good")
+        self.assertEqual(g[2]["chips"], {"M3": {"reports": 1, "verdict": "none"}, "M5": {"reports": 2, "verdict": "good"}})
 
     def test_one_person_counts_once_with_the_newest(self):
         g = build.collect([issue(5, user=9, rating="Doesn't start"), issue(1, user=9)])

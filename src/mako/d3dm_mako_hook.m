@@ -329,6 +329,7 @@ extern __thread bool g_nivovk_mako_internal_thread;
 struct d3dm_layer_slot {
   void *layer_key;
   struct mtl_mako_session *session;
+  pthread_mutex_t nr_mu;
   struct d3dm_nr_state nr;
   id<MTLTexture> offscreen[D3DM_RING_COUNT];
   uint32_t width;
@@ -340,7 +341,12 @@ struct d3dm_layer_slot {
 };
 
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
-static struct d3dm_layer_slot g_slots[D3DM_MAX_LAYERS];
+static struct d3dm_layer_slot g_slots[D3DM_MAX_LAYERS] = {
+  { .nr_mu = PTHREAD_MUTEX_INITIALIZER },
+  { .nr_mu = PTHREAD_MUTEX_INITIALIZER },
+  { .nr_mu = PTHREAD_MUTEX_INITIALIZER },
+  { .nr_mu = PTHREAD_MUTEX_INITIALIZER },
+};
 static NSUInteger g_next_drawable_id = 1;
 static bool g_hooked = false;
 
@@ -402,7 +408,7 @@ static double display_refresh_period_s(void) {
 
 /* Panel fg_engine=warp: NivoFG (d3dm_fgwarp.m). It takes the same offscreen
  * proxy and presenter as MAKO, so *out_mako below is "MAKO or NivoFG". */
-static bool g_want_warp = false;
+static _Atomic bool g_want_warp = false;
 static _Atomic uint64_t g_last_upscale_ns = 0;
 static _Atomic int g_fps_cap = 0;
 
@@ -512,7 +518,7 @@ static void d3dm_poll_ctrl_flags(bool *out_mako, bool *out_nr, bool *out_fsr4) {
   if (!p || !p[0]) {
     bool m = mtl_mako_enabled();
     atomic_store_explicit(&c_mako, m, memory_order_relaxed);
-    g_want_warp = false;
+    atomic_store_explicit(&g_want_warp, false, memory_order_relaxed);
     d3dm_fgw_set_active(false);
     atomic_store_explicit(&c_nr, false, memory_order_relaxed);
     atomic_store_explicit(&c_fsr4, false, memory_order_relaxed);
@@ -528,7 +534,7 @@ static void d3dm_poll_ctrl_flags(bool *out_mako, bool *out_nr, bool *out_fsr4) {
     atomic_store_explicit(&c_mako, false, memory_order_relaxed);
     atomic_store_explicit(&c_nr, false, memory_order_relaxed);
     atomic_store_explicit(&c_fsr4, false, memory_order_relaxed);
-    g_want_warp = false;
+    atomic_store_explicit(&g_want_warp, false, memory_order_relaxed);
     d3dm_fgw_set_active(false);
     atomic_store_explicit(&g_fps_cap, 0, memory_order_relaxed);
     pthread_mutex_unlock(&ctrl_mu);
@@ -564,8 +570,9 @@ static void d3dm_poll_ctrl_flags(bool *out_mako, bool *out_nr, bool *out_fsr4) {
   }
   fclose(fp);
   atomic_store_explicit(&g_fps_cap, fps_cap, memory_order_relaxed);
-  g_want_warp = mtl_mako_enabled() && fg_on && eng_warp;
-  d3dm_fgw_set_active(g_want_warp);
+  bool want_warp = mtl_mako_enabled() && fg_on && eng_warp;
+  atomic_store_explicit(&g_want_warp, want_warp, memory_order_relaxed);
+  d3dm_fgw_set_active(want_warp);
   bool m = mtl_mako_enabled() && fg_on && (eng_mako || eng_warp);
   const char *nrLib = getenv("MESA_KK_NR_LIB");
   const char *nrDir = getenv("MESA_KK_NR_DIR");
@@ -997,11 +1004,13 @@ static struct d3dm_layer_slot *get_or_init_slot(CAMetalLayer *layer,
                     sl->width != w || sl->height != h || sl->pixfmt != pf || sl->hdr != edr);
   if (need_init) {
     struct mtl_mako_session *old = sl->session;
+    pthread_mutex_lock(&sl->nr_mu);
     struct d3dm_nr_state old_nr = sl->nr;
     /* Whether the layer's drawables are writable does not change with the ring: keep it. */
     bool no_direct = sl->layer_key == (__bridge void *)layer && sl->nr.direct_nr_unsupported;
     memset(&sl->nr, 0, sizeof(sl->nr));
     sl->nr.direct_nr_unsupported = no_direct;
+    pthread_mutex_unlock(&sl->nr_mu);
     id<MTLTexture> old_tex[D3DM_RING_COUNT];
     for (int k = 0; k < D3DM_RING_COUNT; k++) {
       old_tex[k] = sl->offscreen[k];
@@ -1210,7 +1219,8 @@ static void d3dm_report_status_ex(enum d3dm_nr_why nr, bool native_mtl4, bool is
     last_presents = presents;
     uint64_t up = atomic_load(&g_last_upscale_ns);
     const char *fg = "off";
-    if (g_want_warp) fg = (up && (t < up || t - up < 5000000000ull)) ? "ok" : (t - first_ns < 5000000000ull) ? "wait" : "noupscale";
+    if (atomic_load_explicit(&g_want_warp, memory_order_relaxed))
+      fg = (up && (t < up || t - up < 5000000000ull)) ? "ok" : (t - first_ns < 5000000000ull) ? "wait" : "noupscale";
     const char *dxmt = getenv("NIVOVK_DXMT_HOOK");
     bool is_dxmt = (dxmt && dxmt[0] != '\0');
     const char *route = is_kk ? "kosmickrisp" : (is_dxmt ? "dxmt" : "d3dmetal");
@@ -1274,21 +1284,27 @@ static bool enqueue_proxy_present(void *queue_or_cb, bool is_mtl4, id drawable, 
   bool native_mtl4 = is_mtl4;
   bool want_mako = false, want_nr = false;
   d3dm_poll_ctrl_flags(&want_mako, &want_nr, NULL);
-  if (is_mtl4 && want_nr && sl) {
-    d3dm_nr_run_mtl4(&sl->nr, (__bridge id<MTL4CommandQueue>)queue_or_cb, tex, proxy.imgIdx, sl->hdr);
-  } else if (!is_mtl4 && sl) {
-    id<MTL4CommandQueue> q = d3dm_nr_metal3(&sl->nr, (__bridge id<MTLCommandBuffer>)queue_or_cb, tex, proxy.imgIdx, sl->hdr, want_nr);
-    if (q) {
-      queue_or_cb = (__bridge void *)q;
-      is_mtl4 = true;
+  bool nr_failed = false;
+  if (sl) {
+    pthread_mutex_lock(&sl->nr_mu);
+    if (is_mtl4 && want_nr) {
+      d3dm_nr_run_mtl4(&sl->nr, (__bridge id<MTL4CommandQueue>)queue_or_cb, tex, proxy.imgIdx, sl->hdr);
+    } else if (!is_mtl4) {
+      id<MTL4CommandQueue> q = d3dm_nr_metal3(&sl->nr, (__bridge id<MTLCommandBuffer>)queue_or_cb, tex, proxy.imgIdx, sl->hdr, want_nr);
+      if (q) {
+        queue_or_cb = (__bridge void *)q;
+        is_mtl4 = true;
+      }
     }
+    nr_failed = sl->nr.failed;
+    pthread_mutex_unlock(&sl->nr_mu);
   }
-  d3dm_report_status(!want_nr || !sl ? NR_OFF : !is_mtl4 ? NR_METAL3 : sl->nr.failed ? NR_FAILED : NR_OK, native_mtl4);
+  d3dm_report_status(!want_nr || !sl ? NR_OFF : !is_mtl4 ? NR_METAL3 : nr_failed ? NR_FAILED : NR_OK, native_mtl4);
 
   /* Hand offscreen texture to mtl_mako_fg.m (exact KosmicKrisp path: MAKO worker has
    * exclusive ownership of CAMetalLayer's real 3-drawable pool). */
   /* NivoFG: the oldest upscale not yet used belongs to this present. */
-  int fgw_entry = (want_mako && g_want_warp) ? d3dm_fgw_take() : -1;
+  int fgw_entry = (want_mako && atomic_load_explicit(&g_want_warp, memory_order_relaxed)) ? d3dm_fgw_take() : -1;
   mtl_mako_enqueue_present_nivofg(sess, queue_or_cb, is_mtl4,
                                   (__bridge mtl_texture *)tex,
                                   proxy.imgIdx, (__bridge void *)layer,
@@ -1349,10 +1365,13 @@ static void hook_q4_signal_drawable(id self, SEL _cmd, id<MTLDrawable> drawable)
              (MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite))) {
           struct d3dm_layer_slot *sl = get_or_init_nr_slot(layer);
           if (sl) {
+            pthread_mutex_lock(&sl->nr_mu);
             uint32_t idx = sl->nr.direct_idx++ % D3DM_RING_COUNT;
             bool edr = layer.wantsExtendedDynamicRangeContent ? true : false;
             d3dm_nr_run_mtl4(&sl->nr, (__bridge id<MTL4CommandQueue>)self, tex, idx, edr);
-            d3dm_report_status(sl->nr.failed ? NR_FAILED : NR_OK, true);
+            bool nr_failed = sl->nr.failed;
+            pthread_mutex_unlock(&sl->nr_mu);
+            d3dm_report_status(nr_failed ? NR_FAILED : NR_OK, true);
             reported = true;
           }
         }

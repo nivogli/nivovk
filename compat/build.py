@@ -40,7 +40,7 @@ def parse(issue):
     if not rating or not chip or not key(f.get("game", "")):
         return None
     ident = f.get("id", "")
-    return {"name": f["game"], "key": key(f["game"]), "id": ident if re.fullmatch(r"(steam|epic|gog):[A-Za-z0-9_.-]{1,64}", ident) else "",
+    return {"name": f["game"], "key": key(f["game"]), "id": ident if re.fullmatch(r"(steam|epic|gog|bnet):[A-Za-z0-9_.-]{1,64}", ident) else "",
             "rating": rating, "family": "M" + chip[1], "chip": "M" + chip[1] + (" " + chip[2].title() if chip[2] else ""),
             "memory": f.get("memory", ""), "macos": f.get("macos", ""), "nivovk": f.get("nivovk", ""), "settings": f.get("settings", ""),
             "fps": f.get("fps", ""), "user": (issue.get("user") or {}).get("id"), "date": (issue.get("created_at") or "")[:10],

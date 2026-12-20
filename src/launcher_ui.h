@@ -118,6 +118,7 @@ static NSToolbarItemIdentifier const kTbSteam = @"steam", kTbPanel = @"panel", k
   BOOL checkingUpdates, updating, restartNeeded, launching, stopping, hasMako, oldMako;
   BOOL askingStop, scanningCrossOver;
   BOOL installing;                   // an installer's window is open
+  NSString *uninstallingStore;       // store name while uninstalling
   NSString *importing;               // name of the game being copied from CrossOver
   NSString *startingAppid, *runningAppid;
   NSDate *startingSince, *steamSeen;
@@ -475,8 +476,8 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   else if ([gfx isEqualToString:@"wined3d"]) gi = 2;
   else if ([gfx isEqualToString:@"mach9_kk"]) gi = 3;
   [popGfx selectItemAtIndex:gi];
-  [popCompiler selectItemAtIndex:[[p[@"shader_compiler"] ?: @"msl" lowercaseString] isEqualToString:@"air"] ? 1 : 0];
-  BOOL ca = [[p[@"cpu_emu"] ?: @"fex" lowercaseString] isEqualToString:@"crossarch"] && nivoHasGptk4CrossArch();
+  [popCompiler selectItemAtIndex:[[p[@"shader_compiler"] ?: @"air" lowercaseString] isEqualToString:@"msl"] ? 0 : 1];
+  BOOL ca = [[p[@"cpu_emu"] ?: @"crossarch" lowercaseString] isEqualToString:@"crossarch"] && nivoHasGptk4CrossArch();
   [popCpu selectItemAtIndex:ca ? 1 : 0];
   BOOL storeManaged = (g[@"epic"] != nil || g[@"bnet"] != nil);
   tfArgs.stringValue = storeManaged ? @"" : p[@"extra_args"] ?: @"";
@@ -495,7 +496,8 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   [popGfx itemAtIndex:1].enabled = nivoHasGptk4D3DMetal();
   [popGfx itemAtIndex:1].title = nivoHasGptk4D3DMetal() ? @"D3DMetal 4 (DX12)" : @"D3DMetal 4 (not installed)";
   [popCpu itemAtIndex:1].enabled = nivoHasGptk4CrossArch();
-  swHdr.enabled = swDlss.enabled = popCompiler.enabled = !stock;
+  swHdr.enabled = swDlss.enabled = !stock;
+  popCompiler.enabled = (gi == 0);
   swMako.enabled = !stock;
   swMako.hidden = !hasMako;
   btnGetMako.hidden = hasMako;
@@ -509,12 +511,14 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   };
   capGfx.stringValue = gfx[MAX(0, MIN(3, gi))];
   capCpu.stringValue = nivoHasGptk4CrossArch()
-    ? (popCpu.indexOfSelectedItem == 1 ? @"Apple's translator, from your Game Porting Toolkit."
-                                       : @"The open-source translator that comes with NivoVK.")
-    : @"CrossArch needs the Game Porting Toolkit add-on.";
-  capCompiler.stringValue = popCompiler.indexOfSelectedItem == 1
-    ? @"Experimental. Prepares new shaders faster, which shortens first loads."
-    : @"The default. Fast shortens first loads, but is still experimental.";
+    ? (popCpu.indexOfSelectedItem == 1 ? @"Default. Apple's x86-64 translator from your Game Porting Toolkit."
+                                       : @"Open-source translator that comes with NivoVK. Try if a game has issues with CrossArch.")
+    : @"CrossArch needs the Game Porting Toolkit add-on. Using FEX.";
+  capCompiler.stringValue = (gi != 0)
+    ? @"Only works for Vulkan / DX 11 & 12 (KosmicKrisp)."
+    : (popCompiler.indexOfSelectedItem == 1
+        ? @"Default. Prepares Vulkan shaders faster for shorter first loads."
+        : @"Fallback compiler if a Vulkan game has visual glitches with Fast (AIR).");
 }
 
 - (void)onOptionChanged:(id)sender {
@@ -1270,7 +1274,7 @@ static int nivoSavedFpsCapFor(NSString *appid) {
     return;
   }
   NSString *sa = [nivoPrefixDir() stringByAppendingPathComponent:@"drive_c/Program Files (x86)/Steam/steamapps/common"];
-  NSString *dir = [sa stringByAppendingPathComponent:g[@"installdir"] ?: @""];
+  NSString *dir = [g[@"dir"] length] ? g[@"dir"] : [sa stringByAppendingPathComponent:g[@"installdir"] ?: @""];
   if ([NSFileManager.defaultManager fileExistsAtPath:dir])
     [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:dir]]];
 }
@@ -1421,15 +1425,20 @@ static int nivoSavedFpsCapFor(NSString *appid) {
     if (r != NSAlertFirstButtonReturn) return;
     BOOL delGames = (delCheck && delCheck.state == NSControlStateValueOn);
     self->installing = YES;
-    nivoStoreDownload = [NSString stringWithFormat:@"Uninstalling %@…", name];
+    self->uninstallingStore = name;
     [self refreshSubtitle];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-      if (!nivoFindGame(@"")) nivoQuitWine(NULL);
       NSString *err = nil;
-      BOOL ok = nivoUninstallStore(appid, delGames, &err);
+      BOOL ok = NO;
+      if (nivoFindGame(@"") != 0) {
+        err = @"A game is running. Quit it first, then uninstall.";
+      } else {
+        nivoQuitWine(NULL);
+        ok = nivoUninstallStore(appid, delGames, &err);
+      }
       dispatch_async(dispatch_get_main_queue(), ^{
         self->installing = NO;
-        nivoStoreDownload = nil;
+        self->uninstallingStore = nil;
         [self refreshSubtitle];
         [self refreshGamesSelecting:nil automatic:NO];
         if (!ok && err) [self showError:err title:[NSString stringWithFormat:@"Could not uninstall %@", name] in:self->win];
@@ -1454,7 +1463,7 @@ static int nivoSavedFpsCapFor(NSString *appid) {
   [al beginSheetModalForWindow:win completionHandler:^(NSModalResponse r) {
     if (r != NSAlertFirstButtonReturn || ![self canDo:@selector(onRunInstaller:)]) return;
     self->installing = YES;
-    nivoStoreDownload = storeName;
+    nivoSetStoreDownload(storeName, nil, NO);
     [self refreshSubtitle];
 
     // Live download progress sheet (MB downloaded + progress bar)
@@ -1477,13 +1486,13 @@ static int nivoSavedFpsCapFor(NSString *appid) {
 
     NSTimer *progTimer = [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *t) {
       (void)t;
-      if (nivoStoreDownloadVerifying) {
+      if (atomic_load(&nivoStoreDownloadVerifying)) {
         bar.indeterminate = YES;
         [bar startAnimation:nil];
         lbProg.stringValue = @"Verifying download…";
         return;
       }
-      NSString *p = nivoStoreDownloadFile;
+      NSString *p = nivoStoreDownloadFilePath();
       struct stat st;
       if (p.length && stat(p.fileSystemRepresentation, &st) == 0 && st.st_size > 0) {
         double mb = (double)st.st_size / 1048576.0;
@@ -1619,11 +1628,14 @@ static int nivoSavedFpsCapFor(NSString *appid) {
   NSMutableArray<NSString *> *now = [NSMutableArray array];
   if (updating) [now addObject:@"Updating…"];
   if (gettingWine) [now addObject:@"Downloading Wine…"];
-  if (nivoGettingMono) [now addObject:@"Getting Wine Mono (.NET), about 170 MB…"];
-  else if (nivoStoreDownload) [now addObject:[NSString stringWithFormat:@"Downloading %@…", nivoStoreDownload]];
+  BOOL gettingMono = atomic_load(&nivoGettingMono);
+  NSString *storeDl = nivoStoreDownloadName();
+  if (gettingMono) [now addObject:@"Getting Wine Mono (.NET), about 170 MB…"];
+  else if (uninstallingStore) [now addObject:[NSString stringWithFormat:@"Uninstalling %@…", uninstallingStore]];
+  else if (storeDl) [now addObject:[NSString stringWithFormat:@"Downloading %@…", storeDl]];
   else if (installing) [now addObject:@"Installer open"];
   if (importing) [now addObject:[NSString stringWithFormat:@"Importing %@…", importing]];
-  if (addonBusy.count && !nivoGettingMono && !offerSheet && !settingsWin.visible) [now addObject:@"Installing an add-on…"];
+  if (addonBusy.count && !gettingMono && !offerSheet && !settingsWin.visible) [now addObject:@"Installing an add-on…"];
   if (!now.count) {
     if (restartNeeded) [now addObject:@"Open NivoVK again to use the new version"];
     else if ([self hasAppUpdate] || [self hasWineUpdate]) [now addObject:@"Update available"];
@@ -2571,7 +2583,7 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
     [lbEmptyText.widthAnchor constraintEqualToConstant:340],
     [setupList.widthAnchor constraintEqualToConstant:440],
   ] mutableCopy];
-  for (NSView *v in @[art, head, tipBox, gDisplay, gPerf, gCompat]) [c addObject:[v.widthAnchor constraintEqualToAnchor:s.widthAnchor]];
+  for (NSView *v in @[art, head, tipBox, gDisplay, gStore, gPerf, gCompat]) [c addObject:[v.widthAnchor constraintEqualToAnchor:s.widthAnchor]];
   [NSLayoutConstraint activateConstraints:c];
 
   NSViewController *vc = [[NSViewController alloc] init];
@@ -2659,7 +2671,7 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app { (void)app; return YES; }
 
-- (BOOL)hasUnfinishedWork { return updating || gettingWine || importing || addonBusy.count; }
+- (BOOL)hasUnfinishedWork { return updating || gettingWine || importing || installing || addonBusy.count; }
 
 // Quitting kills a download or an import half way: ask first.
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)app {

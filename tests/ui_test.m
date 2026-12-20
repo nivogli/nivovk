@@ -44,7 +44,7 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
     [popGfx selectItemAtIndex:i]; [self onOptionChanged:popGfx];
     OK([saved(appid)[@"gfx_backend"] isEqual:gfx[(NSUInteger)i]]);
     [self showSelectedGame];
-    OK(popGfx.indexOfSelectedItem == i && swHdr.enabled == (i != 3) && popCompiler.enabled == (i != 3));
+    OK(popGfx.indexOfSelectedItem == i && swHdr.enabled == (i != 3) && popCompiler.enabled == (i == 0));
   }
   [popGfx selectItemAtIndex:0]; [self onOptionChanged:popGfx];
   for (NSInteger i = 1; i >= 0; i--) {

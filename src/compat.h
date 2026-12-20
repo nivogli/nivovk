@@ -107,7 +107,8 @@ static NSArray<NSString *> *nivoCompatFields(NSDictionary *game, NSDictionary *p
   NSString *ctrl = [NSString stringWithContentsOfFile:active ? nivoCtrlPath() : [home stringByAppendingFormat:@"/presets/%@.txt", game[@"appid"]]
                                              encoding:NSUTF8StringEncoding error:nil];
   NSString *settings = nivoCompatSettings(profile, ctrl);
-  NSDictionary *allRuns = [nivoLoadConfig()[@"last_run"] isKindOfClass:NSDictionary.class] ? nivoLoadConfig()[@"last_run"] : nil;
+  id rawRuns = nivoLoadConfig()[@"last_run"];
+  NSDictionary *allRuns = [rawRuns isKindOfClass:NSDictionary.class] ? rawRuns : nil;
   NSString *apiRoute = nivoApiRouteText(allRuns[game[@"appid"]]);
   if (apiRoute.length) settings = [NSString stringWithFormat:@"%@, %@", settings, apiRoute];
   return @[@"game", game[@"name"] ?: @"", @"ids", nivoCompatId(game), @"rating", rating ?: @"",

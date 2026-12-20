@@ -16,6 +16,7 @@
 #import <Cocoa/Cocoa.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <CommonCrypto/CommonDigest.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -742,8 +743,8 @@ static NSMutableDictionary *nivoGameProfile(NSMutableDictionary *cfg, NSString *
       @"hdr_linear": @YES,
       @"dlss_hook": @NO,     // opt-in: NVIDIA spoof + NGX stub (avoid on anti-cheat games)
       @"gfx_backend": @"auto", // auto | d3dmetal | mach9_kk | wined3d
-      @"shader_compiler": @"msl", // msl | air
-      @"cpu_emu": @"fex",      // fex | crossarch
+      @"shader_compiler": @"air", // air | msl
+      @"cpu_emu": @"crossarch",   // crossarch | fex (falls back to fex if GPTK 4 not installed)
       @"extra_args": @""
     } mutableCopy];
     games[appid] = p;
@@ -1694,7 +1695,7 @@ static const struct { const char *arch, *sha; } kMono[] = {
 };
 static NSString *const kMonoVersion = @"11.3.0";
 
-static BOOL nivoGettingMono;   // for the window
+static _Atomic BOOL nivoGettingMono;   // for the window
 static NSString *nivoMonoProblem;   // Epic and installers open without Mono, so this stops neither: the window shows it after that
 
 static BOOL nivoHasMono(void) {
@@ -1713,7 +1714,7 @@ static BOOL nivoEnsureMono(NSString *wine, NSString * __autoreleasing *outErr) {
   NSString *tmp = [nivoSupportDir() stringByAppendingPathComponent:[NSString stringWithFormat:@"runtime/mono-%d", (int)getpid()]];
   NSMutableArray<NSString *> *files = [NSMutableArray array];
   NSString *err = nil;
-  nivoGettingMono = YES;
+  atomic_store(&nivoGettingMono, YES);
   fprintf(stderr, "nivovk: getting Wine Mono, the .NET that some installers and launchers need (about 170 MB)\n");
   [fm createDirectoryAtPath:tmp withIntermediateDirectories:YES attributes:nil error:nil];
   for (size_t i = 0; i < sizeof(kMono) / sizeof(*kMono) && !err; i++) {
@@ -1737,7 +1738,7 @@ static BOOL nivoEnsureMono(NSString *wine, NSString * __autoreleasing *outErr) {
   }
   [fm removeItemAtPath:tmp error:nil];
   if (!err && !nivoHasMono()) err = @"Wine Mono could not be installed.";
-  nivoGettingMono = NO;
+  atomic_store(&nivoGettingMono, NO);
   [one unlock];
   if (err && outErr) *outErr = err;
   return !err;
@@ -2523,7 +2524,7 @@ static int nivoClonePathAPFS(NSString *src, NSString *dst) {
   NSTask *t = [[NSTask alloc] init];
   t.executableURL = [NSURL fileURLWithPath:@"/bin/cp"];
   t.arguments = @[@"-c", @"-R", src, dst];
-  t.standardError = [NSPipe pipe];
+  t.standardError = [NSFileHandle fileHandleWithNullDevice];
   if ([t launchAndReturnError:nil]) {
     [t waitUntilExit];
     if (t.terminationStatus == 0) return 2;
@@ -2641,8 +2642,8 @@ static void nivoInitPrefixIfNeeded(NSString *wine) {
   env[@"WINEPREFIX"] = nivoPrefixDir();
   env[@"WINEDEBUG"] = @"-all";
   boot.environment = env;
-  boot.standardOutput = [NSPipe pipe];
-  boot.standardError = [NSPipe pipe];
+  boot.standardOutput = [NSFileHandle fileHandleWithNullDevice];
+  boot.standardError = [NSFileHandle fileHandleWithNullDevice];
   if ([boot launchAndReturnError:nil]) [boot waitUntilExit];
   nivoStopPrefix(wine);   // wineboot started Wine's own server
   nivoStartWineServer(wine);
@@ -3038,7 +3039,7 @@ static NSString *nivoInstallDirFor(NSString *appid);
 static NSDictionary *nivoEffectiveProfile(NSDictionary *profile) {
   NSMutableDictionary *p = [profile ?: @{} mutableCopy];
   if ([p[@"gfx_backend"] isEqual:@"d3dmetal"] && !nivoHasGptk4D3DMetal()) p[@"gfx_backend"] = @"auto";
-  if ([[p[@"cpu_emu"] ?: @"fex" lowercaseString] isEqualToString:@"crossarch"] && !nivoHasGptk4CrossArch()) p[@"cpu_emu"] = @"fex";
+  if ([[p[@"cpu_emu"] ?: @"crossarch" lowercaseString] isEqualToString:@"crossarch"] && !nivoHasGptk4CrossArch()) p[@"cpu_emu"] = @"fex";
   if ([p[@"gfx_backend"] isEqual:@"mach9_kk"]) {
     p[@"hdr_linear"] = p[@"dlss_hook"] = p[@"mako_fg"] = @NO;
     p[@"shader_compiler"] = @"msl";
@@ -3082,6 +3083,10 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
   }
   NSString *epic = local[@"epic"], *epicExe = epic ? nivoEpicExe() : nil;
   NSString *bnetCode = local[@"bnet"], *bnetExe = bnetCode ? nivoBattleNetExe() : nil;
+  if ((epic && !epicExe) || (bnetCode && !bnetExe)) {
+    if (outErr) *outErr = epic ? @"Epic Games Launcher is not installed." : @"Battle.net is not installed.";
+    return NO;
+  }
   if (local) {
     nivoEnsureDirs();
     nivoInitPrefixIfNeeded(wine);
@@ -3116,7 +3121,7 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
       return NO;
     }
   }
-  BOOL useCrossArch = [[profile[@"cpu_emu"] ?: @"fex" lowercaseString] isEqualToString:@"crossarch"];
+  BOOL useCrossArch = [[profile[@"cpu_emu"] ?: @"crossarch" lowercaseString] isEqualToString:@"crossarch"];
   nivoSyncCpuEmuInPrefix(wine, useCrossArch);
   nivoSyncControllerFixInPrefix(wine);
   nivoSyncGameNames();
@@ -3176,7 +3181,7 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
   if (fsrLib) env[@"MESA_KK_FSR4_LIB"] = fsrLib;
 
   NSString *hud = profile[@"hud"] ?: @"slim";
-  if (store || epic) {   // only in the games that the store app starts: see src/winemac/game_name.m
+  if (store || epic || bnetCode) {   // only in the games that the store app starts: see src/winemac/game_name.m
     for (NSString *k in @[@"MTL_HUD_ENABLED", @"MTL_HUD_ELEMENTS"]) [env removeObjectForKey:k];
     if (![hud isEqualToString:@"off"]) env[@"NIVOVK_HUD"] = hud;
   } else if ([hud isEqualToString:@"slim"]) {
@@ -3190,7 +3195,7 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
   // 0.5-1 s freezes, and other games are untested. Setting MESA_KK_DEFERRED_CS yourself still wins.
   if (!getenv("MESA_KK_DEFERRED_CS") && [appid isEqualToString:@"1203620"])
     env[@"MESA_KK_DEFERRED_CS"] = @"1";
-  if ([[profile[@"shader_compiler"] ?: @"msl" lowercaseString] isEqualToString:@"air"]) env[@"MESA_KK_AIR"] = @"1";
+  if ([gfx isEqualToString:@"auto"] && [[profile[@"shader_compiler"] ?: @"air" lowercaseString] isEqualToString:@"air"]) env[@"MESA_KK_AIR"] = @"1";
   // All games share the driver's shader cache, and Mesa's 1 GB default fills up after a few games or driver
   // versions: they then push out each other's shaders. Setting MESA_SHADER_CACHE_MAX_SIZE yourself still wins.
   if (!getenv("MESA_SHADER_CACHE_MAX_SIZE")) env[@"MESA_SHADER_CACHE_MAX_SIZE"] = @"4G";
@@ -3415,10 +3420,32 @@ static NSString *nivoInstallDirFor(NSString *appid) {
 // --- The stores' own installers ---
 // Each store says which version is newest, so nothing here needs an update. Returns the file, or nil. The caller deletes it.
 enum { kStoreEpic = 0, kStoreGog = 1, kStoreBattleNet = 2 };
-static NSString *nivoStoreDownload;       // "Epic Games" while one is downloading, for the window
-static NSString *nivoStoreDownloadFile;   // file path currently being downloaded (for live MB progress)
-static int nivoStoreDownloadTotalMB;
-static BOOL nivoStoreDownloadVerifying;
+static NSString *nivoStoreDownload;       // "Epic Games" while one is downloading, for the window (guarded by nivoStoreDlLock)
+static NSString *nivoStoreDownloadFile;   // file path currently being downloaded (guarded by nivoStoreDlLock)
+static _Atomic BOOL nivoStoreDownloadVerifying;
+
+static id nivoStoreDlLock(void) {
+  static NSObject *tok;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{ tok = [NSObject new]; });
+  return tok;
+}
+
+static void nivoSetStoreDownload(NSString *name, NSString *file, BOOL verifying) {
+  @synchronized(nivoStoreDlLock()) {
+    nivoStoreDownload = [name copy];
+    nivoStoreDownloadFile = [file copy];
+  }
+  atomic_store(&nivoStoreDownloadVerifying, verifying);
+}
+
+static NSString *nivoStoreDownloadName(void) {
+  @synchronized(nivoStoreDlLock()) { return nivoStoreDownload; }
+}
+
+static NSString *nivoStoreDownloadFilePath(void) {
+  @synchronized(nivoStoreDlLock()) { return nivoStoreDownloadFile; }
+}
 
 static int nivoCurlTo(NSString *url, NSString *file) {
   return nivoRunTask(@"/usr/bin/curl", @[@"-fsSL", @"--proto", @"=https", @"--proto-redir", @"=https", @"--retry", @"2", @"-o", file, url], nil, nil);
@@ -3435,10 +3462,7 @@ static NSString *nivoGetStoreInstaller(int kind, NSString * __autoreleasing *out
   NSFileManager *fm = [NSFileManager defaultManager];
   [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
   [fm removeItemAtPath:file error:nil];
-  nivoStoreDownload = name;
-  nivoStoreDownloadFile = file;
-  nivoStoreDownloadTotalMB = gog ? 342 : bnet ? 5 : 264;
-  nivoStoreDownloadVerifying = NO;
+  nivoSetStoreDownload(name, file, NO);
   int rc = 0;
   if (gog) {   // what GOG's small web installer asks too
     NSString *metaFile = [dir stringByAppendingPathComponent:@"gog_meta.json"];
@@ -3457,7 +3481,7 @@ static NSString *nivoGetStoreInstaller(int kind, NSString * __autoreleasing *out
   if (!err && rc != 0)
     err = [NSString stringWithFormat:@"%@ could not be downloaded. Check your internet connection, then try again.", name];
   if (!err && gog) {
-    nivoStoreDownloadVerifying = YES;
+    atomic_store(&nivoStoreDownloadVerifying, YES);
     NSTask *t = [[NSTask alloc] init];
     NSPipe *out = [NSPipe pipe];
     t.executableURL = [NSURL fileURLWithPath:@"/sbin/md5"];
@@ -3471,10 +3495,7 @@ static NSString *nivoGetStoreInstaller(int kind, NSString * __autoreleasing *out
     if (![[got stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] isEqualToString:md5.lowercaseString])
       err = @"The downloaded GOG Galaxy installer is damaged. Try again.";
   }
-  nivoStoreDownload = nil;
-  nivoStoreDownloadFile = nil;
-  nivoStoreDownloadTotalMB = 0;
-  nivoStoreDownloadVerifying = NO;
+  nivoSetStoreDownload(nil, nil, NO);
   if (!err) return file;
   [fm removeItemAtPath:file error:nil];
   if (outErr) *outErr = err;
@@ -3662,12 +3683,14 @@ static BOOL nivoRunInstaller(NSString *exe, NSString * __autoreleasing *outErr) 
   BOOL ok = [t launchAndReturnError:&e];
   started();
   if (!ok) {
+    nivoInstallingBattleNet = NO;
     if (outErr) *outErr = e.localizedDescription;
     return NO;
   }
   nivoInstallerOpen = YES;
   [t waitUntilExit];   // its exit code says little: many installers return one when cancelled
   nivoInstallerOpen = NO;
+  nivoInstallingBattleNet = NO;
   return YES;
 }
 
@@ -4020,7 +4043,10 @@ int main(int argc, const char *argv[]) {
         NSString *lic = nivoGptk4LicencePath();
         if (!lic) { fprintf(stderr, "nivovk get-gptk4: Apple's licence is missing from this copy of NivoVK.\n"); return 1; }
         if (!agreed) {
-          nivoRunTask(@"/usr/bin/textutil", @[@"-convert", @"txt", @"-stdout", lic], nil, nil);
+          NSTask *lt = [[NSTask alloc] init];
+          lt.executableURL = [NSURL fileURLWithPath:@"/usr/bin/textutil"];
+          lt.arguments = @[@"-convert", @"txt", @"-stdout", lic];
+          if ([lt launchAndReturnError:nil]) [lt waitUntilExit];
           if (!isatty(STDIN_FILENO)) {
             fprintf(stderr, "\nnivovk get-gptk4: to agree to this licence without a terminal, add --accept-licence.\n");
             return 1;

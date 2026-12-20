@@ -323,7 +323,7 @@ ssize_t nivo_inotify_read(int kq, void *buf, size_t size) {
     EV_SET(&more, 1, EVFILT_USER, EV_ADD | EV_CLEAR, NOTE_TRIGGER, 0, NULL);
     kevent(kq, &more, 1, NULL, 0, NULL);
   }
-  if (!used) {  // Wine doesn't expect an empty read: give it an event without a name, which it skips
+  if (!used && size >= sizeof(struct inotify_event)) {  // Wine doesn't expect an empty read: give it an event without a name, which it skips
     struct inotify_event nothing = {.wd = -1};
     memcpy(buf, &nothing, sizeof(nothing));
     used = sizeof(nothing);
