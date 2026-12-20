@@ -183,6 +183,30 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
   OK(games.count == 3 && !nivoIsCustomGame(nivoLoadConfig(), mine) && !nivoLoadConfig()[@"games"][mine] && [fm fileExistsAtPath:ownExe]);
   [fm removeItemAtPath:[c stringByAppendingPathComponent:@"GOG Games"] error:nil]; [fm removeItemAtPath:[c stringByAppendingPathComponent:@"Games"] error:nil];
   [self refreshGamesSelecting:other automatic:NO]; spinFor(1); OK(games.count == 2 && [[self selectedAppId] isEqual:other]);
+  // Report a Problem: personal things are taken out, what helps stays
+  NSString *home = NSHomeDirectory(), *me = NSUserName();
+  NSString *dirty = [NSString stringWithFormat:@"%@/Games/a.exe C:\\users\\%@\\AppData Z:\\Users\\Other Name\\x hello %@ from %@\n"
+    "game.exe -AUTH_LOGIN=unused -AUTH_PASSWORD=b8fe52 -epicusername=\"Some One\" -epicuserid=0123456789abcdef0123456789abcdef -fullscreen\n"
+    "GET https://x.example/a/b?code=SECRET1&x=2 bob@example.org 76561198000000001 192.168.1.20 [U:1:12345] /Volumes/My Disk/Games\n"
+    "\"refresh_token\": \"SECRET2\", Bearer SECRET3abcdef\nfixme:ntdll:NtQuery 1.2.3 stub, exit code 5", home, me, me.uppercaseString, NSFullUserName()];
+  NSString *clean = nivoRedact(dirty);
+  for (NSString *gone in @[home, me, me.uppercaseString, NSFullUserName(), @"Other Name", @"b8fe52", @"Some One", @"0123456789abcdef", @"SECRET1", @"SECRET2", @"SECRET3", @"bob@", @"76561198", @"192.168", @"12345]", @"My Disk"])
+    if (gone.length > 2 && [clean containsString:gone]) { fails++; fprintf(stderr, "FAIL still in the report: %s\n", gone.UTF8String); }
+  for (NSString *kept in @[@"~/Games/a.exe", @"-fullscreen", @"https://x.example/a/b", @"fixme:ntdll:NtQuery 1.2.3 stub, exit code 5", @"AppData"])
+    if (![clean containsString:kept]) { fails++; fprintf(stderr, "FAIL not in the report: %s\n", kept.UTF8String); }
+  OK([nivoTrimLog(@"a\nb\nb\nb\nc\nd\ne\nf", 2, 2) isEqual:@"a\nb\n… 3 lines left out …\ne\nf"]);
+  NSDictionary *about = @{@"appid": @"1203620", @"name": @"C&A + Über"};
+  NSURLComponents *issue = [NSURLComponents componentsWithURL:nivoReportURL(about, @"r.txt") resolvingAgainstBaseURL:NO];
+  OK([issue.host isEqual:@"github.com"] && [issue.path isEqual:@"/nivogli/nivovk/issues/new"] && [issue.queryItems[0].value isEqual:@"C&A + Über: "] &&
+     [issue.queryItems[1].value containsString:@"Steam 1203620"] && [issue.percentEncodedQuery containsString:@"%2B"] && ![issue.percentEncodedQuery containsString:@"+"]);
+  NSURL *repo = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:@"nivovk-report.txt"]];
+  [self showError:@"It broke" title:@"Oh no" in:win]; [win endSheet:win.attachedSheet]; spinFor(0.5);
+  __block BOOL done = NO; [self saveReportAbout:about to:repo then:^{ done = YES; }]; for (int i = 0; i < 60 && !done; i++) spinFor(0.5);
+  NSString *rep = [NSString stringWithContentsOfURL:repo encoding:NSUTF8StringEncoding error:nil];
+  OK(done && [rep containsString:@"== System =="] && [rep containsString:@"Oh no: It broke"] && [rep containsString:kNivoVKVersion] && ![rep containsString:home] && ![rep containsString:@"Games:  "]);
+  [fm removeItemAtURL:repo error:nil];
+  startNote = @"x"; [self refreshState]; OK(!btnReport.hidden); startNote = nil; [self refreshState]; OK(btnReport.hidden);
+  [self reportGame:about]; spinFor(1); shot(win, @"report"); OK(win.attachedSheet); [(NSSavePanel *)win.attachedSheet cancel:nil]; spinFor(1); OK(!win.attachedSheet);
   // The corrections to Wine's ntdll.so: wherever the bytes are, but only when they are there exactly once
   NSMutableData *one = [NSMutableData dataWithBytes:"xabcdefgh" length:9], *two = [NSMutableData dataWithBytes:"abcdabcd" length:8];
   OK(nivoPatchCode(one, "abcdefgh", 8, 4, "1234") && !memcmp(one.bytes, "xabcd1234", 9) && !nivoPatchCode(one, "abcdefgh", 8, 4, "1234"));

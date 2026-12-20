@@ -67,6 +67,7 @@ static NSToolbarItemIdentifier const kTbSteam = @"steam", kTbPanel = @"panel", k
   // Selected game
   NSView *detailPane, *emptyPane;
   NivoArtView *art;
+  NSButton *btnReport;               // after a game did not start
   NSTextField *lbGame, *lbStatus, *lbEmptyTitle, *lbEmptyText;
   NSProgressIndicator *spin;
   NSButton *btnPlay, *btnEmpty, *btnEmptyImport, *btnEmptyAdd, *btnAdd;
@@ -106,6 +107,7 @@ static NSToolbarItemIdentifier const kTbSteam = @"steam", kTbPanel = @"panel", k
   NSDate *startingSince, *steamSeen;
   unsigned long long steamLogStart;  // size of Steam's process log when the game was started
   int endedPolls;
+  NSMutableArray<NSString *> *shownMessages;   // for the report
   NSString *startNote;               // why the last start did not end in a running game
   NSMutableDictionary<NSString *, NSImage *> *icons;
   NSCache<NSString *, NSImage *> *heroes;
@@ -209,7 +211,55 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
   al.alertStyle = NSAlertStyleWarning;
   al.messageText = title;
   al.informativeText = text ?: @"";
+  [self noteForReport:[NSString stringWithFormat:@"%@: %@", title, text]];
   [al beginSheetModalForWindow:w ?: win completionHandler:nil];
+}
+
+// ---- Report a Problem -----------------------------------------------------------------------
+
+// The last messages that the window showed, for the report.
+- (void)noteForReport:(NSString *)text {
+  if (!shownMessages) shownMessages = [NSMutableArray array];
+  [shownMessages addObject:[NSString stringWithFormat:@"%@  %@", [NSDateFormatter localizedStringFromDate:NSDate.date
+    dateStyle:NSDateFormatterShortStyle timeStyle:NSDateFormatterMediumStyle], text]];
+  if (shownMessages.count > 10) [shownMessages removeObjectAtIndex:0];
+}
+
+- (void)onReport:(id)sender { [self reportGame:[self gameFor:sender]]; }
+
+// The user picks where the file goes, so macOS doesn't have to ask for access to that folder.
+- (void)reportGame:(NSDictionary *)g {
+  NSSavePanel *sp = [NSSavePanel savePanel];
+  sp.title = @"Report a Problem";
+  sp.message = [NSString stringWithFormat:@"NivoVK saves a report about %@ and opens a new GitHub issue. Drag the file into it and describe the problem. "
+    @"Nothing is sent until you submit the issue, which needs a free GitHub account and is public.", g ? g[@"name"] : @"itself"];
+  sp.prompt = @"Save and Open GitHub";
+  sp.allowedContentTypes = @[UTTypePlainText];
+  NSString *safe = [[g[@"name"] componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"/:\\"]] componentsJoinedByString:@"-"];
+  sp.nameFieldStringValue = safe.length ? [NSString stringWithFormat:@"NivoVK report - %@.txt", safe] : @"NivoVK report.txt";
+  sp.directoryURL = [NSFileManager.defaultManager URLsForDirectory:NSDesktopDirectory inDomains:NSUserDomainMask].firstObject;
+  [sp beginSheetModalForWindow:win completionHandler:^(NSModalResponse r) {
+    if (r != NSModalResponseOK || !sp.URL) return;
+    NSURL *to = sp.URL;
+    [self saveReportAbout:g to:to then:^{
+      [NSWorkspace.sharedWorkspace openURL:nivoReportURL(g, to.lastPathComponent)];
+      [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[to]];
+    }];
+  }];
+}
+
+- (void)saveReportAbout:(NSDictionary *)g to:(NSURL *)to then:(void (^)(void))then {
+  NSDictionary *c = [[NSDictionary alloc] initWithDictionary:cfg copyItems:YES];
+  NSArray *said = [shownMessages copy] ?: @[];
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    NSString *text = nivoReportText(g, c, said);
+    NSError *e = nil;
+    BOOL ok = [text writeToURL:to atomically:YES encoding:NSUTF8StringEncoding error:&e];
+    dispatch_async(dispatch_get_main_queue(), ^{
+      if (ok) then();
+      else [self showError:e.localizedDescription title:@"The report could not be saved" in:self->win];
+    });
+  });
 }
 
 // ---- Games ----------------------------------------------------------------------------------
@@ -479,6 +529,7 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
   else if (startNote) text = startNote;
   lbStatus.stringValue = text;
   lbStatus.hidden = !text.length;
+  btnReport.hidden = !startNote || text != startNote;
   spin.hidden = !busy;
   if (busy) [spin startAnimation:nil]; else [spin stopAnimation:nil];
   btnPlay.enabled = sel && !busy && !runningAppid;
@@ -627,6 +678,7 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
   else if (-steamSeen.timeIntervalSinceNow > 25) note = [NSString stringWithFormat:@"Steam closed before %@ started.", name];
   else if (-startingSince.timeIntervalSinceNow > 180) note = [NSString stringWithFormat:@"%@ has not started. Check Steam for a message.", name];
   if (!note) return;
+  [self noteForReport:note];
   startingAppid = nil;
   startNote = note;
 }
@@ -1514,7 +1566,7 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
 
   m = nuiSubmenu(bar, @"Help");
   nuiItem(m, @"NivoVK Guide", @selector(openWeb:), nil, 0, self).representedObject = @"https://github.com/nivogli/nivovk#readme";
-  nuiItem(m, @"Report a Problem", @selector(openWeb:), nil, 0, self).representedObject = @"https://github.com/nivogli/nivovk/issues";
+  nuiItem(m, @"Report a Problem…", @selector(onReport:), nil, 0, self);
   nuiItem(m, @"Support NivoVK on Ko-fi", @selector(openWeb:), nil, 0, self).representedObject = @"https://ko-fi.com/nivogli";
   NSApp.helpMenu = m;
   NSApp.mainMenu = bar;
@@ -1594,6 +1646,7 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   tblGames.accessibilityLabel = @"Games";
   NSMenu *ctx = [[NSMenu alloc] init];
   nuiItem(ctx, @"Show Game in Finder", @selector(onShowGameFiles:), nil, 0, self);
+  nuiItem(ctx, @"Report a Problem…", @selector(onReport:), nil, 0, self);
   nuiItem(ctx, @"Remove from NivoVK…", @selector(onRemoveGame:), nil, 0, self);
   tblGames.menu = ctx;
   NSScrollView *sc = [[NSScrollView alloc] init];
@@ -1650,6 +1703,10 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   spin.style = NSProgressIndicatorStyleSpinning;
   spin.controlSize = NSControlSizeSmall;
   spin.translatesAutoresizingMaskIntoConstraints = NO;
+  btnReport = [self linkTitle:@"Report…" url:nil];
+  btnReport.action = @selector(onReport:);
+  btnReport.image = nil;
+  btnReport.toolTip = @"Save a report about this and open a GitHub issue";
   btnPlay = [NSButton buttonWithTitle:@"Play" target:self action:@selector(onPlayGame:)];
   btnPlay.image = nuiSymbol(@"play.fill", nil);
   btnPlay.imagePosition = NSImageLeading;
@@ -1659,7 +1716,7 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   NSView *gap = [[NSView alloc] init];
   [gap setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
   NSStackView *names = nuiStack(NSUserInterfaceLayoutOrientationVertical, 2,
-    @[lbGame, nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 6, @[spin, lbStatus])]);
+    @[lbGame, nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 6, @[spin, lbStatus, btnReport])]);
   NSStackView *head = nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 12, @[names, gap, btnPlay]);
 
   // Display

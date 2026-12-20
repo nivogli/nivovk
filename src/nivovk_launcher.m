@@ -9,6 +9,7 @@
 //   nivovk add-game <exe> [name]  Add a game that does not use Steam
 //   nivovk play <id>           Launch a game from the list + nivovk-panel
 //   nivovk get-fsr4            Download the FSR 4.1.2 runtime + model (omniscale release, pinned SHA-256)
+//   nivovk report [id]         Print a problem report (about a game) to attach to a GitHub issue
 //   nivovk panel               Open nivovk-panel standalone
 //   nivovk dlss <on|off>       Install / remove the DLSS NGX stand-in in the prefix (done on play too)
 
@@ -2772,6 +2773,9 @@ static NSDictionary *nivoEffectiveProfile(NSDictionary *profile) {
   return p;
 }
 
+static void nivoPrintDoctor(FILE *o, BOOL listGames);
+#include "report.h"
+
 static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSString * __autoreleasing *outErr) {
   NSString *wine = nivoFindWine();
   NSString *icd = nivoFindKKIcd();
@@ -3048,9 +3052,11 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
     if (!epic && [[NSFileManager defaultManager] fileExistsAtPath:local[@"workdir"]])
       g.currentDirectoryURL = [NSURL fileURLWithPath:local[@"workdir"]];
     NSError *e = nil;
-    if ([g launchAndReturnError:&e]) return YES;
-    if (outErr) *outErr = e.localizedDescription;
-    return NO;
+    void (^started)(void) = nivoLogTask(g, local[@"name"]);
+    BOOL ok = [g launchAndReturnError:&e];
+    started();
+    if (!ok && outErr) *outErr = e.localizedDescription;
+    return ok;
   }
 
   NSMutableArray<NSString *> *args = [NSMutableArray arrayWithObject:@"C:\\Program Files (x86)\\Steam\\steam.exe"];
@@ -3101,7 +3107,10 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
   t.arguments = args;
   t.environment = env;
   NSError *err = nil;
-  if (![t launchAndReturnError:&err]) {
+  void (^started)(void) = nivoLogTask(t, appid.length ? [@"Steam, game " stringByAppendingString:appid] : @"Steam");
+  BOOL ok = [t launchAndReturnError:&err];
+  started();
+  if (!ok) {
     if (outErr) *outErr = err.localizedDescription;
     return NO;
   }
@@ -3160,7 +3169,10 @@ static BOOL nivoRunInstaller(NSString *exe, NSString * __autoreleasing *outErr) 
   nivoBlockEpicOverlay(env);   // a store's installer starts the store when it's done
   t.environment = env;
   NSError *e = nil;
-  if (![t launchAndReturnError:&e]) {
+  void (^started)(void) = nivoLogTask(t, [@"Installer " stringByAppendingString:exe.lastPathComponent]);
+  BOOL ok = [t launchAndReturnError:&e];
+  started();
+  if (!ok) {
     if (outErr) *outErr = e.localizedDescription;
     return NO;
   }
@@ -3192,78 +3204,83 @@ static int nivoWatchLaunch(int argc, const char *argv[]) {
 
 // --- CLI Doctor ---
 
-static int nivoRunDoctor(void) {
+static void nivoPrintDoctor(FILE *o, BOOL listGames) {
   NSOperatingSystemVersion v = [NSProcessInfo processInfo].operatingSystemVersion;
   char hw[128] = {0}; size_t sz = sizeof(hw);
   sysctlbyname("hw.model", hw, &sz, NULL, 0);
 
-  printf("NivoVK %s — System Doctor\n", kNivoVKVersion.UTF8String);
-  printf("  macOS:          %ld.%ld.%ld %s\n", (long)v.majorVersion, (long)v.minorVersion, (long)v.patchVersion,
+  fprintf(o, "NivoVK %s — System Doctor\n", kNivoVKVersion.UTF8String);
+  fprintf(o, "  macOS:          %ld.%ld.%ld %s\n", (long)v.majorVersion, (long)v.minorVersion, (long)v.patchVersion,
          v.majorVersion >= 26 ? "(Metal 4 OK)" : "(WARNING: macOS 26+ recommended)");
-  printf("  Hardware:       %s\n", hw[0] ? hw : "unknown");
+  fprintf(o, "  Hardware:       %s\n", hw[0] ? hw : "unknown");
   NSString *icd = nivoFindKKIcd();
-  printf("  KosmicKrisp:    %s\n", icd ? icd.UTF8String : "MISSING");
+  fprintf(o, "  KosmicKrisp:    %s\n", icd ? icd.UTF8String : "MISSING");
   NSString *wine = nivoFindWine();
   if (wine) {
     NSString *srcTxt = [NSString stringWithContentsOfFile:[nivoInstalledWineDir() stringByAppendingPathComponent:@"NIVOVK-SOURCE.txt"]
                                                  encoding:NSUTF8StringEncoding error:nil];
     NSString *installedTag = srcTxt ? [[srcTxt componentsSeparatedByString:@"\n"] firstObject] : @"custom";
-    printf("  Mach9 Wine:     %s (%s%s)\n", wine.UTF8String, installedTag.UTF8String,
+    fprintf(o, "  Mach9 Wine:     %s (%s%s)\n", wine.UTF8String, installedTag.UTF8String,
            nivoInstalledWineIsCurrent() ? " ✓" :
            [NSString stringWithFormat:@" — update available: %@, run `nivovk setup`", nivoWineTag()].UTF8String);
   } else {
-    printf("  Mach9 Wine:     NOT INSTALLED (run `nivovk setup` for %s)\n", nivoWineTag().UTF8String);
+    fprintf(o, "  Mach9 Wine:     NOT INSTALLED (run `nivovk setup` for %s)\n", nivoWineTag().UTF8String);
   }
   NSString *model = nivoFindModelDir();
-  printf("  Open NivoANE:   %s\n", model ? model.UTF8String : "MISSING");
+  fprintf(o, "  Open NivoANE:   %s\n", model ? model.UTF8String : "MISSING");
   NSDictionary *fsr = nivoLoadFsr4Meta();
   if (fsr) {
     if ([fsr[@"source"] isEqualToString:@"download"])
-      printf("  FSR 4.1.2:      DOWNLOADED (%s), library %s\n", [fsr[@"release"] UTF8String],
+      fprintf(o, "  FSR 4.1.2:      DOWNLOADED (%s), library %s\n", [fsr[@"release"] UTF8String],
              nivoFindFsr4Lib() ? nivoFindFsr4Lib().UTF8String : "NOT BUILT (needs Xcode)");
     else
-      printf("  FSR 4.1.2:      IMPORTED (%s v%s)\n",
+      fprintf(o, "  FSR 4.1.2:      IMPORTED (%s v%s)\n",
              [fsr[@"dll_name"] UTF8String], [fsr[@"dll_version"] UTF8String]);
     if (nivoFsr4UpdateAvailable(fsr))
-      printf("                  update available: %s, run `nivovk get-fsr4`\n", kFsr4ReleaseTag.UTF8String);
+      fprintf(o, "                  update available: %s, run `nivovk get-fsr4`\n", kFsr4ReleaseTag.UTF8String);
     if (![fsr[@"prebuilt"] boolValue] && !nivoFsr4IsPrebuiltRoot(nivoFindFsr4Root())) {
       NSString *missing = nivoFsr4MissingTools();
       for (NSString *line in [missing componentsSeparatedByString:@"\n"])
-        printf("                  WARNING: %s\n", line.UTF8String);
+        fprintf(o, "                  WARNING: %s\n", line.UTF8String);
     }
   } else {
-    printf("  FSR 4.1.2:      not installed (optional — run `nivovk get-fsr4`)\n");
+    fprintf(o, "  FSR 4.1.2:      not installed (optional — run `nivovk get-fsr4`)\n");
   }
   NSString *makoHost = nivoMakoHostPath();
   if (makoHost) {
-    printf("  MAKO FG:        installed (MAKO FG %s by Eugenio Segala, SHA-256 verified) — %s\n", kMakoVersion.UTF8String, makoHost.UTF8String);
+    fprintf(o, "  MAKO FG:        installed (MAKO FG %s by Eugenio Segala, SHA-256 verified) — %s\n", kMakoVersion.UTF8String, makoHost.UTF8String);
   } else if (nivoMakoUpdateAvailable()) {
-    printf("  MAKO FG:        OFF, the installed copy is not version %s — run `nivovk get-mako`\n", kMakoVersion.UTF8String);
+    fprintf(o, "  MAKO FG:        OFF, the installed copy is not version %s — run `nivovk get-mako`\n", kMakoVersion.UTF8String);
   } else {
-    printf("  MAKO FG:        not installed (optional — run `nivovk get-mako`)\n");
+    fprintf(o, "  MAKO FG:        not installed (optional — run `nivovk get-mako`)\n");
   }
   BOOL hasCA = nivoHasGptk4CrossArch(), hasDM = nivoHasGptk4D3DMetal();
   if (hasCA || hasDM) {
-    printf("  GPTK 4 (BYO):   imported, version %s (%s%s)\n",
+    fprintf(o, "  GPTK 4 (BYO):   imported, version %s (%s%s)\n",
            nivoGptk4Version() ? nivoGptk4VersionName(nivoGptk4Version()).UTF8String : "unknown",
            hasCA ? "CrossArchitecture" : "",
            (hasCA && hasDM) ? " + D3DMetal 4" : (hasDM ? "D3DMetal 4" : ""));
     if (nivoGptk4UpdateAvailable())
-      printf("                  update available: %s, download it from Apple and run `nivovk import-gptk4 <dmg>`\n",
+      fprintf(o, "                  update available: %s, download it from Apple and run `nivovk import-gptk4 <dmg>`\n",
              nivoGptk4VersionName(kGptk4Version).UTF8String);
   } else {
-    printf("  GPTK 4 (BYO):   not imported (optional — run `nivovk import-gptk4 <dmg>`)\n");
+    fprintf(o, "  GPTK 4 (BYO):   not imported (optional — run `nivovk import-gptk4 <dmg>`)\n");
   }
   NSString *osc = nivoFindTool(@"osslsigncode");
   BOOL ngxReady = [[NSFileManager defaultManager] fileExistsAtPath:nivoNgxStampPath()];
-  printf("  DLSS stand-in:  %s%s\n", ngxReady ? "installed in prefix (locally signed, NGXPath set)" : "not installed (set on first DLSS-enabled launch)",
+  fprintf(o, "  DLSS stand-in:  %s%s\n", ngxReady ? "installed in prefix (locally signed, NGXPath set)" : "not installed (set on first DLSS-enabled launch)",
          osc ? "" : " — osslsigncode MISSING (brew install osslsigncode)");
+  if (!listGames) return;
   NSArray *games = nivoScanGames();
-  printf("  Games:          %lu detected\n", (unsigned long)games.count);
+  fprintf(o, "  Games:          %lu detected\n", (unsigned long)games.count);
   for (NSDictionary *g in games) {
-    printf("    - [%s] %s\n", [g[@"appid"] UTF8String], [g[@"name"] UTF8String]);
+    fprintf(o, "    - [%s] %s\n", [g[@"appid"] UTF8String], [g[@"name"] UTF8String]);
   }
-  return (icd && model) ? 0 : 1;
+}
+
+static int nivoRunDoctor(void) {
+  nivoPrintDoctor(stdout, YES);
+  return (nivoFindKKIcd() && nivoFindModelDir()) ? 0 : 1;
 }
 
 // --- Update Check & 1-Click Homebrew Upgrade ---
@@ -3403,6 +3420,16 @@ int main(int argc, const char *argv[]) {
         for (NSString *k in [e.allKeys sortedArrayUsingSelector:@selector(compare:)])
           if (nivoIsManagedEnvKey(k)) printf("  %s=%s\n", k.UTF8String, [e[k] UTF8String]);
         return 0;
+      } else if ([cmd isEqualToString:@"__keep-log"] && argc >= 3) {
+        return nivoKeepLog(@(argv[2]));
+      } else if ([cmd isEqualToString:@"report"]) {
+        NSDictionary *game = nil;
+        if (argc >= 3) {
+          for (NSDictionary *g in nivoScanGames()) if ([g[@"appid"] isEqual:@(argv[2])]) game = g;
+          if (!game) { fprintf(stderr, "nivovk report: no game with this id. `nivovk doctor` lists them.\n"); return 1; }
+        }
+        printf("%s\n", nivoReportText(game, nivoLoadConfig(), @[]).UTF8String);
+        return 0;
       } else if ([cmd isEqualToString:@"__watch-launch"]) {
         return nivoWatchLaunch(argc, argv);
       } else if ([cmd isEqualToString:@"setup"]) {
@@ -3525,11 +3552,12 @@ int main(int argc, const char *argv[]) {
         return 0;
       } else if (![cmd isEqualToString:@"ui"]) {
         fprintf(stderr,
-                "Usage: nivovk [ui | setup | doctor | check-update | steam | play <id> | add-game <exe> [name] | get-fsr4 | build-fsr4 | get-mako | remove-mako | reinstall-steam | panel | dlss <on|off> | --version]\n");
+                "Usage: nivovk [ui | setup | doctor | check-update | steam | play <id> | add-game <exe> [name] | get-fsr4 | build-fsr4 | get-mako | remove-mako | reinstall-steam | panel | dlss <on|off> | report [id] | --version]\n");
         return 1;
       }
     }
 
+    nivoKeepLogs = YES;
     NSProcessInfo.processInfo.processName = @"NivoVK";  // menu bar name of a program without a bundle
     NSApplication *app = [NSApplication sharedApplication];
     [app setActivationPolicy:NSApplicationActivationPolicyRegular];

@@ -15,7 +15,7 @@ all: $(BUILD_DIR)/nivovk $(BUILD_DIR)/nivovk-panel $(BUILD_DIR)/libnivovk_d3dm_m
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-$(BUILD_DIR)/nivovk: src/nivovk_launcher.m src/launcher_ui.h src/store_apps.h src/nivo_ui_kit.h | $(BUILD_DIR)
+$(BUILD_DIR)/nivovk: src/nivovk_launcher.m src/launcher_ui.h src/report.h src/store_apps.h src/nivo_ui_kit.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $<
 	codesign --force --sign - $@
 

@@ -1,0 +1,265 @@
+// NivoVK — "Report a Problem": one text file that the user looks over and attaches to a GitHub issue themselves.
+// Copyright 2026 Sercan Firat, Nivogli · SPDX-License-Identifier: Apache-2.0
+//
+// Included by nivovk_launcher.m. Nothing in here uses the network.
+
+// --- What Wine and the games print ---
+// Each start from the Launcher keeps its output in logs/, for the report. A small helper (`nivovk __keep-log <file>`)
+// reads it, because it has to go on after the Launcher is closed. It keeps the first 256 KB and the last 0.5 to 1 MB.
+
+static BOOL nivoKeepLogs;   // the Launcher's window only: in Terminal the output stays there
+
+static NSString *nivoLogsDir(void) { return [nivoSupportDir() stringByAppendingPathComponent:@"logs"]; }
+
+// The logs, newest first. <file>.0 and <file>.1 are the end of <file>, so they count for its age.
+static NSArray<NSString *> *nivoLogs(void) {
+  NSFileManager *fm = NSFileManager.defaultManager;
+  NSMutableDictionary<NSString *, NSDate *> *when = [NSMutableDictionary dictionary];
+  for (NSString *n in [fm contentsOfDirectoryAtPath:nivoLogsDir() error:nil]) {
+    NSRange r = [n rangeOfString:@".txt"];
+    NSString *p = [nivoLogsDir() stringByAppendingPathComponent:n];
+    NSDate *d = [fm attributesOfItemAtPath:p error:nil][NSFileModificationDate];
+    if (r.location == NSNotFound || !d) continue;
+    NSString *base = [nivoLogsDir() stringByAppendingPathComponent:[n substringToIndex:NSMaxRange(r)]];
+    if (!when[base] || [d compare:when[base]] == NSOrderedDescending) when[base] = d;
+  }
+  return [when keysSortedByValueUsingComparator:^(NSDate *a, NSDate *b) { return [b compare:a]; }];
+}
+
+static int nivoKeepLog(NSString *path) {
+  signal(SIGHUP, SIG_IGN); signal(SIGINT, SIG_IGN);
+  const size_t headMax = 256 << 10, tailMax = 512 << 10;
+  NSString *t0 = [path stringByAppendingString:@".0"], *t1 = [path stringByAppendingString:@".1"];
+  FILE *f = fopen(path.fileSystemRepresentation, "a");
+  size_t size = 0; BOOL head = YES;
+  static char buf[65536]; ssize_t n;
+  while ((n = read(STDIN_FILENO, buf, sizeof buf)) > 0 || (n < 0 && errno == EINTR)) {   // keeps reading when the disk is full
+    if (n < 0) continue;
+    if (f) { fwrite(buf, 1, (size_t)n, f); fflush(f); }
+    if ((size += (size_t)n) < (head ? headMax : tailMax)) continue;
+    if (f) fclose(f);
+    if (!head) rename(t1.fileSystemRepresentation, t0.fileSystemRepresentation);
+    f = fopen(t1.fileSystemRepresentation, "w");
+    head = NO; size = 0;
+  }
+  if (f) fclose(f);
+  return 0;
+}
+
+// Sends what `t` prints to a new log. Call the block that comes back once `t` is started.
+static void (^nivoLogTask(NSTask *t, NSString *what))(void) {
+  void (^nothing)(void) = ^{};
+  NSString *me = NSBundle.mainBundle.executablePath;
+  if (!nivoKeepLogs || !me) return nothing;
+  NSFileManager *fm = NSFileManager.defaultManager;
+  [fm createDirectoryAtPath:nivoLogsDir() withIntermediateDirectories:YES attributes:nil error:nil];
+  NSArray<NSString *> *old = nivoLogs();
+  for (NSUInteger i = 11; i < old.count; i++)
+    for (NSString *end in @[@"", @".0", @".1"]) [fm removeItemAtPath:[old[i] stringByAppendingString:end] error:nil];
+  static int count;
+  NSDateFormatter *df = [[NSDateFormatter alloc] init];
+  df.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+  df.dateFormat = @"yyyyMMdd-HHmmss";
+  NSString *path = [nivoLogsDir() stringByAppendingPathComponent:
+    [NSString stringWithFormat:@"%@-%d-%d.txt", [df stringFromDate:NSDate.date], (int)getpid(), ++count]];
+  if (![[NSString stringWithFormat:@"%@, NivoVK %@\n", what, kNivoVKVersion] writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil]) return nothing;
+  NSPipe *p = [NSPipe pipe];
+  NSTask *k = [[NSTask alloc] init];
+  k.executableURL = [NSURL fileURLWithPath:me];
+  k.arguments = @[@"__keep-log", path];
+  k.standardInput = p;
+  k.standardOutput = k.standardError = NSFileHandle.fileHandleWithNullDevice;
+  if (![k launchAndReturnError:nil]) return nothing;
+  t.standardOutput = t.standardError = p.fileHandleForWriting;
+  return ^{ [p.fileHandleForWriting closeAndReturnError:nil]; };   // so that the helper ends when Wine does
+}
+
+// --- Taking personal things out ---
+
+static void nivoReplace(NSMutableString *s, NSString *re, NSString *with) {
+  NSRegularExpression *r = [NSRegularExpression regularExpressionWithPattern:re options:NSRegularExpressionCaseInsensitive error:nil];
+  [r replaceMatchesInString:s options:0 range:NSMakeRange(0, s.length) withTemplate:with];
+}
+
+// Names that could be part of an ordinary word are only replaced as whole words.
+static void nivoHideName(NSMutableString *s, NSString *name, NSString *with) {
+  if (name.length < 3) return;
+  nivoReplace(s, [NSString stringWithFormat:@"(?<![\\p{L}\\p{N}])%@(?![\\p{L}\\p{N}])", [NSRegularExpression escapedPatternForString:name]], with);
+}
+
+static NSString *nivoRedact(NSString *text) {
+  NSMutableString *s = [text mutableCopy];
+  // Sign-in details that stores and games put in command lines and web addresses
+  nivoReplace(s, @"(https?://[^\\s?#\"']+)[?#][^\\s\"']+", @"$1?<removed>");
+  nivoReplace(s, @"(https?://)[^\\s/@\"']+@", @"$1<removed>@");
+  nivoReplace(s, @"\\b(bearer|basic)\\s+[a-z0-9._~+/=-]{8,}", @"$1 <removed>");
+  nivoReplace(s, @"([a-z0-9_.-]*(?:passw(?:or)?d|token|secret|auth|ticket|session|cookie|credential|api_?key|user_?name|user_?id|login|account|e-?mail)[a-z0-9_.-]*[\"']?\\s*[=:]\\s*)(\"[^\"\\r\\n]*\"|'[^'\\r\\n]*'|[^\\s,;\"']+)", @"$1<removed>");
+  nivoReplace(s, @"[a-z0-9._%+-]+@[a-z0-9-]+(?:\\.[a-z0-9-]+)*\\.[a-z]{2,}", @"<e-mail>");
+  nivoReplace(s, @"\\b7656119\\d{10}\\b", @"<Steam ID>");
+  nivoReplace(s, @"\\[U:1:\\d+\\]", @"<Steam ID>");
+  nivoReplace(s, @"(?<![a-z0-9])[a-z0-9_-]{16,}\\.[a-z0-9_-]{16,}\\.[a-z0-9_-]{16,}", @"<removed>");
+  nivoReplace(s, @"(?<![a-z0-9])[0-9a-f]{32,}(?![a-z0-9])", @"<removed>");
+  nivoReplace(s, @"\\b(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}\\b", @"<MAC address>");
+  nivoReplace(s, @"(?<![\\d.])(?:(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)\\.){3}(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)(?![\\d.])", @"<IP address>");
+  // This Mac and its user
+  [s replaceOccurrencesOfString:NSHomeDirectory() withString:@"~" options:NSCaseInsensitiveSearch range:NSMakeRange(0, s.length)];
+  nivoReplace(s, @"([\\\\/]users[\\\\/]+)(?!shared\\b|public\\b)[^\\\\/\\r\\n\"':*?<>|]+", @"$1<user>");
+  nivoReplace(s, @"/Volumes/[^/\\r\\n\"':]+", @"/Volumes/<disk>");
+  nivoHideName(s, NSFullUserName(), @"<user>");
+  for (NSString *part in [NSFullUserName() componentsSeparatedByString:@" "]) nivoHideName(s, part, @"<user>");
+  nivoHideName(s, NSUserName(), @"<user>");
+  char host[256] = {0};
+  if (gethostname(host, sizeof host - 1) == 0) {
+    nivoHideName(s, @(host), @"<this Mac>");
+    NSString *one = [@(host) componentsSeparatedByString:@"."].firstObject;
+    if (![@[@"mac", @"localhost"] containsObject:one.lowercaseString]) nivoHideName(s, one, @"<this Mac>");
+  }
+  return s;
+}
+
+// --- The report ---
+
+static NSString *nivoSysctl(const char *name) {
+  char b[256] = {0}; size_t n = sizeof b - 1;
+  return sysctlbyname(name, b, &n, NULL, 0) == 0 && b[0] ? @(b) : @"unknown";
+}
+
+static NSString *nivoMacText(void) {
+  return [NSString stringWithFormat:@"%@, %llu GB (%@)", nivoSysctl("machdep.cpu.brand_string"),
+          NSProcessInfo.processInfo.physicalMemory >> 30, nivoSysctl("hw.model")];
+}
+static NSString *nivoMacOSText(void) {
+  NSOperatingSystemVersion v = NSProcessInfo.processInfo.operatingSystemVersion;
+  return [NSString stringWithFormat:@"macOS %ld.%ld%@ (%@)", (long)v.majorVersion, (long)v.minorVersion,
+          v.patchVersion ? [NSString stringWithFormat:@".%ld", (long)v.patchVersion] : @"", nivoSysctl("kern.osversion")];
+}
+static NSString *nivoWineText(void) {
+  NSString *src = [NSString stringWithContentsOfFile:[nivoInstalledWineDir() stringByAppendingPathComponent:@"NIVOVK-SOURCE.txt"] encoding:NSUTF8StringEncoding error:nil];
+  NSString *tag = [src componentsSeparatedByString:@"\n"].firstObject;
+  return tag.length ? tag : nivoFindWine() ? @"another Wine" : @"no Wine";
+}
+
+static NSString *nivoStoreText(NSDictionary *game) {
+  NSString *ident = game[@"appid"];
+  if (nivoIsStoreApp(game)) return @"store app";
+  if ([ident hasPrefix:@"epic-"]) return @"Epic";
+  if ([ident hasPrefix:@"gog-"]) return @"GOG";
+  return nivoIsLocalId(ident) ? @"added by hand" : [@"Steam " stringByAppendingString:ident ?: @""];
+}
+
+// The beginning and the end of a text, with long lines cut and repeated lines counted.
+static NSString *nivoTrimLog(NSString *text, NSUInteger first, NSUInteger last) {
+  NSMutableArray<NSString *> *lines = [NSMutableArray array];
+  __block NSString *prev = nil; __block NSUInteger same = 0;
+  void (^flush)(void) = ^{ if (same) [lines addObject:[NSString stringWithFormat:@"  (the line above %lu more times)", (unsigned long)same]]; same = 0; };
+  [text enumerateLinesUsingBlock:^(NSString *l, BOOL *stop) {
+    (void)stop;
+    if (l.length > 400) l = [[l substringToIndex:[l rangeOfComposedCharacterSequenceAtIndex:400].location] stringByAppendingString:@"…"];
+    if ([l isEqualToString:prev]) { same++; return; }
+    flush(); [lines addObject:l]; prev = l;
+  }];
+  flush();
+  if (lines.count > first + last) {
+    NSUInteger cut = lines.count - first - last;
+    [lines replaceObjectsInRange:NSMakeRange(first, cut) withObjectsFromArray:@[[NSString stringWithFormat:@"… %lu lines left out …", (unsigned long)cut]]];
+  }
+  return [lines componentsJoinedByString:@"\n"];
+}
+
+static NSString *nivoReadLog(NSString *path) {
+  NSMutableData *d = [NSMutableData data];
+  for (NSString *end in @[@"", @".0", @".1"]) [d appendData:[NSData dataWithContentsOfFile:[path stringByAppendingString:end]] ?: NSData.data];
+  return [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] ?: [[NSString alloc] initWithData:d encoding:NSISOLatin1StringEncoding] ?: @"";
+}
+
+static id nivoKind(id x, Class c) { return [x isKindOfClass:c] ? x : nil; }
+
+// What matters of a macOS crash report; the whole file also has identifiers of this Mac.
+static NSString *nivoCrashText(NSString *path) {
+  NSString *all = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+  NSRange nl = [all rangeOfString:@"\n"];
+  if (!all || nl.location == NSNotFound) return nil;
+  NSDictionary *d = nivoKind([NSJSONSerialization JSONObjectWithData:[[all substringFromIndex:NSMaxRange(nl)] dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil], NSDictionary.class);
+  NSString *proc = nivoKind(d[@"procPath"], NSString.class);
+  if (![proc.lowercaseString containsString:@"nivovk"]) return nil;
+  NSMutableString *s = [NSMutableString stringWithFormat:@"%@ at %@\n", d[@"procName"], d[@"captureTime"]];
+  NSDictionary *ex = nivoKind(d[@"exception"], NSDictionary.class), *te = nivoKind(d[@"termination"], NSDictionary.class), *asi = nivoKind(d[@"asi"], NSDictionary.class);
+  [s appendFormat:@"%@ %@ %@\n", ex[@"type"] ?: @"", ex[@"signal"] ?: @"", ex[@"subtype"] ?: ex[@"codes"] ?: @""];
+  if (te) [s appendFormat:@"%@ %@ %@\n", te[@"namespace"] ?: @"", te[@"code"] ?: @"", te[@"indicator"] ?: @""];
+  for (NSString *k in asi) if (nivoKind(asi[k], NSArray.class)) [s appendFormat:@"%@: %@\n", k, [asi[k] componentsJoinedByString:@" "]];
+  NSArray *threads = nivoKind(d[@"threads"], NSArray.class), *images = nivoKind(d[@"usedImages"], NSArray.class);
+  NSUInteger t = [nivoKind(d[@"faultingThread"], NSNumber.class) unsignedIntegerValue], n = 0;
+  NSDictionary *th = t < threads.count ? nivoKind(threads[t], NSDictionary.class) : nil;
+  for (NSDictionary *f in nivoKind(th[@"frames"], NSArray.class)) {
+    if (!nivoKind(f, NSDictionary.class) || n == 25) break;
+    NSUInteger i = [nivoKind(f[@"imageIndex"], NSNumber.class) unsignedIntegerValue];
+    NSDictionary *im = i < images.count ? nivoKind(images[i], NSDictionary.class) : nil;
+    [s appendFormat:@"  %2lu %@ %@ + %@\n", (unsigned long)n++, im[@"name"] ?: @"?", f[@"symbol"] ?: @"?", f[@"symbolLocation"] ?: f[@"imageOffset"] ?: @"?"];
+  }
+  return s;
+}
+
+static NSArray<NSString *> *nivoCrashes(void) {
+  NSFileManager *fm = NSFileManager.defaultManager;
+  NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Logs/DiagnosticReports"];
+  NSMutableArray<NSArray *> *recent = [NSMutableArray array];
+  for (NSString *n in [fm contentsOfDirectoryAtPath:dir error:nil]) {
+    NSString *p = [dir stringByAppendingPathComponent:n];
+    NSDate *d = [n.pathExtension isEqual:@"ips"] ? [fm attributesOfItemAtPath:p error:nil][NSFileModificationDate] : nil;
+    if (d && -d.timeIntervalSinceNow < 3 * 86400) [recent addObject:@[d, p]];
+  }
+  [recent sortUsingComparator:^(NSArray *a, NSArray *b) { return [b[0] compare:a[0]]; }];
+  NSMutableArray<NSString *> *out = [NSMutableArray array];
+  for (NSArray *r in recent) {
+    NSString *s = out.count < 3 ? nivoCrashText(r[1]) : nil;
+    if (s) [out addObject:s];
+  }
+  return out;
+}
+
+// `game` nil = about NivoVK itself; `messages`: what the Launcher showed.
+static NSString *nivoReportText(NSDictionary *game, NSDictionary *cfg, NSArray<NSString *> *messages) {
+  NSMutableString *s = [NSMutableString string];
+  void (^part)(NSString *, NSString *) = ^(NSString *title, NSString *text) {
+    if (text.length) [s appendFormat:@"\n== %@ ==\n%@\n", title, [text stringByTrimmingCharactersInSet:NSCharacterSet.newlineCharacterSet]];
+  };
+  char *buf = NULL; size_t len = 0;
+  FILE *o = open_memstream(&buf, &len);
+  if (o) { nivoPrintDoctor(o, NO); fclose(o); }
+  NSString *doctor = buf ? [[NSString alloc] initWithBytes:buf length:len encoding:NSUTF8StringEncoding] : nil;
+  free(buf);
+
+  part(@"System", [NSString stringWithFormat:@"%@\n%@\n%@", nivoMacText(), nivoMacOSText(), doctor ?: @""]);
+  if (game) {
+    NSMutableString *g = [NSMutableString stringWithFormat:@"%@ (%@)\n", game[@"name"], nivoStoreText(game)];
+    NSDictionary *p = nivoKind(nivoKind(cfg[@"games"], NSDictionary.class)[game[@"appid"]], NSDictionary.class);
+    for (NSString *k in [p.allKeys sortedArrayUsingSelector:@selector(compare:)]) [g appendFormat:@"  %@ = %@\n", k, p[k]];
+    part(@"Game", g);
+    part(@"Control panel", [NSString stringWithContentsOfFile:[nivoSupportDir() stringByAppendingPathComponent:
+      [NSString stringWithFormat:@"presets/%@.txt", game[@"appid"]]] encoding:NSUTF8StringEncoding error:nil]);
+    if (!nivoIsLocalId(game[@"appid"])) {
+      NSMutableArray *mine = [NSMutableArray array];
+      NSString *key = [NSString stringWithFormat:@"AppID %@ ", game[@"appid"]];
+      for (NSString *l in [nivoReadLog(nivoSteamProcessLog()) componentsSeparatedByString:@"\n"]) if ([l containsString:key]) [mine addObject:l];
+      part(@"Steam about this game", nivoTrimLog([mine componentsJoinedByString:@"\n"], 0, 20));
+    }
+  }
+  part(@"Messages", [messages componentsJoinedByString:@"\n"]);
+  for (NSString *c in nivoCrashes()) part(@"Crash", c);
+  NSArray<NSString *> *logs = nivoLogs();
+  for (NSString *l in [logs subarrayWithRange:NSMakeRange(0, MIN(logs.count, 3u))]) part([@"Log " stringByAppendingString:l.lastPathComponent], nivoTrimLog(nivoReadLog(l), 150, 500));
+  return [@"NivoVK problem report\nNames, folders, addresses and sign-in details were taken out automatically. Please look it over before you share it.\n"
+          stringByAppendingString:nivoRedact(s)];
+}
+
+static NSURL *nivoReportURL(NSDictionary *game, NSString *file) {
+  NSMutableString *b = [NSMutableString stringWithFormat:
+    @"**What went wrong?**\n\n\n**What did you do just before? Does it happen every time?**\n\n\n**Report file**\nDrag “%@” from Finder into this box.\n\n---\n", file];
+  if (game) [b appendFormat:@"Game: %@ (%@)\n", game[@"name"], nivoStoreText(game)];
+  [b appendFormat:@"NivoVK %@, %@\n%@, %@\n", kNivoVKVersion, nivoWineText(), nivoMacOSText(), nivoMacText()];
+  NSURLComponents *u = [NSURLComponents componentsWithString:@"https://github.com/nivogli/nivovk/issues/new"];
+  u.queryItems = @[[NSURLQueryItem queryItemWithName:@"title" value:game ? [game[@"name"] stringByAppendingString:@": "] : @""],
+                   [NSURLQueryItem queryItemWithName:@"body" value:nivoRedact(b)]];
+  u.percentEncodedQuery = [u.percentEncodedQuery stringByReplacingOccurrencesOfString:@"+" withString:@"%2B"];
+  return u.URL;
+}
