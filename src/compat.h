@@ -75,6 +75,7 @@ static NSString *nivoApiRouteText(NSDictionary *lastRun) {
   NSString *api = apis[lastRun[@"api"] ?: @""];
   NSString *route = routes[lastRun[@"route"] ?: @""];
   if (api && route) return [NSString stringWithFormat:@"%@ · %@", api, route];
+  if (!api && [lastRun[@"route"] isEqualToString:@"kosmickrisp"]) return @"Vulkan · KosmicKrisp";
   return api ?: route ?: @"";
 }
 

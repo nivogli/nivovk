@@ -1206,7 +1206,7 @@ static void d3dm_report_status(enum d3dm_nr_why nr, bool native_mtl4) {
     const char *route = is_kk ? "kosmickrisp" : (is_dxmt ? "dxmt" : "d3dmetal");
     const char *api = is_kk ? "vulkan" : (is_dxmt ? "dx11" : (saw_mtl4 ? "dx12" : "dx11"));
     if (is_kk) fg = "off";
-    const char *upscale = (up != 0) ? "yes" : "no";
+    const char *upscale = is_kk ? "unknown" : ((up != 0) ? "yes" : "no");
     static const char *const names[] = {"off", "ok", "metal3", "failed"};
     char path[1100], tmp[1200];
     int n = snprintf(path, sizeof(path), "%.*s/status.txt", (int)(slash - ctrl), ctrl);

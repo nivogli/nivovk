@@ -722,7 +722,7 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
     NSString *gfx = nivoGameProfile(cfg, run)[@"gfx_backend"] ?: @"auto";
     if ([gfx isEqualToString:@"wined3d"]) now[@"route"] = @"wined3d";
     else if ([gfx isEqualToString:@"mach9_kk"]) now[@"route"] = @"kosmickrisp";
-    else if ([gfx isEqualToString:@"auto"] && playedSince && [NSDate.date timeIntervalSinceDate:playedSince] >= 5.0)
+    else if ([gfx isEqualToString:@"auto"] && playedSince && [NSDate.date timeIntervalSinceDate:playedSince] >= 15.0)
       now[@"route"] = @"kosmickrisp";
   }
   NSDictionary *all = [cfg[@"last_run"] isKindOfClass:NSDictionary.class] ? cfg[@"last_run"] : @{};
@@ -861,6 +861,18 @@ static NSDictionary *nivoProbeGameFiles(NSString *gameDir) {
   return res;
 }
 
+static int nivoSavedFpsCapFor(NSString *appid) {
+  if (!appid.length) return 0;
+  NSString *home = nivoSupportDir();
+  NSString *act = [[NSString stringWithContentsOfFile:[home stringByAppendingPathComponent:@"active_appid"] encoding:NSUTF8StringEncoding error:nil]
+                    stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+  NSString *path = [act isEqualToString:appid] ? nivoCtrlPath() : [home stringByAppendingFormat:@"/presets/%@.txt", appid];
+  NSString *txt = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+  for (NSString *line in [txt componentsSeparatedByString:@"\n"])
+    if ([line hasPrefix:@"fps_cap="]) return [line substringFromIndex:8].intValue;
+  return 0;
+}
+
 - (NSArray<NSDictionary *> *)suggestedTipsFor:(NSDictionary *)g {
   if (!g || nivoIsStoreApp(g)) return @[];
   NSString *appid = g[@"appid"];
@@ -873,32 +885,38 @@ static NSDictionary *nivoProbeGameFiles(NSString *gameDir) {
 
   NSDictionary *all = [cfg[@"last_run"] isKindOfClass:NSDictionary.class] ? cfg[@"last_run"] : nil;
   NSDictionary *l = [all[appid] isKindOfClass:NSDictionary.class] ? all[appid] : nil;
-  if (!l) {
-    NSDictionary *probe = nivoProbeGameFiles(g[@"dir"]);
-    if ([probe[@"vulkan"] boolValue] && ![probe[@"dx12"] boolValue] && [gfx isEqualToString:@"d3dmetal"] && ![dis containsObject:@"pre_vk_auto"]) {
-      [tips addObject:@{@"id": @"pre_vk_auto", @"action": @"gfx", @"value": @"auto", @"apply": @"Apply",
-                        @"text": @"Detected from game files: this game uses Vulkan. Switch Graphics to Vulkan / DX 11 & 12."}];
-    }
-    if ([probe[@"dx12"] boolValue] && ![probe[@"vulkan"] boolValue] && [gfx isEqualToString:@"auto"] && ![dis containsObject:@"pre_dx12_d3dmetal"]) {
-      if (nivoHasGptk4D3DMetal())
-        [tips addObject:@{@"id": @"pre_dx12_d3dmetal", @"action": @"gfx", @"value": @"d3dmetal", @"apply": @"Apply",
-                          @"text": @"Detected from game files: this game may use DirectX 12. Try D3DMetal 4 (DX12)."}];
-      else
-        [tips addObject:@{@"id": @"pre_dx12_d3dmetal", @"action": @"settings", @"apply": @"Open Settings",
-                          @"text": @"Detected from game files: this game may use DirectX 12. Add Game Porting Toolkit 4 in Settings for D3DMetal 4."}];
-    }
-    if ([probe[@"dlss"] boolValue] && !dlssOn && ![dis containsObject:@"pre_dlss"]) {
-      [tips addObject:@{@"id": @"pre_dlss", @"action": @"dlss_on", @"apply": @"Apply",
-                        @"text": @"Detected from game files: this game may support DLSS. Turn on DLSS upscaling to use MetalFX, FSR 4, or NivoFG."}];
-    }
-    return tips;
-  }
   NSString *api = [l[@"api"] isKindOfClass:NSString.class] ? l[@"api"] : @"";
   NSString *route = [l[@"route"] isKindOfClass:NSString.class] ? l[@"route"] : @"";
   NSString *up = [l[@"upscale"] isKindOfClass:NSString.class] ? l[@"upscale"] : @"";
+  BOOL hasObsUp = ([up isEqualToString:@"yes"] || [up isEqualToString:@"no"]);
+
+  if (!api.length || !hasObsUp) {
+    NSDictionary *probe = nivoProbeGameFiles(g[@"dir"]);
+    if (!api.length) {
+      if ([probe[@"vulkan"] boolValue] && ![probe[@"dx12"] boolValue] && [gfx isEqualToString:@"d3dmetal"] && ![dis containsObject:@"pre_vk_auto"]) {
+        [tips addObject:@{@"id": @"pre_vk_auto", @"action": @"gfx", @"value": @"auto", @"apply": @"Apply",
+                          @"text": @"Detected from game files: this game uses Vulkan. Switch Graphics to Vulkan / DX 11 & 12."}];
+      }
+      if ([probe[@"dx12"] boolValue] && ![probe[@"vulkan"] boolValue] && [gfx isEqualToString:@"auto"] && ![dis containsObject:@"pre_dx12_d3dmetal"]) {
+        if (nivoHasGptk4D3DMetal())
+          [tips addObject:@{@"id": @"pre_dx12_d3dmetal", @"action": @"gfx", @"value": @"d3dmetal", @"apply": @"Apply",
+                            @"text": @"Detected from game files: this game may use DirectX 12. Try D3DMetal 4 (DX12)."}];
+        else
+          [tips addObject:@{@"id": @"pre_dx12_d3dmetal", @"action": @"settings", @"apply": @"Open Settings",
+                            @"text": @"Detected from game files: this game may use DirectX 12. Add Game Porting Toolkit 4 in Settings for D3DMetal 4."}];
+      }
+    }
+    if (!hasObsUp && [probe[@"dlss"] boolValue] && !dlssOn && ![dis containsObject:@"pre_dlss"]) {
+      [tips addObject:@{@"id": @"pre_dlss", @"action": @"dlss_on", @"apply": @"Apply",
+                        @"text": @"Detected from game files: this game may support DLSS. Turn on DLSS upscaling to use MetalFX, FSR 4, or NivoFG."}];
+    }
+  }
+  if (!l) return tips;
+
   BOOL retinaOn = (p[@"retina"] == nil || [p[@"retina"] boolValue]);
   BOOL makoOn = [p[@"mako_fg"] boolValue];
   int playS = [l[@"play_s"] intValue], fps = [l[@"fps"] intValue];
+  int fpsCap = nivoSavedFpsCapFor(appid);
 
   if ([l[@"start_failed"] boolValue] && ![dis containsObject:@"start_failed"]) {
     NSString *alt = [gfx isEqualToString:@"auto"] ? (nivoHasGptk4D3DMetal() ? @"d3dmetal" : @"wined3d") : @"auto";
@@ -920,7 +938,7 @@ static NSDictionary *nivoProbeGameFiles(NSString *gameDir) {
       [tips addObject:@{@"id": @"dx12_d3dmetal", @"action": @"settings", @"apply": @"Open Settings",
                         @"text": @"This game uses DirectX 12. Add the Game Porting Toolkit in Settings to try D3DMetal 4."}];
   }
-  if (playS >= 180 && fps > 0 && fps < 45 && retinaOn && ![dis containsObject:@"low_fps_retina"]) {
+  if (playS >= 180 && fps > 0 && fps < 45 && (fpsCap <= 0 || fpsCap > 45) && retinaOn && ![dis containsObject:@"low_fps_retina"]) {
     NSString *msg = dlssOn
       ? [NSString stringWithFormat:@"Frame rate was around %d FPS at full Retina. Turn off Full Retina resolution for more speed (takes effect next launch).", fps]
       : [NSString stringWithFormat:@"Frame rate was around %d FPS at full Retina. Turn off Full Retina resolution or enable DLSS in the game (takes effect next launch).", fps];
@@ -1029,10 +1047,13 @@ static NSDictionary *nivoProbeGameFiles(NSString *gameDir) {
     [self showSelectedGame];
   } else if ([act isEqualToString:@"settings"]) {
     [self onSettings:nil];
+    [self dismissTipId:tip[@"id"] forApp:appid];
   } else if ([act isEqualToString:@"panel"]) {
     [self onOpenPanel:nil];
+    [self dismissTipId:tip[@"id"] forApp:appid];
+  } else if ([act isEqualToString:@"none"]) {
+    [self dismissTipId:tip[@"id"] forApp:appid];
   }
-  [self dismissTipId:tip[@"id"] forApp:appid];
 }
 
 - (void)onDismissTip:(id)sender {

@@ -257,6 +257,9 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
       cfg[@"last_run"] = @{gid: @{@"api": @"dx12", @"route": @"kosmickrisp"}}; [self refreshRating];
       if (nivoHasGptk4D3DMetal()) {
         [self onApplyTip:nil]; OK([saved(gid)[@"gfx_backend"] isEqual:@"d3dmetal"] && tipBox.hidden);
+        // Reverting the setting must let the suggestion reappear (Apply does not permanently blacklist it)
+        [self profile][@"gfx_backend"] = @"auto"; nivoSaveConfig(cfg); [self showSelectedGame];
+        OK(!tipBox.hidden && [lbTip.stringValue containsString:@"D3DMetal 4"]);
       } else { [self onDismissTip:nil]; }
       [self profile][@"gfx_backend"] = @"auto"; nivoSaveConfig(cfg); [self showSelectedGame];
       // Low FPS at full Retina: only suggested after 3 min (>=180 s) of play
@@ -534,6 +537,21 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
   OK([pr[@"dx12"] boolValue] && [pr[@"dlss"] boolValue] && ![pr[@"vulkan"] boolValue]);
   NSArray *preTips = [self suggestedTipsFor:@{@"appid": @"local-pre-test", @"name": @"PreTest", @"dir": probeDir}];
   OK(preTips.count == 2 && [preTips[0][@"id"] isEqual:@"pre_dx12_d3dmetal"] && [preTips[1][@"id"] isEqual:@"pre_dlss"]);
+  // KosmicKrisp last_run (no observed api/upscale) still shows file-based DLSS hint, and low_fps_retina respects fps_cap=30
+  NSDictionary *lrWas = cfg[@"last_run"];
+  cfg[@"last_run"] = @{@"local-pre-test": @{@"route": @"kosmickrisp", @"play_s": @"240", @"fps": @"30"}};
+  NSString *capPreset = [nivoSupportDir() stringByAppendingPathComponent:@"presets/local-pre-test.txt"];
+  [fm createDirectoryAtPath:capPreset.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+  [@"fps_cap=30\n" writeToFile:capPreset atomically:YES encoding:NSUTF8StringEncoding error:nil];
+  NSArray *kkTips = [self suggestedTipsFor:@{@"appid": @"local-pre-test", @"name": @"PreTest", @"dir": probeDir}];
+  BOOL hasPreDlss = NO, hasLowFps = NO;
+  for (NSDictionary *t in kkTips) {
+    if ([t[@"id"] isEqual:@"pre_dlss"]) hasPreDlss = YES;
+    if ([t[@"id"] isEqual:@"low_fps_retina"]) hasLowFps = YES;
+  }
+  OK(hasPreDlss && !hasLowFps);
+  [fm removeItemAtPath:capPreset error:nil];
+  cfg[@"last_run"] = lrWas ?: @{};
   [fm removeItemAtPath:probeDir error:nil];
   // Wine's lost floating-point mode: corrected once, in place, only where the code is as expected
   NSString *nt = [nivoInstalledWineDir() stringByAppendingPathComponent:@"lib/wine/aarch64-unix/ntdll.so"];
