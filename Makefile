@@ -10,7 +10,7 @@ BUILD_DIR = build
 
 .PHONY: all clean install ui-test
 
-all: $(BUILD_DIR)/nivovk $(BUILD_DIR)/nivovk-panel $(BUILD_DIR)/libnivovk_d3dm_mako.dylib $(BUILD_DIR)/libnivovk_winemac.dylib $(BUILD_DIR)/libnivovk_winemetal.dylib $(BUILD_DIR)/libnivovk_loopback.dylib
+all: $(BUILD_DIR)/nivovk $(BUILD_DIR)/nivovk-panel $(BUILD_DIR)/libnivovk_d3dm_mako.dylib $(BUILD_DIR)/libnivovk_winemac.dylib $(BUILD_DIR)/libnivovk_winemetal.dylib $(BUILD_DIR)/libnivovk_loopback.dylib $(BUILD_DIR)/libnivovk_fsr4.dylib
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -52,14 +52,22 @@ $(BUILD_DIR)/libnivovk_loopback.dylib: src/wineserver/loopback.c | $(BUILD_DIR)
 		-install_name @rpath/libnivovk_loopback.dylib -o $@ $<
 	codesign --force --sign - $@
 
+# Runs the downloaded FSR 4 models for KosmicKrisp and D3DMetal (see src/fsr4/fsr4_connector.m)
+$(BUILD_DIR)/libnivovk_fsr4.dylib: src/fsr4/fsr4_connector.m | $(BUILD_DIR)
+	$(CC) -fobjc-arc -O2 -Wall -Werror -fvisibility=hidden -arch arm64 -mmacosx-version-min=26.0 -dynamiclib \
+		-install_name @rpath/libnivovk_fsr4.dylib -framework Foundation -framework Metal -o $@ $<
+	codesign --force --sign - $@
+
 install: all
-	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/share/nivovk/assets $(DESTDIR)$(PREFIX)/share/nivovk/luts $(DESTDIR)$(PREFIX)/share/nivovk/lib $(DESTDIR)$(PREFIX)/share/nivovk/dlss/nvlayer $(DESTDIR)$(PREFIX)/share/nivovk/dlss/ngxcore $(DESTDIR)$(PREFIX)/share/nivovk/dlss/nvapi
+	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/share/nivovk/assets $(DESTDIR)$(PREFIX)/share/nivovk/luts $(DESTDIR)$(PREFIX)/share/nivovk/lib $(DESTDIR)$(PREFIX)/share/nivovk/gptk $(DESTDIR)$(PREFIX)/share/nivovk/dlss/nvlayer $(DESTDIR)$(PREFIX)/share/nivovk/dlss/ngxcore $(DESTDIR)$(PREFIX)/share/nivovk/dlss/nvapi
 	install -m 755 $(BUILD_DIR)/nivovk $(DESTDIR)$(PREFIX)/bin/nivovk
 	install -m 755 $(BUILD_DIR)/nivovk-panel $(DESTDIR)$(PREFIX)/bin/nivovk-panel
 	install -m 755 $(BUILD_DIR)/libnivovk_d3dm_mako.dylib $(DESTDIR)$(PREFIX)/share/nivovk/lib/libnivovk_d3dm_mako.dylib
 	install -m 755 $(BUILD_DIR)/libnivovk_winemac.dylib $(DESTDIR)$(PREFIX)/share/nivovk/lib/libnivovk_winemac.dylib
 	install -m 755 $(BUILD_DIR)/libnivovk_winemetal.dylib $(DESTDIR)$(PREFIX)/share/nivovk/lib/libnivovk_winemetal.dylib
 	install -m 755 $(BUILD_DIR)/libnivovk_loopback.dylib $(DESTDIR)$(PREFIX)/share/nivovk/lib/libnivovk_loopback.dylib
+	install -m 755 $(BUILD_DIR)/libnivovk_fsr4.dylib $(DESTDIR)$(PREFIX)/share/nivovk/lib/libnivovk_fsr4.dylib
+	install -m 644 gptk/License.rtf $(DESTDIR)$(PREFIX)/share/nivovk/gptk/License.rtf
 	install -m 644 assets/nivovk-icon.png $(DESTDIR)$(PREFIX)/share/nivovk/assets/nivovk-icon.png
 	install -m 644 assets/NivoVK.icns $(DESTDIR)$(PREFIX)/share/nivovk/assets/NivoVK.icns
 	install -m 644 luts/*.cube $(DESTDIR)$(PREFIX)/share/nivovk/luts/

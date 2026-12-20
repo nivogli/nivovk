@@ -36,6 +36,10 @@ static void spinFor(double s) { [NSRunLoop.currentRunLoop runUntilDate:[NSDate d
   for (NSInteger i = 3; i >= 0; i--) { [popMakoPeriod selectItemAtIndex:i]; [self onChanged:popMakoPeriod]; OK([self get:@"mako_period"].intValue == i + 1); }
   segUpscaler.selectedSegment = 0; [self onChanged:segUpscaler]; OK([[self get:@"upscaler"] isEqual:@"metalfx"]);
   if ([segUpscaler isEnabledForSegment:1]) { segUpscaler.selectedSegment = 1; [self onChanged:segUpscaler]; OK([[self get:@"upscaler"] isEqual:@"fsr4"]); }
+  OK(rowFsrModel.hidden == !(hasFsrModels && segUpscaler.selectedSegment == 1));
+  NSArray *fm = @[@"lite-rg", @"lite", @"full-rg", @"full"];
+  for (NSInteger i = 0; i < 4; i++) { [popFsrModel selectItemAtIndex:i]; [self onChanged:popFsrModel]; OK([[self get:@"fsr_model"] isEqual:fm[(NSUInteger)i]]); }
+  if (hasFsrModels) [self shot:@"panel-fsr"];
   NSDictionary *sl = @{@"strength": slStr, @"vx_tone": slTone, @"vx_gi": slGi, @"vx_spec": slSpec, @"sat": slSat, @"contrast": slCon, @"detail": slDet};
   for (NSString *k in sl) { NSSlider *s = sl[k]; s.doubleValue = 0.73; [self onChanged:s]; OK([[self get:k] isEqual:@"0.73"]); }
   OK(!btnReset.hidden && !btnResetAne.hidden);
@@ -55,11 +59,22 @@ static void spinFor(double s) { [NSRunLoop.currentRunLoop runUntilDate:[NSDate d
   [self shot:@"panel-small"];
   // A change made in the file (by the game side or a preset) shows up, and is not written back differently
   NSString *f = [[self file] stringByReplacingOccurrencesOfString:@"contrast=1.00" withString:@"contrast=1.25"];
+  f = [f stringByReplacingOccurrencesOfString:@"fsr_model=full\n" withString:@"fsr_model=unknown\n"];
   f = [f stringByReplacingOccurrencesOfString:@"mode=off" withString:@"mode=on"];
   [f writeToFile:ctrlPath atomically:YES encoding:NSUTF8StringEncoding error:nil]; spinFor(1.3);
+  OK(popFsrModel.indexOfSelectedItem == kFsrLite);
   OK(fabs(slCon.doubleValue - 1.25) < 1e-6 && swAne.state == NSControlStateValueOn && !rowsAne.hidden);
-  [self writeCtrl]; OK([[self file] isEqual:f]);
-  for (NSView *v in stack.arrangedSubviews) if (!v.hidden) OK(NSMaxX(v.frame) <= 320 - 13 && v.frame.origin.x >= 13);
+  [self writeCtrl]; OK([[self file] isEqual:[f stringByReplacingOccurrencesOfString:@"fsr_model=unknown" withString:@"fsr_model=lite"]]);
+  // Why a feature that is on does not run, as the game reports it
+  NSString *why = [ctrlPath.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"status.txt"];
+  [popFg selectItemAtIndex:3]; [self onChanged:popFg];
+  OK(lbFgWhy.hidden && lbAneWhy.hidden);
+  [@"nr=metal3\nfg=noupscale\n" writeToFile:why atomically:YES encoding:NSUTF8StringEncoding error:nil]; spinFor(1.3);
+  OK(!lbFgWhy.hidden && !lbAneWhy.hidden);
+  [self shot:@"panel-why"];
+  for (NSView *v in stack.arrangedSubviews) if (!v.hidden) { NSRect r = [v alignmentRectForFrame:v.frame]; OK(NSMaxX(r) <= 320 - 13 && r.origin.x >= 13); }
+  [NSFileManager.defaultManager setAttributes:@{NSFileModificationDate: [NSDate dateWithTimeIntervalSinceNow:-60]} ofItemAtPath:why error:nil];
+  spinFor(1.3); OK(lbFgWhy.hidden && lbAneWhy.hidden);
   fprintf(stderr, "%s (%d failures)\n", fails ? "FAILED" : "PASS", fails); exit(fails != 0);
 }
 @end

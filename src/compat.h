@@ -67,6 +67,17 @@ static NSURL *nivoCompatPage(NSDictionary *entry) {
   return [NSURL URLWithString:k.length ? [NSString stringWithFormat:@"%@#%@", kCompatPageUrl, k] : kCompatPageUrl];
 }
 
+// e.g. "DirectX 11 · DXMT". Only states what was actually observed in the last run.
+static NSString *nivoApiRouteText(NSDictionary *lastRun) {
+  if (![lastRun isKindOfClass:NSDictionary.class]) return @"";
+  NSDictionary *apis = @{@"dx12": @"DirectX 12", @"dx11": @"DirectX 11", @"dx9": @"DirectX 9", @"vulkan": @"Vulkan"};
+  NSDictionary *routes = @{@"kosmickrisp": @"KosmicKrisp", @"dxmt": @"DXMT", @"d3dmetal": @"D3DMetal", @"wined3d": @"WineD3D"};
+  NSString *api = apis[lastRun[@"api"] ?: @""];
+  NSString *route = routes[lastRun[@"route"] ?: @""];
+  if (api && route) return [NSString stringWithFormat:@"%@ · %@", api, route];
+  return api ?: route ?: @"";
+}
+
 // What changes speed or whether a game starts. No launch arguments: people may have put anything there.
 static NSString *nivoCompatSettings(NSDictionary *p, NSString *ctrl) {
   NSMutableArray *a = [NSMutableArray array];
@@ -94,11 +105,15 @@ static NSURL *nivoCompatFormURL(NSDictionary *game, NSDictionary *profile, NSStr
   BOOL active = [[act stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] isEqual:game[@"appid"]];
   NSString *ctrl = [NSString stringWithContentsOfFile:active ? nivoCtrlPath() : [home stringByAppendingFormat:@"/presets/%@.txt", game[@"appid"]]
                                              encoding:NSUTF8StringEncoding error:nil];
+  NSString *settings = nivoCompatSettings(profile, ctrl);
+  NSDictionary *allRuns = [nivoLoadConfig()[@"last_run"] isKindOfClass:NSDictionary.class] ? nivoLoadConfig()[@"last_run"] : nil;
+  NSString *apiRoute = nivoApiRouteText(allRuns[game[@"appid"]]);
+  if (apiRoute.length) settings = [NSString stringWithFormat:@"%@, %@", settings, apiRoute];
   NSArray *f = @[@"template", @"report.yml", @"title", [@"Report: " stringByAppendingString:game[@"name"]], @"game", game[@"name"], @"ids", nivoCompatId(game),
     @"rating", rating, @"chip", nivoSysctl("machdep.cpu.brand_string"),
     @"memory", [NSString stringWithFormat:@"%llu GB", NSProcessInfo.processInfo.physicalMemory >> 30],
     @"macos", [NSString stringWithFormat:@"%ld.%ld%@", (long)v.majorVersion, (long)v.minorVersion, v.patchVersion ? [NSString stringWithFormat:@".%ld", (long)v.patchVersion] : @""],
-    @"nivovk", kNivoVKVersion, @"wine", nivoWineText(), @"settings", nivoCompatSettings(profile, ctrl), @"fps", fps ?: @""];
+    @"nivovk", kNivoVKVersion, @"wine", nivoWineText(), @"settings", settings, @"fps", fps ?: @""];
   NSMutableArray *q = [NSMutableArray array];
   for (NSUInteger i = 0; i + 1 < f.count; i += 2) if ([f[i + 1] length]) [q addObject:[NSURLQueryItem queryItemWithName:f[i] value:f[i + 1]]];
   NSURLComponents *u = [NSURLComponents componentsWithString:kCompatFormUrl];

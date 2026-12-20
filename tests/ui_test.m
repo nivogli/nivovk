@@ -96,7 +96,7 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
     OK([lbStatus.stringValue isEqual:i == 3 ? @"Starting…" : startNote]);
     if (i == 0) shot(win, @"launcher-start-failed");
   }
-  startingAppid = nil; startNote = nil; [self refreshState];
+  startingAppid = nil; startNote = nil; [cfg removeObjectForKey:@"last_run"]; [cfg removeObjectForKey:@"dismissed_tips"]; nivoSaveConfig(cfg); [self refreshState];
   // The title bar keeps one job's text when another ends, and quitting or importing again is guarded
   OK(![self hasUnfinishedWork] && [self canDo:@selector(onImportGame:)]);
   importing = @"Some Game"; updating = YES; [self refreshSubtitle];
@@ -237,6 +237,39 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
     runningAppid = nil;
     compat = @[@{@"name": cur[@"name"], @"key": nivoCompatKey(cur[@"name"]), @"ids": @[], @"reports": @3, @"verdict": @"good", @"chips": @{}}];
     [self refreshRating]; OK(!ratingRow.hidden && !btnRatings.hidden && [lbRating.stringValue isEqual:@"Runs well · 3 ratings"]); shot(win, @"rating");
+    { NSString *gid = [self selectedGame][@"appid"];
+      OK(!lbLast.hidden && [lbLast.stringValue hasPrefix:@"Play it once"] && tipBox.hidden);
+      cfg[@"last_run"] = @{gid: @{@"nr": @"metal3", @"fg": @"noupscale"}}; [self refreshRating];
+      OK([lbLast.stringValue containsString:@"NivoFG didn't"] && [lbLast.stringValue containsString:@"NivoANE didn't"]); shot(win, @"last-run");
+      cfg[@"last_run"] = @{gid: @{@"nr": @"ok"}}; [self refreshRating]; OK(lbLast.hidden && tipBox.hidden);
+      // API & route line + ratings inclusion + post-first-launch suggestions (Apply / Not Now)
+      OK([nivoApiRouteText(@{@"api": @"dx11", @"route": @"dxmt"}) isEqual:@"DirectX 11 · DXMT"]);
+      OK([nivoApiRouteText(@{@"api": @"dx12", @"route": @"d3dmetal"}) isEqual:@"DirectX 12 · D3DMetal"]);
+      cfg[@"last_run"] = @{gid: @{@"api": @"dx11", @"route": @"dxmt", @"upscale": @"no"}}; nivoSaveConfig(cfg); [self refreshRating];
+      OK([lbLast.stringValue isEqual:@"DirectX 11 · DXMT"] && !tipBox.hidden && ![lbTip.stringValue containsString:@"D3DMetal"]);
+      OK([nivoCompatFormURL(cur, @{}, @"Runs well", @"").absoluteString containsString:@"DirectX%2011"]);
+      [self onDismissTip:nil]; OK(tipBox.hidden);
+      // DX12 on Auto suggests D3DMetal 4 (or GPTK in Settings); Apply switches backend
+      [cfg removeObjectForKey:@"dismissed_tips"];
+      cfg[@"last_run"] = @{gid: @{@"api": @"dx12", @"route": @"kosmickrisp"}}; [self profile][@"gfx_backend"] = @"auto"; [self refreshRating];
+      OK(!tipBox.hidden && [lbTip.stringValue containsString:@"D3DMetal 4"]); shot(win, @"tip-dx12");
+      if (nivoHasGptk4D3DMetal()) {
+        [self onApplyTip:nil]; OK([saved(gid)[@"gfx_backend"] isEqual:@"d3dmetal"] && tipBox.hidden);
+      } else { [self onDismissTip:nil]; }
+      [self profile][@"gfx_backend"] = @"auto"; nivoSaveConfig(cfg); [self showSelectedGame];
+      // Low FPS at full Retina: only suggested after 3 min (>=180 s) of play
+      [cfg removeObjectForKey:@"dismissed_tips"];
+      [self profile][@"retina"] = @YES;
+      cfg[@"last_run"] = @{gid: @{@"fps": @"30", @"play_s": @"60"}}; [self refreshRating]; OK(tipBox.hidden);
+      cfg[@"last_run"] = @{gid: @{@"fps": @"30", @"play_s": @"240"}}; [self refreshRating];
+      OK(!tipBox.hidden && [lbTip.stringValue containsString:@"Retina"]);
+      [self onApplyTip:nil]; OK(![saved(gid)[@"retina"] boolValue] && tipBox.hidden);
+      [self profile][@"retina"] = @YES;
+      // Start failure suggests trying the other graphics option
+      [cfg removeObjectForKey:@"dismissed_tips"];
+      cfg[@"last_run"] = @{gid: @{@"start_failed": @YES}}; [self refreshRating];
+      OK(!tipBox.hidden && [lbTip.stringValue containsString:@"didn't start"]);
+      [cfg removeObjectForKey:@"last_run"]; [cfg removeObjectForKey:@"dismissed_tips"]; nivoSaveConfig(cfg); [self showSelectedGame]; }
     [cfg removeObjectForKey:@"compat_asked"];
     for (int pass = 0; pass < 3; pass++) {   // too short; long enough; only once
       askAppid = nil; [self notePlaying:cur[@"appid"]]; playedSince = [NSDate dateWithTimeIntervalSinceNow:pass ? -700 : -60];
@@ -351,7 +384,22 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
   }
   [cfg removeObjectForKey:@"addons_hidden"]; nivoSaveConfig(cfg); [self refreshAddons];
   if (all) { OK(![self addonsToOffer].count); [self offerAddons]; OK(!offerSheet && !win.attachedSheet); }
-  OK([NSURL URLWithString:kGptkDownloadUrl] && [NSURL URLWithString:kMakoLicenceUrl]);
+  OK([NSURL URLWithString:kGptk4Url] && [kGptk4Url containsString:kGptk4Version] && [NSURL URLWithString:kMakoLicenceUrl]);
+  NSAlert *lic = [self askGptkLicenceIn:win then:^{ OK(0); }];   // Apple's licence, in full, before the download
+  NSTextView *licText = (NSTextView *)((NSScrollView *)lic.accessoryView).documentView;
+  OK([licText.string containsString:@"distribute the Apple Software solely for non-commercial purposes"] && [licText.string containsString:@"EA18380"]);
+  OK([lic.buttons[0].title isEqual:@"Agree and Download"] && [lic.buttons[1].title isEqual:@"Cancel"]);
+  spinFor(1); shot(win, @"gptk-licence"); OK(NSMinY(licText.visibleRect) < 1); [win endSheet:lic.window]; spinFor(0.5); OK(!win.attachedSheet);
+  NSString *gm = nil; OK(!nivoDownloadGptk4(@"/etc/hosts", &gm) && [gm containsString:@"SHA-256"]);   // a wrong file installs nothing
+  OK(![kAddons containsObject:@"mono"] && [[self addonName:@"mono"] isEqual:@"Wine Mono (.NET)"] && ![self hasAddonUpdate:@"mono"] && ![self hasAddon:@"mono"]);
+  NSString *monoDir = [nivoPrefixDir() stringByAppendingPathComponent:@"drive_c/windows/mono/mono-2.0"];
+  [fm createDirectoryAtPath:monoDir withIntermediateDirectories:YES attributes:nil error:nil];
+  why = nil; OK([self hasAddon:@"mono"] && nivoEnsureMono(@"/nowhere/wine", &why) && !why);   // nothing to get
+  [self refreshAddons]; [self onSettings:nil]; shot(settingsWin, @"settings-mono"); [settingsWin close];
+  [fm removeItemAtPath:monoDir.stringByDeletingLastPathComponent error:nil];
+  nivoMonoProblem = @"Wine Mono could not be downloaded (curl 6). Check the internet connection, then try again.";
+  [self installerClosed:YES error:nil newGame:nil shortcut:nil]; spinFor(1);
+  OK(win.attachedSheet && !nivoMonoProblem); shot(win, @"installer-no-mono"); [win endSheet:win.attachedSheet]; spinFor(0.5);
   // States
   launching = YES; startingAppid = other; [self refreshState]; OK(!btnPlay.enabled && !spin.hidden); shot(win, @"launcher-starting");
   launching = NO; startingAppid = nil; runningAppid = other; [self refreshState]; OK([btnPlay.title isEqual:@"Playing"]); 
@@ -376,7 +424,7 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
     NSMutableString *txt = [NSMutableString string]; NSMutableArray<NSView *> *q = [NSMutableArray arrayWithObject:settingsWin.attachedSheet.contentView];
     while (q.count) { NSView *v = q.lastObject; [q removeLastObject]; [q addObjectsFromArray:v.subviews];
       if ([v isKindOfClass:[NSTextField class]]) [txt appendFormat:@"%@\n", ((NSTextField *)v).stringValue]; else if ([v isKindOfClass:[NSButton class]]) [txt appendFormat:@"[%@]\n", ((NSButton *)v).title]; }
-    OK([txt containsString:@"Update FSR 4?"] && [txt containsString:@"omniscale"] && [txt containsString:@"[Update]"] && ![txt containsString:@"DLL"]);
+    OK([txt containsString:@"Update FSR 4?"] && [txt containsString:@"OmniScale"] && [txt containsString:@"[Update]"] && ![txt containsString:@"DLL"]);
     [settingsWin endSheet:settingsWin.attachedSheet returnCode:NSAlertSecondButtonReturn]; spinFor(0.5);
     m[@"release"] = kFsr4ReleaseTag;
     [[NSJSONSerialization dataWithJSONObject:m options:0 error:nil] writeToFile:metaPath atomically:YES];
@@ -392,7 +440,7 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
   BOOL co = [fm fileExistsAtPath:nivoCrossOverBottles()];
   OK(!btnAdd.hidden && btnAdd.enabled && !btnEmptyAdd.hidden && btnEmptyImport.hidden == !co && btnEmptyImport.enabled);
   OK(btnAdd.action == @selector(onAddMenu:) && btnEmptyAdd.action == @selector(onAddGame:) && btnEmptyImport.action == @selector(onImportGame:));
-  OK([self addMenu].numberOfItems == (co ? 3 : 2));
+  OK([self addMenu].numberOfItems == (co ? 3 : 2) + ![[games valueForKey:@"appid"] containsObject:@"store-epic"] + ![[games valueForKey:@"appid"] containsObject:@"store-gog"]);
   importing = @"Some Game"; [self refreshSubtitle]; OK(!btnEmptyImport.enabled && btnAdd.enabled); importing = nil; [self refreshSubtitle]; OK(btnEmptyImport.enabled);
   // First start, in a folder of its own: nothing there, a download that is not the pinned file, then each part arriving
   const char *homeWas = strdup(getenv("NIVOVK_HOME"));

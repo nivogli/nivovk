@@ -3,7 +3,7 @@
 //
 // Rows that do not apply (MAKO options, NivoANE sliders, LUT strength) are hidden, and the window
 // grows and shrinks with them. Controls:
-//   - Upscaler:         MetalFX | FSR 4.1.2 (unlocked after Get FSR 4… in the Launcher)
+//   - Upscaler:         MetalFX | FSR 4 with a choice of model (unlocked after Get FSR 4… in the Launcher)
 //   - Frame Gen:        Off | MFX 2× | MAKO FG (MAKO FG by Eugenio Segala, optional download) | NivoFG 2×
 //                       | NivoFG 2× (NivoVK's own frame generation, fg_engine=warp; drivers without it run MetalFX)
 //   - Open NivoANE v1.0: Off | On + Strength, Tone, GI/AO, Specular
@@ -35,7 +35,7 @@
 
 @interface NivoPanelController : NSObject <NSApplicationDelegate, NSWindowDelegate> {
   NSPanel *win;
-  NSStackView *stack, *rowsMako, *rowsAne, *rowLutStr;
+  NSStackView *stack, *rowFsrModel, *rowsMako, *rowsAne, *rowLutStr;
   NSTextField *lbGame;
   NSImageView *ivGame;
   NSButton *btnReset, *btnResetAne;
@@ -47,11 +47,12 @@
   NSString *presetsDir;
   NSString *activeBackend;
   BOOL hasFsr4;
+  BOOL hasFsrModels;  // the four models; an FSR 4 from an earlier NivoVK has only Lite
   BOOL hasMako;  // MAKO FG by Eugenio Segala (optional macOS runtime in Application Support/NivoVK/mako-fg)
 
   NSButton *btnPin;
   NSSegmentedControl *segUpscaler, *segMakoFactor, *segMakoFlow;
-  NSPopUpButton *popFg, *popMakoPeriod;
+  NSPopUpButton *popFsrModel, *popFg, *popMakoPeriod;
   NSSwitch *swAne;
   NSSlider *slStr, *slTone, *slGi, *slSpec;
   NSSlider *slSat, *slCon, *slDet;
@@ -60,7 +61,7 @@
   NSSlider *slLutStr;
 
   NSTextField *lbStr, *lbTone, *lbGi, *lbSpec;
-  NSTextField *lbSat, *lbCon, *lbDet, *lbLutStr, *lbStatus;
+  NSTextField *lbSat, *lbCon, *lbDet, *lbLutStr, *lbStatus, *lbFgWhy, *lbAneWhy;
 
   NSTimer *syncTimer;
   ino_t lastIno;
@@ -69,6 +70,10 @@
   BOOL loading;
 }
 @end
+
+// In the order of popFsrModel; the names that libnivovk_fsr4.dylib reads from ctrl.txt.
+static NSString *const kFsrModels[4] = {@"lite-rg", @"lite", @"full-rg", @"full"};
+enum { kFsrLite = 1 };
 
 @implementation NivoPanelController
 
@@ -200,10 +205,11 @@
   // Only Mach9 Stock KK swaps out NivoVK's KosmicKrisp; D3DMetal 4 / WineD3D only override DirectX,
   // so Vulkan games (and dual-API games running Vulkan) still use NivoVK KosmicKrisp live controls.
   BOOL kkActive = ![activeBackend isEqualToString:@"mach9_kk"];
-  for (NSControl *c in @[segUpscaler, popFg, segMakoFactor, segMakoFlow, popMakoPeriod, swAne, popLut, slStr, slTone, slGi,
+  for (NSControl *c in @[segUpscaler, popFsrModel, popFg, segMakoFactor, segMakoFlow, popMakoPeriod, swAne, popLut, slStr, slTone, slGi,
                          slSpec, slSat, slCon, slDet, slLutStr, btnReset, btnResetAne]) c.enabled = kkActive;
   [segUpscaler setEnabled:kkActive && hasFsr4 forSegment:1];
 
+  rowFsrModel.hidden = !(hasFsrModels && segUpscaler.selectedSegment == 1);
   rowsMako.hidden = !(popFg.indexOfSelectedItem == 2 && hasMako);
   rowsAne.hidden = btnResetAne.hidden = (swAne.state != NSControlStateValueOn);
   if (!btnResetAne.hidden)
@@ -262,6 +268,29 @@
   }
 }
 
+// The game writes status.txt every 2 seconds (d3dm_mako_hook.m). An older one is from a game that has ended or is paused.
+- (void)loadWhy {
+  NSString *path = [ctrlPath.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"status.txt"];
+  struct stat st;
+  NSString *txt = nil;
+  if (stat(path.fileSystemRepresentation, &st) == 0 && time(NULL) - st.st_mtimespec.tv_sec <= 6)
+    txt = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+  NSArray *lines = [txt componentsSeparatedByString:@"\n"];
+  NSString *fg = @"", *ane = @"";
+  if (popFg.indexOfSelectedItem == 3 && [lines containsObject:@"fg=noupscale"])
+    fg = @"Not running: no DLSS seen. Turn DLSS on in the game's own settings, if it has it.";
+  if (swAne.state == NSControlStateValueOn) {
+    if ([lines containsObject:@"nr=metal3"]) ane = @"Not running: NivoANE doesn't support this game's graphics yet.";
+    else if ([lines containsObject:@"nr=failed"]) ane = @"Not running: NivoANE could not be loaded.";
+  }
+  if ([fg isEqualToString:lbFgWhy.stringValue] && [ane isEqualToString:lbAneWhy.stringValue]) return;
+  lbFgWhy.stringValue = fg;
+  lbAneWhy.stringValue = ane;
+  lbFgWhy.hidden = !fg.length;
+  lbAneWhy.hidden = !ane.length;
+  [self fitWindow];
+}
+
 - (void)loadCtrlIfChanged {
   struct stat st;
   if (stat(ctrlPath.UTF8String, &st) != 0) return;
@@ -272,6 +301,7 @@
   if (!txt) return;
   loading = YES;
 
+  [popFsrModel selectItemAtIndex:kFsrLite];   // a file from before the model choice: what the driver uses then
   BOOL fgOn = NO;
   NSString *fgEngVal = @"metalfx";
   for (NSString *raw in [txt componentsSeparatedByString:@"\n"]) {
@@ -283,6 +313,9 @@
 
     if ([k isEqualToString:@"mode"]) swAne.state = [val isEqualToString:@"on"] ? NSControlStateValueOn : NSControlStateValueOff;
     else if ([k isEqualToString:@"upscaler"]) segUpscaler.selectedSegment = ([val isEqualToString:@"fsr4"] && hasFsr4) ? 1 : 0;
+    else if ([k isEqualToString:@"fsr_model"]) {
+      for (NSInteger i = 0; i < 4; i++) if ([val isEqualToString:kFsrModels[i]]) [popFsrModel selectItemAtIndex:i];
+    }
     else if ([k isEqualToString:@"fg"]) fgOn = ([val isEqualToString:@"on"] || val.intValue != 0);
     else if ([k isEqualToString:@"fg_engine"]) fgEngVal = val;
     else if ([k isEqualToString:@"mako_factor"]) segMakoFactor.selectedSegment = (val.intValue == 4) ? 1 : 0;
@@ -336,6 +369,7 @@
   [out appendFormat:@"mode=%@\n", swAne.state == NSControlStateValueOn ? @"on" : @"off"];
   [out appendString:@"model=open-ane6\n"];
   [out appendFormat:@"upscaler=%@\n", upscaler];
+  [out appendFormat:@"fsr_model=%@\n", kFsrModels[MIN(3, MAX(0, popFsrModel.indexOfSelectedItem))]];
   [out appendFormat:@"fg_engine=%@\n", fgEng];
   [out appendFormat:@"fg=%@\n", fgOn ? @"on" : @"off"];
   [out appendFormat:@"mako_factor=%d\n", mfactor];
@@ -448,14 +482,18 @@
   presetsDir = [support stringByAppendingPathComponent:@"presets"];
   activeBackend = @"auto";
 
-  NSString *fsrMeta = [support stringByAppendingPathComponent:@"fsr4/fsr4_meta.json"];
-  const char *fsrLibEnv = getenv("MESA_KK_FSR4_LIB");
-  // Same library order as the launcher: env, then the copy Get FSR 4… builds on this Mac.
-  NSString *builtLib = [support stringByAppendingPathComponent:@"fsr4/lib/libfsr4_kk.dylib"];
-  NSString *fsrLib = (fsrLibEnv && fsrLibEnv[0]) ? @(fsrLibEnv) : builtLib;
-  const char *fsrRoot = getenv("FSR4_ROOT");
-  BOOL hasFsrRuntime = [[NSFileManager defaultManager] fileExistsAtPath:fsrLib];
-  hasFsr4 = hasFsrRuntime && ([[NSFileManager defaultManager] fileExistsAtPath:fsrMeta] || (fsrRoot && fsrRoot[0]));
+  // The launcher writes down which folder it installed. Without the four models in it, FSR 4 is from an earlier NivoVK.
+  NSFileManager *fm = [NSFileManager defaultManager];
+  NSString *fsrDir = [support stringByAppendingPathComponent:@"fsr4"];
+  NSData *fsrMeta = [NSData dataWithContentsOfFile:[fsrDir stringByAppendingPathComponent:@"fsr4_meta.json"]];
+  NSDictionary *fsrInfo = fsrMeta ? [NSJSONSerialization JSONObjectWithData:fsrMeta options:0 error:nil] : nil;
+  NSString *fsrFolder = [fsrInfo isKindOfClass:[NSDictionary class]] ? fsrInfo[@"root"] : nil;
+  const char *fsrLibEnv = getenv("MESA_KK_FSR4_LIB"), *fsrRootEnv = getenv("FSR4_ROOT");
+  NSString *fsrRoot = (fsrRootEnv && fsrRootEnv[0]) ? @(fsrRootEnv)
+                      : [fsrFolder isKindOfClass:[NSString class]] ? [fsrDir stringByAppendingPathComponent:fsrFolder.lastPathComponent] : nil;
+  hasFsrModels = fsrRoot && [fm fileExistsAtPath:[fsrRoot stringByAppendingPathComponent:@"lite.mfxplugin/Contents/Info.plist"]];
+  NSString *fsrLib = (fsrLibEnv && fsrLibEnv[0]) ? @(fsrLibEnv) : [fsrDir stringByAppendingPathComponent:@"lib/libfsr4_kk.dylib"];
+  hasFsr4 = hasFsrModels || ([fm fileExistsAtPath:fsrLib] && (fsrMeta || (fsrRootEnv && fsrRootEnv[0])));
 
   const char *makoEnv = getenv("NIVOVK_MAKO_HOST");
   NSString *makoHost = (makoEnv && makoEnv[0]) ? @(makoEnv)
@@ -498,10 +536,17 @@
   NSStackView *head = nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 6, @[ivGame, lbGame, btnPin]);
   lbStatus = nuiCaption(@"");
   lbStatus.textColor = NSColor.systemOrangeColor;
+  lbFgWhy = nuiCaption(@"");
+  lbAneWhy = nuiCaption(@"");
+  lbFgWhy.hidden = lbAneWhy.hidden = YES;
 
   // Performance
   segUpscaler = [self segments:@[@"MetalFX", @"FSR 4"]];
   segUpscaler.toolTip = hasFsr4 ? nil : @"Download FSR 4 in the NivoVK Launcher: Settings, Add-ons.";
+  popFsrModel = [self popup:@[@"Lite, Reduced Grid", @"Lite", @"Full, Reduced Grid", @"Full"]];
+  [popFsrModel selectItemAtIndex:kFsrLite];
+  popFsrModel.toolTip = @"Fastest first. Full is AMD's larger model. Reduced Grid takes less GPU time. A model that can't do the game's resolution runs as Lite. The first time you pick one, the game can pause for a few seconds.";
+  rowFsrModel = [self row:@"FSR 4 model" control:popFsrModel];
   popFg = [self popup:@[@"Off", @"MetalFX 2×", hasMako ? @"MAKO" : @"MAKO (not installed)", @"NivoFG 2×"]];
   [popFg itemAtIndex:2].enabled = hasMako;
   [popFg itemAtIndex:3].toolTip = @"NivoFG: NivoVK's own frame generation, the cheapest on the GPU. Drivers that don't have it run MetalFX 2× instead.";
@@ -541,8 +586,8 @@
   NSView *l1 = [self line], *l2 = [self line];
   stack = nuiStack(NSUserInterfaceLayoutOrientationVertical, 8, @[
     head, lbStatus,
-    [self row:@"Upscaler" control:segUpscaler], [self row:@"Frame gen" control:popFg], rowsMako, l1,
-    [self header:@"NivoANE" accessories:@[btnResetAne, swAne]], rowsAne, l2,
+    [self row:@"Upscaler" control:segUpscaler], rowFsrModel, [self row:@"Frame gen" control:popFg], lbFgWhy, rowsMako, l1,
+    [self header:@"NivoANE" accessories:@[btnResetAne, swAne]], lbAneWhy, rowsAne, l2,
     [self header:@"Picture" accessories:@[btnReset]],
     [self sliderRow:@"Saturation" min:0.5 max:1.5 val:1.0 help:@"Colour intensity." slider:&slSat label:&lbSat],
     [self sliderRow:@"Contrast" min:0.5 max:1.5 val:1.0 help:@"Difference between light and dark." slider:&slCon label:&lbCon],
@@ -578,6 +623,7 @@
     [self loadGameIfChanged];
     [self loadCtrlIfChanged];
     [self loadBackendIfChanged];
+    [self loadWhy];
   }];
 
   [win makeKeyAndOrderFront:nil];

@@ -13,7 +13,7 @@
 #
 # Not shipped here (fetched on the user's Mac instead):
 #   - Mach9 Wine: `nivovk setup` downloads the upstream release at a pinned SHA-256.
-#   - FSR 4 runtime: Get FSR 4… downloads the prebuilt omniscale release (a fork of fsr4-native-macos).
+#   - FSR 4 runtime: Get FSR 4… downloads the models from the OmniScale release.
 set -euo pipefail
 
 KK="${1:?usage: build_runtime.sh <kk-build-dir> <tools-dir> [version]}"

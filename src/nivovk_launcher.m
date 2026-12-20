@@ -3,12 +3,12 @@
 //
 // CLI:
 //   nivovk                     Open native Launcher window
-//   nivovk doctor              Check macOS / Metal 4 / KK / Mach9 / Open NivoANE v1.0 / FSR 4.1.2
+//   nivovk doctor              Check macOS / Metal 4 / KK / Mach9 / Open NivoANE v1.0 / FSR 4
 //   nivovk setup               Initialize ~/Library/Application Support/NivoVK directories
 //   nivovk steam               Launch Steam in the NivoVK Mach9 prefix
 //   nivovk add-game <exe> [name]  Add a game that does not use Steam
 //   nivovk play <id>           Launch a game from the list + nivovk-panel
-//   nivovk get-fsr4            Download the FSR 4.1.2 runtime + model (omniscale release, pinned SHA-256)
+//   nivovk get-fsr4            Download the FSR 4 models (OmniScale release, pinned SHA-256)
 //   nivovk report [id]         Print a problem report (about a game) to attach to a GitHub issue
 //   nivovk panel               Open nivovk-panel standalone
 //   nivovk dlss <on|off>       Install / remove the DLSS NGX stand-in in the prefix (done on play too)
@@ -50,15 +50,16 @@ static NSString *nivoFsr4Dir(void) {
   return [nivoSupportDir() stringByAppendingPathComponent:@"fsr4"];
 }
 
-// FSR 4.1.2 runtime + model from the mfxswitch/omniscale release, a fork of fsr4-native-macos
-// (AMD model data as that project ships it). Downloaded on the user's click from the project's own GitHub release, never
-// re-hosted by NivoVK, and accepted only if it matches this pinned SHA-256.
-// v4.8.3 ships prebuilt NativeRuntime (.metal shaders + weights, M1-M4 & M5) + libMFXSwitch.dylib (no Xcode/Python).
-static NSString *const kFsr4ReleaseTag = @"crossover-v4.8.3";
+// FSR 4 models (4.1.1 Full and 4.1.2 Lite, each also with a reduced grid) from the mfxswitch/omniscale release. Downloaded
+// on the user's click from the project's own GitHub release, never re-hosted by NivoVK, and accepted only if the file
+// matches this pinned SHA-256. libnivovk_fsr4.dylib (src/fsr4/fsr4_connector.m) runs them.
+static NSString *const kFsr4ReleaseTag = @"v5.1.3";
 static NSString *const kFsr4ReleaseUrl =
-  @"https://github.com/mfxswitch/omniscale/releases/download/crossover-v4.8.3/FSR4-Mac-v4.8.3.zip";
-static NSString *const kFsr4ReleaseSha = @"fc780752360ad697bf95455a7d7e4daa65fc35fe4ac2ecdbb59a7b8c7be28d5f";
-static NSString *const kFsr4ReleaseDir = @"fsr4-mac-v4.8.3";
+  @"https://github.com/mfxswitch/omniscale/releases/download/v5.1.3/OmniScale-v5.1.3.zip";
+static NSString *const kFsr4ReleaseSha = @"949eadca3c07e7bc91ca85c28186781626ef7dee24d74d34bde4cd5982a4d98a";
+static NSString *const kFsr4ReleaseDir = @"fsr4-mac-v5.1.3";
+// What earlier NivoVK versions installed. These keep working, with fsr4/lib/libfsr4_kk.dylib, until the user updates.
+static NSString *const kFsr4PrebuiltReleaseDir = @"fsr4-mac-v4.8.3";
 static NSString *const kFsr4LegacyReleaseDir = @"fsr4-mac-v4.2-crossover";
 
 // Optional MAKO FG by Eugenio Segala (macOS Apple Silicon runtime, V1.30). Downloaded on the
@@ -115,9 +116,11 @@ static BOOL nivoHasGptk4CrossArch(void) {
          [fm fileExistsAtPath:[d stringByAppendingPathComponent:@"crossarch/libcrossarchitecture.so"]];
 }
 
-// The newest toolkit NivoVK was tested with, as D3DMetal.framework spells it. Apple's download page needs a
-// sign-in, so a newer one can't be looked up; raise this when a newer toolkit has been tested.
+// The newest toolkit NivoVK was tested with, as D3DMetal.framework spells it, and the file NivoVK offers of it.
+// scripts/package_gptk.sh makes that file and prints both values.
 static NSString *const kGptk4Version = @"4.0b4";
+static NSString *const kGptk4Sha = @"2d63bac30061282ad99f8a8a66990a00324e3d088a74e0f6d0a45ec1a402b140";
+static NSString *const kGptk4Url = @"https://github.com/nivogli/nivovk/releases/download/gptk-4.0b4/nivovk-gptk-4.0b4.tar.xz";
 
 static NSString *nivoGptk4Version(void) {
   NSString *p = [nivoGptk4Dir() stringByAppendingPathComponent:@"external/D3DMetal.framework/Resources/Info.plist"];
@@ -154,16 +157,26 @@ static BOOL nivoHasGptk4D3DMetal(void) {
 }
 
 static NSString *nivoFsr4DownloadedRoot(void) {
-  return [[nivoSupportDir() stringByAppendingPathComponent:@"fsr4"] stringByAppendingPathComponent:kFsr4ReleaseDir];
+  return [nivoFsr4Dir() stringByAppendingPathComponent:kFsr4ReleaseDir];
+}
+
+static NSString *nivoFsr4PrebuiltRoot(void) {
+  return [nivoFsr4Dir() stringByAppendingPathComponent:kFsr4PrebuiltReleaseDir];
 }
 
 static NSString *nivoFsr4LegacyRoot(void) {
-  return [[nivoSupportDir() stringByAppendingPathComponent:@"fsr4"] stringByAppendingPathComponent:kFsr4LegacyReleaseDir];
+  return [nivoFsr4Dir() stringByAppendingPathComponent:kFsr4LegacyReleaseDir];
 }
 
+// The four models of OmniScale 5, which libnivovk_fsr4.dylib runs.
+static BOOL nivoFsr4IsModelRoot(NSString *root) {
+  return root.length && [[NSFileManager defaultManager] fileExistsAtPath:
+    [root stringByAppendingPathComponent:@"lite.mfxplugin/Contents/Info.plist"]];
+}
+
+// The 4.8 package, with its own library.
 static BOOL nivoFsr4IsPrebuiltRoot(NSString *root) {
-  if (!root.length) return NO;
-  return [[NSFileManager defaultManager] fileExistsAtPath:
+  return root.length && [[NSFileManager defaultManager] fileExistsAtPath:
     [root stringByAppendingPathComponent:@"build/fsr412_native_2160/fsr411_native_weights.bin"]];
 }
 
@@ -562,6 +575,7 @@ static NSString *nivoFindFsr4Root(void) {
   if (env && env[0] && [[NSFileManager defaultManager] fileExistsAtPath:@(env)]) return @(env);
   NSArray<NSString *> *cands = @[
     nivoFsr4DownloadedRoot(),
+    nivoFsr4PrebuiltRoot(),
     nivoFsr4LegacyRoot(),
   ];
   for (NSString *p in cands) {
@@ -884,29 +898,21 @@ static BOOL nivoFsr4UpdateAvailable(NSDictionary *meta) {
   return meta && ![meta[@"release"] isEqual:kFsr4ReleaseTag];
 }
 
-// Download the pinned omniscale (fsr4-native-macos fork) release into <support>/fsr4/<release dir>.
-// Steps: curl (https only) -> SHA-256 check -> ditto extract into a staging dir -> sanity checks
-// (model weights and library present, no symlinks) -> sign the library -> swap both into place ->
-// write fsr4_meta.json.
-// --- FSR 4 runtime library, built on this Mac from the downloaded fsr4-native-macos sources ---
-// NivoVK does not ship a binary of that project: Get FSR 4… compiles the same sources that the
-// project's CrossOver hook uses (minus the MetalFX hook itself) into an arm64 library the KK
-// driver loads. Needs Xcode, which FSR 4 needs anyway for its kernels.
+// --- FSR 4 library of installs from NivoVK 0.4.6 and earlier ---
+// The 4.8 package came with it. For 4.2 it is built on this Mac from the downloaded sources, which needs Xcode.
 
 static NSString *nivoFsr4LibPath(void) {
   return [[nivoSupportDir() stringByAppendingPathComponent:@"fsr4/lib"] stringByAppendingPathComponent:@"libfsr4_kk.dylib"];
 }
 
+static NSString *nivoFindOwnLib(NSString *name);
+
 static NSString *nivoFindFsr4Lib(void) {
+  NSFileManager *fm = [NSFileManager defaultManager];
   const char *env = getenv("MESA_KK_FSR4_LIB");
-  if (env && env[0] && [[NSFileManager defaultManager] fileExistsAtPath:@(env)]) return @(env);
-  NSArray<NSString *> *cands = @[
-    nivoFsr4LibPath(),
-  ];
-  for (NSString *p in cands) {
-    if ([[NSFileManager defaultManager] fileExistsAtPath:p]) return p;
-  }
-  return nil;
+  if (env && env[0] && [fm fileExistsAtPath:@(env)]) return @(env);
+  if (nivoFsr4IsModelRoot(nivoFindFsr4Root())) return nivoFindOwnLib(@"libnivovk_fsr4.dylib");
+  return [fm fileExistsAtPath:nivoFsr4LibPath()] ? nivoFsr4LibPath() : nil;
 }
 
 static BOOL nivoBuildFsr4Lib(NSString *root, NSString * __autoreleasing *outMsg) {
@@ -996,12 +1002,13 @@ static BOOL nivoBuildFsr4Lib(NSString *root, NSString * __autoreleasing *outMsg)
   return ok;
 }
 
+// Download the pinned OmniScale release and keep only its FSR 4 models, their weights and the licence notices:
+// curl (https only) -> SHA-256 check -> extract into a staging folder -> check -> swap into place -> fsr4_meta.json.
 static BOOL nivoDownloadFsr4(NSString * __autoreleasing *outMsg) {
   nivoEnsureDirs();
   NSFileManager *fm = [NSFileManager defaultManager];
-  NSString *dir = nivoFsr4Dir();
-  NSString *zip = [dir stringByAppendingPathComponent:@"download.zip.part"];
-  NSString *stage = [dir stringByAppendingPathComponent:@"staging"];
+  NSString *zip = [nivoFsr4Dir() stringByAppendingPathComponent:@"download.zip.part"];
+  NSString *stage = [nivoFsr4Dir() stringByAppendingPathComponent:@"staging"];
   NSString *dest = nivoFsr4DownloadedRoot();
   [fm removeItemAtPath:zip error:nil];
   [fm removeItemAtPath:stage error:nil];
@@ -1021,71 +1028,44 @@ static BOOL nivoDownloadFsr4(NSString * __autoreleasing *outMsg) {
   }
   rc = nivoRunTask(@"/usr/bin/ditto", @[@"-x", @"-k", zip, stage], nil, nil);
   [fm removeItemAtPath:zip error:nil];
-  NSString *nativeRt = [stage stringByAppendingPathComponent:@"FSR4Mac.app/Contents/Resources/NativeRuntime"];
-  NSString *mfxLib = [stage stringByAppendingPathComponent:@"FSR4Mac.app/Contents/Frameworks/libMFXSwitch.dylib"];
-  NSString *receipt = [nativeRt stringByAppendingPathComponent:@"build/fsr412_native_2160/fsr411_native_weights.bin"];
-  BOOL ok = (rc == 0) && [fm fileExistsAtPath:receipt] && [fm fileExistsAtPath:mfxLib];
-  if (ok) {
-    // Drop the internal symlink inside NativeRuntime before moving, then verify no symlinks remain.
-    [fm removeItemAtPath:[nativeRt stringByAppendingPathComponent:@"libfsr4hook.dylib"] error:nil];
-    NSDirectoryEnumerator *en = [fm enumeratorAtPath:nativeRt];
-    for (NSString *rel in en) {
-      if ([en.fileAttributes[NSFileType] isEqualToString:NSFileTypeSymbolicLink]) { ok = NO; break; }
-      (void)rel;
-    }
-  }
-  if (!ok) {
+
+  // Where each part is in the archive, and what it is called here. Models are stored there under their hash.
+  NSString *res = [stage stringByAppendingPathComponent:@"OmniScale.app/Contents/Resources"];
+  NSString *fresh = [stage stringByAppendingPathComponent:@"fsr4"];
+  NSDictionary<NSString *, NSString *> *parts = @{
+    @"lite.mfxplugin": @"MFXSwitch/Upscalers/758050d8a6f87e791aa6378ccaad7d6400b6efaf818616e827598bf1893e0fea.mfxplugin",
+    @"lite-rg.mfxplugin": @"MFXSwitch/Upscalers/eed30961c06a98aeb6d94aeabc590b58ac04fcf7d2db0a0cb836544902b816e6.mfxplugin",
+    @"full.mfxplugin": @"MFXSwitch/Upscalers/3ae78fe3482485a9a47308a7fb235354429507054b6e87c742ac4c7c308c3de7.mfxplugin",
+    @"full-rg.mfxplugin": @"MFXSwitch/Upscalers/a009440a243120ae2feff229c4c8ba38beb3fb2777aee7cbe19c995f2b95c92c.mfxplugin",
+    @"weights/initializers.bin": @"SharedWeights/initializers.bin",
+    @"weights/initializers-ultraperformance.bin": @"SharedWeights/initializers-ultraperformance.bin",
+    @"weights/initializers-lite.bin": @"SharedWeights/initializers-lite.bin",
+    @"weights/initializers-lite-ultraperformance.bin": @"SharedWeights/initializers-lite-ultraperformance.bin",
+    @"Notices": @"MFXSwitch/Notices",
+  };
+  NSError *err = nil;
+  BOOL ok = rc == 0 && [fm createDirectoryAtPath:[fresh stringByAppendingPathComponent:@"weights"] withIntermediateDirectories:YES
+                                      attributes:nil error:&err];
+  for (NSString *name in parts)
+    ok = ok && [fm moveItemAtPath:[res stringByAppendingPathComponent:parts[name]] toPath:[fresh stringByAppendingPathComponent:name] error:&err];
+  NSDirectoryEnumerator *en = [fm enumeratorAtPath:fresh];
+  while (ok && [en nextObject])
+    if ([en.fileAttributes[NSFileType] isEqualToString:NSFileTypeSymbolicLink]) ok = NO;
+  if (!ok || !nivoFsr4IsModelRoot(fresh)) {
     [fm removeItemAtPath:stage error:nil];
     if (outMsg) *outMsg = @"The downloaded archive is not the expected FSR 4 package. Nothing installed.";
     return NO;
   }
-  // Prepare the library next to its final place first, so a failure leaves the old install working.
-  NSError *err = nil;
-  NSString *libPath = nivoFsr4LibPath();
-  NSString *tmpLib = [libPath stringByAppendingString:@".new"];
-  [fm createDirectoryAtPath:[libPath stringByDeletingLastPathComponent]
-withIntermediateDirectories:YES attributes:nil error:nil];
-  [fm removeItemAtPath:tmpLib error:nil];
-  if (![fm copyItemAtPath:mfxLib toPath:tmpLib error:&err] ||
-      nivoRunTask(@"/usr/bin/codesign", @[@"-f", @"-s", @"-", tmpLib], nil, nil) != 0) {
-    [fm removeItemAtPath:tmpLib error:nil];
-    [fm removeItemAtPath:stage error:nil];
-    if (outMsg) *outMsg = [NSString stringWithFormat:@"Could not prepare the FSR 4 library: %@. Nothing changed.",
-                           err.localizedDescription ?: @"codesign failed"];
-    return NO;
-  }
 
-  // Keep a user-built ANR runtime from an existing install.
-  NSString *anrRel = @"build/anr_runtime_v20";
-  NSString *prevAnr = [dest stringByAppendingPathComponent:anrRel];
-  if (![fm fileExistsAtPath:prevAnr]) prevAnr = [nivoFsr4LegacyRoot() stringByAppendingPathComponent:anrRel];
-  if ([fm fileExistsAtPath:prevAnr]) {
-    NSString *dstAnr = [nativeRt stringByAppendingPathComponent:anrRel];
-    [fm removeItemAtPath:dstAnr error:nil];
-    if (![fm copyItemAtPath:prevAnr toPath:dstAnr error:&err]) {
-      [fm removeItemAtPath:tmpLib error:nil];
-      [fm removeItemAtPath:stage error:nil];
-      if (outMsg) *outMsg = [NSString stringWithFormat:@"Could not keep your ANR runtime: %@. Nothing changed.",
-                             err.localizedDescription];
-      return NO;
-    }
-  }
-
-  // Swap folder and library together; put the old folder back if either step fails.
+  // Swap it in; put the old folder back if that fails.
   NSString *oldDest = [dest stringByAppendingString:@".old"];
-  if ([fm fileExistsAtPath:dest]) [fm removeItemAtPath:oldDest error:nil];
   BOOL hadOld = [fm fileExistsAtPath:dest];
-  BOOL swapped = (!hadOld || [fm moveItemAtPath:dest toPath:oldDest error:&err]);
+  if (hadOld) [fm removeItemAtPath:oldDest error:nil];
+  BOOL swapped = !hadOld || [fm moveItemAtPath:dest toPath:oldDest error:&err];
   if (swapped) {
-    swapped = [fm moveItemAtPath:nativeRt toPath:dest error:&err];
-    if (swapped && rename(tmpLib.fileSystemRepresentation, libPath.fileSystemRepresentation) != 0) {
-      err = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil];
-      [fm removeItemAtPath:dest error:nil];
-      swapped = NO;
-    }
+    swapped = [fm moveItemAtPath:fresh toPath:dest error:&err];
     if (!swapped && hadOld) [fm moveItemAtPath:oldDest toPath:dest error:nil];
   }
-  [fm removeItemAtPath:tmpLib error:nil];
   [fm removeItemAtPath:stage error:nil];
   if (!swapped) {
     if (outMsg) *outMsg = [NSString stringWithFormat:@"Could not install: %@", err.localizedDescription];
@@ -1103,11 +1083,23 @@ withIntermediateDirectories:YES attributes:nil error:nil];
     @"root": dest,
     @"prebuilt": @YES,
     @"imported_at": @((long long)[[NSDate date] timeIntervalSince1970]),
-    @"target_spec": @"FSR 4.1.2 INT8 Lite (M5 + pre-M5 optimized)"
+    @"target_spec": @"FSR 4.1.1 INT8 (Full) and 4.1.2 INT8 Lite, with and without reduced grid"
   };
   NSData *md = [NSJSONSerialization dataWithJSONObject:meta options:NSJSONWritingPrettyPrinted error:nil];
-  [md writeToFile:nivoFsr4MetaPath() atomically:YES];
-  if (outMsg) *outMsg = [NSString stringWithFormat:@"FSR 4.1.2 installed from omniscale %@ (prebuilt, no Xcode needed) ✓", kFsr4ReleaseTag];
+  if (![md writeToFile:nivoFsr4MetaPath() options:NSDataWritingAtomic error:&err]) {
+    if (outMsg) *outMsg = [NSString stringWithFormat:@"Could not finish the install: %@", err.localizedDescription];
+    return NO;
+  }
+
+  // Earlier downloads are no longer used (about 80 MB each). One with an ANR runtime that the user built stays.
+  BOOL kept = NO;
+  for (NSString *d in @[kFsr4PrebuiltReleaseDir, @"fsr4-mac-v4.8", kFsr4LegacyReleaseDir]) {
+    NSString *old = [nivoFsr4Dir() stringByAppendingPathComponent:d];
+    if ([fm fileExistsAtPath:[old stringByAppendingPathComponent:@"build/anr_runtime_v20"]]) kept = YES;
+    else [fm removeItemAtPath:old error:nil];
+  }
+  if (!kept) [fm removeItemAtPath:nivoFsr4LibPath().stringByDeletingLastPathComponent error:nil];
+  if (outMsg) *outMsg = [NSString stringWithFormat:@"FSR 4 installed from OmniScale %@ ✓", kFsr4ReleaseTag];
   return YES;
 }
 
@@ -1224,9 +1216,84 @@ static BOOL nivoRemoveMako(NSString * __autoreleasing *outMsg) {
   return YES;
 }
 
-// --- Optional BYO Apple GPTK 4 DMG Importer (CrossArchitecture + ARM64EC D3DMetal 4) ---
-// Zero Apple binaries are shipped or downloaded by NivoVK: the user supplies their own
-// Apple-downloaded Game Porting Toolkit 4 DMG, which is mounted read-only and extracted locally.
+// --- Apple's Game Porting Toolkit 4 (CrossArchitecture + ARM64EC D3DMetal 4), optional ---
+// Two ways to get it: the download, which is Apple's /redist folder unchanged (scripts/package_gptk.sh) and installs only
+// after the user agreed to Apple's licence, or the disk image the user got from Apple.
+
+// `root` holds redist/ and, next to it, Apple's licence files.
+static BOOL nivoInstallGptk4From(NSString *root, NSString *source, NSString * __autoreleasing *outMsg) {
+  NSFileManager *fm = [NSFileManager defaultManager];
+  NSString *extSrc = [root stringByAppendingPathComponent:@"redist/lib/external"];
+  NSString *winSrc = [root stringByAppendingPathComponent:@"redist/lib/wine/aarch64-windows"];
+  NSString *unxSrc = [root stringByAppendingPathComponent:@"redist/lib/wine/aarch64-unix"];
+  BOOL hasCA = [fm fileExistsAtPath:[extSrc stringByAppendingPathComponent:@"CrossArchitecture.framework/CrossArchitecture"]] &&
+               [fm fileExistsAtPath:[winSrc stringByAppendingPathComponent:@"libcrossarchitecture.dll"]] &&
+               [fm fileExistsAtPath:[unxSrc stringByAppendingPathComponent:@"libcrossarchitecture.so"]];
+  BOOL hasDM = [fm fileExistsAtPath:[extSrc stringByAppendingPathComponent:@"D3DMetal.framework/D3DMetal"]] &&
+               [fm fileExistsAtPath:[extSrc stringByAppendingPathComponent:@"libd3dshared.dylib"]] &&
+               [fm fileExistsAtPath:[winSrc stringByAppendingPathComponent:@"d3d12.dll"]];
+  if (!hasCA && !hasDM) {
+    if (outMsg) *outMsg = @"No ARM64EC CrossArchitecture or D3DMetal 4 libraries found (requires Game Porting Toolkit 4.0 beta 4 or later).";
+    return NO;
+  }
+
+  NSString *stage = [nivoSupportDir() stringByAppendingPathComponent:[NSString stringWithFormat:@"gptk4-stage-%d", (int)getpid()]];
+  [fm removeItemAtPath:stage error:nil];
+  NSString *extDst = [stage stringByAppendingPathComponent:@"external"];
+  NSString *caDst = [stage stringByAppendingPathComponent:@"crossarch"];
+  NSString *dmWin = [stage stringByAppendingPathComponent:@"d3dmetal/aarch64-windows"];
+  NSString *dmUnx = [stage stringByAppendingPathComponent:@"d3dmetal/aarch64-unix"];
+  for (NSString *d in @[extDst, caDst, dmWin, dmUnx])
+    [fm createDirectoryAtPath:d withIntermediateDirectories:YES attributes:nil error:nil];
+
+  NSError *err = nil;
+  BOOL ok = (nivoRunTask(@"/usr/bin/ditto", @[extSrc, extDst], nil, nil) == 0);
+  for (NSString *f in @[@"License.rtf", @"Acknowledgements.rtf"]) {   // Apple's notices stay with its files
+    NSString *from = [root stringByAppendingPathComponent:f];
+    if (ok && [fm fileExistsAtPath:from]) ok = [fm copyItemAtPath:from toPath:[stage stringByAppendingPathComponent:f] error:&err];
+  }
+  if (ok && hasCA) {
+    ok = [fm copyItemAtPath:[winSrc stringByAppendingPathComponent:@"libcrossarchitecture.dll"]
+                     toPath:[caDst stringByAppendingPathComponent:@"libcrossarchitecture.dll"] error:&err] &&
+         [fm copyItemAtPath:[unxSrc stringByAppendingPathComponent:@"libcrossarchitecture.so"]
+                     toPath:[caDst stringByAppendingPathComponent:@"libcrossarchitecture.so"] error:&err];
+  }
+  if (ok && hasDM) {
+    for (NSString *mod in @[@"d3d10", @"d3d11", @"d3d12", @"d3d12core", @"dxgi", @"nvapi64", @"nvngx-on-metalfx"]) {
+      NSString *dll = [mod stringByAppendingPathExtension:@"dll"], *from = [winSrc stringByAppendingPathComponent:dll];
+      if (ok && [fm fileExistsAtPath:from]) ok = [fm copyItemAtPath:from toPath:[dmWin stringByAppendingPathComponent:dll] error:&err];
+      if (ok) ok = [fm createSymbolicLinkAtPath:[dmUnx stringByAppendingPathComponent:[mod stringByAppendingPathExtension:@"so"]]
+                            withDestinationPath:@"../../external/libd3dshared.dylib" error:&err];
+    }
+  }
+  if (ok) {
+    NSDictionary *meta = @{
+      @"source": source,
+      @"has_crossarch": @(hasCA),
+      @"has_d3dmetal": @(hasDM),
+      @"imported_at": @((long long)[[NSDate date] timeIntervalSince1970]),
+    };
+    NSData *md = [NSJSONSerialization dataWithJSONObject:meta options:NSJSONWritingPrettyPrinted error:nil];
+    ok = [md writeToFile:[stage stringByAppendingPathComponent:@"gptk4_meta.json"] options:NSDataWritingAtomic error:&err];
+  }
+  // Swap it in; put the old folder back if that fails.
+  NSString *dest = nivoGptk4Dir(), *old = [dest stringByAppendingString:@".old"];
+  BOOL hadOld = ok && [fm fileExistsAtPath:dest];
+  if (hadOld) [fm removeItemAtPath:old error:nil];
+  if (hadOld) ok = [fm moveItemAtPath:dest toPath:old error:&err];
+  if (ok && ![fm moveItemAtPath:stage toPath:dest error:&err]) {
+    ok = NO;
+    if (hadOld) [fm moveItemAtPath:old toPath:dest error:nil];
+  }
+  if (ok && hadOld) [fm removeItemAtPath:old error:nil];
+  [fm removeItemAtPath:stage error:nil];
+  if (outMsg) *outMsg = ok
+    ? [NSString stringWithFormat:@"Installed Game Porting Toolkit %@ (%@%@%@) ✓", nivoGptk4VersionName(nivoGptk4Version()) ?: @"4",
+       hasCA ? @"CrossArchitecture" : @"", hasCA && hasDM ? @" + " : @"", hasDM ? @"D3DMetal 4" : @""]
+    : [NSString stringWithFormat:@"The toolkit's files could not be copied. %@", err.localizedDescription ?: @""];
+  return ok;
+}
+
 static BOOL nivoImportGptk4Dmg(NSString *dmgPath, NSString * __autoreleasing *outMsg) {
   nivoEnsureDirs();
   NSFileManager *fm = [NSFileManager defaultManager];
@@ -1237,7 +1304,7 @@ static BOOL nivoImportGptk4Dmg(NSString *dmgPath, NSString * __autoreleasing *ou
   NSString *tag = [NSString stringWithFormat:@"%d", (int)getpid()];
   NSString *mnt1 = [NSString stringWithFormat:@"/tmp/nivovk-gptk4-%@", tag];
   NSString *mnt2 = [NSString stringWithFormat:@"/tmp/nivovk-gptk4-eval-%@", tag];
-  BOOL mounted1 = NO, mounted2 = NO;
+  BOOL mounted2 = NO;
   [fm removeItemAtPath:mnt1 error:nil];
   [fm removeItemAtPath:mnt2 error:nil];
 
@@ -1246,7 +1313,6 @@ static BOOL nivoImportGptk4Dmg(NSString *dmgPath, NSString * __autoreleasing *ou
     if (outMsg) *outMsg = @"Could not mount DMG (expected Apple Game Porting Toolkit 4 DMG).";
     return NO;
   }
-  mounted1 = YES;
 
   NSString *evalRoot = mnt1;
   if (![fm fileExistsAtPath:[evalRoot stringByAppendingPathComponent:@"redist/lib/external"]]) {
@@ -1267,76 +1333,46 @@ static BOOL nivoImportGptk4Dmg(NSString *dmgPath, NSString * __autoreleasing *ou
       }
     }
   }
-
-  NSString *extSrc = [evalRoot stringByAppendingPathComponent:@"redist/lib/external"];
-  NSString *winSrc = [evalRoot stringByAppendingPathComponent:@"redist/lib/wine/aarch64-windows"];
-  NSString *unxSrc = [evalRoot stringByAppendingPathComponent:@"redist/lib/wine/aarch64-unix"];
-  BOOL hasCA = [fm fileExistsAtPath:[extSrc stringByAppendingPathComponent:@"CrossArchitecture.framework/CrossArchitecture"]] &&
-               [fm fileExistsAtPath:[winSrc stringByAppendingPathComponent:@"libcrossarchitecture.dll"]] &&
-               [fm fileExistsAtPath:[unxSrc stringByAppendingPathComponent:@"libcrossarchitecture.so"]];
-  BOOL hasDM = [fm fileExistsAtPath:[extSrc stringByAppendingPathComponent:@"D3DMetal.framework/D3DMetal"]] &&
-               [fm fileExistsAtPath:[extSrc stringByAppendingPathComponent:@"libd3dshared.dylib"]] &&
-               [fm fileExistsAtPath:[winSrc stringByAppendingPathComponent:@"d3d12.dll"]];
-
-  BOOL ok = NO;
-  if (!hasCA && !hasDM) {
-    if (outMsg) *outMsg = @"No ARM64EC CrossArchitecture or D3DMetal 4 libraries found in this DMG (requires GPTK 4.0 beta 4+).";
-  } else {
-    NSString *stage = [nivoSupportDir() stringByAppendingPathComponent:[NSString stringWithFormat:@"gptk4-stage-%@", tag]];
-    [fm removeItemAtPath:stage error:nil];
-    NSString *extDst = [stage stringByAppendingPathComponent:@"external"];
-    NSString *caDst = [stage stringByAppendingPathComponent:@"crossarch"];
-    NSString *dmWin = [stage stringByAppendingPathComponent:@"d3dmetal/aarch64-windows"];
-    NSString *dmUnx = [stage stringByAppendingPathComponent:@"d3dmetal/aarch64-unix"];
-    [fm createDirectoryAtPath:extDst withIntermediateDirectories:YES attributes:nil error:nil];
-    [fm createDirectoryAtPath:caDst withIntermediateDirectories:YES attributes:nil error:nil];
-    [fm createDirectoryAtPath:dmWin withIntermediateDirectories:YES attributes:nil error:nil];
-    [fm createDirectoryAtPath:dmUnx withIntermediateDirectories:YES attributes:nil error:nil];
-
-    ok = (nivoRunTask(@"/usr/bin/ditto", @[extSrc, extDst], nil, nil) == 0);
-    if (ok && hasCA) {
-      ok = [fm copyItemAtPath:[winSrc stringByAppendingPathComponent:@"libcrossarchitecture.dll"]
-                       toPath:[caDst stringByAppendingPathComponent:@"libcrossarchitecture.dll"] error:nil] &&
-           [fm copyItemAtPath:[unxSrc stringByAppendingPathComponent:@"libcrossarchitecture.so"]
-                       toPath:[caDst stringByAppendingPathComponent:@"libcrossarchitecture.so"] error:nil];
-    }
-    if (ok && hasDM) {
-      for (NSString *dll in @[@"d3d10.dll", @"d3d11.dll", @"d3d12.dll", @"d3d12core.dll", @"dxgi.dll",
-                              @"nvapi64.dll", @"nvngx-on-metalfx.dll"]) {
-        NSString *s = [winSrc stringByAppendingPathComponent:dll];
-        if ([fm fileExistsAtPath:s])
-          [fm copyItemAtPath:s toPath:[dmWin stringByAppendingPathComponent:dll] error:nil];
-      }
-      for (NSString *mod in @[@"d3d10", @"d3d11", @"d3d12", @"d3d12core", @"dxgi", @"nvapi64", @"nvngx-on-metalfx"]) {
-        NSString *lnk = [dmUnx stringByAppendingPathComponent:[mod stringByAppendingString:@".so"]];
-        [fm createSymbolicLinkAtPath:lnk withDestinationPath:@"../../external/libd3dshared.dylib" error:nil];
-      }
-    }
-    if (ok) {
-      NSDictionary *meta = @{
-        @"source_dmg": dmgPath.lastPathComponent,
-        @"has_crossarch": @(hasCA),
-        @"has_d3dmetal": @(hasDM),
-        @"imported_at": @((long long)[[NSDate date] timeIntervalSince1970]),
-      };
-      NSData *md = [NSJSONSerialization dataWithJSONObject:meta options:NSJSONWritingPrettyPrinted error:nil];
-      [md writeToFile:[stage stringByAppendingPathComponent:@"gptk4_meta.json"] atomically:YES];
-      NSString *dest = nivoGptk4Dir();
-      [fm removeItemAtPath:dest error:nil];
-      ok = [fm moveItemAtPath:stage toPath:dest error:nil];
-    }
-    [fm removeItemAtPath:stage error:nil];
-    if (outMsg) {
-      *outMsg = ok
-        ? [NSString stringWithFormat:@"Imported GPTK 4 (%@%@) ✓",
-           hasCA ? @"CrossArchitecture" : @"",
-           (hasCA && hasDM) ? @" + D3DMetal 4" : (hasDM ? @"D3DMetal 4" : @"")]
-        : @"Failed to extract GPTK 4 libraries.";
-    }
-  }
-
+  BOOL ok = nivoInstallGptk4From(evalRoot, dmgPath.lastPathComponent, outMsg);
   if (mounted2) nivoRunTask(@"/usr/bin/hdiutil", @[@"detach", mnt2], nil, nil);
-  if (mounted1) nivoRunTask(@"/usr/bin/hdiutil", @[@"detach", mnt1], nil, nil);
+  nivoRunTask(@"/usr/bin/hdiutil", @[@"detach", mnt1], nil, nil);
+  return ok;
+}
+
+// Apple's licence, to show before the download. package_gptk.sh checks that it is the one for these files.
+static NSString *nivoFindOwnLib(NSString *name);
+static NSString *nivoGptk4LicencePath(void) { return nivoFindOwnLib(@"../gptk/License.rtf"); }
+
+// Only call this after the user agreed to Apple's licence. `localFile` nil = download; otherwise a copy of the same file.
+static BOOL nivoDownloadGptk4(NSString *localFile, NSString * __autoreleasing *outMsg) {
+  nivoEnsureDirs();
+  NSFileManager *fm = [NSFileManager defaultManager];
+  NSString *work = [nivoSupportDir() stringByAppendingPathComponent:[NSString stringWithFormat:@"gptk4-download-%d", (int)getpid()]];
+  NSString *file = [work stringByAppendingPathComponent:@"gptk.tar.xz"], *root = [work stringByAppendingPathComponent:@"files"];
+  NSError *err = nil;
+  [fm removeItemAtPath:work error:nil];
+  BOOL ok = [fm createDirectoryAtPath:root withIntermediateDirectories:YES attributes:nil error:&err];
+  if (!ok && outMsg) *outMsg = err.localizedDescription;
+  if (ok && localFile) {
+    ok = [fm copyItemAtPath:localFile toPath:file error:&err];
+    if (!ok && outMsg) *outMsg = err.localizedDescription;
+  } else if (ok) {
+    int rc = nivoRunTask(@"/usr/bin/curl", @[@"-fsSL", @"--proto", @"=https", @"--proto-redir", @"=https",
+                                             @"--connect-timeout", @"15", @"--retry", @"2", @"-o", file, kGptk4Url], nil, nil);
+    ok = rc == 0;
+    if (!ok && outMsg) *outMsg = [NSString stringWithFormat:@"Download failed (curl %d). Check the internet connection.", rc];
+  }
+  if (ok) {
+    NSString *sha = nivoSha256File(file);
+    ok = [sha isEqualToString:kGptk4Sha];
+    if (!ok && outMsg) *outMsg = [NSString stringWithFormat:@"The file does not match the pinned SHA-256 (got %@). Nothing installed.", sha ?: @"none"];
+  }
+  if (ok) {
+    ok = nivoRunTask(@"/usr/bin/tar", @[@"-xJf", file, @"-C", root], nil, nil) == 0;
+    if (!ok && outMsg) *outMsg = @"The downloaded file could not be unpacked. Nothing installed.";
+  }
+  if (ok) ok = nivoInstallGptk4From(root, kGptk4Url.lastPathComponent, outMsg);
+  [fm removeItemAtPath:work error:nil];
   return ok;
 }
 
@@ -1363,14 +1399,17 @@ static void nivoSyncCpuEmuInPrefix(NSString *wine, BOOL useCrossArch) {
     NSString *soDst = [wineDir stringByAppendingPathComponent:@"lib/wine/aarch64-unix/libcrossarchitecture.so"];
     NSString *soSrc = [nivoGptk4Dir() stringByAppendingPathComponent:@"crossarch/libcrossarchitecture.so"];
     NSDictionary *soAttr = [fm attributesOfItemAtPath:soDst error:nil];
-    if (!soAttr || [soAttr[NSFileType] isEqualToString:NSFileTypeSymbolicLink]) {
+    if (!soAttr || [soAttr[NSFileType] isEqualToString:NSFileTypeSymbolicLink] || ![fm contentsEqualAtPath:soDst andPath:soSrc]) {
       [fm removeItemAtPath:soDst error:nil];
       [fm copyItemAtPath:soSrc toPath:soDst error:nil];
     }
 
     // Existing prefixes don't auto-populate newly added DLLs into system32 without wineboot -u.
     NSString *sys32Dll = [nivoPrefixDir() stringByAppendingPathComponent:@"drive_c/windows/system32/libcrossarchitecture.dll"];
-    if (![fm fileExistsAtPath:sys32Dll]) [fm copyItemAtPath:dllSrc toPath:sys32Dll error:nil];
+    if (![fm contentsEqualAtPath:sys32Dll andPath:dllSrc]) {
+      [fm removeItemAtPath:sys32Dll error:nil];
+      [fm copyItemAtPath:dllSrc toPath:sys32Dll error:nil];
+    }
   }
 
   NSString *wantDll = wantCA ? @"libcrossarchitecture.dll" : @"libarm64ecfex.dll";
@@ -1640,8 +1679,9 @@ static void nivoStartWineServer(NSString *wine) {
 }
 
 // --- Wine Mono ---
-// Epic installs no game without its Online Services, whose installer needs .NET. Wine has none of its own: the Wine
-// project's Wine Mono is downloaded from them when Epic is first used, and only accepted if it matches the pinned SHA-256.
+// Some installers and launchers need .NET, and Wine has none of its own. Epic for example installs no game without its
+// Online Services, whose installer needs it. The Wine project's Wine Mono is downloaded from them when Epic or Run
+// Installer is first used, or from Settings, and only accepted if it matches the pinned SHA-256.
 static const struct { const char *arch, *sha; } kMono[] = {
   {"x86",   "df2dfc1665c2511882e7cabd56eafd0c0a3d94e5a7e86f969277f6c189d418d3"},
   {"arm64", "b0c47d374efaf22cbff76cb10488ac2d1627b067e085aef7acec573884120e0f"},
@@ -1649,7 +1689,7 @@ static const struct { const char *arch, *sha; } kMono[] = {
 static NSString *const kMonoVersion = @"11.3.0";
 
 static BOOL nivoGettingMono;   // for the window
-static NSString *nivoMonoProblem;   // Epic opens without Mono, so this doesn't stop the start: the window shows it after that
+static NSString *nivoMonoProblem;   // Epic and installers open without Mono, so this stops neither: the window shows it after that
 
 static BOOL nivoHasMono(void) {
   return [[NSFileManager defaultManager] fileExistsAtPath:[nivoPrefixDir() stringByAppendingPathComponent:@"drive_c/windows/mono/mono-2.0"]];
@@ -1657,14 +1697,18 @@ static BOOL nivoHasMono(void) {
 
 // NIVOVK_MONO_DIR (a folder with the same files) skips the download; the SHA-256 check still applies.
 static BOOL nivoEnsureMono(NSString *wine, NSString * __autoreleasing *outErr) {
-  if (nivoHasMono()) return YES;
+  static NSLock *one;   // Settings and a start can ask at the same time: the second then finds it installed
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{ one = [[NSLock alloc] init]; });
+  [one lock];
+  if (nivoHasMono()) { [one unlock]; return YES; }
   NSFileManager *fm = [NSFileManager defaultManager];
   const char *local = getenv("NIVOVK_MONO_DIR");
   NSString *tmp = [nivoSupportDir() stringByAppendingPathComponent:[NSString stringWithFormat:@"runtime/mono-%d", (int)getpid()]];
   NSMutableArray<NSString *> *files = [NSMutableArray array];
   NSString *err = nil;
   nivoGettingMono = YES;
-  fprintf(stderr, "nivovk: getting Wine Mono, which Epic needs to install games (about 170 MB)\n");
+  fprintf(stderr, "nivovk: getting Wine Mono, the .NET that some installers and launchers need (about 170 MB)\n");
   [fm createDirectoryAtPath:tmp withIntermediateDirectories:YES attributes:nil error:nil];
   for (size_t i = 0; i < sizeof(kMono) / sizeof(*kMono) && !err; i++) {
     NSString *name = [NSString stringWithFormat:@"wine-mono-%@-%s.msi", kMonoVersion, kMono[i].arch];
@@ -1672,20 +1716,36 @@ static BOOL nivoEnsureMono(NSString *wine, NSString * __autoreleasing *outErr) {
     int rc = local && local[0] ? 0 :
       nivoRunTask(@"/usr/bin/curl", @[@"-fsSL", @"--proto", @"=https", @"--proto-redir", @"=https", @"--retry", @"2", @"-o", file,
                                       [NSString stringWithFormat:@"https://dl.winehq.org/wine/wine-mono/%@/%@", kMonoVersion, name]], nil, nil);
-    if (rc != 0) err = [NSString stringWithFormat:@"Wine Mono, which Epic needs to install games, could not be downloaded (curl %d). Check the internet connection, then try again.", rc];
+    if (rc != 0) err = [NSString stringWithFormat:@"Wine Mono could not be downloaded (curl %d). Check the internet connection, then try again.", rc];
     else if (![nivoSha256File(file) isEqualToString:@(kMono[i].sha)]) err = @"The downloaded Wine Mono does not match the pinned SHA-256. Nothing was installed.";
     else [files addObject:file];
   }
-  for (NSString *file in files) {
-    if (err) break;
-    if (nivoRunWine(wine, @[@"msiexec", @"/i", nivoPosixToWinePath(file), @"/qn"]) != 0) err = @"Wine Mono, which Epic needs to install games, could not be installed.";
+  for (NSUInteger i = 0; i < files.count && !err; i++) {
+    if (nivoRunWine(wine, @[@"msiexec", @"/i", nivoPosixToWinePath(files[i]), @"/qn"]) == 0) continue;
+    err = @"Wine Mono could not be installed. Quit the programs that are open, then try again.";
+    while (i-- > 0) nivoRunWine(wine, @[@"msiexec", @"/x", nivoPosixToWinePath(files[i]), @"/qn"]);   // half of it would pass for installed
+    break;
   }
   [fm removeItemAtPath:tmp error:nil];
-  if (!err && !nivoHasMono()) err = @"Wine Mono, which Epic needs to install games, could not be installed.";
+  if (!err && !nivoHasMono()) err = @"Wine Mono could not be installed.";
   nivoGettingMono = NO;
-  nivoMonoProblem = err;
+  [one unlock];
   if (err && outErr) *outErr = err;
   return !err;
+}
+
+static void nivoInitPrefixIfNeeded(NSString *wine);
+
+// From Settings or the command line, so Wine may never have run yet.
+static BOOL nivoGetMono(NSString * __autoreleasing *outErr) {
+  NSString *wine = nivoFindWine();
+  if (!wine) {
+    if (outErr) *outErr = @"NivoVK needs Wine for this. Set up Steam or run `nivovk setup` first.";
+    return NO;
+  }
+  nivoEnsureDirs();
+  nivoInitPrefixIfNeeded(wine);
+  return nivoEnsureMono(wine, outErr);
 }
 
 static void nivoAddCompatRule(NSMutableDictionary *env, NSString *rule) {   // one rule per line
@@ -1801,8 +1861,8 @@ static BOOL nivoHasPython3(void) {
 
 // What FSR 4 still needs on this Mac, as one line per missing tool with how to install it; nil if nothing.
 static NSString *nivoFsr4MissingTools(void) {
-  // v4.8+ ships prebuilt NativeRuntime (.metal + weights) + libMFXSwitch.dylib (no Xcode or Python needed).
-  if (nivoFsr4IsPrebuiltRoot(nivoFsr4DownloadedRoot()) && nivoFindFsr4Lib()) return nil;
+  NSString *root = nivoFindFsr4Root();   // only the 4.2 sources need tools
+  if ((nivoFsr4IsModelRoot(root) || nivoFsr4IsPrebuiltRoot(root)) && nivoFindFsr4Lib()) return nil;
   NSMutableArray<NSString *> *miss = [NSMutableArray array];
   if (!nivoHasPython3())
     [miss addObject:@"Python 3 missing: it comes with Xcode (or install it from python.org)"];
@@ -2402,7 +2462,11 @@ static BOOL nivoSetRetinaMode(NSString *wine, BOOL enabled) {
 static void nivoInitPrefixIfNeeded(NSString *wine) {
   NSString *sysReg = [nivoPrefixDir() stringByAppendingPathComponent:@"system.reg"];
   if ([[NSFileManager defaultManager] fileExistsAtPath:sysReg]) return;
-  nivoStartWineServer(wine);
+  if ([wine hasPrefix:[nivoInstalledWineDir() stringByAppendingString:@"/"]]) {
+    nivoFixWineNtdll();
+    nivoSyncNcrypt();   // wineboot copies it into the new folder
+  }
+  // No server yet: if it makes the folder first, Wine does not set up its services.
   NSTask *boot = [[NSTask alloc] init];
   boot.executableURL = [NSURL fileURLWithPath:wine];
   boot.arguments = @[@"wineboot", @"--init"];
@@ -2413,6 +2477,8 @@ static void nivoInitPrefixIfNeeded(NSString *wine) {
   boot.standardOutput = [NSPipe pipe];
   boot.standardError = [NSPipe pipe];
   if ([boot launchAndReturnError:nil]) [boot waitUntilExit];
+  nivoStopPrefix(wine);   // wineboot started Wine's own server
+  nivoStartWineServer(wine);
 }
 
 static NSString *nivoEnsureSteamSetup(NSString * __autoreleasing *outErr);
@@ -2888,6 +2954,7 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
   nivoSyncGameNames();
   NSString *why = nil;   // Epic itself works without it, so a failure doesn't stop the start
   if ((epic || (store && [local[@"exe"] isEqual:nivoEpicExe()])) && !nivoEnsureMono(wine, &why)) fprintf(stderr, "nivovk: %s\n", why.UTF8String);
+  nivoMonoProblem = why;
 
   NSMutableDictionary *env = [NSProcessInfo.processInfo.environment mutableCopy];
   env[@"WINEPREFIX"] = nivoPrefixDir();
@@ -2933,8 +3000,7 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
     if (d3dmHook) env[@"NIVOVK_D3DM_MAKO_LIB"] = d3dmHook;
   }
   NSString *fsrLib = nivoFindFsr4Lib();
-  if (!fsrLib && [nivoLoadFsr4Meta()[@"source"] isEqualToString:@"download"] &&
-      [[NSFileManager defaultManager] fileExistsAtPath:nivoFsr4LegacyRoot()]) {
+  if (!fsrLib && [nivoLoadFsr4Meta()[@"source"] isEqualToString:@"download"] && [nivoFindFsr4Root() isEqual:nivoFsr4LegacyRoot()]) {
     NSString *bmsg = nil;
     if (nivoBuildFsr4Lib(nivoFsr4LegacyRoot(), &bmsg)) fsrLib = nivoFsr4LibPath();
     else fprintf(stderr, "nivovk: %s\n", bmsg.UTF8String);
@@ -3035,18 +3101,17 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
 
     NSString *fsrRoot = nivoFindFsr4Root();
     if (fsrRoot && (nivoLoadFsr4Meta() != nil || getenv("FSR4_ROOT") != nil)) {
-      BOOL prebuilt = nivoFsr4IsPrebuiltRoot(fsrRoot);
       env[@"MESA_KK_FSR4"] = @"1";
-      env[@"MESA_KK_ANR"] = @"1";
       env[@"FSR4_ROOT"] = fsrRoot;
-      env[@"FSR4_VERSION"] = @"4.1.2";
-      env[@"FSR4_PROFILE"] = @"int8-lite";
-      env[@"FSR4_COMPILE"] = prebuilt ? @"0" : @"1";
-      env[@"FSR4_REPLACE"] = @"0";  // let NivoVK's panel control MetalFX <-> FSR 4 toggling
-      env[@"FSR4_RCAS"] = @"0";
-      NSString *anrRt = [fsrRoot stringByAppendingPathComponent:@"build/anr_runtime_v20"];
-      if ([[NSFileManager defaultManager] fileExistsAtPath:anrRt]) {
-        env[@"FSR4_ANR_RUNTIME"] = anrRt;
+      if (!nivoFsr4IsModelRoot(fsrRoot)) {   // installed by an earlier NivoVK
+        env[@"MESA_KK_ANR"] = @"1";
+        env[@"FSR4_VERSION"] = @"4.1.2";
+        env[@"FSR4_PROFILE"] = @"int8-lite";
+        env[@"FSR4_COMPILE"] = nivoFsr4IsPrebuiltRoot(fsrRoot) ? @"0" : @"1";
+        env[@"FSR4_REPLACE"] = @"0";  // let NivoVK's panel control MetalFX <-> FSR 4 toggling
+        env[@"FSR4_RCAS"] = @"0";
+        NSString *anrRt = [fsrRoot stringByAppendingPathComponent:@"build/anr_runtime_v20"];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:anrRt]) env[@"FSR4_ANR_RUNTIME"] = anrRt;
       }
     }
   }
@@ -3178,6 +3243,58 @@ static NSString *nivoInstallDirFor(NSString *appid) {
   return nil;
 }
 
+// --- The stores' own installers ---
+// Both stores say which version is newest, so nothing here needs an update. Returns the file, or nil. The caller deletes it.
+static NSString *nivoStoreDownload;   // "Epic Games" while one is downloading, for the window
+
+static int nivoCurlTo(NSString *url, NSString *file) {
+  return nivoRunTask(@"/usr/bin/curl", @[@"-fsSL", @"--proto", @"=https", @"--proto-redir", @"=https", @"--retry", @"2", @"-o", file, url], nil, nil);
+}
+
+static NSString *nivoGetStoreInstaller(BOOL gog, NSString * __autoreleasing *outErr) {
+  NSString *name = gog ? @"GOG Galaxy" : @"Epic Games", *err = nil, *md5 = nil;
+  NSString *url = @"https://launcher-public-service-prod06.ol.epicgames.com/launcher/api/installer/download/EpicGamesLauncherInstaller.msi";
+  NSString *dir = [nivoSupportDir() stringByAppendingPathComponent:@"installers"];
+  NSString *file = [dir stringByAppendingPathComponent:gog ? @"setup_galaxy.exe" : @"EpicGamesLauncherInstaller.msi"];
+  NSFileManager *fm = [NSFileManager defaultManager];
+  [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+  nivoStoreDownload = name;
+  int rc = 0;
+  if (gog) {   // what GOG's small web installer asks too
+    rc = nivoCurlTo(@"https://remote-config.gog.com/components/webinstaller/clients/46899977096215655?component_version=2.0.0", file);
+    NSData *d = rc == 0 ? [NSData dataWithContentsOfFile:file] : nil;
+    id j = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+    for (NSString *key in @[@"content", @"windows"]) j = [j isKindOfClass:NSDictionary.class] ? j[key] : nil;
+    url = [j isKindOfClass:NSDictionary.class] ? j[@"downloadLink"] : nil;
+    md5 = [j isKindOfClass:NSDictionary.class] ? j[@"installerMd5"] : nil;
+    NSString *host = [url isKindOfClass:NSString.class] ? [NSURL URLWithString:url].host : nil;
+    if (rc == 0 && (![host hasSuffix:@".gog.com"] || ![md5 isKindOfClass:NSString.class] || md5.length != 32))
+      err = @"GOG did not say where its newest installer is. Download it from gog.com, then choose Run Installer.";
+  }
+  if (!err && rc == 0) rc = nivoCurlTo(url, file);
+  if (!err && rc != 0)
+    err = [NSString stringWithFormat:@"%@ could not be downloaded (curl %d). Check the internet connection, then try again.", name, rc];
+  if (!err && gog) {
+    NSTask *t = [[NSTask alloc] init];
+    NSPipe *out = [NSPipe pipe];
+    t.executableURL = [NSURL fileURLWithPath:@"/sbin/md5"];
+    t.arguments = @[@"-q", file];
+    t.standardOutput = out;
+    NSString *got = nil;
+    if ([t launchAndReturnError:nil]) {
+      got = [[NSString alloc] initWithData:[out.fileHandleForReading readDataToEndOfFile] encoding:NSUTF8StringEncoding];
+      [t waitUntilExit];
+    }
+    if (![[got stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] isEqualToString:md5.lowercaseString])
+      err = @"The downloaded GOG Galaxy installer is damaged. Try again.";
+  }
+  nivoStoreDownload = nil;
+  if (!err) return file;
+  [fm removeItemAtPath:file error:nil];
+  if (outErr) *outErr = err;
+  return nil;
+}
+
 // Runs a Windows installer in the prefix and waits until its window is closed.
 static BOOL nivoRunInstaller(NSString *exe, NSString * __autoreleasing *outErr) {
   NSString *wine = nivoFindWine();
@@ -3196,7 +3313,8 @@ static BOOL nivoRunInstaller(NSString *exe, NSString * __autoreleasing *outErr) 
   if (!nivoFindStoreApp()) [NSFileManager.defaultManager removeItemAtPath:nivoStoreEnvFile() error:nil];   // the installer may start one
   NSString *name = exe.lastPathComponent.lowercaseString, *why = nil;
   nivoInstallingBattleNet = [name containsString:@"battle.net"];
-  if (([name hasPrefix:@"epicinstaller"] || [name hasPrefix:@"epicgameslauncher"]) && !nivoEnsureMono(wine, &why)) fprintf(stderr, "nivovk: %s\n", why.UTF8String);
+  if (!nivoEnsureMono(wine, &why)) fprintf(stderr, "nivovk: %s\n", why.UTF8String);   // many installers run without it
+  nivoMonoProblem = why;
   nivoStartWineServer(wine);
   NSTask *t = [[NSTask alloc] init];
   t.executableURL = [NSURL fileURLWithPath:wine];
@@ -3270,10 +3388,10 @@ static void nivoPrintDoctor(FILE *o, BOOL listGames) {
   NSDictionary *fsr = nivoLoadFsr4Meta();
   if (fsr) {
     if ([fsr[@"source"] isEqualToString:@"download"])
-      fprintf(o, "  FSR 4.1.2:      DOWNLOADED (%s), library %s\n", [fsr[@"release"] UTF8String],
-             nivoFindFsr4Lib() ? nivoFindFsr4Lib().UTF8String : "NOT BUILT (needs Xcode)");
+      fprintf(o, "  FSR 4:          DOWNLOADED (%s), library %s\n", [fsr[@"release"] UTF8String],
+             nivoFindFsr4Lib() ? nivoFindFsr4Lib().UTF8String : "MISSING (run `nivovk get-fsr4`)");
     else
-      fprintf(o, "  FSR 4.1.2:      IMPORTED (%s v%s)\n",
+      fprintf(o, "  FSR 4:          IMPORTED (%s v%s)\n",
              [fsr[@"dll_name"] UTF8String], [fsr[@"dll_version"] UTF8String]);
     if (nivoFsr4UpdateAvailable(fsr))
       fprintf(o, "                  update available: %s, run `nivovk get-fsr4`\n", kFsr4ReleaseTag.UTF8String);
@@ -3283,7 +3401,7 @@ static void nivoPrintDoctor(FILE *o, BOOL listGames) {
         fprintf(o, "                  WARNING: %s\n", line.UTF8String);
     }
   } else {
-    fprintf(o, "  FSR 4.1.2:      not installed (optional — run `nivovk get-fsr4`)\n");
+    fprintf(o, "  FSR 4:          not installed (optional — run `nivovk get-fsr4`)\n");
   }
   NSString *makoHost = nivoMakoHostPath();
   if (makoHost) {
@@ -3293,17 +3411,18 @@ static void nivoPrintDoctor(FILE *o, BOOL listGames) {
   } else {
     fprintf(o, "  MAKO FG:        not installed (optional — run `nivovk get-mako`)\n");
   }
+  fprintf(o, "  Wine Mono:      %s\n", nivoHasMono() ? "installed" : "not installed (optional, .NET for some installers and games — run `nivovk get-mono`)");
   BOOL hasCA = nivoHasGptk4CrossArch(), hasDM = nivoHasGptk4D3DMetal();
   if (hasCA || hasDM) {
-    fprintf(o, "  GPTK 4 (BYO):   imported, version %s (%s%s)\n",
+    fprintf(o, "  GPTK 4:         installed, version %s (%s%s)\n",
            nivoGptk4Version() ? nivoGptk4VersionName(nivoGptk4Version()).UTF8String : "unknown",
            hasCA ? "CrossArchitecture" : "",
            (hasCA && hasDM) ? " + D3DMetal 4" : (hasDM ? "D3DMetal 4" : ""));
     if (nivoGptk4UpdateAvailable())
-      fprintf(o, "                  update available: %s, download it from Apple and run `nivovk import-gptk4 <dmg>`\n",
+      fprintf(o, "                  update available: %s — run `nivovk get-gptk4`\n",
              nivoGptk4VersionName(kGptk4Version).UTF8String);
   } else {
-    fprintf(o, "  GPTK 4 (BYO):   not imported (optional — run `nivovk import-gptk4 <dmg>`)\n");
+    fprintf(o, "  GPTK 4:         not installed (optional — run `nivovk get-gptk4`)\n");
   }
   NSString *osc = nivoFindTool(@"osslsigncode");
   BOOL ngxReady = [[NSFileManager defaultManager] fileExistsAtPath:nivoNgxStampPath()];
@@ -3326,7 +3445,6 @@ static int nivoRunDoctor(void) {
 // Read-only GitHub Releases API check (zero telemetry, no user data). Respects auto_check_updates
 // in config.json (throttled to once per 24h on launch; manual Check Updates always runs live).
 static NSString *const kUpdateApiUrl = @"https://api.github.com/repos/nivogli/nivovk/releases/latest";
-static NSString *const kGptkDownloadUrl = @"https://developer.apple.com/download/all/?q=Game%20Porting%20Toolkit";
 static NSString *const kMakoLicenceUrl = @"https://huggingface.co/eugeniosegala/MAKO-FG#licence-and-terms";
 static NSString *const kUpdateReleasesUrl = @"https://github.com/nivogli/nivovk/releases";
 
@@ -3513,9 +3631,9 @@ int main(int argc, const char *argv[]) {
         printf("Start it with: nivovk play %s\n", appid.UTF8String);
         return 0;
       } else if ([cmd isEqualToString:@"build-fsr4"]) {
-        if (nivoFsr4IsPrebuiltRoot(nivoFsr4DownloadedRoot())) {
+        if (nivoFsr4IsModelRoot(nivoFindFsr4Root()) || nivoFsr4IsPrebuiltRoot(nivoFindFsr4Root())) {
           if (nivoFindFsr4Lib()) {
-            printf("Nothing to build: FSR 4 %s comes with its library.\n", kFsr4ReleaseTag.UTF8String);
+            printf("Nothing to build: the installed FSR 4 comes with its library.\n");
             return 0;
           }
           fprintf(stderr, "nivovk build-fsr4: the FSR 4 library is missing (run `nivovk get-fsr4` again)\n");
@@ -3530,7 +3648,7 @@ int main(int argc, const char *argv[]) {
         printf("%s\n", ok ? nivoFsr4LibPath().UTF8String : msg.UTF8String);
         return ok ? 0 : 1;
       } else if ([cmd isEqualToString:@"get-fsr4"]) {
-        printf("Downloading FSR 4.1.2 from omniscale %s…\n", kFsr4ReleaseTag.UTF8String);
+        printf("Downloading FSR 4 from OmniScale %s…\n", kFsr4ReleaseTag.UTF8String);
         NSString *msg = nil;
         BOOL ok = nivoDownloadFsr4(&msg);
         printf("%s\n", msg ? msg.UTF8String : (ok ? "OK" : "FAILED"));
@@ -3543,6 +3661,11 @@ int main(int argc, const char *argv[]) {
         BOOL ok = nivoDownloadMako(&msg);
         printf("%s\n", msg ? msg.UTF8String : (ok ? "OK" : "FAILED"));
         return ok ? 0 : 1;
+      } else if ([cmd isEqualToString:@"get-mono"]) {
+        NSString *msg = nil;
+        BOOL ok = nivoGetMono(&msg);
+        printf("%s\n", ok ? "Wine Mono is installed." : msg.UTF8String);
+        return ok ? 0 : 1;
       } else if ([cmd isEqualToString:@"reinstall-steam"]) {
         printf("Reinstalling Steam (games and their settings are kept)…\n");
         NSString *msg = nil;
@@ -3552,6 +3675,32 @@ int main(int argc, const char *argv[]) {
       } else if ([cmd isEqualToString:@"remove-mako"]) {
         NSString *msg = nil;
         BOOL ok = nivoRemoveMako(&msg);
+        printf("%s\n", msg ? msg.UTF8String : (ok ? "OK" : "FAILED"));
+        return ok ? 0 : 1;
+      } else if ([cmd isEqualToString:@"get-gptk4"]) {
+        // nivovk get-gptk4 [--accept-licence] [a copy of the file, instead of the download]
+        BOOL agreed = NO;
+        NSString *file = nil;
+        for (int i = 2; i < argc; i++) {
+          if (!strcmp(argv[i], "--accept-licence")) agreed = YES;
+          else file = @(argv[i]);
+        }
+        NSString *lic = nivoGptk4LicencePath();
+        if (!lic) { fprintf(stderr, "nivovk get-gptk4: Apple's licence is missing from this copy of NivoVK.\n"); return 1; }
+        if (!agreed) {
+          nivoRunTask(@"/usr/bin/textutil", @[@"-convert", @"txt", @"-stdout", lic], nil, nil);
+          if (!isatty(STDIN_FILENO)) {
+            fprintf(stderr, "\nnivovk get-gptk4: to agree to this licence without a terminal, add --accept-licence.\n");
+            return 1;
+          }
+          printf("\nType \"agree\" if you agree to Apple's licence: ");
+          fflush(stdout);
+          char answer[32] = "";
+          if (!fgets(answer, sizeof answer, stdin) || strcasecmp(answer, "agree\n")) { printf("Nothing installed.\n"); return 1; }
+        }
+        if (!file) printf("Downloading Apple's Game Porting Toolkit %s (28 MB)…\n", nivoGptk4VersionName(kGptk4Version).UTF8String);
+        NSString *msg = nil;
+        BOOL ok = nivoDownloadGptk4(file, &msg);
         printf("%s\n", msg ? msg.UTF8String : (ok ? "OK" : "FAILED"));
         return ok ? 0 : 1;
       } else if ([cmd isEqualToString:@"import-gptk4"] && argc >= 3) {
@@ -3591,7 +3740,7 @@ int main(int argc, const char *argv[]) {
         return 0;
       } else if (![cmd isEqualToString:@"ui"]) {
         fprintf(stderr,
-                "Usage: nivovk [ui | setup | doctor | check-update | steam | play <id> | add-game <exe> [name] | get-fsr4 | build-fsr4 | get-mako | remove-mako | reinstall-steam | panel | dlss <on|off> | report [id] | --version]\n");
+                "Usage: nivovk [ui | setup | doctor | check-update | steam | play <id> | add-game <exe> [name] | get-fsr4 | build-fsr4 | get-mako | remove-mako | get-mono | get-gptk4 | import-gptk4 <dmg> | reinstall-steam | panel | dlss <on|off> | report [id] | --version]\n");
         return 1;
       }
     }

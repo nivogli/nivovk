@@ -8,8 +8,8 @@ Wine:
 NivoVK's runtime has two files built from Wine (https://www.winehq.org) with NivoVK's changes: its server (wineserver)
 and ncrypt.dll. They are NOT covered by NivoVK's Apache-2.0 licence but by Wine's, the GNU LGPL 2.1 or later. The changes
 and the script that builds them are in wine-patches/ and scripts/build_wine_parts.sh. NivoVK also downloads the Wine
-project's Wine Mono from dl.winehq.org when the Epic Games Launcher is first used; it has its own licences (mostly MIT
-and LGPL).
+project's Wine Mono from dl.winehq.org when the Epic Games Launcher or Run Installer is first used, or when the user asks
+for it in Settings; it has its own licences (mostly MIT and LGPL).
 
 Optional third-party frame generation:
 MAKO FG by Eugenio Segala (https://huggingface.co/eugeniosegala/MAKO-FG).
@@ -21,8 +21,14 @@ and the runtime is governed by the MAKO FG non-commercial-only terms
 (https://huggingface.co/eugeniosegala/MAKO-FG#licence-and-terms), unmodified.
 
 Optional third-party upscaling:
-FSR 4.1.2 runtime from omniscale (https://github.com/mfxswitch/omniscale), a fork of
-fsr4-native-macos. NivoVK does not bundle or host it. If the user asks for it, NivoVK downloads
-it directly from that project's pinned release. FSR 4 is NOT covered by NivoVK's Apache-2.0
-licence: the model data is AMD's, as that project ships it, and the licences and notices for its
-FSR parts are in that project's third_party/fsr411 folder.
+FSR 4 models from OmniScale (https://github.com/mfxswitch/omniscale). NivoVK does not bundle or
+host them. If the user asks for them, NivoVK downloads them directly from that project's pinned
+release. They are NOT covered by NivoVK's Apache-2.0 licence: the models are Copyright (c) Advanced
+Micro Devices, Inc., under the MIT licence, and their notices are installed next to them.
+src/fsr4/fsr4_connector.m repeats the interface of OmniScale's plugins (MIT, the MFXSwitch authors).
+
+Optional Game Porting Toolkit 4 by Apple:
+The NivoVK package contains no part of it, only a copy of its licence (gptk/License.rtf), to show before the download. If
+the user agrees to that licence, NivoVK downloads the toolkit's unchanged /redist folder with Apple's licence and
+acknowledgements, or copies it from a disk image the user got from Apple. Copyright Apple Inc. It is NOT covered by
+NivoVK's Apache-2.0 licence but by Apple's, which allows distribution only for non-commercial purposes.

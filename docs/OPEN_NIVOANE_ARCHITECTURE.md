@@ -17,7 +17,7 @@ Traditional post-processing and neural shaders (like ReShade or GPU-side neural 
 **Result:** Real-time neural lighting, AO, GI bounce, and material enhancement with **almost zero GPU cost** — the GPU keeps rendering frames while the ANE does the neural heavy lifting in parallel.
 
 ### Why Open NivoANE Instead of "Bring Your Own DLSS 5 DLL"?
-People often ask why NivoVK offers **FSR 4.1.2** as an optional download for upscaling, but ships **Open NivoANE** instead of a BYO DLSS 5 neural-rendering path:
+People often ask why NivoVK offers **FSR 4** as an optional download for upscaling, but ships **Open NivoANE** instead of a BYO DLSS 5 neural-rendering path:
 - **Huge GPU performance impact:** Heavy neural-rendering models designed for NVIDIA Tensor Cores (FP4/FP8) are far too expensive to run natively on Apple Silicon GPUs at playable frame rates.
 - **Distillation tradeoff:** Compressing/distilling those models down to fit Apple GPU budgets still carries a noticeable GPU cost while losing much of the original visual quality.
 - **Built for Apple Silicon from day one:** Open NivoANE is architected specifically for the **idle Apple Neural Engine** (`0` GPU ops, `~4.2 ms` async) and trained 100% clean-room (Apache-2.0 / CC0) so anyone can inspect, improve, and redistribute it freely.

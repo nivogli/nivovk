@@ -12,6 +12,7 @@
  * KosmicKrisp Vulkan MAKO FG). Zero Apple binaries are linked or bundled.
  */
 
+#include <stdatomic.h>
 #import <Cocoa/Cocoa.h>
 #import <Metal/MTL4CommandAllocator.h>
 #import <Metal/MTL4CommandBuffer.h>
@@ -33,7 +34,7 @@
 #include "d3dm_fgwarp.h"
 #include "mtl_mako_fg.h"
 
-/* Frozen FSR 4.1.2 live-frame ABI v2 (matches KosmicKrisp mtl_metalfx.m & libfsr4_kk.dylib). */
+/* Live-frame ABI v2 (matches KosmicKrisp mtl_metalfx.m, src/fsr4/fsr4_connector.m and the older libfsr4_kk.dylib). */
 #define D3DM_FSR4_ABI_V2 2u
 
 struct d3dm_fsr4_surface {
@@ -141,6 +142,11 @@ struct d3dm_nr_state {
   unsigned seed;
   uint32_t direct_idx;
   bool direct_nr_unsupported;
+  /* Games that present through Metal 3 (see d3dm_nr_metal3): NivoVK's own queue, and what it waits for. */
+  id<MTL4CommandQueue> own_q4;
+  id<MTLSharedEvent> game_ev;
+  uint64_t game_seq;
+  id<MTLResidencySet> own_rs;
   bool tried;
   bool failed;
 };
@@ -394,6 +400,7 @@ static double display_refresh_period_s(void) {
 /* Panel fg_engine=warp: NivoFG (d3dm_fgwarp.m). It takes the same offscreen
  * proxy and presenter as MAKO, so *out_mako below is "MAKO or NivoFG". */
 static bool g_want_warp = false;
+static _Atomic uint64_t g_last_upscale_ns = 0;
 
 static void d3dm_poll_ctrl_flags(bool *out_mako, bool *out_nr, bool *out_fsr4) {
   static bool c_mako = false, c_nr = false, c_fsr4 = false;
@@ -486,6 +493,7 @@ static void d3dm_fsr4_ensure_loaded(void) {
 
 static void hook_fx4_encode(id<MTL4FXTemporalScaler> self, SEL _cmd, id<MTL4CommandBuffer> cb) {
   bool want_fsr4 = false;
+  atomic_store(&g_last_upscale_ns, now_ns());
   d3dm_poll_ctrl_flags(NULL, NULL, &want_fsr4);
   if (want_fsr4) {
     d3dm_fsr4_ensure_loaded();
@@ -530,7 +538,7 @@ static void hook_fx4_encode(id<MTL4FXTemporalScaler> self, SEL _cmd, id<MTL4Comm
       if (g_fsr4_encode_v2(&v2) != 0) {
         if (!was_active) {
           objc_setAssociatedObject(self, kFsr4WasActiveKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-          fprintf(stderr, "[nivovk-d3dm-fsr4] FSR 4.1.2 active on D3DMetal 4 (%ux%u -> %ux%u)\n", rw, rh, uw, uh);
+          fprintf(stderr, "[nivovk-d3dm-fsr4] FSR 4 active on D3DMetal 4 (%ux%u -> %ux%u)\n", rw, rh, uw, uh);
         }
         d3dm_probe_upscale(self, true, true);
         d3dm_cap_upscale(self, cb);
@@ -606,6 +614,10 @@ static void d3dm_nr_destroy_state(struct d3dm_nr_state *nr) {
   }
   [nr->conv_rs release]; nr->conv_rs = nil;
   nr->rs_count = 0;
+  [nr->own_q4 release]; nr->own_q4 = nil;
+  [nr->game_ev release]; nr->game_ev = nil;
+  [nr->own_rs release]; nr->own_rs = nil;
+  nr->game_seq = 0;
   if (nr->lib) { dlclose(nr->lib); nr->lib = NULL; }
   nr->tried = false;
   nr->failed = false;
@@ -669,7 +681,7 @@ static void d3dm_nr_run_mtl4(struct d3dm_nr_state *nr, id<MTL4CommandQueue> q4,
       nr->arg_from[i] = [dev newArgumentTableWithDescriptor:atd error:&merr];
     }
     [atd release];
-    fprintf(stderr, "[nivovk-d3dm-nr] Open NivoANE active on D3DMetal 4 (%lux%lu pf=%lu)\n",
+    fprintf(stderr, "[nivovk-d3dm-nr] Open NivoANE active (%lux%lu pf=%lu)\n",
             (unsigned long)tex.width, (unsigned long)tex.height, (unsigned long)tex.pixelFormat);
   }
   if (nr->failed || !nr->ctx) return;
@@ -808,6 +820,42 @@ static void d3dm_nr_run_mtl4(struct d3dm_nr_state *nr, id<MTL4CommandQueue> q4,
     [q4 signalEvent:nr->done_ev value:v];
     nr->slot_val[idx] = v;
   }
+}
+
+/* NivoANE has only a Metal 4 encoder. For a game that presents through Metal 3, NivoVK's own Metal 4 queue waits for
+ * the game's command buffer and runs it there. Returns the queue that the frame has to be handed on with, or nil to
+ * stay on Metal 3. Once there is a queue every later frame goes through it, also without NivoANE: the worker's event
+ * may only be signalled from one of them. */
+static id<MTL4CommandQueue> d3dm_nr_metal3(struct d3dm_nr_state *nr, id<MTLCommandBuffer> cb, id<MTLTexture> tex,
+                                           uint32_t idx, bool is_hdr, bool want_nr) {
+  if (!nr->own_q4) {
+    if (!want_nr || nr->failed) return nil;
+    id<MTLDevice> dev = tex.device;
+    MTLResidencySetDescriptor *rsd = [[MTLResidencySetDescriptor alloc] init];
+    rsd.initialCapacity = D3DM_RING_COUNT + 4;
+    id<MTL4CommandQueue> q = [dev newMTL4CommandQueue];
+    id<MTLSharedEvent> ev = [dev newSharedEvent];
+    id<MTLResidencySet> rs = [dev newResidencySetWithDescriptor:rsd error:nil];
+    [rsd release];
+    if (!q || !ev || !rs) {
+      [q release]; [ev release]; [rs release];
+      nr->failed = true;
+      return nil;
+    }
+    [q addResidencySet:rs];
+    nr->own_q4 = q;
+    nr->game_ev = ev;
+    nr->own_rs = rs;
+  }
+  if (![nr->own_rs containsAllocation:tex]) {
+    [nr->own_rs addAllocation:tex];
+    [nr->own_rs commit];
+  }
+  uint64_t v = ++nr->game_seq;
+  [cb encodeSignalEvent:nr->game_ev value:v];
+  [nr->own_q4 waitForEvent:nr->game_ev value:v];
+  if (want_nr) d3dm_nr_run_mtl4(nr, nr->own_q4, tex, idx, is_hdr);
+  return nr->own_q4;
 }
 
 static void proxy_on_real_drawable(void *ctx, void *real_drw) {
@@ -1004,6 +1052,52 @@ static id<CAMetalDrawable> hook_layer_next_drawable(CAMetalLayer *self, SEL _cmd
   return [proxy autorelease];
 }
 
+/* Tell the panel which features that are switched on do not run here, and why: status.txt next to the ctrl file,
+ * written every 2 s while the game presents. The panel ignores an old one. */
+enum d3dm_nr_why { NR_OFF, NR_OK, NR_METAL3, NR_FAILED };
+static void d3dm_report_status(enum d3dm_nr_why nr, bool native_mtl4) {
+  static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+  static uint64_t first_ns = 0, last_ns = 0;
+  static uint64_t presents = 0, last_presents = 0;
+  static bool saw_mtl4 = false;
+  uint64_t t = now_ns();
+  if (pthread_mutex_trylock(&mu) != 0) return;
+  if (!first_ns) first_ns = t;
+  presents++;
+  if (native_mtl4) saw_mtl4 = true;
+  const char *ctrl = getenv("MESA_KK_NR_CTRL");
+  const char *slash = ctrl ? strrchr(ctrl, '/') : NULL;
+  if (slash && t - last_ns >= 2000000000ull) {
+    uint64_t dt_ns = last_ns ? (t - last_ns) : (t - first_ns);
+    uint64_t dp = presents - last_presents;
+    int fps = (dt_ns >= 500000000ull) ? (int)((dp * 1000000000ull + dt_ns / 2) / dt_ns) : 0;
+    unsigned play_s = (unsigned)((t - first_ns) / 1000000000ull);
+    last_ns = t;
+    last_presents = presents;
+    uint64_t up = atomic_load(&g_last_upscale_ns);
+    const char *fg = "off";
+    if (g_want_warp) fg = (up && (t < up || t - up < 5000000000ull)) ? "ok" : (t - first_ns < 5000000000ull) ? "wait" : "noupscale";
+    const char *dxmt = getenv("NIVOVK_DXMT_HOOK");
+    bool is_dxmt = (dxmt && dxmt[0] != '\0');
+    const char *route = is_dxmt ? "dxmt" : "d3dmetal";
+    const char *api = is_dxmt ? "dx11" : (saw_mtl4 ? "dx12" : "dx11");
+    const char *upscale = (up != 0) ? "yes" : "no";
+    static const char *const names[] = {"off", "ok", "metal3", "failed"};
+    char path[1100], tmp[1200];
+    int n = snprintf(path, sizeof(path), "%.*s/status.txt", (int)(slash - ctrl), ctrl);
+    if (n > 0 && n < (int)sizeof(path)) {
+      snprintf(tmp, sizeof(tmp), "%s.%d", path, (int)getpid());
+      FILE *fp = fopen(tmp, "w");
+      if (fp) {
+        bool ok = fprintf(fp, "nr=%s\nfg=%s\nroute=%s\napi=%s\nupscale=%s\nplay_s=%u\nfps=%d\n",
+                          names[nr], fg, route, api, upscale, play_s, fps) > 0;
+        if (fclose(fp) != 0 || !ok || rename(tmp, path) != 0) unlink(tmp);
+      }
+    }
+  }
+  pthread_mutex_unlock(&mu);
+}
+
 static bool enqueue_proxy_present(void *queue_or_cb, bool is_mtl4, id drawable, double min_dur_s) {
   if (![drawable isKindOfClass:[NivoProxyDrawable class]]) return false;
   NivoProxyDrawable *proxy = (NivoProxyDrawable *)drawable;
@@ -1038,11 +1132,19 @@ static bool enqueue_proxy_present(void *queue_or_cb, bool is_mtl4, id drawable, 
   }
 
   /* Run Open NivoANE v1.0 (+ Color/Clarity/LUTs) inline on Metal 4 queue before MAKO FG. */
+  bool native_mtl4 = is_mtl4;
   bool want_mako = false, want_nr = false;
   d3dm_poll_ctrl_flags(&want_mako, &want_nr, NULL);
   if (is_mtl4 && want_nr && sl) {
     d3dm_nr_run_mtl4(&sl->nr, (__bridge id<MTL4CommandQueue>)queue_or_cb, tex, proxy.imgIdx, sl->hdr);
+  } else if (!is_mtl4 && sl) {
+    id<MTL4CommandQueue> q = d3dm_nr_metal3(&sl->nr, (__bridge id<MTLCommandBuffer>)queue_or_cb, tex, proxy.imgIdx, sl->hdr, want_nr);
+    if (q) {
+      queue_or_cb = (__bridge void *)q;
+      is_mtl4 = true;
+    }
   }
+  d3dm_report_status(!want_nr || !sl ? NR_OFF : !is_mtl4 ? NR_METAL3 : sl->nr.failed ? NR_FAILED : NR_OK, native_mtl4);
 
   /* Hand offscreen texture to mtl_mako_fg.m (exact KosmicKrisp path: MAKO worker has
    * exclusive ownership of CAMetalLayer's real 3-drawable pool). */
@@ -1092,6 +1194,7 @@ static void hook_q4_signal_drawable(id self, SEL _cmd, id<MTLDrawable> drawable)
   if (!g_nivovk_mako_internal_thread && [drawable conformsToProtocol:@protocol(CAMetalDrawable)]) {
     bool want_mako = false, want_nr = false;
     d3dm_poll_ctrl_flags(&want_mako, &want_nr, NULL);
+    bool reported = false;
     if (want_nr && !want_mako) {
       const char *dxmt = getenv("NIVOVK_DXMT_HOOK");
       if (!(dxmt && dxmt[0] && d3dm_kosmickrisp_loaded())) {
@@ -1106,24 +1209,47 @@ static void hook_q4_signal_drawable(id self, SEL _cmd, id<MTLDrawable> drawable)
             uint32_t idx = sl->nr.direct_idx++ % D3DM_RING_COUNT;
             bool edr = layer.wantsExtendedDynamicRangeContent ? true : false;
             d3dm_nr_run_mtl4(&sl->nr, (__bridge id<MTL4CommandQueue>)self, tex, idx, edr);
+            d3dm_report_status(sl->nr.failed ? NR_FAILED : NR_OK, true);
+            reported = true;
           }
         }
       }
     }
+    if (!reported && !d3dm_kosmickrisp_loaded()) d3dm_report_status(NR_OFF, true);
   }
   if (!g_nivovk_mako_internal_thread) d3dm_cap_present(self, drawable);
   ((void (*)(id, SEL, id<MTLDrawable>))g_orig_q4_signal_drawable)(self, _cmd, drawable);
 }
 
+/* A game that presents through Metal 3 on a real drawable (FG off). KosmicKrisp has its own NivoANE. */
+static void d3dm_report_metal3(id<MTLDrawable> drawable) {
+  bool want_nr = false;
+  d3dm_poll_ctrl_flags(NULL, &want_nr, NULL);
+  if (g_nivovk_mako_internal_thread || d3dm_kosmickrisp_loaded()) return;
+  if (want_nr && [drawable conformsToProtocol:@protocol(CAMetalDrawable)]) {
+    CAMetalLayer *layer = ((id<CAMetalDrawable>)drawable).layer;
+    struct d3dm_layer_slot *sl = get_or_init_nr_slot(layer);
+    if (sl && !sl->nr.direct_nr_unsupported) {
+      /* Metal 3 cannot run NivoANE in-place on a real drawable; route subsequent frames
+       * through the offscreen proxy ring so d3dm_nr_metal3 runs on own_q4. */
+      sl->nr.direct_nr_unsupported = true;
+      return;
+    }
+  }
+  d3dm_report_status(want_nr ? NR_METAL3 : NR_OFF, false);
+}
+
 static void hook_cb3_present(id self, SEL _cmd, id<MTLDrawable> drawable) {
   if (enqueue_proxy_present((__bridge void *)self, false, drawable, 0.0)) return;
   probe_real_present(drawable, false);
+  d3dm_report_metal3(drawable);
   ((void (*)(id, SEL, id<MTLDrawable>))g_orig_cb3_present)(self, _cmd, drawable);
 }
 
 static void hook_cb3_present_min_dur(id self, SEL _cmd, id<MTLDrawable> drawable, CFTimeInterval dur) {
   if (enqueue_proxy_present((__bridge void *)self, false, drawable, dur)) return;
   probe_real_present(drawable, false);
+  d3dm_report_metal3(drawable);
   ((void (*)(id, SEL, id<MTLDrawable>, CFTimeInterval))g_orig_cb3_present_min_dur)(self, _cmd, drawable, dur);
 }
 
