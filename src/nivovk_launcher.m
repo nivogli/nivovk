@@ -3349,9 +3349,13 @@ static BOOL nivoRunInstaller(NSString *exe, NSString * __autoreleasing *outErr) 
   }
   nivoEnsureDirs();
   nivoInitPrefixIfNeeded(wine);
-  if (!nivoFindGame(@"") && !nivoFindSteam(nil) && !nivoFindStoreApp()) nivoSetRetinaMode(wine, NO);   // readable text
-  if (!nivoFindStoreApp()) [NSFileManager.defaultManager removeItemAtPath:nivoStoreEnvFile() error:nil];   // the installer may start one
   NSString *name = exe.lastPathComponent.lowercaseString, *why = nil;
+  BOOL isStoreInst = [name containsString:@"epic"] || [name containsString:@"galaxy"] || [name containsString:@"battle.net"];
+  if (!nivoFindGame(@"")) {
+    if (isStoreInst) nivoQuitWine(NULL);   // drop any idle Retina-ON Wine session so auto-launched store renders cleanly
+    if (!nivoFindSteam(nil) && !nivoFindStoreApp()) nivoSetRetinaMode(wine, NO);   // readable text
+  }
+  if (!nivoFindStoreApp()) [NSFileManager.defaultManager removeItemAtPath:nivoStoreEnvFile() error:nil];   // the installer may start one
   nivoInstallingBattleNet = [name containsString:@"battle.net"];
   if (!nivoEnsureMono(wine, &why)) fprintf(stderr, "nivovk: %s\n", why.UTF8String);   // many installers run without it
   nivoMonoProblem = why;
