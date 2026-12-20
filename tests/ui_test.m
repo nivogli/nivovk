@@ -54,7 +54,7 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
   // Arguments belong to the game that was selected while typing
   [win makeFirstResponder:tfArgs]; [(NSTextView *)win.firstResponder insertText:@"-test" replacementRange:NSMakeRange(0, 0)];
   NSString *typed = tfArgs.currentEditor.string.copy;
-  [tblGames selectRowIndexes:[NSIndexSet indexSetWithIndex:tblGames.selectedRow ? 0 : 1] byExtendingSelection:NO];
+  [tblGames selectRowIndexes:[NSIndexSet indexSetWithIndex:tblGames.selectedRow == 1 ? 2 : 1] byExtendingSelection:NO];
   NSString *other = [self selectedAppId];
   OK(![other isEqual:appid] && [saved(appid)[@"extra_args"] isEqual:typed]);
   OK(![saved(other)[@"extra_args"] ?: @"" isEqual:typed]);
@@ -123,6 +123,84 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
   [@"\"AppState\" {}" writeToFile:imp[@"acf_path"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
   OK(nivoImportGameFromCrossOver(imp, NULL) && [fm fileExistsAtPath:[dst stringByAppendingPathComponent:@"a.txt"]] && ![fm fileExistsAtPath:partial]);
   [fm removeItemAtPath:src error:nil]; [fm removeItemAtPath:dst error:nil]; [fm removeItemAtPath:[common.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"appmanifest_99.acf"] error:nil];
+  // Games without Steam: a GOG game by itself, another one by hand, both with options of their own
+  NSString *c = [nivoPrefixDir() stringByAppendingPathComponent:@"drive_c"], *gog = [c stringByAppendingPathComponent:@"GOG Games/Test Quest"], *own = [c stringByAppendingPathComponent:@"Games/Über Game"];
+  NSMutableData *pe = [NSMutableData dataWithLength:512]; memcpy(pe.mutableBytes, "MZ", 2); ((uint8_t *)pe.mutableBytes)[0x3C] = 0x80; memcpy((char *)pe.mutableBytes + 0x80, "PE\0\0", 4);
+  for (NSString *d in @[[gog stringByAppendingPathComponent:@"bin"], own]) [fm createDirectoryAtPath:d withIntermediateDirectories:YES attributes:nil error:nil];
+  NSString *gogExe = [gog stringByAppendingPathComponent:@"bin/quest.exe"], *ownExe = [own stringByAppendingPathComponent:@"Play Me.exe"], *info = [gog stringByAppendingPathComponent:@"goggame-777.info"];
+  [pe writeToFile:gogExe atomically:YES]; [pe writeToFile:ownExe atomically:YES];
+  BOOL (^gogIs)(NSDictionary *) = ^BOOL(NSDictionary *j) {
+    [[NSJSONSerialization dataWithJSONObject:j options:0 error:nil] writeToFile:info atomically:YES];
+    return nivoLocalGame(@"gog-777") != nil;
+  };
+  NSDictionary *task = @{@"isPrimary": @YES, @"path": @"bin\\quest.exe", @"workingDir": @"bin", @"arguments": @"-a \"b c\""};
+  OK(!gogIs(@{@"gameId": @"777", @"rootGameId": @"1", @"name": @"Extra", @"playTasks": @[task]}));
+  OK(!gogIs(@{@"gameId": @"777", @"name": @"X", @"playTasks": @[@{@"isPrimary": @YES, @"path": @"..\\..\\x.exe"}]}) && !gogIs(@{@"gameId": @"../7", @"playTasks": @[task]}));
+  OK(!gogIs(@{@"gameId": @777, @"name": @5, @"playTasks": @"x"}));
+  OK(gogIs(@{@"gameId": @"777", @"rootGameId": @"777", @"name": @"Test Quest", @"playTasks": @[@{@"isPrimary": @NO, @"path": @"x.exe"}, task]}));
+  NSDictionary *gg = nivoLocalGame(@"gog-777");
+  OK([gg[@"exe"] isEqual:gogExe] && [gg[@"workdir"] isEqual:[gog stringByAppendingPathComponent:@"bin"]] && [gg[@"dir"] isEqual:gog]);
+  OK([nivoSplitArgs(gg[@"args"]) isEqual:(@[@"-a", @"b c"])] && [nivoSplitArgs(@"  -x=\"a b\"c  \"\" ") isEqual:(@[@"-x=a bc", @""])] && !nivoSplitArgs(@"").count);
+  OK([nivoPosixToWinePath(gogExe) isEqual:@"C:\\GOG Games\\Test Quest\\bin\\quest.exe"] && [nivoPosixToWinePath(@"/Applications/x.exe") isEqual:@"Z:\\Applications\\x.exe"]);
+  OK(!nivoWhyNotAddable(ownExe) && nivoWhyNotAddable(info) && nivoWhyNotAddable([own stringByAppendingPathComponent:@"none.exe"]));
+  [pe writeToFile:[c stringByAppendingPathComponent:@"loose.exe"] atomically:YES]; OK(nivoWhyNotAddable([c stringByAppendingPathComponent:@"loose.exe"])); [fm removeItemAtPath:[c stringByAppendingPathComponent:@"loose.exe"] error:nil];
+  OK(!nivoLooseFolderWarning(ownExe) && !nivoLooseFolderWarning([NSHomeDirectory() stringByAppendingPathComponent:@"Downloads/Game/x.exe"]));
+  OK([nivoLooseFolderWarning([NSHomeDirectory() stringByAppendingPathComponent:@"Downloads/x.exe"]) containsString:@"Downloads"] && [nivoLooseFolderWarning([NSHomeDirectory() stringByAppendingPathComponent:@"x.exe"]) containsString:@"home"]);
+  [self askNameFor:info]; OK(win.attachedSheet); [win endSheet:win.attachedSheet]; spinFor(0.5);
+  [self askNameFor:ownExe]; shot(win, @"add-game"); OK(win.attachedSheet); [win endSheet:win.attachedSheet returnCode:NSAlertSecondButtonReturn]; spinFor(0.5);
+  OK(!nivoGameIdForExe(ownExe));
+  [self addGame:ownExe name:@"  Über Game "]; spinFor(1);
+  NSString *mine = [self selectedAppId];
+  OK(games.count == 4 && [mine hasPrefix:@"local-"] && [[self selectedGame][@"name"] isEqual:@"Über Game"] && [nivoGameIdForExe(ownExe) isEqual:mine] && art.hidden);
+  [self askNameFor:ownExe]; spinFor(1); OK(!win.attachedSheet && games.count == 4);   // already there
+  segHud.selectedSegment = 2; [self onOptionChanged:segHud]; OK([saved(mine)[@"hud"] isEqual:@"full"]);
+  OK([self canDo:@selector(onRemoveGame:)] && btnPlay.enabled); shot(win, @"launcher-added-game");
+  startingAppid = mine; startingSince = [NSDate dateWithTimeIntervalSinceNow:-20]; [self noteStartOf:mine ended:NO steam:NO]; OK(startingAppid);
+  startingSince = [NSDate dateWithTimeIntervalSinceNow:-40]; [self noteStartOf:mine ended:NO steam:NO]; OK(!startingAppid && [startNote containsString:@"did not start"]); startNote = nil;
+  NSString *why = nil; [fm moveItemAtPath:ownExe toPath:[ownExe stringByAppendingString:@".x"] error:nil];
+  OK(!nivoLaunchSteamOrGame(mine, @{}, &why) && [why containsString:@"missing"] && !nivoLaunchSteamOrGame(@"local-none", @{}, &why) && [why containsString:@"list"]);
+  [fm moveItemAtPath:[ownExe stringByAppendingString:@".x"] toPath:ownExe error:nil];
+  [self installerClosed:YES error:nil newGame:@"gog-777"]; spinFor(1); OK([[self selectedAppId] isEqual:@"gog-777"] && ![self canDo:@selector(onRemoveGame:)]);
+  [self installerClosed:YES error:nil newGame:nil]; shot(win, @"installer-closed"); OK(win.attachedSheet); [win endSheet:win.attachedSheet returnCode:NSAlertSecondButtonReturn]; spinFor(0.5);
+  installing = YES; [self refreshSubtitle]; OK([win.subtitle containsString:@"Installer open"] && ![self canDo:@selector(onRunInstaller:)]); installing = NO; [self refreshSubtitle];
+  [self refreshGamesSelecting:mine automatic:NO]; spinFor(1);
+  [win makeFirstResponder:tfArgs]; [(NSTextView *)win.firstResponder insertText:@"-gone" replacementRange:NSMakeRange(0, 0)];
+  [self removeGame:mine]; spinFor(1);
+  OK(games.count == 3 && !nivoIsCustomGame(nivoLoadConfig(), mine) && !nivoLoadConfig()[@"games"][mine] && [fm fileExistsAtPath:ownExe]);
+  [fm removeItemAtPath:[c stringByAppendingPathComponent:@"GOG Games"] error:nil]; [fm removeItemAtPath:[c stringByAppendingPathComponent:@"Games"] error:nil];
+  [self refreshGamesSelecting:other automatic:NO]; spinFor(1); OK(games.count == 2 && [[self selectedAppId] isEqual:other]);
+  // Epic's games and the store apps appear by themselves, each under its own heading
+  NSString *items = [c stringByAppendingPathComponent:@"ProgramData/Epic/EpicGamesLauncher/Data/Manifests"];
+  for (NSString *f in @[@"Program Files/Epic Games/Launcher/Portal/Binaries/Win64/EpicGamesLauncher.exe", @"Program Files/Epic Games/Quest/Win64/Quest.exe",
+                        @"Program Files (x86)/GOG Galaxy/GalaxyClient.exe", @"GOG Games/Test Quest/quest.exe"]) {
+    NSString *to = [c stringByAppendingPathComponent:f];
+    [fm createDirectoryAtPath:to.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil]; [pe writeToFile:to atomically:YES];
+  }
+  [fm createDirectoryAtPath:items withIntermediateDirectories:YES attributes:nil error:nil];
+  [[NSJSONSerialization dataWithJSONObject:@{@"gameId": @"777", @"name": @"Test Quest", @"playTasks": @[@{@"isPrimary": @YES, @"path": @"quest.exe"}]} options:0 error:nil]
+    writeToFile:[c stringByAppendingPathComponent:@"GOG Games/Test Quest/goggame-777.info"] atomically:YES];
+  BOOL (^epicIs)(NSDictionary *) = ^BOOL(NSDictionary *change) {
+    NSMutableDictionary *j = [@{@"AppName": @"abc123", @"MainGameAppName": @"abc123", @"DisplayName": @"Epic Quest", @"CatalogNamespace": @"ns1", @"CatalogItemId": @"it1",
+      @"InstallLocation": @"C:\\Program Files\\Epic Games/Quest", @"LaunchExecutable": @"Win64/Quest.exe", @"bIsIncompleteInstall": @NO, @"AppCategories": @[@"public", @"games"]} mutableCopy];
+    [j addEntriesFromDictionary:change];
+    [[NSJSONSerialization dataWithJSONObject:j options:0 error:nil] writeToFile:[items stringByAppendingPathComponent:@"1.item"] atomically:YES];
+    return nivoScanEpicGames().count == 1;
+  };
+  OK(!epicIs(@{@"bIsIncompleteInstall": @YES}) && !epicIs(@{@"AppCategories": @[@"addons"]}) && !epicIs(@{@"MainGameAppName": @"other"}) && !epicIs(@{@"AppName": @"../x"}));
+  OK(!epicIs(@{@"InstallLocation": @"C:\\..\\..\\x"}) && !epicIs(@{@"LaunchExecutable": @"..\\..\\Launcher\\x.exe"}) && !epicIs(@{@"LaunchExecutable": @5}) && epicIs(@{}));
+  NSDictionary *eg = nivoLocalGame(@"epic-abc123");
+  OK([eg[@"epic"] isEqual:@"com.epicgames.launcher://apps/ns1%3Ait1%3Aabc123?action=launch&silent=true"] && !nivoIsStoreApp(eg) && nivoIsStoreApp(nivoLocalGame(@"store-epic")));
+  [self refreshGamesSelecting:@"epic-abc123" automatic:NO]; spinFor(1);
+  OK(games.count == 6 && listRows.count == 9 && [[listRows filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(id x, id b) { (void)b; return [x isKindOfClass:NSString.class]; }]] isEqual:(@[@"Steam", @"Epic", @"GOG"])]);
+  OK([[[listRows subarrayWithRange:NSMakeRange(4, 2)] valueForKey:@"appid"] isEqual:(@[@"store-epic", @"epic-abc123"])] && [[self selectedAppId] isEqual:@"epic-abc123"] && swRetina.state);
+  OK(![self tableView:tblGames shouldSelectRow:3] && [self tableView:tblGames isGroupRow:3] && ![self gameAtRow:3] && ![self canDo:@selector(onRemoveGame:)]);
+  shot(win, @"launcher-groups");
+  [self refreshGamesSelecting:@"store-gog" automatic:NO]; spinFor(1); OK(!swRetina.state && btnPlay.enabled);   // Retina is off in a store app until the user turns it on
+  [self profile][@"retina"] = @YES; [self showSelectedGame]; OK(swRetina.state); [[self profile] removeObjectForKey:@"retina"];
+  OK(nivo_is_store_app("C:\\Program Files (x86)\\GOG Galaxy\\GalaxyClient Helper.exe") && nivo_is_store_app("\"C:\\x\\epicwebhelper.EXE\" --type=gpu") && nivo_is_store_app("upc.exe"));
+  OK(nivo_is_store_app("C:\\Program Files\\Rockstar Games\\Launcher\\Launcher.exe") && !nivo_is_store_app("C:\\Games\\X\\Launcher.exe") && !nivo_is_store_app("C:\\GOG Galaxy\\Games\\a.exe") && !nivo_is_store_app(NULL));
+  for (NSString *d in @[@"Program Files/Epic Games", @"Program Files (x86)/GOG Galaxy", @"GOG Games", @"ProgramData/Epic"]) [fm removeItemAtPath:[c stringByAppendingPathComponent:d] error:nil];
+  [self refreshGamesSelecting:other automatic:NO]; spinFor(1); OK(games.count == 2 && [[self selectedAppId] isEqual:other]);
   // The add-ons sheet: only while something is missing, and gone for good once turned down
   if (offerSheet) [self onCloseOffer:nil];
   NSMutableArray<NSArray *> *put = [NSMutableArray array];
@@ -225,12 +303,13 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
   NSApp.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
   [sc.contentView scrollToPoint:NSMakePoint(0, -sc.contentInsets.top)]; shot(win, @"launcher-light");
   // No games
-  games = @[]; [tblGames reloadData]; [self showSelectedGame]; OK(!emptyPane.hidden && detailPane.hidden); shot(win, @"launcher-empty");
+  games = @[]; listRows = @[]; [tblGames reloadData]; [self showSelectedGame]; OK(!emptyPane.hidden && detailPane.hidden); shot(win, @"launcher-empty");
   OK([btnEmpty.title isEqual:@"Open Steam"] && setupList.hidden && btnEmpty.keyEquivalent.length == 0);
   BOOL co = [fm fileExistsAtPath:nivoCrossOverBottles()];
-  OK(btnImport.hidden == !co && btnEmptyImport.hidden == !co && btnImport.enabled && btnEmptyImport.enabled);
-  OK(btnImport.action == @selector(onImportGame:) && btnEmptyImport.action == @selector(onImportGame:));
-  importing = @"Some Game"; [self refreshSubtitle]; OK(!btnImport.enabled && !btnEmptyImport.enabled); importing = nil; [self refreshSubtitle]; OK(btnImport.enabled);
+  OK(!btnAdd.hidden && btnAdd.enabled && !btnEmptyAdd.hidden && btnEmptyImport.hidden == !co && btnEmptyImport.enabled);
+  OK(btnAdd.action == @selector(onAddMenu:) && btnEmptyAdd.action == @selector(onAddMenu:) && btnEmptyImport.action == @selector(onImportGame:));
+  OK([self addMenu].numberOfItems == (co ? 3 : 2));
+  importing = @"Some Game"; [self refreshSubtitle]; OK(!btnEmptyImport.enabled && btnAdd.enabled); importing = nil; [self refreshSubtitle]; OK(btnEmptyImport.enabled);
   // First start, in a folder of its own: nothing there, a download that is not the pinned file, then each part arriving
   const char *homeWas = strdup(getenv("NIVOVK_HOME"));
   NSString *fresh = [NSTemporaryDirectory() stringByAppendingPathComponent:@"nivovk-first-start"], *bogus = [fresh stringByAppendingPathComponent:@"bogus"];
@@ -238,7 +317,7 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
   [@"not wine" writeToFile:bogus atomically:YES encoding:NSUTF8StringEncoding error:nil];
   setenv("NIVOVK_HOME", fresh.UTF8String, 1); setenv("NIVOVK_WINE_TARBALL", bogus.UTF8String, 1);
   [self showSelectedGame];
-  OK(setupPending && !setupList.hidden && btnEmptyImport.hidden && !btnImport.enabled && [btnEmpty.title isEqual:@"Set Up NivoVK"] && btnEmpty.enabled);
+  OK(setupPending && !setupList.hidden && btnEmptyImport.hidden && btnEmptyAdd.hidden && ![self canDo:@selector(onRunInstaller:)] && [btnEmpty.title isEqual:@"Set Up NivoVK"] && btnEmpty.enabled);
   OK([lbEmptyTitle.stringValue isEqual:@"Welcome to NivoVK"] && ![self canDo:@selector(onImportGame:)]);
   shot(win, @"first-start-light"); NSApp.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua]; shot(win, @"first-start");
   [self onLaunchSteam:nil];
@@ -268,6 +347,16 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
   OK([nivoStableBinary(@"/nowhere/Cellar/nivovk/0.1/bin/nivovk") isEqual:@"/nowhere/Cellar/nivovk/0.1/bin/nivovk"] && [nivoStableBinary(@"/x/nivovk") isEqual:@"/x/nivovk"]);
   if ([fm isExecutableFileAtPath:@"/opt/homebrew/bin/nivovk"]) OK([nivoStableBinary(@"/opt/homebrew/Cellar/nivovk/0.1/bin/nivovk") isEqual:@"/opt/homebrew/bin/nivovk"]);
   OK([nivoShortcutTarget(@"#!/bin/zsh\nexec \"/a b/nivovk\" ui\n") isEqual:@"/a b/nivovk"] && !nivoShortcutTarget(@"") && !nivoShortcutTarget(@"exec \"\" ui"));
+  // Wine's lost floating-point mode: corrected once, in place, only where the code is as expected
+  NSString *nt = [nivoInstalledWineDir() stringByAppendingPathComponent:@"lib/wine/aarch64-unix/ntdll.so"];
+  NSData *ntWas = [NSData dataWithContentsOfFile:nt]; nivoFixWineFloatMode(); NSData *ntNow = [NSData dataWithContentsOfFile:nt];
+  const uint32_t fpWord[] = {0xd53b4401, 0xd53b4422, 0xb3607c41};
+  OK([ntNow rangeOfData:[NSData dataWithBytes:fpWord length:12] options:0 range:NSMakeRange(0, ntNow.length)].location != NSNotFound && ntWas.length);
+  OK(nivoRunTask(@"/usr/bin/codesign", @[@"-v", nt], nil, nil) == 0 && [fm isExecutableFileAtPath:nt]);
+  nivoFixWineFloatMode(); OK([[NSData dataWithContentsOfFile:nt] isEqual:ntNow]);
+  // Games get the Mac's time zone, unless the user set one
+  unsetenv("TZ"); nivoSetTimeZone(); OK([NSProcessInfo.processInfo.environment[@"TZ"] isEqual:NSTimeZone.systemTimeZone.name]);
+  setenv("TZ", "Asia/Tokyo", 1); nivoSetTimeZone(); OK([NSProcessInfo.processInfo.environment[@"TZ"] isEqual:@"Asia/Tokyo"]); unsetenv("TZ");
   for (NSMenuItem *top in NSApp.mainMenu.itemArray) for (NSMenuItem *i in top.submenu.itemArray)
     if (i.target == self && ![self respondsToSelector:i.action]) { fails++; fprintf(stderr, "FAIL menu: %s\n", i.title.UTF8String); }
   fprintf(stderr, "%s (%d failures)\n", fails ? "FAILED" : "PASS", fails); exit(fails != 0);

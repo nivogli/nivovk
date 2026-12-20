@@ -61,6 +61,7 @@ static NSToolbarItemIdentifier const kTbSteam = @"steam", kTbPanel = @"panel", k
   NSWindow *win, *settingsWin;
   NSTableView *tblGames;
   NSArray<NSDictionary *> *games;
+  NSArray *listRows;   // what the list shows: a store's name, then its games
   NSMutableDictionary *cfg;
 
   // Selected game
@@ -68,7 +69,7 @@ static NSToolbarItemIdentifier const kTbSteam = @"steam", kTbPanel = @"panel", k
   NivoArtView *art;
   NSTextField *lbGame, *lbStatus, *lbEmptyTitle, *lbEmptyText;
   NSProgressIndicator *spin;
-  NSButton *btnPlay, *btnEmpty, *btnEmptyImport, *btnImport;
+  NSButton *btnPlay, *btnEmpty, *btnEmptyImport, *btnEmptyAdd, *btnAdd;
 
   // First start: Wine and Steam, shown in the empty pane until both are there
   NSStackView *setupList;
@@ -99,6 +100,7 @@ static NSToolbarItemIdentifier const kTbSteam = @"steam", kTbPanel = @"panel", k
   NSString *availReleaseTag, *availReleaseUrl;
   BOOL checkingUpdates, updating, restartNeeded, launching, stopping, hasMako, oldMako;
   BOOL askingStop, scanningCrossOver;
+  BOOL installing;                   // an installer's window is open
   NSString *importing;               // name of the game being copied from CrossOver
   NSString *startingAppid, *runningAppid;
   NSDate *startingSince, *steamSeen;
@@ -220,11 +222,11 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
   NSUInteger scan = ++gamesScan;
   NSSet<NSString *> *have = [NSSet setWithArray:icons.allKeys];
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-    NSArray<NSDictionary *> *list = nivoScanSteamGames();
+    NSArray<NSDictionary *> *list = nivoScanGames();
     NSMutableDictionary<NSString *, NSImage *> *fresh = [NSMutableDictionary dictionary];
     for (NSDictionary *g in list) {
       if ([have containsObject:g[@"appid"]]) continue;
-      NSString *path = nivoSteamArtPath(g[@"appid"], nil);
+      NSString *path = [g[@"icon"] length] ? g[@"icon"] : nivoSteamArtPath(g[@"appid"], nil);
       NSImage *im = path ? [[NSImage alloc] initWithContentsOfFile:path] : nil;
       if (im) fresh[g[@"appid"]] = im;
     }
@@ -243,9 +245,9 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
   BOOL same = [list isEqual:games];
   if (same && automatic && !select) {
     if (fresh.count) {
-      NSMutableIndexSet *rows = [NSMutableIndexSet indexSet];
-      for (NSUInteger i = 0; i < games.count; i++) if (fresh[games[i][@"appid"]]) [rows addIndex:i];
-      [tblGames reloadDataForRowIndexes:rows columnIndexes:[NSIndexSet indexSetWithIndex:0]];
+      NSMutableIndexSet *changed = [NSMutableIndexSet indexSet];
+      for (NSString *app in fresh) if ([self rowOf:app] >= 0) [changed addIndex:(NSUInteger)[self rowOf:app]];
+      [tblGames reloadDataForRowIndexes:changed columnIndexes:[NSIndexSet indexSetWithIndex:0]];
     }
     if (!list.count || !art.image) [self showSelectedGame];   // Steam got installed, or the artwork arrived
     return;
@@ -253,27 +255,66 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
   if (!automatic) [win makeFirstResponder:tblGames];   // commits a half-typed launch argument first
   NSString *keep = select ?: shownAppid ?: cfg[@"last_selected"];
   games = list;
+  NSMutableArray *all = [NSMutableArray array];
+  NSString *group = nil;
+  for (NSDictionary *g in games) {   // already in the order of their groups
+    if (![nivoGroupFor(g) isEqualToString:group ?: @""]) [all addObject:group = nivoGroupFor(g)];
+    [all addObject:g];
+  }
+  listRows = all;
   [tblGames reloadData];
-  NSInteger sel = games.count ? 0 : -1;
-  for (NSUInteger i = 0; i < games.count; i++)
-    if ([games[i][@"appid"] isEqualToString:keep ?: @""]) sel = (NSInteger)i;
+  NSInteger sel = [self rowOf:keep];
+  if (sel < 0 && games.count) {   // a game rather than a store app, if there is one
+    NSDictionary *first = games[0];
+    for (NSDictionary *g in games) if (!nivoIsStoreApp(g)) { first = g; break; }
+    sel = [self rowOf:first[@"appid"]];
+  }
   if (sel >= 0) [tblGames selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)sel] byExtendingSelection:NO];
   [self showSelectedGame];
 }
 
 - (void)onRefresh:(id)sender { (void)sender; [self refreshGamesSelecting:nil automatic:NO]; }
 
-- (NSDictionary *)selectedGame {
-  NSInteger r = tblGames.selectedRow;
-  return (r < 0 || r >= (NSInteger)games.count) ? nil : games[(NSUInteger)r];
+- (NSInteger)rowOf:(NSString *)appid {
+  for (NSUInteger i = 0; i < listRows.count; i++)
+    if ([listRows[i] isKindOfClass:NSDictionary.class] && [listRows[i][@"appid"] isEqualToString:appid ?: @""]) return (NSInteger)i;
+  return -1;
 }
+
+// nil for a heading or no row.
+- (NSDictionary *)gameAtRow:(NSInteger)r {
+  id x = (r < 0 || r >= (NSInteger)listRows.count) ? nil : listRows[(NSUInteger)r];
+  return [x isKindOfClass:NSDictionary.class] ? x : nil;
+}
+
+- (NSDictionary *)selectedGame { return [self gameAtRow:tblGames.selectedRow]; }
 
 - (NSString *)selectedAppId { return [self selectedGame][@"appid"]; }
 
-- (NSInteger)numberOfRowsInTableView:(NSTableView *)tv { (void)tv; return (NSInteger)games.count; }
+- (NSInteger)numberOfRowsInTableView:(NSTableView *)tv { (void)tv; return (NSInteger)listRows.count; }
+- (BOOL)tableView:(NSTableView *)tv isGroupRow:(NSInteger)row { (void)tv; return ![self gameAtRow:row]; }
+- (BOOL)tableView:(NSTableView *)tv shouldSelectRow:(NSInteger)row { (void)tv; return [self gameAtRow:row] != nil; }
+- (CGFloat)tableView:(NSTableView *)tv heightOfRow:(NSInteger)row { return [self gameAtRow:row] ? tv.rowHeight : 24; }
 
 - (NSView *)tableView:(NSTableView *)tv viewForTableColumn:(NSTableColumn *)col row:(NSInteger)row {
   (void)col;
+  NSDictionary *g = [self gameAtRow:row];
+  if (!g) {
+    NSTableCellView *h = [tv makeViewWithIdentifier:@"group" owner:self];
+    if (!h) {
+      h = [[NSTableCellView alloc] init];
+      h.identifier = @"group";
+      NSTextField *t = nuiLabel(@"", 11, NSFontWeightSemibold, NSColor.secondaryLabelColor);
+      [h addSubview:t];
+      h.textField = t;
+      [NSLayoutConstraint activateConstraints:@[
+        [t.leadingAnchor constraintEqualToAnchor:h.leadingAnchor constant:2],
+        [t.centerYAnchor constraintEqualToAnchor:h.centerYAnchor],
+      ]];
+    }
+    h.textField.stringValue = listRows[(NSUInteger)row];
+    return h;
+  }
   NSTableCellView *c = [tv makeViewWithIdentifier:@"game" owner:self];
   if (!c) {
     c = [[NSTableCellView alloc] init];
@@ -299,8 +340,7 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
       [t.centerYAnchor constraintEqualToAnchor:c.centerYAnchor],
     ]];
   }
-  NSDictionary *g = games[(NSUInteger)row];
-  c.imageView.image = icons[g[@"appid"]] ?: nuiSymbol(@"gamecontroller", nil);
+  c.imageView.image = icons[g[@"appid"]] ?: nuiSymbol(nivoIsStoreApp(g) ? @"bag" : @"gamecontroller", nil);
   c.textField.stringValue = g[@"name"];
   c.toolTip = g[@"name"];
   return c;
@@ -308,7 +348,7 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
 
 - (NSString *)tableView:(NSTableView *)tv typeSelectStringForTableColumn:(NSTableColumn *)col row:(NSInteger)row {
   (void)tv; (void)col;
-  return games[(NSUInteger)row][@"name"];
+  return [self gameAtRow:row][@"name"];
 }
 
 - (void)tableViewSelectionDidChange:(NSNotification *)n {
@@ -347,7 +387,7 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
   NSDictionary *p = [self profile];
   NSString *hud = p[@"hud"] ?: @"slim";
   segHud.selectedSegment = [hud isEqualToString:@"off"] ? 0 : ([hud isEqualToString:@"full"] ? 2 : 1);
-  swRetina.state = (p[@"retina"] == nil || [p[@"retina"] boolValue]);   // same default as the launch code
+  swRetina.state = p[@"retina"] ? [p[@"retina"] boolValue] : !nivoIsStoreApp(g);   // same default as the launch code
   swHdr.state = [p[@"hdr_linear"] boolValue];
   swDlss.state = [p[@"dlss_hook"] boolValue];
   swMako.state = [p[@"mako_fg"] boolValue] && hasMako;
@@ -360,7 +400,9 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
   [popCompiler selectItemAtIndex:[[p[@"shader_compiler"] ?: @"msl" lowercaseString] isEqualToString:@"air"] ? 1 : 0];
   BOOL ca = [[p[@"cpu_emu"] ?: @"fex" lowercaseString] isEqualToString:@"crossarch"] && nivoHasGptk4CrossArch();
   [popCpu selectItemAtIndex:ca ? 1 : 0];
-  tfArgs.stringValue = p[@"extra_args"] ?: @"";
+  tfArgs.stringValue = g[@"epic"] ? @"" : p[@"extra_args"] ?: @"";
+  tfArgs.enabled = !g[@"epic"];   // Epic starts its games, with the arguments set there
+  tfArgs.placeholderString = g[@"epic"] ? @"Set in Epic" : @"-vulkan";
   [self syncOptions];
   [self refreshState];
 }
@@ -449,9 +491,9 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
 
 - (void)refreshImport {
   BOOL crossOver = [NSFileManager.defaultManager fileExistsAtPath:nivoCrossOverBottles()];
-  btnImport.hidden = !crossOver;
   btnEmptyImport.hidden = !crossOver || setupPending;
-  btnImport.enabled = btnEmptyImport.enabled = [self canDo:@selector(onImportGame:)];
+  btnEmptyImport.enabled = [self canDo:@selector(onImportGame:)];
+  btnEmptyAdd.hidden = !nivoFindWine();   // a game without Steam needs only Wine
 }
 
 // ---- First start ----------------------------------------------------------------------------
@@ -481,8 +523,8 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
   lbEmptyTitle.stringValue = setupPending ? @"Welcome to NivoVK" : @"No Games Yet";
   lbEmptyText.stringValue = setupPending
     ? @"NivoVK plays your Windows Steam games. It needs two things first, and gets both for you."
-    : crossOver ? @"Install a game in Steam, or import one you already have in CrossOver. It appears here when it is ready."
-                : @"Install a game in Steam. It appears here when the download is done.";
+    : crossOver ? @"Install a game in Steam, import one you already have in CrossOver, or add a game that doesn't use Steam."
+                : @"Install a game in Steam, or add a game that doesn't use Steam.";
   btnEmpty.title = !wine ? @"Set Up NivoVK" : steam ? @"Open Steam" : @"Install Steam";
   btnEmpty.keyEquivalent = setupPending ? @"\r" : @"";
   setupList.hidden = !setupPending;
@@ -555,13 +597,15 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
     NSString *run = nil;
     if (nivoFindGame(@""))
       for (NSDictionary *g in list)
-        if ([g[@"installdir"] length] && nivoFindGame(g[@"installdir"])) { run = g[@"appid"]; break; }
-    BOOL watch = starting && !run;
+        if (!nivoIsStoreApp(g) && (g[@"exe"] ? nivoFindLocalGame(g) : [g[@"installdir"] length] && nivoFindGame(g[@"installdir"]))) { run = g[@"appid"]; break; }
+    BOOL watch = starting && !run, opened = NO;
+    for (NSDictionary *g in watch ? list : @[])   // a store app never counts as a running game
+      if ([g[@"appid"] isEqualToString:starting] && nivoIsStoreApp(g)) opened = nivoFindStoreApp() != 0;
     BOOL ended = watch && nivoGameEndedInLog(nivoSteamProcessLog(), logStart, starting);
     BOOL steam = watch && nivoFindSteam(nil) != 0;
     dispatch_async(dispatch_get_main_queue(), ^{
       self->runningAppid = run;
-      if (run) { self->startingAppid = nil; self->startNote = nil; }
+      if (run || (opened && since == self->startingSince)) { self->startingAppid = nil; self->startNote = nil; }
       else if (starting && since == self->startingSince) [self noteStartOf:starting ended:ended steam:steam];
       [self refreshState];
     });
@@ -574,7 +618,11 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
   if (steam) steamSeen = NSDate.date;
   endedPolls = ended ? endedPolls + 1 : 0;   // twice in a row: some games start themselves again
   NSString *name = [self nameFor:appid], *note = nil;
-  if (endedPolls >= 2) note = [NSString stringWithFormat:@"%@ closed right after it started.", name];
+  if ([appid hasPrefix:@"epic-"]) {   // Epic may update itself or the game first
+    if (-startingSince.timeIntervalSinceNow > 180) note = [NSString stringWithFormat:@"%@ has not started. Check the Epic Games Launcher for a message.", name];
+  } else if (nivoIsLocalId(appid)) {   // no Steam that could still be busy with it
+    if (-startingSince.timeIntervalSinceNow > 30) note = [NSString stringWithFormat:@"%@ did not start, or closed right away.", name];
+  } else if (endedPolls >= 2) note = [NSString stringWithFormat:@"%@ closed right after it started.", name];
   else if (-steamSeen.timeIntervalSinceNow > 25) note = [NSString stringWithFormat:@"Steam closed before %@ started.", name];
   else if (-startingSince.timeIntervalSinceNow > 180) note = [NSString stringWithFormat:@"%@ has not started. Check Steam for a message.", name];
   if (!note) return;
@@ -617,7 +665,7 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
 - (void)onPlayGame:(id)sender { (void)sender; if (btnPlay.enabled) [self launch:[self selectedAppId]]; }
 - (void)onLaunchSteam:(id)sender { (void)sender; [self launch:nil]; }
 
-- (void)onRowDoubleClick:(id)sender { (void)sender; if (tblGames.clickedRow >= 0) [self onPlayGame:nil]; }
+- (void)onRowDoubleClick:(id)sender { (void)sender; if ([self gameAtRow:tblGames.clickedRow]) [self onPlayGame:nil]; }
 
 - (void)onOpenPanel:(id)sender {
   (void)sender;
@@ -666,12 +714,136 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
   }];
 }
 
+// The game a menu command is for: the row under the pointer in the list's own menu, else the selected one.
+- (NSDictionary *)gameFor:(id)sender {
+  NSInteger r = tblGames.clickedRow;
+  if ([sender isKindOfClass:NSMenuItem.class] && ((NSMenuItem *)sender).menu == tblGames.menu && r >= 0)
+    return [self gameAtRow:r];
+  return [self selectedGame];
+}
+
 - (void)onShowGameFiles:(id)sender {
-  (void)sender;
+  NSDictionary *g = [self gameFor:sender];
+  if (g[@"exe"]) {
+    if ([NSFileManager.defaultManager fileExistsAtPath:g[@"exe"]])
+      [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:g[@"exe"]]]];
+    else [self showError:g[@"exe"] title:@"The game's program is missing" in:win];
+    return;
+  }
   NSString *sa = [nivoPrefixDir() stringByAppendingPathComponent:@"drive_c/Program Files (x86)/Steam/steamapps/common"];
-  NSString *dir = [sa stringByAppendingPathComponent:[self selectedGame][@"installdir"] ?: @""];
+  NSString *dir = [sa stringByAppendingPathComponent:g[@"installdir"] ?: @""];
   if ([NSFileManager.defaultManager fileExistsAtPath:dir])
     [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:dir]]];
+}
+
+// ---- Games without Steam --------------------------------------------------------------------
+
+- (NSMenu *)addMenu {
+  NSMenu *m = [[NSMenu alloc] init];
+  nuiItem(m, @"Add Game…", @selector(onAddGame:), nil, 0, self);
+  nuiItem(m, @"Run Installer…", @selector(onRunInstaller:), nil, 0, self);
+  if ([NSFileManager.defaultManager fileExistsAtPath:nivoCrossOverBottles()])
+    nuiItem(m, @"Import from CrossOver…", @selector(onImportGame:), nil, 0, self);
+  return m;
+}
+
+- (void)onAddMenu:(NSView *)sender {
+  [[self addMenu] popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, sender.flipped ? NSMaxY(sender.bounds) + 4 : -4) inView:sender];
+}
+
+- (void)onAddGame:(id)sender {
+  (void)sender;
+  NSString *c = [nivoPrefixDir() stringByAppendingPathComponent:@"drive_c"];
+  [self pickFile:@"Choose the program that starts the game. It stays where it is." type:@"exe"
+            from:[NSFileManager.defaultManager fileExistsAtPath:c] ? c : NSHomeDirectory()
+              in:win then:^(NSString *path) { [self askNameFor:path]; }];
+}
+
+- (void)askNameFor:(NSString *)exe {
+  NSString *why = nivoWhyNotAddable(exe);
+  if (why) { [self showError:why title:@"This program can't be added" in:win]; return; }
+  NSString *have = nivoGameIdForExe(exe);
+  if (have) { [self refreshGamesSelecting:have automatic:NO]; return; }
+  NSAlert *al = [[NSAlert alloc] init];
+  al.messageText = @"Add this game?";
+  al.informativeText = [NSString stringWithFormat:@"%@ starts without Steam, with its own graphics options.", exe.lastPathComponent];
+  NSString *loose = nivoLooseFolderWarning(exe);
+  if (loose) al.informativeText = [al.informativeText stringByAppendingFormat:@"\n\n%@", loose];
+  [al addButtonWithTitle:@"Add"];
+  [al addButtonWithTitle:@"Cancel"];
+  NSTextField *tf = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 260, 24)];
+  tf.stringValue = nivoNameForExe(exe);
+  tf.placeholderString = @"Name";
+  tf.accessibilityLabel = @"Name";
+  al.accessoryView = tf;
+  al.window.initialFirstResponder = tf;
+  [al beginSheetModalForWindow:win completionHandler:^(NSModalResponse r) {
+    if (r == NSAlertFirstButtonReturn) [self addGame:exe name:tf.stringValue];
+  }];
+}
+
+- (void)addGame:(NSString *)exe name:(NSString *)name {
+  name = [name stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+  NSString *appid = nivoAddCustomGame(cfg, name.length ? name : nivoNameForExe(exe), exe);
+  nivoSaveConfig(cfg);
+  [self refreshGamesSelecting:appid automatic:NO];
+}
+
+- (void)onRemoveGame:(id)sender {
+  NSDictionary *g = [self gameFor:sender];
+  if (!nivoIsCustomGame(cfg, g[@"appid"])) return;
+  NSAlert *al = [[NSAlert alloc] init];
+  al.messageText = [NSString stringWithFormat:@"Remove %@ from NivoVK?", g[@"name"]];
+  al.informativeText = @"NivoVK forgets its options. The game and its saves stay on your Mac.";
+  [al addButtonWithTitle:@"Remove"];
+  [al addButtonWithTitle:@"Cancel"];
+  [al beginSheetModalForWindow:win completionHandler:^(NSModalResponse r) {
+    if (r == NSAlertFirstButtonReturn) [self removeGame:g[@"appid"]];
+  }];
+}
+
+- (void)removeGame:(NSString *)appid {
+  [win makeFirstResponder:tblGames];   // saves a half-typed launch argument now, not after the game is gone
+  nivoRemoveCustomGame(cfg, appid);
+  nivoSaveConfig(cfg);
+  [self refreshGamesSelecting:nil automatic:NO];
+}
+
+- (void)onRunInstaller:(id)sender {
+  (void)sender;
+  [self pickFile:@"Choose the game's installer, for example one you downloaded from GOG." type:@"exe"
+            from:nil in:win then:^(NSString *path) { [self runInstaller:path]; }];
+}
+
+// A GOG game appears by itself when its installer is done. For others the user shows which program it is.
+- (void)runInstaller:(NSString *)path {
+  if (![self canDo:@selector(onRunInstaller:)]) return;
+  installing = YES;
+  [self refreshSubtitle];
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    NSSet *before = [NSSet setWithArray:[nivoScanLocalGames() valueForKey:@"appid"]];
+    NSString *err = nil;
+    BOOL ok = nivoRunInstaller(path, &err);
+    NSString *new = nil;
+    for (NSDictionary *g in ok ? nivoScanLocalGames() : @[]) if (![before containsObject:g[@"appid"]]) new = g[@"appid"];
+    dispatch_async(dispatch_get_main_queue(), ^{ [self installerClosed:ok error:err newGame:new]; });
+  });
+}
+
+- (void)installerClosed:(BOOL)ok error:(NSString *)err newGame:(NSString *)appid {
+  installing = NO;
+  [self refreshSubtitle];
+  if (!ok) { [self showError:err title:@"The installer could not start" in:win]; return; }
+  if (appid) { [self refreshGamesSelecting:appid automatic:NO]; return; }
+  if (stopping || win.attachedSheet) return;
+  NSAlert *al = [[NSAlert alloc] init];
+  al.messageText = @"Is the game installed?";
+  al.informativeText = @"Choose the program that starts it, usually in Program Files, and NivoVK adds it to your games.";
+  [al addButtonWithTitle:@"Choose…"];
+  [al addButtonWithTitle:@"Not Now"];
+  [al beginSheetModalForWindow:win completionHandler:^(NSModalResponse r) {
+    if (r == NSAlertFirstButtonReturn) [self performSelector:@selector(onAddGame:) withObject:nil afterDelay:0];   // once this sheet is gone
+  }];
 }
 
 // ---- Import from CrossOver ------------------------------------------------------------------
@@ -733,6 +905,7 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
   NSMutableArray<NSString *> *now = [NSMutableArray array];
   if (updating) [now addObject:@"Updating…"];
   if (gettingWine) [now addObject:@"Downloading Wine…"];
+  if (installing) [now addObject:@"Installer open"];
   if (importing) [now addObject:[NSString stringWithFormat:@"Importing %@…", importing]];
   if (addonBusy.count && !offerSheet && !settingsWin.visible) [now addObject:@"Installing an add-on…"];
   if (!now.count) {
@@ -878,13 +1051,20 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
 }
 
 - (void)pickFile:(NSString *)message type:(NSString *)ext in:(NSWindow *)w then:(void (^)(NSString *path))then {
-  NSOpenPanel *op = [NSOpenPanel openPanel];
+  [self pickFile:message type:ext from:nil in:w then:then];
+}
+
+// `folder` nil = Downloads
+- (void)pickFile:(NSString *)message type:(NSString *)ext from:(NSString *)folder in:(NSWindow *)w then:(void (^)(NSString *path))then {
+NSOpenPanel *op = [NSOpenPanel openPanel];
   op.message = message;
-  op.directoryURL = [NSFileManager.defaultManager URLsForDirectory:NSDownloadsDirectory inDomains:NSUserDomainMask].firstObject;
+  op.directoryURL = folder ? [NSURL fileURLWithPath:folder] : [NSFileManager.defaultManager URLsForDirectory:NSDownloadsDirectory inDomains:NSUserDomainMask].firstObject;
   UTType *t = [UTType typeWithFilenameExtension:ext];
   if (t) op.allowedContentTypes = @[t];
   [op beginSheetModalForWindow:w completionHandler:^(NSModalResponse r) {
-    if (r == NSModalResponseOK && op.URL) then(op.URL.path);
+    if (r != NSModalResponseOK || !op.URL) return;
+    [op orderOut:nil];   // the next step may open a sheet of its own
+    then(op.URL.path);
   }];
 }
 
@@ -1277,6 +1457,8 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
   nuiItem(m, @"Quit NivoVK", @selector(terminate:), @"q", cmd, NSApp);
 
   m = nuiSubmenu(bar, @"File");
+  nuiItem(m, @"Add Game…", @selector(onAddGame:), @"n", cmd, self);
+  nuiItem(m, @"Run Installer…", @selector(onRunInstaller:), nil, 0, self);
   nuiItem(m, @"Import from CrossOver…", @selector(onImportGame:), @"i", cmd | shift, self);
   nuiItem(m, @"Refresh Games", @selector(onRefresh:), @"r", cmd, self);
   [m addItem:NSMenuItem.separatorItem];
@@ -1287,6 +1469,7 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
   m = nuiSubmenu(bar, @"Game");
   nuiItem(m, @"Play", @selector(onPlayGame:), @"\r", cmd, self);
   nuiItem(m, @"Show Game in Finder", @selector(onShowGameFiles:), nil, 0, self);
+  nuiItem(m, @"Remove from NivoVK…", @selector(onRemoveGame:), nil, 0, self);
   [m addItem:NSMenuItem.separatorItem];
   nuiItem(m, @"Open Control Panel", @selector(onOpenPanel:), @"p", cmd | opt, self);
   nuiItem(m, @"Open Steam", @selector(onLaunchSteam:), @"s", cmd | opt, self);
@@ -1309,13 +1492,18 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
 - (BOOL)canDo:(SEL)a {
   BOOL busy = gettingWine || launching || stopping || askingStop;
   if (a == @selector(onImportGame:)) return !importing && !scanningCrossOver && nivoSteamInstalled();   // the copy goes into Steam's folder
+  if (a == @selector(onRunInstaller:)) return !busy && !installing && !updating && nivoFindWine() != nil;
+  if (a == @selector(onRemoveGame:)) return nivoIsCustomGame(cfg, [self selectedAppId]);
   if (a == @selector(onPlayGame:)) return btnPlay.enabled;
   if (a == @selector(onLaunchSteam:) || a == @selector(onQuitWine:)) return !busy;
   if (a == @selector(onShowGameFiles:)) return [self selectedGame] != nil;
   if (a == @selector(onCheckUpdates:)) return !checkingUpdates && !updating && !restartNeeded && !gettingWine;
   return YES;
 }
-- (BOOL)validateMenuItem:(NSMenuItem *)i { return [self canDo:i.action]; }
+- (BOOL)validateMenuItem:(NSMenuItem *)i {
+  if (i.action == @selector(onRemoveGame:)) return nivoIsCustomGame(cfg, [self gameFor:i][@"appid"]);
+  return [self canDo:i.action];
+}
 - (BOOL)validateToolbarItem:(NSToolbarItem *)i { return [self canDo:i.action]; }
 
 - (NSArray *)toolbarDefaultItemIdentifiers:(NSToolbar *)t {
@@ -1375,6 +1563,7 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
   tblGames.accessibilityLabel = @"Games";
   NSMenu *ctx = [[NSMenu alloc] init];
   nuiItem(ctx, @"Show Game in Finder", @selector(onShowGameFiles:), nil, 0, self);
+  nuiItem(ctx, @"Remove from NivoVK…", @selector(onRemoveGame:), nil, 0, self);
   tblGames.menu = ctx;
   NSScrollView *sc = [[NSScrollView alloc] init];
   sc.documentView = tblGames;
@@ -1387,17 +1576,17 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
   sup.contentTintColor = NSColor.secondaryLabelColor;
   sup.toolTip = @"Support NivoVK on Ko-fi";
   sup.translatesAutoresizingMaskIntoConstraints = NO;
-  btnImport = [NSButton buttonWithTitle:@"Import…" image:nuiSymbol(@"plus", nil) target:self action:@selector(onImportGame:)];
-  btnImport.imagePosition = NSImageLeading;
-  btnImport.bordered = NO;
-  btnImport.font = sup.font;
-  btnImport.toolTip = @"Import a game from CrossOver";
-  btnImport.accessibilityLabel = @"Import a game from CrossOver";
-  btnImport.translatesAutoresizingMaskIntoConstraints = NO;
+  btnAdd = [NSButton buttonWithTitle:@"Add…" image:nuiSymbol(@"plus", nil) target:self action:@selector(onAddMenu:)];
+  btnAdd.imagePosition = NSImageLeading;
+  btnAdd.bordered = NO;
+  btnAdd.font = sup.font;
+  btnAdd.toolTip = @"Add a game that doesn't use Steam, or import one from CrossOver";
+  btnAdd.accessibilityLabel = @"Add a game";
+  btnAdd.translatesAutoresizingMaskIntoConstraints = NO;
   NSView *root = [[NSView alloc] init];
   [root addSubview:sc];
   [root addSubview:sup];
-  [root addSubview:btnImport];
+  [root addSubview:btnAdd];
   [NSLayoutConstraint activateConstraints:@[
     [sc.topAnchor constraintEqualToAnchor:root.topAnchor],
     [sc.leadingAnchor constraintEqualToAnchor:root.leadingAnchor],
@@ -1405,9 +1594,9 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
     [sc.bottomAnchor constraintEqualToAnchor:sup.topAnchor constant:-6],
     [sup.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:14],
     [sup.bottomAnchor constraintEqualToAnchor:root.bottomAnchor constant:-12],
-    [btnImport.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-14],
-    [btnImport.centerYAnchor constraintEqualToAnchor:sup.centerYAnchor],
-    [btnImport.leadingAnchor constraintGreaterThanOrEqualToAnchor:sup.trailingAnchor constant:8],
+    [btnAdd.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-14],
+    [btnAdd.centerYAnchor constraintEqualToAnchor:sup.centerYAnchor],
+    [btnAdd.leadingAnchor constraintGreaterThanOrEqualToAnchor:sup.trailingAnchor constant:8],
   ]];
   NSViewController *vc = [[NSViewController alloc] init];
   vc.view = root;
@@ -1516,9 +1705,10 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
   lbEmptyText.alignment = NSTextAlignmentCenter;
   btnEmpty = [NSButton buttonWithTitle:@"" target:self action:@selector(onLaunchSteam:)];
   btnEmptyImport = [NSButton buttonWithTitle:@"Import from CrossOver…" target:self action:@selector(onImportGame:)];
-  btnEmpty.controlSize = btnEmptyImport.controlSize = NSControlSizeLarge;
+  btnEmptyAdd = [NSButton buttonWithTitle:@"Add Game…" target:self action:@selector(onAddMenu:)];
+  btnEmpty.controlSize = btnEmptyImport.controlSize = btnEmptyAdd.controlSize = NSControlSizeLarge;
   setupList = nuiStack(NSUserInterfaceLayoutOrientationVertical, 0, @[]);
-  NSStackView *buttons = nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 10, @[btnEmpty, btnEmptyImport]);
+  NSStackView *buttons = nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 10, @[btnEmpty, btnEmptyImport, btnEmptyAdd]);
   [buttons setHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];   // centred, not stretched
   NSStackView *e = nuiStack(NSUserInterfaceLayoutOrientationVertical, 10, @[icon, lbEmptyTitle, lbEmptyText, setupList, buttons]);
   e.alignment = NSLayoutAttributeCenterX;
@@ -1597,7 +1787,7 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
   split.splitView.autosaveName = @"NivoVKLauncherSplit";
 
   [self refreshAddons];
-  [self showGames:nivoScanSteamGames() icons:@{} selecting:nil automatic:NO];   // at once; the icons follow
+  [self showGames:nivoScanGames() icons:@{} selecting:nil automatic:NO];   // at once; the icons follow
   [self refreshGamesSelecting:nil automatic:YES];
   [win makeFirstResponder:tblGames];
   [win makeKeyAndOrderFront:nil];

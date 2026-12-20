@@ -8,11 +8,16 @@
  * A program in a Steam game's folder gets the game's name, from the list that the launcher keeps beside this
  * library. Steam's SteamAppId variable is no help: Wine passes it to Windows code only, getenv doesn't see it.
  * Other programs keep Wine's name.
+ *
+ * It also turns Metal's FPS counter on in games that a store app starts. The store app would show the counter too if it
+ * had MTL_HUD_ENABLED itself, so the launcher gives it NIVOVK_HUD, which only means something here.
  */
 
 #import <Cocoa/Cocoa.h>
 #import <dlfcn.h>
 #import <sys/sysctl.h>
+
+#include "../store_apps.h"
 
 // The launcher looks for this text to recognise the library, whatever its version.
 __attribute__((used)) static const char kMarker[] = "nivovk-winemac-game-name";
@@ -38,7 +43,16 @@ static NSString *gameName(void) {
   NSString *list = [@(me.dli_fname).stringByDeletingLastPathComponent stringByAppendingPathComponent:@"nivovk-game-names.plist"];
   NSString *line = [commandLine() stringByReplacingOccurrencesOfString:@"/" withString:@"\\"];
   NSRange common = [line rangeOfString:@"\\steamapps\\common\\" options:NSCaseInsensitiveSearch];
-  if (!line || common.location == NSNotFound) return nil;
+  if (!line) return nil;
+  if (common.location == NSNotFound) {
+    // A game without Steam: the list has its whole folder, "c:\\gog games\\<folder>\\". The longest match counts.
+    NSDictionary *names = [NSDictionary dictionaryWithContentsOfFile:list];
+    NSString *best = nil;
+    for (NSString *dir in names)
+      if ([dir hasSuffix:@"\\"] && dir.length > best.length && [line rangeOfString:dir options:NSCaseInsensitiveSearch].location <= 1) best = dir;
+    id own = best ? names[best] : nil;
+    return [own isKindOfClass:NSString.class] && [own length] ? own : nil;
+  }
   NSArray<NSString *> *rest = [[line substringFromIndex:NSMaxRange(common)] componentsSeparatedByString:@"\\"];
   id name = rest.count > 1 ? [NSDictionary dictionaryWithContentsOfFile:list][rest[0].lowercaseString] : nil;
   return [name isKindOfClass:NSString.class] && [name length] ? name : nil;
@@ -75,5 +89,15 @@ static void setGameName(void *unused) {
 // Runs while Windows code is still loading its libraries, so it only queues the work: the main queue starts
 // to run once Wine has handed the main thread to Cocoa.
 __attribute__((constructor)) static void nivovk_game_name_init(void) {
+  const char *hud = getenv("NIVOVK_HUD");
+  if (hud && *hud) {
+    @autoreleasepool {
+      NSString *line = commandLine();
+      if (line && !nivo_is_store_app(line.UTF8String) && [line rangeOfString:@":\\windows\\" options:NSCaseInsensitiveSearch].location == NSNotFound) {
+        setenv("MTL_HUD_ENABLED", "1", 1);
+        if (!strcmp(hud, "slim")) setenv("MTL_HUD_ELEMENTS", "fps", 1);
+      }
+    }
+  }
   dispatch_async_f(dispatch_get_main_queue(), NULL, setGameName);
 }

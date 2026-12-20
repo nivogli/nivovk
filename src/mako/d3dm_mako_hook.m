@@ -896,13 +896,15 @@ static struct d3dm_layer_slot *get_or_init_slot(CAMetalLayer *layer,
 }
 
 static bool d3dm_kosmickrisp_loaded(void) {
-  static bool checked_kk = false;
-  if (checked_kk) return true;
-  if (dlopen("libvulkan_kosmickrisp.dylib", RTLD_NOLOAD)) {
-    checked_kk = true;
-    return true;
-  }
-  return false;
+  // Looking takes about half a millisecond, too much for every frame. A driver that comes later is found within a second.
+  static _Atomic bool found = false;
+  static _Atomic uint64_t next_look = 0;
+  if (found) return true;
+  uint64_t t = now_ns();
+  if (t < next_look) return false;
+  next_look = t + 1000000000ull;
+  if (dlopen("libvulkan_kosmickrisp.dylib", RTLD_NOLOAD)) found = true;
+  return found;
 }
 
 static struct d3dm_layer_slot *get_or_init_nr_slot(CAMetalLayer *layer) {

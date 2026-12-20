@@ -6,7 +6,8 @@
 //   nivovk doctor              Check macOS / Metal 4 / KK / Mach9 / Open NivoANE v1.0 / FSR 4.1.2
 //   nivovk setup               Initialize ~/Library/Application Support/NivoVK directories
 //   nivovk steam               Launch Steam in the NivoVK Mach9 prefix
-//   nivovk play <appid>        Launch a detected Steam Vulkan game + nivovk-panel
+//   nivovk add-game <exe> [name]  Add a game that does not use Steam
+//   nivovk play <id>           Launch a game from the list + nivovk-panel
 //   nivovk get-fsr4            Download the FSR 4.1.2 runtime + model (omniscale release, pinned SHA-256)
 //   nivovk panel               Open nivovk-panel standalone
 //   nivovk dlss <on|off>       Install / remove the DLSS NGX stand-in in the prefix (done on play too)
@@ -21,6 +22,8 @@
 #include <sys/sysctl.h>
 #include <libproc.h>
 #include <unistd.h>
+
+#include "store_apps.h"
 
 static NSString *const kNivoVKVersion = @"0.4.6";
 
@@ -341,7 +344,10 @@ static int nivoRunTask(NSString *exe, NSArray<NSString *> *args, NSDictionary *e
   return t.terminationStatus;
 }
 
+static void nivoStartWineServer(NSString *wine);
+
 static int nivoRunWine(NSString *wine, NSArray<NSString *> *args) {
+  nivoStartWineServer(wine);
   NSMutableDictionary *env = [NSProcessInfo.processInfo.environment mutableCopy];
   env[@"WINEPREFIX"] = nivoPrefixDir();
   env[@"WINEDEBUG"] = @"-all";
@@ -699,6 +705,9 @@ static void nivoSaveConfig(NSDictionary *cfg) {
   }
 }
 
+static NSDictionary *nivoLocalGame(NSString *appid);
+static BOOL nivoIsStoreApp(NSDictionary *game);
+
 static NSMutableDictionary *nivoGameProfile(NSMutableDictionary *cfg, NSString *appid) {
   NSMutableDictionary *games = cfg[@"games"];
   if (![games isKindOfClass:[NSMutableDictionary class]]) {
@@ -709,7 +718,7 @@ static NSMutableDictionary *nivoGameProfile(NSMutableDictionary *cfg, NSString *
   if (![p isKindOfClass:[NSMutableDictionary class]]) {
     p = [@{
       @"hud": @"slim",       // off | slim | full
-      @"retina": @YES,
+      @"retina": @(!nivoIsStoreApp(nivoLocalGame(appid))),
       @"hdr_linear": @YES,
       @"dlss_hook": @NO,     // opt-in: NVIDIA spoof + NGX stub (avoid on anti-cheat games)
       @"gfx_backend": @"auto", // auto | d3dmetal | mach9_kk | wined3d
@@ -1408,6 +1417,8 @@ static NSString *nivoFindOwnLib(NSString *name) {
 static NSString *nivoFindD3dmMakoLib(void) { return nivoFindOwnLib(@"libnivovk_d3dm_mako.dylib"); }
 
 static NSArray<NSDictionary *> *nivoScanSteamGames(void);
+static NSArray<NSDictionary *> *nivoScanLocalGames(void);
+static NSString *nivoPosixToWinePath(NSString *path);
 
 // Make macOS show games by name instead of "Mach9": put libnivovk_winemac.dylib in front of winemac.so in our
 // copy of Wine, with the original kept as winemac-mach9.so, and write down the names it looks up by game folder. A new Wine download
@@ -1417,6 +1428,8 @@ static void nivoSyncGameNames(void) {
   NSMutableDictionary *names = [NSMutableDictionary dictionary];
   for (NSDictionary *g in nivoScanSteamGames())
     if ([g[@"installdir"] length]) names[[g[@"installdir"] lowercaseString]] = g[@"name"];
+  for (NSDictionary *g in nivoScanLocalGames())   // these by their whole Windows folder
+    names[[nivoPosixToWinePath(g[@"dir"]) stringByAppendingString:@"\\"].lowercaseString] = g[@"name"];
 
   NSString *unixDir = [nivoInstalledWineDir() stringByAppendingPathComponent:@"lib/wine/aarch64-unix"];
   NSString *lib = [unixDir stringByAppendingPathComponent:@"winemac.so"];
@@ -1500,54 +1513,106 @@ static void nivoEnsureD3dmDxgiWrapper(void) {
   }
 }
 
-// Replace Mach9 DXMT's winemetal.so symlink with a tiny local re-exporting wrapper so
-// DX10/11 (DXMT) games can also use libnivovk_d3dm_mako.dylib for MAKO FG / Open NivoANE.
-// Guarded by SteamAppId (skips Steam/steamwebhelper) and NIVOVK_DXMT_HOOK (skips Vulkan/KK).
+// Let DX10/11 (DXMT) games use libnivovk_d3dm_mako.dylib for MAKO FG / Open NivoANE too: put libnivovk_winemetal.dylib
+// in place of the winemetal.so link in DXMT's folder. Wine's own winemetal.so is not touched. A new Wine download
+// replaces the whole folder, so this runs at every launch. src/dxmt/winemetal_hook.c has the details.
 static void nivoEnsureDxmtWrapper(void) {
-  NSString *wineDir = nivoInstalledWineDir();
-  if (!wineDir) return;
   NSFileManager *fm = [NSFileManager defaultManager];
-  NSString *origLib = [wineDir stringByAppendingPathComponent:@"lib/wine/aarch64-unix/winemetal.so"];
-  NSString *dxmtDir = [wineDir stringByAppendingPathComponent:@"lib/wine/dxgi/dxmt/aarch64-unix"];
-  NSString *wrapSo = [dxmtDir stringByAppendingPathComponent:@"winemetal.so"];
-  NSString *stamp = [dxmtDir stringByAppendingPathComponent:@".winemetal-wrap-v1"];
-  if (![fm fileExistsAtPath:origLib]) return;
-  NSDictionary *attr = [fm attributesOfItemAtPath:wrapSo error:nil];
-  if (attr && ![attr[NSFileType] isEqualToString:NSFileTypeSymbolicLink] && [fm fileExistsAtPath:stamp]) return;
+  NSString *wineLib = [nivoInstalledWineDir() stringByAppendingPathComponent:@"lib/wine"];
+  NSString *lib = [wineLib stringByAppendingPathComponent:@"dxgi/dxmt/aarch64-unix/winemetal.so"];
+  NSString *src = nivoFindOwnLib(@"libnivovk_winemetal.dylib");
+  NSData *ours = src ? [NSData dataWithContentsOfFile:src] : nil;
+  if (!ours || ![fm fileExistsAtPath:[wineLib stringByAppendingPathComponent:@"aarch64-unix/winemetal.so"]] ||
+      ![fm attributesOfItemAtPath:lib error:nil] || [[NSData dataWithContentsOfFile:lib] isEqualToData:ours]) return;
+  // Written beside it and renamed: writing to the link itself would overwrite Wine's file.
+  NSString *tmp = [lib stringByAppendingFormat:@".new-%d", (int)getpid()];
+  if (![ours writeToFile:tmp atomically:NO] ||
+      ![fm setAttributes:@{NSFilePosixPermissions: @0755} ofItemAtPath:tmp error:nil] ||
+      rename(tmp.fileSystemRepresentation, lib.fileSystemRepresentation) != 0)
+    [fm removeItemAtPath:tmp error:nil];
+}
 
-  NSString *srcPath = [dxmtDir stringByAppendingPathComponent:
-    [NSString stringWithFormat:@".winemetal-wrap-%d.c", (int)getpid()]];
-  NSString *tmpSo = [wrapSo stringByAppendingString:@".new"];
-  NSString *src =
-    @"#include <dlfcn.h>\n#include <stdlib.h>\n"
-     "__attribute__((constructor)) static void nivovk_dxmt_wrap_ctor(void) {\n"
-     "  const char *app = getenv(\"SteamAppId\");\n"
-     "  if (!app || !app[0]) return;\n"
-     "  const char *m = getenv(\"MESA_KK_MAKO_FG\");\n"
-     "  const char *n = getenv(\"MESA_KK_NR_GENERIC\");\n"
-     "  const char *p = getenv(\"NIVOVK_D3DM_MAKO_LIB\");\n"
-     "  if (((m && atoi(m) != 0) || (n && atoi(n) != 0)) && p && p[0]) {\n"
-     "    setenv(\"NIVOVK_DXMT_HOOK\", \"1\", 1);\n"
-     "    dlopen(p, RTLD_NOW | RTLD_GLOBAL);\n"
-     "  }\n"
-     "}\n";
-  if (![src writeToFile:srcPath atomically:YES encoding:NSUTF8StringEncoding error:nil]) return;
-  int rc = nivoRunTask(@"/usr/bin/clang", @[
-    @"-arch", @"arm64", @"-dynamiclib", @"-O2",
-    [NSString stringWithFormat:@"-Wl,-reexport_library,%@", origLib],
-    @"-Wl,-rpath,@loader_path/../../../aarch64-unix",
-    @"-install_name", @"@rpath/winemetal.so",
-    @"-o", tmpSo, srcPath
-  ], nil, nil);
-  [fm removeItemAtPath:srcPath error:nil];
-  if (rc == 0 && nivoRunTask(@"/usr/bin/codesign", @[@"-f", @"-s", @"-", tmpSo], nil, nil) == 0) {
-    [fm removeItemAtPath:wrapSo error:nil];
-    if ([fm moveItemAtPath:tmpSo toPath:wrapSo error:nil]) {
-      [@"1" writeToFile:stamp atomically:YES encoding:NSUTF8StringEncoding error:nil];
+// Wine on ARM loses the floating-point mode (FPCR: rounding, flush to zero) each time Windows calls back into a program:
+// it packs that register and the status bits (FPSR) into one value, but puts FPSR over FPCR. A status bit can then make
+// tiny numbers read as zero; in 1000xRESIST that left every menu button 0 wide, so none could be clicked. This corrects
+// that one instruction in ntdll.so: bfi x1, x2, #0, #32 -> #32, #32. A Wine without exactly that code is left alone.
+// A new Wine download replaces the file, so this runs at every start.
+static void nivoFixWineFloatMode(void) {
+  static const uint32_t bad[] = {0xd53b4401, 0xd53b4422, 0xb3407c41};   // mrs x1, fpcr; mrs x2, fpsr; bfi x1, x2, #0, #32
+  static const uint32_t good = 0xb3607c41;
+  NSString *lib = [nivoInstalledWineDir() stringByAppendingPathComponent:@"lib/wine/aarch64-unix/ntdll.so"];
+  NSMutableData *d = [NSMutableData dataWithContentsOfFile:lib];
+  NSData *code = [NSData dataWithBytes:bad length:sizeof bad];
+  NSRange at = d ? [d rangeOfData:code options:0 range:NSMakeRange(0, d.length)] : NSMakeRange(NSNotFound, 0);
+  if (at.location == NSNotFound || at.location % 4 ||
+      [d rangeOfData:code options:0 range:NSMakeRange(NSMaxRange(at), d.length - NSMaxRange(at))].location != NSNotFound) return;
+  [d replaceBytesInRange:NSMakeRange(at.location + 8, 4) withBytes:&good];
+  // Written beside it and renamed, so a running Wine keeps the file it started with.
+  NSString *tmp = [lib stringByAppendingFormat:@".new-%d", (int)getpid()];
+  if (![d writeToFile:tmp atomically:NO] ||
+      ![[NSFileManager defaultManager] setAttributes:@{NSFilePosixPermissions: @0755} ofItemAtPath:tmp error:nil] ||
+      nivoRunTask(@"/usr/bin/codesign", @[@"-f", @"-s", @"-", tmp], nil, nil) != 0 ||
+      rename(tmp.fileSystemRepresentation, lib.fileSystemRepresentation) != 0)
+    [[NSFileManager defaultManager] removeItemAtPath:tmp error:nil];
+}
+
+// Start NivoVK's copy of Mach9's wineserver, with libnivovk_loopback.dylib in it (src/wineserver/loopback.c says why),
+// just before Wine is started: Wine joins a server that is already running, and always prefers its own file when it
+// has to start one. Mach9's file is signed so that it loads no other library, and it is left as it is. Does nothing
+// when a server already runs for this prefix; if anything fails, Wine starts Mach9's server as before.
+static void nivoStartWineServer(NSString *wine) {
+  if (![wine hasPrefix:[nivoInstalledWineDir() stringByAppendingString:@"/"]]) return;
+  nivoFixWineFloatMode();
+  NSString *lib = nivoFindOwnLib(@"libnivovk_loopback.dylib");
+  if (!lib) return;
+  NSFileManager *fm = [NSFileManager defaultManager];
+  NSString *bin = wine.stringByDeletingLastPathComponent;   // it looks for ../share/wine from its own folder
+  NSString *orig = [bin stringByAppendingPathComponent:@"wineserver"];
+  NSString *ours = [bin stringByAppendingPathComponent:@"nivovk-wineserver"];
+  NSDate *date = [fm attributesOfItemAtPath:orig error:nil][NSFileModificationDate];
+  if (!date) return;
+  // The copy carries the date of the file it was made from.
+  if (![[fm attributesOfItemAtPath:ours error:nil][NSFileModificationDate] isEqualToDate:date]) {
+    NSString *tmp = [ours stringByAppendingFormat:@".new-%d", (int)getpid()];
+    [fm removeItemAtPath:tmp error:nil];
+    if (![fm copyItemAtPath:orig toPath:tmp error:nil] ||
+        nivoRunTask(@"/usr/bin/codesign", @[@"-f", @"-s", @"-", tmp], nil, nil) != 0 ||
+        ![fm setAttributes:@{NSFileModificationDate: date} ofItemAtPath:tmp error:nil] ||
+        rename(tmp.fileSystemRepresentation, ours.fileSystemRepresentation) != 0) {
+      [fm removeItemAtPath:tmp error:nil];
+      return;
     }
-  } else {
-    [fm removeItemAtPath:tmpSo error:nil];
   }
+  NSMutableDictionary *env = [NSProcessInfo.processInfo.environment mutableCopy];
+  env[@"WINEPREFIX"] = nivoPrefixDir();
+  env[@"DYLD_INSERT_LIBRARIES"] = lib;
+  nivoRunTask(ours, @[], env, nil);   // goes to the background by itself
+}
+
+static void nivoAddCompatRule(NSMutableDictionary *env, NSString *rule) {   // one rule per line
+  NSString *old = env[@"WINE_COMPATDB"];
+  env[@"WINE_COMPATDB"] = old.length ? [old stringByAppendingFormat:@"\n%@", rule] : rule;
+}
+
+// What the store apps need from Mach9's per-program settings:
+// - Mach9 turns .NET off for rundll32.exe, the program that runs the .NET steps of Windows installers. With Wine Mono
+//   (Wine's .NET) in the prefix those steps work. Epic won't install any game without its Online Services, whose
+//   installer has such steps.
+// - GOG Galaxy crashes in Wine's own C++ runtime as it connects to its background service, and stays at "Launching GOG
+//   Galaxy…". Microsoft's runtime, which Galaxy's installer puts in the prefix, works.
+static void nivoAddStoreRules(NSMutableDictionary *env) {
+  if ([[NSFileManager defaultManager] fileExistsAtPath:[nivoPrefixDir() stringByAppendingPathComponent:@"drive_c/windows/mono/mono-2.0"]])
+    nivoAddCompatRule(env, @"exe=rundll32.exe;dll_overrides=mscoree=b");
+  nivoAddCompatRule(env, @"exe=GalaxyClient.exe;dll_overrides=vcruntime140,vcruntime140_1,msvcp140,msvcp140_1,msvcp140_2,"
+                         @"msvcp140_atomic_wait,concrt140=n,b");
+}
+
+// Epic's in-game overlay, which comes with Epic Online Services, hooks Direct3D by writing x86 code over it. Mach9's
+// d3d11 is ARM code, so the first call after that crashes the program. Programs run without the overlay when it can't load.
+static void nivoBlockEpicOverlay(NSMutableDictionary *env) {
+  if (![[NSFileManager defaultManager] fileExistsAtPath:[nivoPrefixDir() stringByAppendingPathComponent:@"drive_c/Program Files (x86)/Epic Games/Epic Online Services"]]) return;
+  NSString *rule = @"EOSOVH-Win64-Shipping,EOSOVH-Win32-Shipping=", *old = env[@"WINEDLLOVERRIDES"];
+  env[@"WINEDLLOVERRIDES"] = old.length ? [old stringByAppendingFormat:@";%@", rule] : rule;
 }
 
 static void nivoSwitchGamePreset(NSString *appid) {
@@ -1732,6 +1797,274 @@ static NSArray<NSDictionary *> *nivoScanSteamGames(void) {
   return games;
 }
 
+// --- Games without Steam: added by hand (config "custom_games") or installed by a GOG installer ---
+// A game is @{appid, name, installdir: @"", exe, dir, workdir, args, icon}; exe, dir and workdir are Mac paths.
+// The appid is "local-<uuid>", "gog-<id>" or "epic-<name>", so profiles and presets work as for Steam games. Epic and
+// GOG Galaxy themselves are "store-epic" and "store-gog". A game that Epic has to start has Epic's link in `epic`.
+
+static BOOL nivoIsLocalId(NSString *appid) {
+  for (NSString *pre in @[@"local-", @"gog-", @"epic-", @"store-"]) if ([appid hasPrefix:pre]) return YES;
+  return NO;
+}
+
+static BOOL nivoIsStoreApp(NSDictionary *game) { return [game[@"exe"] length] && nivo_is_store_app([game[@"exe"] UTF8String]); }
+
+// The heading it belongs under in the list.
+static NSString *nivoGroupFor(NSDictionary *g) {
+  if (!g[@"exe"]) return @"Steam";
+  NSString *exe = [[g[@"exe"] lastPathComponent] lowercaseString];
+  if ([g[@"appid"] hasPrefix:@"epic-"] || [exe isEqualToString:@"epicgameslauncher.exe"]) return @"Epic";
+  if ([g[@"appid"] hasPrefix:@"gog-"] || [exe isEqualToString:@"galaxyclient.exe"]) return @"GOG";
+  return @"Other";
+}
+
+// The path as Windows programs see it: C: inside the prefix, Z: for the rest of the Mac.
+static NSString *nivoPosixToWinePath(NSString *path) {
+  NSString *p = path.stringByResolvingSymlinksInPath;
+  NSString *c = [nivoPrefixDir() stringByAppendingPathComponent:@"drive_c"].stringByResolvingSymlinksInPath;
+  BOOL inC = [p isEqualToString:c] || [p hasPrefix:[c stringByAppendingString:@"/"]];
+  NSString *rest = inC ? [p substringFromIndex:c.length] : p;
+  if (!rest.length) rest = @"/";
+  return [(inC ? @"C:" : @"Z:") stringByAppendingString:[rest stringByReplacingOccurrencesOfString:@"/" withString:@"\\"]];
+}
+
+// The other way round, or nil. Programs write both kinds of slashes.
+static NSString *nivoWineToPosixPath(NSString *path) {
+  NSString *p = [path stringByReplacingOccurrencesOfString:@"\\" withString:@"/"];
+  if (p.length < 3 || [p characterAtIndex:1] != ':' || [p characterAtIndex:2] != '/' || [p.pathComponents containsObject:@".."]) return nil;
+  NSString *drive = [p substringToIndex:2].lowercaseString;
+  NSString *root = [drive isEqualToString:@"c:"] ? [nivoPrefixDir() stringByAppendingPathComponent:@"drive_c"]
+    : [[nivoPrefixDir() stringByAppendingPathComponent:@"dosdevices"] stringByAppendingPathComponent:drive].stringByResolvingSymlinksInPath;
+  return [root stringByAppendingPathComponent:[p substringFromIndex:3]];
+}
+
+// Splits arguments at spaces, keeping "quoted parts" together.
+static NSArray<NSString *> *nivoSplitArgs(NSString *line) {
+  NSMutableArray<NSString *> *out = [NSMutableArray array];
+  NSMutableString *cur = [NSMutableString string];
+  BOOL quoted = NO, any = NO;
+  for (NSUInteger i = 0; i < line.length; i++) {
+    unichar ch = [line characterAtIndex:i];
+    if (ch == '"') { quoted = !quoted; any = YES; continue; }
+    if (!quoted && [NSCharacterSet.whitespaceAndNewlineCharacterSet characterIsMember:ch]) {
+      if (any) { [out addObject:cur.copy]; [cur setString:@""]; any = NO; }
+      continue;
+    }
+    [cur appendFormat:@"%C", ch];
+    any = YES;
+  }
+  if (any) [out addObject:cur.copy];
+  return out;
+}
+
+// `rel` (a Windows path) inside `dir`, or nil if it leads out of it.
+static NSString *nivoPathInside(NSString *dir, NSString *rel) {
+  if (![rel isKindOfClass:NSString.class] || !rel.length) return nil;
+  NSString *p = [rel stringByReplacingOccurrencesOfString:@"\\" withString:@"/"];
+  if ([p hasPrefix:@"/"] || [p containsString:@":"] || [p.pathComponents containsObject:@".."]) return nil;
+  return [dir stringByAppendingPathComponent:p];
+}
+
+// GOG's installers leave goggame-<id>.info (JSON) in the game's folder. Extras have one too, with the id of
+// their game in rootGameId.
+static NSDictionary *nivoReadGogGame(NSString *dir) {
+  NSFileManager *fm = NSFileManager.defaultManager;
+  for (NSString *f in [[fm contentsOfDirectoryAtPath:dir error:nil] sortedArrayUsingSelector:@selector(compare:)]) {
+    if (![f hasPrefix:@"goggame-"] || ![f hasSuffix:@".info"]) continue;
+    NSData *d = [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:f]];
+    NSDictionary *j = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+    if (![j isKindOfClass:NSDictionary.class]) continue;
+    NSString *gid = [j[@"gameId"] description], *root = [j[@"rootGameId"] description];
+    if (!gid.length || (root.length && ![root isEqualToString:gid])) continue;
+    if ([gid rangeOfCharacterFromSet:NSCharacterSet.decimalDigitCharacterSet.invertedSet].location != NSNotFound) continue;
+    for (NSDictionary *t in [j[@"playTasks"] isKindOfClass:NSArray.class] ? j[@"playTasks"] : @[]) {
+      if (![t isKindOfClass:NSDictionary.class] || ![t[@"isPrimary"] respondsToSelector:@selector(boolValue)] || ![t[@"isPrimary"] boolValue]) continue;
+      NSString *exe = nivoPathInside(dir, t[@"path"]);
+      if (![exe.pathExtension.lowercaseString isEqualToString:@"exe"] || ![fm fileExistsAtPath:exe]) continue;
+      NSString *work = nivoPathInside(dir, t[@"workingDir"]);
+      NSString *ico = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"goggame-%@.ico", gid]];
+      return @{
+        @"appid": [@"gog-" stringByAppendingString:gid],
+        @"name": [j[@"name"] isKindOfClass:NSString.class] && [j[@"name"] length] ? j[@"name"] : dir.lastPathComponent,
+        @"installdir": @"", @"exe": exe, @"dir": dir,
+        @"workdir": work ?: exe.stringByDeletingLastPathComponent,
+        @"args": [t[@"arguments"] isKindOfClass:NSString.class] ? t[@"arguments"] : @"",
+        @"icon": [fm fileExistsAtPath:ico] ? ico : @"",
+      };
+    }
+  }
+  return nil;
+}
+
+static NSString *nivoFindInDriveC(NSArray<NSString *> *paths) {
+  for (NSString *p in paths) {
+    NSString *full = [[nivoPrefixDir() stringByAppendingPathComponent:@"drive_c"] stringByAppendingPathComponent:p];
+    if ([NSFileManager.defaultManager fileExistsAtPath:full]) return full;
+  }
+  return nil;
+}
+
+static NSString *nivoEpicExe(void) {
+  NSString *rel = @"Epic Games/Launcher/Portal/Binaries/Win64/EpicGamesLauncher.exe";
+  return nivoFindInDriveC(@[[@"Program Files/" stringByAppendingString:rel], [@"Program Files (x86)/" stringByAppendingString:rel]]);
+}
+
+// Epic keeps one JSON file for each installed game. Extras have their own, with the name of their game.
+static NSArray<NSDictionary *> *nivoScanEpicGames(void) {
+  NSMutableArray<NSDictionary *> *games = [NSMutableArray array];
+  NSFileManager *fm = NSFileManager.defaultManager;
+  NSString *dir = [nivoPrefixDir() stringByAppendingPathComponent:@"drive_c/ProgramData/Epic/EpicGamesLauncher/Data/Manifests"];
+  NSMutableCharacterSet *plain = [NSMutableCharacterSet characterSetWithCharactersInString:@"-_."];   // the id names files too
+  [plain addCharactersInString:@"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"];
+  for (NSString *f in [[fm contentsOfDirectoryAtPath:dir error:nil] sortedArrayUsingSelector:@selector(compare:)]) {
+    if (![f.pathExtension isEqualToString:@"item"]) continue;
+    NSData *d = [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:f]];
+    NSDictionary *j = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+    if (![j isKindOfClass:NSDictionary.class]) continue;
+    NSString *(^text)(NSString *) = ^NSString *(NSString *k) { return [j[k] isKindOfClass:NSString.class] ? j[k] : @""; };
+    NSString *app = text(@"AppName"), *main = text(@"MainGameAppName"), *name = text(@"DisplayName");
+    NSString *ns = text(@"CatalogNamespace"), *item = text(@"CatalogItemId");
+    if (!app.length || [app rangeOfCharacterFromSet:plain.invertedSet].location != NSNotFound || (main.length && ![main isEqualToString:app])) continue;
+    if ([j[@"bIsIncompleteInstall"] respondsToSelector:@selector(boolValue)] && [j[@"bIsIncompleteInstall"] boolValue]) continue;
+    if ([j[@"AppCategories"] isKindOfClass:NSArray.class] && ![j[@"AppCategories"] containsObject:@"games"]) continue;
+    NSString *where = nivoWineToPosixPath(text(@"InstallLocation")), *exe = where ? nivoPathInside(where, text(@"LaunchExecutable")) : nil;
+    if (!exe || ![fm fileExistsAtPath:exe]) continue;
+    NSMutableArray *parts = [NSMutableArray array];
+    for (NSString *x in @[ns, item, app])
+      if (x.length) [parts addObject:[x stringByAddingPercentEncodingWithAllowedCharacters:plain]];
+    [games addObject:@{
+      @"appid": [@"epic-" stringByAppendingString:app], @"name": name.length ? name : where.lastPathComponent,
+      @"installdir": @"", @"exe": exe, @"dir": where, @"workdir": where, @"args": @"", @"icon": @"",
+      @"epic": [NSString stringWithFormat:@"com.epicgames.launcher://apps/%@?action=launch&silent=true", [parts componentsJoinedByString:@"%3A"]],
+    }];
+  }
+  return games;
+}
+
+static NSArray<NSDictionary *> *nivoScanLocalGames(void) {
+  NSMutableArray<NSDictionary *> *games = [NSMutableArray array];
+  NSMutableSet<NSString *> *exes = [NSMutableSet set], *ids = [NSMutableSet set];
+  NSFileManager *fm = NSFileManager.defaultManager;
+  id custom = nivoLoadConfig()[@"custom_games"];
+  for (NSDictionary *g in [custom isKindOfClass:NSArray.class] ? custom : @[]) {
+    if (![g isKindOfClass:NSDictionary.class]) continue;
+    NSString *appid = g[@"appid"], *name = g[@"name"], *exe = g[@"exe"];
+    if (![appid isKindOfClass:NSString.class] || ![name isKindOfClass:NSString.class] || ![exe isKindOfClass:NSString.class]) continue;
+    if (!nivoIsLocalId(appid) || !name.length || !exe.length || [ids containsObject:appid]) continue;
+    [ids addObject:appid];
+    [exes addObject:exe.lowercaseString];
+    NSString *dir = exe.stringByDeletingLastPathComponent;
+    [games addObject:@{@"appid": appid, @"name": name, @"installdir": @"", @"exe": exe, @"dir": dir,
+                       @"workdir": dir, @"args": @"", @"icon": @""}];
+  }
+  NSString *c = [nivoPrefixDir() stringByAppendingPathComponent:@"drive_c"];
+  for (NSString *lib in @[@"GOG Games", @"Program Files (x86)/GOG Galaxy/Games", @"Program Files/GOG Galaxy/Games"]) {
+    NSString *root = [c stringByAppendingPathComponent:lib];
+    for (NSString *d in [fm contentsOfDirectoryAtPath:root error:nil]) {
+      NSDictionary *g = nivoReadGogGame([root stringByAppendingPathComponent:d]);
+      if (!g || [ids containsObject:g[@"appid"]] || [exes containsObject:[g[@"exe"] lowercaseString]]) continue;
+      [ids addObject:g[@"appid"]];
+      [games addObject:g];
+    }
+  }
+  NSString *epic = nivoEpicExe(), *galaxy = nivoFindInDriveC(@[@"Program Files (x86)/GOG Galaxy/GalaxyClient.exe", @"Program Files/GOG Galaxy/GalaxyClient.exe"]);
+  if (epic && ![exes containsObject:epic.lowercaseString])
+    [games addObject:@{@"appid": @"store-epic", @"name": @"Epic Games", @"installdir": @"", @"exe": epic, @"icon": @"", @"args": @"",
+                       @"dir": epic.stringByDeletingLastPathComponent, @"workdir": epic.stringByDeletingLastPathComponent}];
+  if (galaxy && ![exes containsObject:galaxy.lowercaseString])
+    [games addObject:@{@"appid": @"store-gog", @"name": @"GOG Galaxy", @"installdir": @"", @"exe": galaxy, @"icon": @"", @"args": @"",
+                       @"dir": galaxy.stringByDeletingLastPathComponent, @"workdir": galaxy.stringByDeletingLastPathComponent}];
+  for (NSDictionary *g in epic ? nivoScanEpicGames() : @[])
+    if (![ids containsObject:g[@"appid"]] && ![exes containsObject:[g[@"exe"] lowercaseString]]) { [ids addObject:g[@"appid"]]; [games addObject:g]; }
+  return games;
+}
+
+static NSDictionary *nivoLocalGame(NSString *appid) {
+  if (!nivoIsLocalId(appid)) return nil;
+  for (NSDictionary *g in nivoScanLocalGames()) if ([g[@"appid"] isEqualToString:appid]) return g;
+  return nil;
+}
+
+static NSArray<NSDictionary *> *nivoScanGames(void) {
+  return [[nivoScanSteamGames() arrayByAddingObjectsFromArray:nivoScanLocalGames()]
+    sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {   // by store, the store app itself first
+      NSArray *order = @[@"Steam", @"Epic", @"GOG", @"Other"];
+      NSUInteger ga = [order indexOfObject:nivoGroupFor(a)], gb = [order indexOfObject:nivoGroupFor(b)];
+      if (ga != gb) return ga < gb ? NSOrderedAscending : NSOrderedDescending;
+      BOOL sa = nivoIsStoreApp(a), sb = nivoIsStoreApp(b);
+      if (sa != sb) return sa ? NSOrderedAscending : NSOrderedDescending;
+      return [a[@"name"] localizedCaseInsensitiveCompare:b[@"name"]];
+    }];
+}
+
+// Why this program cannot be added as a game, or nil.
+static NSString *nivoWhyNotAddable(NSString *exe) {
+  if (![exe.pathExtension.lowercaseString isEqualToString:@"exe"] || !nivoCheckPEDll(exe, NULL))
+    return @"This is not a Windows program. Choose the game's .exe file.";
+  NSString *steam = [nivoPrefixDir() stringByAppendingPathComponent:@"drive_c/Program Files (x86)/Steam/"].stringByResolvingSymlinksInPath;
+  if ([exe.stringByResolvingSymlinksInPath.lowercaseString hasPrefix:[steam.lowercaseString stringByAppendingString:@"/"]])
+    return @"This belongs to Steam. Steam games appear in the list by themselves.";
+  // Any program in a game's folder counts as the game, so Wine's own folders cannot be one.
+  NSString *dir = nivoPosixToWinePath(exe.stringByDeletingLastPathComponent).lowercaseString;
+  if (dir.length <= 3 || [dir isEqualToString:@"c:\\windows"] || [dir hasPrefix:@"c:\\windows\\"])
+    return @"Put the game in a folder of its own first.";
+  return nil;
+}
+
+// Why this program should move to a folder of its own first, or nil. Every program in a game's folder counts as
+// that game, and in these folders that can be any download. The player may still add it.
+static NSString *nivoLooseFolderWarning(NSString *exe) {
+  NSString *dir = exe.stringByDeletingLastPathComponent.stringByResolvingSymlinksInPath.lowercaseString;
+  NSString *home = NSHomeDirectory().stringByResolvingSymlinksInPath;
+  for (NSString *name in @[@"Downloads", @"Desktop", @"Documents", @"Applications", @""]) {
+    if (![dir isEqualToString:[home stringByAppendingPathComponent:name].stringByStandardizingPath.lowercaseString]) continue;
+    return [NSString stringWithFormat:@"It is directly in your %@ folder, so NivoVK would take every other Windows program there for this game too. "
+                                       "Better: move it to a folder of its own first. If it is an installer, use Run Installer… instead.", name.length ? name : @"home"];
+  }
+  return nil;
+}
+
+// The id of the game in the list that starts this program, or nil.
+static NSString *nivoGameIdForExe(NSString *exe) {
+  for (NSDictionary *g in nivoScanLocalGames())
+    if ([[g[@"exe"] stringByResolvingSymlinksInPath].lowercaseString isEqualToString:exe.stringByResolvingSymlinksInPath.lowercaseString]) return g[@"appid"];
+  return nil;
+}
+
+static NSString *nivoNameForExe(NSString *exe) {
+  NSDictionary *gog = nivoReadGogGame(exe.stringByDeletingLastPathComponent);
+  return gog ? gog[@"name"] : exe.lastPathComponent.stringByDeletingPathExtension;
+}
+
+// Adds to cfg (the caller saves it) and returns the new game's id.
+static NSString *nivoAddCustomGame(NSMutableDictionary *cfg, NSString *name, NSString *exe) {
+  NSString *appid = [@"local-" stringByAppendingString:NSUUID.UUID.UUIDString.lowercaseString];
+  NSMutableArray *list = [cfg[@"custom_games"] isKindOfClass:NSArray.class] ? [cfg[@"custom_games"] mutableCopy] : [NSMutableArray array];
+  [list addObject:@{@"appid": appid, @"name": name, @"exe": exe}];
+  cfg[@"custom_games"] = list;
+  return appid;
+}
+
+static BOOL nivoIsCustomGame(NSDictionary *cfg, NSString *appid) {
+  if (![cfg[@"custom_games"] isKindOfClass:NSArray.class] || !appid) return NO;
+  for (NSDictionary *g in cfg[@"custom_games"])
+    if ([g isKindOfClass:NSDictionary.class] && [g[@"appid"] isEqual:appid]) return YES;
+  return NO;
+}
+
+// Forgets a game added by hand, with its options and panel preset. The game's own files are never touched.
+static void nivoRemoveCustomGame(NSMutableDictionary *cfg, NSString *appid) {
+  if (!nivoIsCustomGame(cfg, appid)) return;
+  NSMutableArray *list = [NSMutableArray array];
+  for (NSDictionary *g in cfg[@"custom_games"])
+    if (![g isKindOfClass:NSDictionary.class] || ![g[@"appid"] isEqual:appid]) [list addObject:g];
+  cfg[@"custom_games"] = list;
+  if ([cfg[@"games"] isKindOfClass:NSMutableDictionary.class]) [cfg[@"games"] removeObjectForKey:appid];
+  if (nivoIsLocalId(appid) && ![appid containsString:@"/"])
+    [NSFileManager.defaultManager removeItemAtPath:[nivoSupportDir() stringByAppendingPathComponent:
+      [NSString stringWithFormat:@"presets/%@.txt", appid]] error:nil];
+}
+
 // --- Read-Only CrossOver Steam Game Scanner + APFS Clone Importer ---
 
 static NSString *nivoCrossOverBottles(void) {
@@ -1875,23 +2208,34 @@ static BOOL nivoLaunchPanel(void) {
   return [t launchAndReturnError:nil];
 }
 
-static void nivoSetRetinaMode(NSString *wine, BOOL enabled) {
-  NSTask *t = [[NSTask alloc] init];
-  t.executableURL = [NSURL fileURLWithPath:wine];
-  t.arguments = @[@"reg", @"add", @"HKCU\\Software\\Wine\\Mac Driver",
-                  @"/v", @"RetinaMode", @"/t", @"REG_SZ", @"/d", enabled ? @"y" : @"n",
-                  @"/f", @"/reg:64"];
-  NSMutableDictionary *env = [NSProcessInfo.processInfo.environment mutableCopy];
-  env[@"WINEPREFIX"] = nivoPrefixDir();
-  t.environment = env;
-  t.standardOutput = [NSPipe pipe];
-  t.standardError = [NSPipe pipe];
-  if ([t launchAndReturnError:nil]) [t waitUntilExit];
+static BOOL nivoStopPrefix(NSString *wine);
+static pid_t nivoFindPrefixProc(BOOL (^match)(NSString *exe), NSDictionary * __autoreleasing *outEnv);
+
+static NSString *nivoRetinaStamp(void) { return [nivoSupportDir() stringByAppendingPathComponent:@"active_retina"]; }
+
+// Wine reads the screen's size once, when its first program starts, and all programs share it. With another setting
+// than that one a game would fill a quarter of the screen, so everything in the prefix has to end first.
+static BOOL nivoRetinaNeedsRestart(BOOL enabled) {
+  NSString *now = [NSString stringWithContentsOfFile:nivoRetinaStamp() encoding:NSUTF8StringEncoding error:nil];
+  return ![now isEqualToString:enabled ? @"y" : @"n"] && nivoFindPrefixProc(^BOOL(NSString *exe) { (void)exe; return YES; }, nil) != 0;
+}
+
+// The caller makes sure that no game is running. NO: something did not close.
+static BOOL nivoSetRetinaMode(NSString *wine, BOOL enabled) {
+  if (nivoRetinaNeedsRestart(enabled) && !nivoStopPrefix(wine)) return NO;
+  NSString *v = enabled ? @"y" : @"n";
+  BOOL known = [[NSString stringWithContentsOfFile:nivoRetinaStamp() encoding:NSUTF8StringEncoding error:nil] isEqualToString:v];
+  nivoRunWine(wine, @[@"reg", @"add", @"HKCU\\Software\\Wine\\Mac Driver", @"/v", @"RetinaMode", @"/t", @"REG_SZ", @"/d", v, @"/f", @"/reg:64"]);
+  if (known) return YES;
+  nivoStopPrefix(wine);   // `reg` itself started Wine with the old setting
+  [v writeToFile:nivoRetinaStamp() atomically:YES encoding:NSUTF8StringEncoding error:nil];
+  return YES;
 }
 
 static void nivoInitPrefixIfNeeded(NSString *wine) {
   NSString *sysReg = [nivoPrefixDir() stringByAppendingPathComponent:@"system.reg"];
   if ([[NSFileManager defaultManager] fileExistsAtPath:sysReg]) return;
+  nivoStartWineServer(wine);
   NSTask *boot = [[NSTask alloc] init];
   boot.executableURL = [NSURL fileURLWithPath:wine];
   boot.arguments = @[@"wineboot", @"--init"];
@@ -1991,8 +2335,8 @@ static BOOL nivoProcInfo(pid_t pid, NSString * __autoreleasing *outExe, NSDictio
     size_t len = strnlen(p, (size_t)(end - p));
     if (len > 0) {
       NSString *str = [[NSString alloc] initWithBytes:p length:len encoding:NSUTF8StringEncoding];
-      if (!exe && len > 3 && isalpha((unsigned char)p[0]) && p[1] == ':' && p[2] == '\\') {
-        exe = str;
+      if (!exe && len > 3 && isalpha((unsigned char)p[0]) && p[1] == ':' && (p[2] == '\\' || p[2] == '/')) {
+        exe = [str stringByReplacingOccurrencesOfString:@"/" withString:@"\\"];   // Epic starts games with C:/…
       } else if (str && (isupper((unsigned char)p[0]) || p[0] == '_')) {
         NSRange eq = [str rangeOfString:@"="];
         if (eq.location != NSNotFound) {
@@ -2044,8 +2388,32 @@ static pid_t nivoFindSteam(NSDictionary * __autoreleasing *outEnv) {
   }, outEnv);
 }
 
-// Any game started from a Steam library in the prefix (installdir "" = any game).
+// An open store app other than Steam.
+static pid_t nivoFindStoreApp(void) {
+  return nivoFindPrefixProc(^BOOL(NSString *exe) { return nivo_is_store_app(exe.UTF8String); }, nil);
+}
+
+// A game without Steam: any program in its folder, so a game that its own launcher starts counts too.
+// nil = any of them. An open store app is no game, but what it has started from its games folder is.
+static pid_t nivoFindLocalGame(NSDictionary *game) {
+  NSMutableArray<NSString *> *dirs = [NSMutableArray array];
+  if (!game)
+    for (NSString *d in @[@"gog galaxy\\games\\", @"ubisoft\\ubisoft game launcher\\games\\", @"ea games\\"])
+      for (NSString *p in @[@"c:\\program files\\", @"c:\\program files (x86)\\"]) [dirs addObject:[p stringByAppendingString:d]];
+  for (NSDictionary *g in game ? @[game] : nivoScanLocalGames())
+    if (game || !nivoIsStoreApp(g)) [dirs addObject:[nivoPosixToWinePath(g[@"dir"]) stringByAppendingString:@"\\"].lowercaseString.precomposedStringWithCanonicalMapping];
+  if (!dirs.count) return 0;
+  return nivoFindPrefixProc(^BOOL(NSString *exe) {
+    NSString *e = exe.lowercaseString.precomposedStringWithCanonicalMapping;
+    for (NSString *d in dirs) if ([e hasPrefix:d]) return YES;
+    return NO;
+  }, nil);
+}
+
+// Any game started from a Steam library in the prefix (installdir "" = any game, also those without Steam).
 static pid_t nivoFindGame(NSString *installdir) {
+  pid_t local = installdir.length ? 0 : nivoFindLocalGame(nil);
+  if (local) return local;
   NSString *want = installdir.length
     ? [[NSString stringWithFormat:@"\\steamapps\\common\\%@\\", installdir] lowercaseString]
     : @"\\steamapps\\common\\";
@@ -2118,6 +2486,36 @@ static BOOL nivoShutdownSteam(NSString *wine) {
   return NO;
 }
 
+static NSString *nivoStoreEnvFile(void) { return [nivoSupportDir() stringByAppendingPathComponent:@"active_store.plist"]; }
+
+// Ends every program in the prefix: Steam and the store apps are asked first, so they can save. The caller makes sure
+// that no game is running.
+static BOOL nivoInstallerOpen;   // one that this program started: see nivoRunInstaller
+
+static BOOL nivoStopPrefix(NSString *wine) {
+  if (nivoInstallerOpen) return NO;
+  if (nivoFindSteam(nil) && !nivoShutdownSteam(wine)) return NO;
+  NSMutableDictionary *env = [NSProcessInfo.processInfo.environment mutableCopy];
+  env[@"WINEPREFIX"] = nivoPrefixDir();
+  env[@"WINEDEBUG"] = @"-all";
+  if (nivoFindStoreApp()) {
+    NSTask *t = [[NSTask alloc] init];
+    t.executableURL = [NSURL fileURLWithPath:wine];
+    t.arguments = @[@"wineboot", @"-e"];
+    t.environment = env;
+    t.standardOutput = t.standardError = [NSFileHandle fileHandleWithNullDevice];
+    // GOG Galaxy only hides its window when asked to close, and wineboot would wait for it for minutes.
+    if ([t launchAndReturnError:nil]) for (int i = 0; i < 24 && t.running; i++) usleep(500000);
+  }
+  [NSFileManager.defaultManager removeItemAtPath:nivoStoreEnvFile() error:nil];
+  nivoRunTask([wine.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"wineserver"], @[@"-k"], env, nil);
+  for (int i = 0; i < 40; i++) {
+    if (!nivoFindPrefixProc(^BOOL(NSString *exe) { (void)exe; return YES; }, nil)) { usleep(500000); return YES; }
+    usleep(500000);
+  }
+  return NO;
+}
+
 // Steam draws its window black under Mach9 when its web views render in software, which is what Steam's
 // "Enable GPU accelerated rendering in web views" set to off does (nivovk issue #2). Steam keeps that
 // setting as GPUAccelWebViewsV3 in HKCU\Software\Valve\Steam; turn it back on before Steam starts.
@@ -2180,7 +2578,7 @@ static BOOL nivoReinstallSteam(NSString * __autoreleasing *outErr) {
   env[@"WINEPREFIX"] = nivoPrefixDir();
   env[@"WINEDEBUG"] = @"-all";
   nivoRunTask(wine, @[@"reg", @"delete", @"HKCU\\Software\\Valve\\Steam", @"/f"], env, nil);
-  nivoSetRetinaMode(wine, YES);
+  nivoSetRetinaMode(wine, NO);
   nivoRunTask(wine, @[setup, @"/S"], env, nil);
   if ([fm fileExistsAtPath:[steam stringByAppendingPathComponent:@"steam.exe"]]) return YES;
   if (had) {
@@ -2222,8 +2620,32 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
     return NO;
   }
 
+  // The checks come first: what follows changes the prefix, which a running game would notice.
+  NSDictionary *local = nivoLocalGame(appid);
+  if (nivoIsLocalId(appid)) {
+    if (!local) {
+      if (outErr) *outErr = @"This game is not in NivoVK's list any more.";
+      return NO;
+    }
+    if (![[NSFileManager defaultManager] fileExistsAtPath:local[@"exe"]]) {
+      if (outErr) *outErr = [NSString stringWithFormat:@"%@ is missing. If the game is on an external disk, connect it. If you moved the game, add it again.", local[@"exe"]];
+      return NO;
+    }
+  }
+  BOOL store = nivoIsStoreApp(local);
+  BOOL game = nivoFindGame(@"") != 0;
+  if (game && (local ? !store : appid.length > 0 && nivoFindLocalGame(nil) != 0)) {
+    if (outErr) *outErr = @"Another game is still running. Quit it first, then press Play again.";
+    return NO;
+  }
+  NSString *epic = local[@"epic"], *epicExe = epic ? nivoEpicExe() : nil;
+  if (local) {
+    nivoEnsureDirs();
+    nivoInitPrefixIfNeeded(wine);
+  }
+
   NSString *steamExe = [nivoPrefixDir() stringByAppendingPathComponent:@"drive_c/Program Files (x86)/Steam/steam.exe"];
-  if (![[NSFileManager defaultManager] fileExistsAtPath:steamExe]) {
+  if (!local && ![[NSFileManager defaultManager] fileExistsAtPath:steamExe]) {
     if (appid.length > 0) {
       if (outErr) *outErr = @"Steam is not installed yet — click Install Steam first.";
       return NO;
@@ -2239,8 +2661,19 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
     return NO;
   }
 
-  BOOL retina = (profile[@"retina"] == nil) ? YES : [profile[@"retina"] boolValue];
-  nivoSetRetinaMode(wine, retina);
+  // Steam and the store apps draw faster without Retina, and their text is too small to read with it.
+  BOOL retina = (profile[@"retina"] == nil) ? (appid.length && !store) : [profile[@"retina"] boolValue];
+  if (!(game && !nivoRetinaNeedsRestart(retina))) {
+    if (game) {
+      if (outErr) *outErr = @"A game is still running with another Retina setting. Quit it first, then try again.";
+      return NO;
+    }
+    if (!nivoSetRetinaMode(wine, retina)) {
+      if (outErr) *outErr = nivoInstallerOpen ? @"Finish or close the installer first, then try again."
+                                              : @"Steam or a store app did not close. Quit it, then try again.";
+      return NO;
+    }
+  }
   BOOL useCrossArch = [[profile[@"cpu_emu"] ?: @"fex" lowercaseString] isEqualToString:@"crossarch"];
   nivoSyncCpuEmuInPrefix(wine, useCrossArch);
   nivoSyncControllerFixInPrefix(wine);
@@ -2256,8 +2689,11 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
   BOOL wantD3dMetal = ([gfx isEqualToString:@"d3dmetal"] && nivoHasGptk4D3DMetal() && appid.length > 0);
   nivoSyncD3dMetalSlot(wantD3dMetal);
   if ([gfx isEqualToString:@"auto"] && appid.length > 0) nivoEnsureDxmtWrapper();
+  // Steam passes its rules on to the game, so they name the game. Without Steam only the game and the
+  // programs it starts see them, so they can apply to all of those.
+  NSString *who = local ? @"*" : [@"steam:" stringByAppendingString:appid ?: @""];
   if ([gfx isEqualToString:@"wined3d"] && appid.length > 0) {
-    env[@"WINE_COMPATDB"] = [NSString stringWithFormat:@"exe=steam:%@;dxgi=wined3d;d3d9=wined3d", appid];
+    env[@"WINE_COMPATDB"] = [NSString stringWithFormat:@"exe=%@;dxgi=wined3d;d3d9=wined3d", who];
   } else if (wantD3dMetal) {
     BOOL wantMfx = [profile[@"dlss_hook"] boolValue];
     // D3DMetal.framework is a native macOS framework that reads D3DM_* via Unix getenv(),
@@ -2266,8 +2702,8 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
     env[@"D3DM_MTL4"] = @"1";
     if (wantMfx) env[@"D3DM_ENABLE_METALFX"] = @"1";
     env[@"WINE_COMPATDB"] = wantMfx
-      ? [NSString stringWithFormat:@"exe=steam:%@;dxgi=wined3d;dll_overrides=nvapi64,nvngx,_nvngx=b", appid]
-      : [NSString stringWithFormat:@"exe=steam:%@;dxgi=wined3d;dll_overrides=nvapi64=b", appid];
+      ? [NSString stringWithFormat:@"exe=%@;dxgi=wined3d;dll_overrides=nvapi64,nvngx,_nvngx=b", who]
+      : [NSString stringWithFormat:@"exe=%@;dxgi=wined3d;dll_overrides=nvapi64=b", who];
   }
   env[@"NIVOVK_HOME"] = nivoSupportDir();
   env[@"NIVOVK_LUTS_DIR"] = nivoLutsDir();
@@ -2296,7 +2732,10 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
   if (fsrLib) env[@"MESA_KK_FSR4_LIB"] = fsrLib;
 
   NSString *hud = profile[@"hud"] ?: @"slim";
-  if ([hud isEqualToString:@"slim"]) {
+  if (store || epic) {   // only in the games that the store app starts: see src/winemac/game_name.m
+    for (NSString *k in @[@"MTL_HUD_ENABLED", @"MTL_HUD_ELEMENTS"]) [env removeObjectForKey:k];
+    if (![hud isEqualToString:@"off"]) env[@"NIVOVK_HUD"] = hud;
+  } else if ([hud isEqualToString:@"slim"]) {
     env[@"MTL_HUD_ENABLED"] = @"1";
     env[@"MTL_HUD_ELEMENTS"] = @"fps";
   } else if ([hud isEqualToString:@"full"]) {
@@ -2402,6 +2841,52 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
     }
   }
 
+  nivoBlockEpicOverlay(env);
+  if (local) {
+    env[@"NIVOVK_GAME"] = @"1";   // see nivoEnsureDxmtWrapper
+    nivoAddStoreRules(env);
+    if (wantD3dMetal || [gfx isEqualToString:@"wined3d"])   // the store apps themselves stay on Mach9's DirectX
+      for (size_t i = 0; i < sizeof(kStoreApps) / sizeof(*kStoreApps); i++)
+        nivoAddCompatRule(env, [NSString stringWithFormat:@"exe=%s;dxgi=dxmt", kStoreApps[i].exe]);
+    if (store || epic) {
+      // Like Steam, an open store app hands its own settings to every game it starts.
+      NSMutableDictionary *wanted = [NSMutableDictionary dictionary];
+      for (NSString *k in env) if (nivoIsManagedEnvKey(k)) wanted[k] = env[k];
+      if (nivoFindStoreApp() && ![wanted isEqual:[NSDictionary dictionaryWithContentsOfFile:nivoStoreEnvFile()]]) {
+        if (game) {
+          if (outErr) *outErr = @"A game is still running with other NivoVK settings. Quit it first, then try again.";
+          return NO;
+        }
+        fprintf(stderr, "nivovk: restarting the store app to apply these settings\n");
+        if (!nivoStopPrefix(wine)) {
+          if (outErr) *outErr = nivoInstallerOpen ? @"Finish or close the installer first, then try again."
+                                                  : @"The store app did not close. Quit it, then try again.";
+          return NO;
+        }
+      }
+      [wanted writeToFile:nivoStoreEnvFile() atomically:YES];
+    }
+    [(NSString *)local[@"name"] writeToFile:[nivoSupportDir() stringByAppendingPathComponent:@"active_name"]   // for the panel
+                                 atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    nivoSwitchGamePreset(appid);
+    [gfx writeToFile:[nivoSupportDir() stringByAppendingPathComponent:@"active_backend"]
+          atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    nivoLaunchPanel();
+    nivoStartWineServer(wine);
+    NSTask *g = [[NSTask alloc] init];
+    g.executableURL = [NSURL fileURLWithPath:wine];
+    if (epic) g.arguments = @[nivoPosixToWinePath(epicExe), epic];   // Epic adds the sign-in that its games ask for
+    else g.arguments = [[@[nivoPosixToWinePath(local[@"exe"])] arrayByAddingObjectsFromArray:nivoSplitArgs(local[@"args"])]
+                    arrayByAddingObjectsFromArray:nivoSplitArgs(profile[@"extra_args"] ?: @"")];
+    g.environment = env;
+    if (!epic && [[NSFileManager defaultManager] fileExistsAtPath:local[@"workdir"]])
+      g.currentDirectoryURL = [NSURL fileURLWithPath:local[@"workdir"]];
+    NSError *e = nil;
+    if ([g launchAndReturnError:&e]) return YES;
+    if (outErr) *outErr = e.localizedDescription;
+    return NO;
+  }
+
   NSMutableArray<NSString *> *args = [NSMutableArray arrayWithObject:@"C:\\Program Files (x86)\\Steam\\steam.exe"];
   if (appid.length > 0) {
     [args addObject:@"-applaunch"];
@@ -2443,6 +2928,7 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
     nivoLaunchPanel();
   }
 
+  nivoStartWineServer(wine);
   if (!steamRunning) nivoSteamKeepGpuWebViews(wine);
   NSTask *t = [[NSTask alloc] init];
   t.executableURL = [NSURL fileURLWithPath:wine];
@@ -2476,6 +2962,42 @@ static NSString *nivoInstallDirFor(NSString *appid) {
   for (NSDictionary *g in nivoScanSteamGames())
     if ([g[@"appid"] isEqualToString:appid]) return g[@"installdir"];
   return nil;
+}
+
+// Runs a Windows installer in the prefix and waits until its window is closed.
+static BOOL nivoRunInstaller(NSString *exe, NSString * __autoreleasing *outErr) {
+  NSString *wine = nivoFindWine();
+  if (!wine) {
+    if (outErr) *outErr = @"Mach9 Wine not found. Run `nivovk setup` first.";
+    return NO;
+  }
+  if (!nivoCheckPEDll(exe, NULL)) {
+    if (outErr) *outErr = @"This is not a Windows program. Choose the installer's .exe file.";
+    return NO;
+  }
+  nivoEnsureDirs();
+  nivoInitPrefixIfNeeded(wine);
+  if (!nivoFindGame(@"") && !nivoFindSteam(nil) && !nivoFindStoreApp()) nivoSetRetinaMode(wine, NO);   // readable text
+  if (!nivoFindStoreApp()) [NSFileManager.defaultManager removeItemAtPath:nivoStoreEnvFile() error:nil];   // the installer may start one
+  nivoStartWineServer(wine);
+  NSTask *t = [[NSTask alloc] init];
+  t.executableURL = [NSURL fileURLWithPath:wine];
+  t.arguments = @[nivoPosixToWinePath(exe)];
+  t.currentDirectoryURL = [NSURL fileURLWithPath:exe.stringByDeletingLastPathComponent];
+  NSMutableDictionary *env = [NSProcessInfo.processInfo.environment mutableCopy];
+  env[@"WINEPREFIX"] = nivoPrefixDir();
+  nivoAddStoreRules(env);
+  nivoBlockEpicOverlay(env);   // a store's installer starts the store when it's done
+  t.environment = env;
+  NSError *e = nil;
+  if (![t launchAndReturnError:&e]) {
+    if (outErr) *outErr = e.localizedDescription;
+    return NO;
+  }
+  nivoInstallerOpen = YES;
+  [t waitUntilExit];   // its exit code says little: many installers return one when cancelled
+  nivoInstallerOpen = NO;
+  return YES;
 }
 
 // `nivovk __watch-launch <installdir> <wine> <steam.exe args…>`: until the game is running, re-send the
@@ -2566,8 +3088,8 @@ static int nivoRunDoctor(void) {
   BOOL ngxReady = [[NSFileManager defaultManager] fileExistsAtPath:nivoNgxStampPath()];
   printf("  DLSS stand-in:  %s%s\n", ngxReady ? "installed in prefix (locally signed, NGXPath set)" : "not installed (set on first DLSS-enabled launch)",
          osc ? "" : " — osslsigncode MISSING (brew install osslsigncode)");
-  NSArray *games = nivoScanSteamGames();
-  printf("  Steam games:    %lu detected\n", (unsigned long)games.count);
+  NSArray *games = nivoScanGames();
+  printf("  Games:          %lu detected\n", (unsigned long)games.count);
   for (NSDictionary *g in games) {
     printf("    - [%s] %s\n", [g[@"appid"] UTF8String], [g[@"name"] UTF8String]);
   }
@@ -2686,12 +3208,20 @@ static BOOL nivoRunUpdateNow(BOOL appUpdate, BOOL wineUpdate, NSString * __autor
   return YES;
 }
 
+// Without TZ, Wine can pick another Windows time zone with the same offset today, and some sign-ins
+// are refused over that (Rockstar). Everything started from here inherits it; a TZ already set is kept.
+static void nivoSetTimeZone(void) {
+  NSString *name = NSTimeZone.systemTimeZone.name;
+  if (name.length) setenv("TZ", name.UTF8String, 0);
+}
+
 // --- Lightweight Native Cocoa Launcher Window ---
 
 #import "launcher_ui.h"
 
 int main(int argc, const char *argv[]) {
   @autoreleasepool {
+    nivoSetTimeZone();
     if (argc >= 2) {
       NSString *cmd = @(argv[1]);
       if ([cmd isEqualToString:@"doctor"]) {
@@ -2734,6 +3264,17 @@ int main(int argc, const char *argv[]) {
           fprintf(stderr, "nivovk play: %s\n", err ? err.UTF8String : "failed");
           return 1;
         }
+        return 0;
+      } else if ([cmd isEqualToString:@"add-game"] && argc >= 3) {
+        NSString *exe = [NSURL fileURLWithPath:@(argv[2])].path.stringByStandardizingPath;
+        NSString *why = nivoWhyNotAddable(exe);
+        if (why) { fprintf(stderr, "nivovk add-game: %s\n", why.UTF8String); return 1; }
+        NSString *loose = nivoLooseFolderWarning(exe);
+        if (loose) fprintf(stderr, "nivovk add-game: note: %s\n", loose.UTF8String);
+        NSMutableDictionary *cfg = nivoLoadConfig();
+        NSString *appid = nivoGameIdForExe(exe) ?: nivoAddCustomGame(cfg, argc >= 4 ? @(argv[3]) : nivoNameForExe(exe), exe);
+        nivoSaveConfig(cfg);
+        printf("Start it with: nivovk play %s\n", appid.UTF8String);
         return 0;
       } else if ([cmd isEqualToString:@"build-fsr4"]) {
         if (nivoFsr4IsPrebuiltRoot(nivoFsr4DownloadedRoot())) {
@@ -2814,7 +3355,7 @@ int main(int argc, const char *argv[]) {
         return 0;
       } else if (![cmd isEqualToString:@"ui"]) {
         fprintf(stderr,
-                "Usage: nivovk [ui | setup | doctor | check-update | steam | play <appid> | get-fsr4 | build-fsr4 | get-mako | remove-mako | reinstall-steam | panel | dlss <on|off> | --version]\n");
+                "Usage: nivovk [ui | setup | doctor | check-update | steam | play <id> | add-game <exe> [name] | get-fsr4 | build-fsr4 | get-mako | remove-mako | reinstall-steam | panel | dlss <on|off> | --version]\n");
         return 1;
       }
     }

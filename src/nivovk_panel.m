@@ -240,7 +240,10 @@
   NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"\"name\"\\s+\"([^\"]+)\"" options:0 error:nil];
   NSTextCheckingResult *m = acf ? [re firstMatchInString:acf options:0 range:NSMakeRange(0, acf.length)] : nil;
   if (m) name = [acf substringWithRange:[m rangeAtIndex:1]];
-  lbGame.stringValue = name ?: @"All games";
+  if ([app hasPrefix:@"local-"] || [app hasPrefix:@"gog-"] || [app hasPrefix:@"epic-"] || [app hasPrefix:@"store-"])   // not from Steam: the launcher wrote its name down
+    name = [NSString stringWithContentsOfFile:[activeAppPath.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"active_name"]
+                                     encoding:NSUTF8StringEncoding error:nil];
+  lbGame.stringValue = name.length ? name : @"All games";
   NSImage *icon = nil;
   NSString *dir = [steam stringByAppendingFormat:@"/appcache/librarycache/%@", app];
   if (app.length)

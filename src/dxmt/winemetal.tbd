@@ -1,0 +1,8 @@
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ arm64-macos ]
+install-name:    '@loader_path/../../../aarch64-unix/winemetal.so'
+exports:
+  - targets:     [ arm64-macos ]
+    symbols:     [ ___wine_unix_call_funcs, ___wine_unix_call_wow64_funcs ]
+...

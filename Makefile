@@ -10,12 +10,12 @@ BUILD_DIR = build
 
 .PHONY: all clean install ui-test
 
-all: $(BUILD_DIR)/nivovk $(BUILD_DIR)/nivovk-panel $(BUILD_DIR)/libnivovk_d3dm_mako.dylib $(BUILD_DIR)/libnivovk_winemac.dylib
+all: $(BUILD_DIR)/nivovk $(BUILD_DIR)/nivovk-panel $(BUILD_DIR)/libnivovk_d3dm_mako.dylib $(BUILD_DIR)/libnivovk_winemac.dylib $(BUILD_DIR)/libnivovk_winemetal.dylib $(BUILD_DIR)/libnivovk_loopback.dylib
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-$(BUILD_DIR)/nivovk: src/nivovk_launcher.m src/launcher_ui.h src/nivo_ui_kit.h | $(BUILD_DIR)
+$(BUILD_DIR)/nivovk: src/nivovk_launcher.m src/launcher_ui.h src/store_apps.h src/nivo_ui_kit.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $<
 	codesign --force --sign - $@
 
@@ -31,10 +31,23 @@ $(BUILD_DIR)/libnivovk_d3dm_mako.dylib: src/mako/d3dm_mako_hook.m src/mako/d3dm_
 	codesign --force --sign - $@
 
 # Stands in for Wine's winemac.so, which it loads as winemac-mach9.so beside it (see src/winemac/game_name.m)
-$(BUILD_DIR)/libnivovk_winemac.dylib: src/winemac/game_name.m src/winemac/winemac.tbd | $(BUILD_DIR)
+$(BUILD_DIR)/libnivovk_winemac.dylib: src/winemac/game_name.m src/store_apps.h src/winemac/winemac.tbd | $(BUILD_DIR)
 	$(CC) -fobjc-arc -O2 -Wall -Werror -arch arm64 -mmacosx-version-min=26.0 -dynamiclib \
 		-install_name @rpath/winemac.so -Wl,-rpath,@loader_path \
 		-Wl,-reexport_library,src/winemac/winemac.tbd -framework Cocoa -o $@ src/winemac/game_name.m
+	codesign --force --sign - $@
+
+# Stands in for the winemetal.so link in DXMT's folder (see src/dxmt/winemetal_hook.c)
+$(BUILD_DIR)/libnivovk_winemetal.dylib: src/dxmt/winemetal_hook.c src/store_apps.h src/dxmt/winemetal.tbd | $(BUILD_DIR)
+	$(CC) -O2 -Wall -Werror -arch arm64 -mmacosx-version-min=26.0 -dynamiclib \
+		-install_name @rpath/nivovk-winemetal.so \
+		-Wl,-reexport_library,src/dxmt/winemetal.tbd -o $@ src/dxmt/winemetal_hook.c
+	codesign --force --sign - $@
+
+# Loaded into NivoVK's copy of wineserver (see src/wineserver/loopback.c)
+$(BUILD_DIR)/libnivovk_loopback.dylib: src/wineserver/loopback.c | $(BUILD_DIR)
+	$(CC) -O2 -Wall -Werror -arch arm64 -mmacosx-version-min=26.0 -dynamiclib \
+		-install_name @rpath/libnivovk_loopback.dylib -o $@ $<
 	codesign --force --sign - $@
 
 install: all
@@ -43,6 +56,8 @@ install: all
 	install -m 755 $(BUILD_DIR)/nivovk-panel $(DESTDIR)$(PREFIX)/bin/nivovk-panel
 	install -m 755 $(BUILD_DIR)/libnivovk_d3dm_mako.dylib $(DESTDIR)$(PREFIX)/share/nivovk/lib/libnivovk_d3dm_mako.dylib
 	install -m 755 $(BUILD_DIR)/libnivovk_winemac.dylib $(DESTDIR)$(PREFIX)/share/nivovk/lib/libnivovk_winemac.dylib
+	install -m 755 $(BUILD_DIR)/libnivovk_winemetal.dylib $(DESTDIR)$(PREFIX)/share/nivovk/lib/libnivovk_winemetal.dylib
+	install -m 755 $(BUILD_DIR)/libnivovk_loopback.dylib $(DESTDIR)$(PREFIX)/share/nivovk/lib/libnivovk_loopback.dylib
 	install -m 644 assets/nivovk-icon.png $(DESTDIR)$(PREFIX)/share/nivovk/assets/nivovk-icon.png
 	install -m 644 assets/NivoVK.icns $(DESTDIR)$(PREFIX)/share/nivovk/assets/NivoVK.icns
 	install -m 644 luts/*.cube $(DESTDIR)$(PREFIX)/share/nivovk/luts/
