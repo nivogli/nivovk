@@ -587,6 +587,7 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
 // Looks through the process list off the main thread. Only while the Launcher is in front or a game is
 // starting, so it costs a running game nothing.
 - (void)pollState {
+  [self refreshSubtitle];
   if (setupPending && ![self selectedGame] && nivoSteamInstalled() && nivoFindWine()) [self refreshState];   // also while its installer is in front
   if (!startingAppid && !NSApp.active) return;
   NSArray<NSDictionary *> *list = games;
@@ -930,7 +931,8 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
   NSMutableArray<NSString *> *now = [NSMutableArray array];
   if (updating) [now addObject:@"Updating…"];
   if (gettingWine) [now addObject:@"Downloading Wine…"];
-  if (installing) [now addObject:@"Installer open"];
+  if (nivoGettingMono) [now addObject:@"Getting Wine Mono for Epic…"];
+  else if (installing) [now addObject:@"Installer open"];
   if (importing) [now addObject:[NSString stringWithFormat:@"Importing %@…", importing]];
   if (addonBusy.count && !offerSheet && !settingsWin.visible) [now addObject:@"Installing an add-on…"];
   if (!now.count) {

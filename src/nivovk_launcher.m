@@ -1532,42 +1532,91 @@ static void nivoEnsureDxmtWrapper(void) {
     [fm removeItemAtPath:tmp error:nil];
 }
 
-// Wine on ARM loses the floating-point mode (FPCR: rounding, flush to zero) each time Windows calls back into a program:
-// it packs that register and the status bits (FPSR) into one value, but puts FPSR over FPCR. A status bit can then make
-// tiny numbers read as zero; in 1000xRESIST that left every menu button 0 wide, so none could be clicked. This corrects
-// that one instruction in ntdll.so: bfi x1, x2, #0, #32 -> #32, #32. A Wine without exactly that code is left alone.
-// A new Wine download replaces the file, so this runs at every start.
-static void nivoFixWineFloatMode(void) {
-  static const uint32_t bad[] = {0xd53b4401, 0xd53b4422, 0xb3407c41};   // mrs x1, fpcr; mrs x2, fpsr; bfi x1, x2, #0, #32
-  static const uint32_t good = 0xb3607c41;
-  NSString *lib = [nivoInstalledWineDir() stringByAppendingPathComponent:@"lib/wine/aarch64-unix/ntdll.so"];
-  NSMutableData *d = [NSMutableData dataWithContentsOfFile:lib];
-  NSData *code = [NSData dataWithBytes:bad length:sizeof bad];
-  NSRange at = d ? [d rangeOfData:code options:0 range:NSMakeRange(0, d.length)] : NSMakeRange(NSNotFound, 0);
-  if (at.location == NSNotFound || at.location % 4 ||
-      [d rangeOfData:code options:0 range:NSMakeRange(NSMaxRange(at), d.length - NSMaxRange(at))].location != NSNotFound) return;
-  [d replaceBytesInRange:NSMakeRange(at.location + 8, 4) withBytes:&good];
-  // Written beside it and renamed, so a running Wine keeps the file it started with.
-  NSString *tmp = [lib stringByAppendingFormat:@".new-%d", (int)getpid()];
-  if (![d writeToFile:tmp atomically:NO] ||
-      ![[NSFileManager defaultManager] setAttributes:@{NSFilePosixPermissions: @0755} ofItemAtPath:tmp error:nil] ||
-      nivoRunTask(@"/usr/bin/codesign", @[@"-f", @"-s", @"-", tmp], nil, nil) != 0 ||
-      rename(tmp.fileSystemRepresentation, lib.fileSystemRepresentation) != 0)
-    [[NSFileManager defaultManager] removeItemAtPath:tmp error:nil];
+// Replaces a file in our copy of Wine. It is written beside the old one and renamed, so a running Wine keeps the file
+// it started with.
+static BOOL nivoReplaceWineFile(NSString *path, NSData *d, BOOL sign) {
+  NSString *tmp = [path stringByAppendingFormat:@".new-%d", (int)getpid()];
+  if ([d writeToFile:tmp atomically:NO] &&
+      [[NSFileManager defaultManager] setAttributes:@{NSFilePosixPermissions: @0755} ofItemAtPath:tmp error:nil] &&
+      (!sign || nivoRunTask(@"/usr/bin/codesign", @[@"-f", @"-s", @"-", tmp], nil, nil) == 0) &&
+      rename(tmp.fileSystemRepresentation, path.fileSystemRepresentation) == 0) return YES;
+  [[NSFileManager defaultManager] removeItemAtPath:tmp error:nil];
+  return NO;
 }
 
-// Start NivoVK's copy of Mach9's wineserver, with libnivovk_loopback.dylib in it (src/wineserver/loopback.c says why),
-// just before Wine is started: Wine joins a server that is already running, and always prefers its own file when it
+// Changes 4 bytes of d, `at` bytes into `code`. A file that doesn't have exactly this code once is left alone.
+static BOOL nivoPatchCode(NSMutableData *d, const void *code, size_t len, size_t at, const void *with) {
+  NSData *find = [NSData dataWithBytes:code length:len];
+  NSRange r = [d rangeOfData:find options:0 range:NSMakeRange(0, d.length)];
+  if (r.location == NSNotFound ||
+      [d rangeOfData:find options:0 range:NSMakeRange(NSMaxRange(r), d.length - NSMaxRange(r))].location != NSNotFound) return NO;
+  [d replaceBytesInRange:NSMakeRange(r.location + at, 4) withBytes:with];
+  return YES;
+}
+
+static BOOL nivoInstallingBattleNet;   // its installer starts it when done
+
+static BOOL nivoHasBattleNet(void) {
+  return nivoInstallingBattleNet || [[NSFileManager defaultManager] fileExistsAtPath:[nivoPrefixDir() stringByAppendingPathComponent:@"drive_c/Program Files (x86)/Battle.net"]];
+}
+
+// Corrects two things in Wine's ntdll.so. A new Wine download replaces the file, so this runs at every start.
+// - Wine on ARM loses the floating-point mode (FPCR: rounding, flush to zero) each time Windows calls back into a program:
+//   it packs that register and the status bits (FPSR) into one value, but puts FPSR over FPCR. A status bit can then make
+//   tiny numbers read as zero; in 1000xRESIST that left every menu button 0 wide, so none could be clicked. One
+//   instruction is wrong: bfi x1, x2, #0, #32 -> #32, #32.
+// - Battle.net checks the memory of Windows' own files, which it has changed, and closes unless that reads as plain
+//   writable (PAGE_READWRITE), as it does on Windows. Wine always says PAGE_WRITECOPY, because its table of names has that
+//   for the four kinds of changed memory. Only when Battle.net is there, since every program sees the new answer.
+static void nivoFixWineNtdll(void) {
+  static const uint32_t bad[] = {0xd53b4401, 0xd53b4422, 0xb3407c41};   // mrs x1, fpcr; mrs x2, fpsr; bfi x1, x2, #0, #32
+  static const uint32_t good = 0xb3607c41;
+  static const uint8_t names[] = {1, 2, 4, 4, 0x10, 0x20, 0x40, 0x40, 8, 8, 8, 8, 0x80, 0x80, 0x80, 0x80};   // VIRTUAL_Win32Flags
+  static const uint8_t readWrite[] = {4, 4, 4, 4};
+  NSString *lib = [nivoInstalledWineDir() stringByAppendingPathComponent:@"lib/wine/aarch64-unix/ntdll.so"];
+  NSMutableData *d = [NSMutableData dataWithContentsOfFile:lib];
+  if (!d) return;
+  BOOL changed = nivoPatchCode(d, bad, sizeof bad, 8, &good);
+  if (nivoHasBattleNet() && nivoPatchCode(d, names, sizeof names, 8, readWrite)) changed = YES;
+  if (changed) nivoReplaceWineFile(lib, d, YES);
+}
+
+// A part of Wine that NivoVK builds itself (wine-patches/ says which and why), or nil when there is none for the
+// installed Wine: they only fit the Mach9 release that their folder is named after.
+static NSString *nivoFindWinePart(NSString *name) {
+  NSString *src = [NSString stringWithContentsOfFile:[nivoInstalledWineDir() stringByAppendingPathComponent:@"NIVOVK-SOURCE.txt"]
+                                            encoding:NSUTF8StringEncoding error:nil];
+  NSString *tag = [src componentsSeparatedByString:@"\n"].firstObject;
+  if (!tag.length) return nil;
+  NSString *own = [[[NSBundle mainBundle] executablePath] stringByResolvingSymlinksInPath].stringByDeletingLastPathComponent;
+  for (NSString *dir in @[own, nivoRuntimeDir() ?: own]) {   // build/ while developing
+    NSString *p = [NSString pathWithComponents:@[dir, @"wine", tag, name]];
+    if ([[NSFileManager defaultManager] fileExistsAtPath:p]) return p;
+  }
+  return nil;
+}
+
+// Wine's ncrypt.dll doesn't store named keys, and the Epic Games Launcher keeps its sign-in with one.
+static void nivoSyncNcrypt(void) {
+  NSString *src = nivoFindWinePart(@"ncrypt.dll");
+  NSString *dst = [nivoInstalledWineDir() stringByAppendingPathComponent:@"lib/wine/aarch64-windows/ncrypt.dll"];
+  NSData *ours = src ? [NSData dataWithContentsOfFile:src] : nil, *now = [NSData dataWithContentsOfFile:dst];
+  if (ours && now && ![ours isEqualToData:now]) nivoReplaceWineFile(dst, ours, NO);
+}
+
+// Start NivoVK's own wineserver, or else a copy of Mach9's, with libnivovk_loopback.dylib in it (src/wineserver/loopback.c
+// says why), just before Wine is started: Wine joins a server that is already running, and always prefers its own file when it
 // has to start one. Mach9's file is signed so that it loads no other library, and it is left as it is. Does nothing
 // when a server already runs for this prefix; if anything fails, Wine starts Mach9's server as before.
 static void nivoStartWineServer(NSString *wine) {
   if (![wine hasPrefix:[nivoInstalledWineDir() stringByAppendingString:@"/"]]) return;
-  nivoFixWineFloatMode();
+  nivoFixWineNtdll();
+  nivoSyncNcrypt();
   NSString *lib = nivoFindOwnLib(@"libnivovk_loopback.dylib");
   if (!lib) return;
   NSFileManager *fm = [NSFileManager defaultManager];
   NSString *bin = wine.stringByDeletingLastPathComponent;   // it looks for ../share/wine from its own folder
-  NSString *orig = [bin stringByAppendingPathComponent:@"wineserver"];
+  NSString *orig = nivoFindWinePart(@"wineserver") ?: [bin stringByAppendingPathComponent:@"wineserver"];
   NSString *ours = [bin stringByAppendingPathComponent:@"nivovk-wineserver"];
   NSDate *date = [fm attributesOfItemAtPath:orig error:nil][NSFileModificationDate];
   if (!date) return;
@@ -1589,6 +1638,53 @@ static void nivoStartWineServer(NSString *wine) {
   nivoRunTask(ours, @[], env, nil);   // goes to the background by itself
 }
 
+// --- Wine Mono ---
+// Epic installs no game without its Online Services, whose installer needs .NET. Wine has none of its own: the Wine
+// project's Wine Mono is downloaded from them when Epic is first used, and only accepted if it matches the pinned SHA-256.
+static const struct { const char *arch, *sha; } kMono[] = {
+  {"x86",   "df2dfc1665c2511882e7cabd56eafd0c0a3d94e5a7e86f969277f6c189d418d3"},
+  {"arm64", "b0c47d374efaf22cbff76cb10488ac2d1627b067e085aef7acec573884120e0f"},
+};
+static NSString *const kMonoVersion = @"11.3.0";
+
+static BOOL nivoGettingMono;   // for the window
+
+static BOOL nivoHasMono(void) {
+  return [[NSFileManager defaultManager] fileExistsAtPath:[nivoPrefixDir() stringByAppendingPathComponent:@"drive_c/windows/mono/mono-2.0"]];
+}
+
+// NIVOVK_MONO_DIR (a folder with the same files) skips the download; the SHA-256 check still applies.
+static BOOL nivoEnsureMono(NSString *wine, NSString * __autoreleasing *outErr) {
+  if (nivoHasMono()) return YES;
+  NSFileManager *fm = [NSFileManager defaultManager];
+  const char *local = getenv("NIVOVK_MONO_DIR");
+  NSString *tmp = [nivoSupportDir() stringByAppendingPathComponent:[NSString stringWithFormat:@"runtime/mono-%d", (int)getpid()]];
+  NSMutableArray<NSString *> *files = [NSMutableArray array];
+  NSString *err = nil;
+  nivoGettingMono = YES;
+  fprintf(stderr, "nivovk: getting Wine Mono, which Epic needs to install games (about 170 MB)\n");
+  [fm createDirectoryAtPath:tmp withIntermediateDirectories:YES attributes:nil error:nil];
+  for (size_t i = 0; i < sizeof(kMono) / sizeof(*kMono) && !err; i++) {
+    NSString *name = [NSString stringWithFormat:@"wine-mono-%@-%s.msi", kMonoVersion, kMono[i].arch];
+    NSString *file = [(local && local[0] ? @(local) : tmp) stringByAppendingPathComponent:name];
+    int rc = local && local[0] ? 0 :
+      nivoRunTask(@"/usr/bin/curl", @[@"-fsSL", @"--proto", @"=https", @"--proto-redir", @"=https", @"--retry", @"2", @"-o", file,
+                                      [NSString stringWithFormat:@"https://dl.winehq.org/wine/wine-mono/%@/%@", kMonoVersion, name]], nil, nil);
+    if (rc != 0) err = [NSString stringWithFormat:@"Wine Mono, which Epic needs to install games, could not be downloaded (curl %d). Check the internet connection, then try again.", rc];
+    else if (![nivoSha256File(file) isEqualToString:@(kMono[i].sha)]) err = @"The downloaded Wine Mono does not match the pinned SHA-256. Nothing was installed.";
+    else [files addObject:file];
+  }
+  for (NSString *file in files) {
+    if (err) break;
+    if (nivoRunWine(wine, @[@"msiexec", @"/i", nivoPosixToWinePath(file), @"/qn"]) != 0) err = @"Wine Mono, which Epic needs to install games, could not be installed.";
+  }
+  [fm removeItemAtPath:tmp error:nil];
+  if (!err && !nivoHasMono()) err = @"Wine Mono, which Epic needs to install games, could not be installed.";
+  nivoGettingMono = NO;
+  if (err && outErr) *outErr = err;
+  return !err;
+}
+
 static void nivoAddCompatRule(NSMutableDictionary *env, NSString *rule) {   // one rule per line
   NSString *old = env[@"WINE_COMPATDB"];
   env[@"WINE_COMPATDB"] = old.length ? [old stringByAppendingFormat:@"\n%@", rule] : rule;
@@ -1601,7 +1697,7 @@ static void nivoAddCompatRule(NSMutableDictionary *env, NSString *rule) {   // o
 // - GOG Galaxy crashes in Wine's own C++ runtime as it connects to its background service, and stays at "Launching GOG
 //   Galaxy…". Microsoft's runtime, which Galaxy's installer puts in the prefix, works.
 static void nivoAddStoreRules(NSMutableDictionary *env) {
-  if ([[NSFileManager defaultManager] fileExistsAtPath:[nivoPrefixDir() stringByAppendingPathComponent:@"drive_c/windows/mono/mono-2.0"]])
+  if (nivoHasMono())
     nivoAddCompatRule(env, @"exe=rundll32.exe;dll_overrides=mscoree=b");
   nivoAddCompatRule(env, @"exe=GalaxyClient.exe;dll_overrides=vcruntime140,vcruntime140_1,msvcp140,msvcp140_1,msvcp140_2,"
                          @"msvcp140_atomic_wait,concrt140=n,b");
@@ -2746,6 +2842,8 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
   nivoSyncCpuEmuInPrefix(wine, useCrossArch);
   nivoSyncControllerFixInPrefix(wine);
   nivoSyncGameNames();
+  NSString *why = nil;   // Epic itself works without it, so a failure doesn't stop the start
+  if ((epic || (store && [local[@"exe"] isEqual:nivoEpicExe()])) && !nivoEnsureMono(wine, &why)) fprintf(stderr, "nivovk: %s\n", why.UTF8String);
 
   NSMutableDictionary *env = [NSProcessInfo.processInfo.environment mutableCopy];
   env[@"WINEPREFIX"] = nivoPrefixDir();
@@ -3048,6 +3146,9 @@ static BOOL nivoRunInstaller(NSString *exe, NSString * __autoreleasing *outErr) 
   nivoInitPrefixIfNeeded(wine);
   if (!nivoFindGame(@"") && !nivoFindSteam(nil) && !nivoFindStoreApp()) nivoSetRetinaMode(wine, NO);   // readable text
   if (!nivoFindStoreApp()) [NSFileManager.defaultManager removeItemAtPath:nivoStoreEnvFile() error:nil];   // the installer may start one
+  NSString *name = exe.lastPathComponent.lowercaseString, *why = nil;
+  nivoInstallingBattleNet = [name containsString:@"battle.net"];
+  if (([name hasPrefix:@"epicinstaller"] || [name hasPrefix:@"epicgameslauncher"]) && !nivoEnsureMono(wine, &why)) fprintf(stderr, "nivovk: %s\n", why.UTF8String);
   nivoStartWineServer(wine);
   NSTask *t = [[NSTask alloc] init];
   t.executableURL = [NSURL fileURLWithPath:wine];

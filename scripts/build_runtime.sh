@@ -1,11 +1,12 @@
 #!/bin/bash
-# build_runtime.sh — package the NivoVK runtime tarball (KosmicKrisp driver + Open NivoANE runtime).
+# build_runtime.sh — package the NivoVK runtime tarball (KosmicKrisp driver + Open NivoANE runtime + our parts of Wine).
 # Copyright 2026 Sercan Firat, Nivogli. Apache-2.0.
 #
 #   scripts/build_runtime.sh <kk-build-dir> <tools-dir> [version]
 #
 # <kk-build-dir>   a finished KK build, e.g. builds/KK-base6-fsr4 in the KK checkout
 # <tools-dir>      source of the NR runtime: nr-metal/lib, nr-open, ane-probe
+# build/wine       from scripts/build_wine_parts.sh, run first
 # MESA_SRC         Mesa checkout the KK build came from, for its licenses/ folder
 #                  (default: <tools-dir>/../src/mesa)
 # Output: dist/nivovk-runtime-<version>.tar.gz and its SHA-256 (paste it into the formula).
@@ -50,6 +51,10 @@ xcrun metal -std=metal4.0 -O2 -mmacosx-version-min=$MIN -c "$TOOLS/nr-open/open_
 xcrun metallib "$WORK/open_ane5.air" -o "$R/nr/lib/open_ane5.metallib"
 for f in "$R/nr/lib/"*.dylib "$R/nr/bin/nr_ane5_daemon"; do codesign -f -s - "$f"; done
 
+# --- Wine's server and ncrypt.dll, built from Wine with wine-patches/ ---
+ls "$HERE"/build/wine/*/wineserver "$HERE"/build/wine/*/ncrypt.dll > /dev/null || { echo "run scripts/build_wine_parts.sh first" >&2; exit 1; }
+cp -R "$HERE/build/wine" "$R/wine"
+
 # --- Licences and versions ---
 cp "$HERE/LICENSE" "$R/licenses/NivoVK-Apache-2.0.txt"
 cp "$HERE/NOTICE" "$R/licenses/NivoVK-NOTICE.txt"
@@ -61,6 +66,14 @@ SPDX identifiers for the licence that applies to them. The licence texts from Me
 licenses/ folder are in licenses/mesa/. The exact source commit is in kk/BUILD-INFO.txt.
 EOF
 cp -R "$MESA_SRC/licenses" "$R/licenses/mesa"
+cp "$HERE/wine-patches/COPYING.LIB" "$R/licenses/Wine-LGPL-2.1.txt"
+cat > "$R/licenses/Wine.txt" <<'EOF'
+wine/<Mach9 release>/wineserver and ncrypt.dll are built from Wine (https://github.com/athei/wine, the commit that
+Mach9's Wine was built from) with NivoVK's changes on top. Wine is Copyright 1993-2026 the Wine project authors and
+is free software under the GNU Lesser General Public License, version 2.1 or later; the text is in
+Wine-LGPL-2.1.txt. The exact commit, the changes, and the script that builds both files are in
+https://github.com/nivogli/nivovk, in wine-patches/, src/wineserver/, src/ncrypt/ and scripts/build_wine_parts.sh.
+EOF
 {
   echo "nivovk-runtime $VER"
   echo "built: $(date '+%Y-%m-%d %H:%M:%S %z')  macOS SDK $SDKV  min macOS $MIN"
@@ -68,7 +81,7 @@ cp -R "$MESA_SRC/licenses" "$R/licenses/mesa"
   echo "[kk]"; cat "$R/kk/BUILD-INFO.txt"
   echo
   echo "[sha256]"
-  (cd "$R" && find kk nr -type f | sort | xargs shasum -a 256)
+  (cd "$R" && find kk nr wine -type f | sort | xargs shasum -a 256)
 } > "$R/VERSIONS.txt"
 
 mkdir -p "$HERE/dist"

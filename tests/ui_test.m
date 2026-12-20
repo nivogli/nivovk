@@ -183,6 +183,10 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
   OK(games.count == 3 && !nivoIsCustomGame(nivoLoadConfig(), mine) && !nivoLoadConfig()[@"games"][mine] && [fm fileExistsAtPath:ownExe]);
   [fm removeItemAtPath:[c stringByAppendingPathComponent:@"GOG Games"] error:nil]; [fm removeItemAtPath:[c stringByAppendingPathComponent:@"Games"] error:nil];
   [self refreshGamesSelecting:other automatic:NO]; spinFor(1); OK(games.count == 2 && [[self selectedAppId] isEqual:other]);
+  // The corrections to Wine's ntdll.so: wherever the bytes are, but only when they are there exactly once
+  NSMutableData *one = [NSMutableData dataWithBytes:"xabcdefgh" length:9], *two = [NSMutableData dataWithBytes:"abcdabcd" length:8];
+  OK(nivoPatchCode(one, "abcdefgh", 8, 4, "1234") && !memcmp(one.bytes, "xabcd1234", 9) && !nivoPatchCode(one, "abcdefgh", 8, 4, "1234"));
+  OK(!nivoPatchCode(two, "abcd", 4, 0, "1234") && !memcmp(two.bytes, "abcdabcd", 8));
   // Epic's games and the store apps appear by themselves, each under its own heading
   NSString *items = [c stringByAppendingPathComponent:@"ProgramData/Epic/EpicGamesLauncher/Data/Manifests"];
   for (NSString *f in @[@"Program Files/Epic Games/Launcher/Portal/Binaries/Win64/EpicGamesLauncher.exe", @"Program Files/Epic Games/Quest/Win64/Quest.exe",
@@ -363,11 +367,22 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
   OK([nivoShortcutTarget(@"#!/bin/zsh\nexec \"/a b/nivovk\" ui\n") isEqual:@"/a b/nivovk"] && !nivoShortcutTarget(@"") && !nivoShortcutTarget(@"exec \"\" ui"));
   // Wine's lost floating-point mode: corrected once, in place, only where the code is as expected
   NSString *nt = [nivoInstalledWineDir() stringByAppendingPathComponent:@"lib/wine/aarch64-unix/ntdll.so"];
-  NSData *ntWas = [NSData dataWithContentsOfFile:nt]; nivoFixWineFloatMode(); NSData *ntNow = [NSData dataWithContentsOfFile:nt];
+  NSData *ntWas = [NSData dataWithContentsOfFile:nt]; nivoFixWineNtdll(); NSData *ntNow = [NSData dataWithContentsOfFile:nt];
   const uint32_t fpWord[] = {0xd53b4401, 0xd53b4422, 0xb3607c41};
   OK([ntNow rangeOfData:[NSData dataWithBytes:fpWord length:12] options:0 range:NSMakeRange(0, ntNow.length)].location != NSNotFound && ntWas.length);
   OK(nivoRunTask(@"/usr/bin/codesign", @[@"-v", nt], nil, nil) == 0 && [fm isExecutableFileAtPath:nt]);
-  nivoFixWineFloatMode(); OK([[NSData dataWithContentsOfFile:nt] isEqual:ntNow]);
+  nivoFixWineNtdll(); OK([[NSData dataWithContentsOfFile:nt] isEqual:ntNow]);
+  // The table of memory names is changed only when Battle.net is there
+  const uint8_t wcopy[] = {0x40, 0x40, 8, 8, 8, 8, 0x80, 0x80}, rwrite[] = {0x40, 0x40, 4, 4, 4, 4, 0x80, 0x80};
+  BOOL (^has)(const uint8_t *) = ^BOOL(const uint8_t *b) { NSData *d = [NSData dataWithContentsOfFile:nt];
+    return [d rangeOfData:[NSData dataWithBytes:b length:8] options:0 range:NSMakeRange(0, d.length)].location != NSNotFound; };
+  OK(has(wcopy) && !has(rwrite)); nivoInstallingBattleNet = YES; nivoFixWineNtdll(); nivoInstallingBattleNet = NO; OK(has(rwrite) && !has(wcopy));
+  // NivoVK's own parts of Wine: only for the Wine they were built for (they are in build/ after scripts/build_wine_parts.sh)
+  NSString *from = [nivoInstalledWineDir() stringByAppendingPathComponent:@"NIVOVK-SOURCE.txt"], *fromWas = [NSString stringWithContentsOfFile:from encoding:NSUTF8StringEncoding error:nil];
+  if ([fromWas hasPrefix:@"mach9-v0.8.0"]) { nivoSyncNcrypt(); OK(nivoFindWinePart(@"wineserver") && [[NSData dataWithContentsOfFile:nivoFindWinePart(@"ncrypt.dll")]
+    isEqual:[NSData dataWithContentsOfFile:[nivoInstalledWineDir() stringByAppendingPathComponent:@"lib/wine/aarch64-windows/ncrypt.dll"]]]); }
+  [@"mach9-v0.4.0\n" writeToFile:from atomically:YES encoding:NSUTF8StringEncoding error:nil]; OK(!nivoFindWinePart(@"wineserver"));
+  [fromWas writeToFile:from atomically:YES encoding:NSUTF8StringEncoding error:nil];
   // Games get the Mac's time zone, unless the user set one
   unsetenv("TZ"); nivoSetTimeZone(); OK([NSProcessInfo.processInfo.environment[@"TZ"] isEqual:NSTimeZone.systemTimeZone.name]);
   setenv("TZ", "Asia/Tokyo", 1); nivoSetTimeZone(); OK([NSProcessInfo.processInfo.environment[@"TZ"] isEqual:@"Asia/Tokyo"]); unsetenv("TZ");

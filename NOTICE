@@ -4,6 +4,13 @@ Copyright 2026 Sercan Firat, Nivogli
 Licensed under the Apache License, Version 2.0 (see LICENSE).
 The Open NivoANE v1.0 model and the .cube LUTs are dedicated to the public domain under CC0 1.0.
 
+Wine:
+NivoVK's runtime has two files built from Wine (https://www.winehq.org) with NivoVK's changes: its server (wineserver)
+and ncrypt.dll. They are NOT covered by NivoVK's Apache-2.0 licence but by Wine's, the GNU LGPL 2.1 or later. The changes
+and the script that builds them are in wine-patches/ and scripts/build_wine_parts.sh. NivoVK also downloads the Wine
+project's Wine Mono from dl.winehq.org when the Epic Games Launcher is first used; it has its own licences (mostly MIT
+and LGPL).
+
 Optional third-party frame generation:
 MAKO FG by Eugenio Segala (https://huggingface.co/eugeniosegala/MAKO-FG).
 NivoVK does not bundle MAKO FG, its weights, or its shaders. If enabled by the user,
