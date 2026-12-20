@@ -207,6 +207,36 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
   [fm removeItemAtURL:repo error:nil];
   startNote = @"x"; [self refreshState]; OK(!btnReport.hidden); startNote = nil; [self refreshState]; OK(btnReport.hidden);
   [self reportGame:about]; spinFor(1); shot(win, @"report"); OK(win.attachedSheet); [(NSSavePanel *)win.attachedSheet cancel:nil]; spinFor(1); OK(!win.attachedSheet);
+  // How games run: the list from compat/build.py, and the form NivoVK fills in
+  NSData *list = [@"{\"version\":1,\"games\":[{\"name\":\"\u00dcber Quest\",\"key\":\"uberquest\",\"ids\":[\"steam:77\"],\"reports\":12,\"verdict\":\"good\",\"chips\":{\"M5\":{\"reports\":4,\"verdict\":\"ok\"},\"M3\":{\"reports\":1,\"verdict\":\"good\"}}},{\"name\":3}]}" dataUsingEncoding:NSUTF8StringEncoding];
+  NSArray *cg = nivoCompatGames(list);
+  OK(cg.count == 1 && !nivoCompatGames([@"[]" dataUsingEncoding:NSUTF8StringEncoding]) && !nivoCompatGames([@"<html>" dataUsingEncoding:NSUTF8StringEncoding]) && !nivoCompatGames(nil));
+  OK([nivoCompatKey(@"\u00dcBER  Quest\u2122: II") isEqual:@"uberquesttmii"] && [nivoCompatKey(nil) isEqual:@""]);
+  OK(nivoCompatFor(@{@"appid": @"77", @"name": @"x"}, cg) && nivoCompatFor(@{@"appid": @"local-1", @"name": @"Uber Quest!"}, cg) && !nivoCompatFor(@{@"appid": @"78", @"name": @"y"}, cg) && !nivoCompatFor(@{@"appid": @"local-2", @"name": @"!"}, cg));
+  OK([nivoCompatText(cg[0], @"M5") isEqual:@"Runs well · 12 reports · 4 on M5: Playable with problems"] && [nivoCompatText(cg[0], @"M3") isEqual:@"Runs well · 12 reports · 1 on M3"] && [nivoCompatText(cg[0], @"M1") isEqual:@"Runs well · 12 reports"] && [nivoCompatText(nil, @"M5") isEqual:@"No reports yet"]);
+  OK([nivoChipFamily(@"Apple M5 Pro") isEqual:@"M5"] && !nivoChipFamily(@"Intel Core i7"));
+  OK([nivoCompatId(@{@"appid": @"epic-ab"}) isEqual:@"epic:ab"] && [nivoCompatId(@{@"appid": @"gog-12"}) isEqual:@"gog:12"] && [nivoCompatId(@{@"appid": @"12"}) isEqual:@"steam:12"] && [nivoCompatId(@{@"appid": @"local-x"}) isEqual:@""]);
+  OK([nivoCompatSettings(@{@"retina": @NO, @"dlss_hook": @YES, @"extra_args": @"-secret"}, @"mode=on\nfg=2x\n") isEqual:@"Graphics: Automatic, Retina off, DLSS on, Frame generation"] && [nivoCompatSettings(@{}, @"mode=off\nfg=2x") isEqual:@"Graphics: Automatic, Retina on"]);
+  NSURL *form = nivoCompatFormURL(@{@"appid": @"77", @"name": @"C&A + \u00dcber"}, @{}, @"Doesn't start", @"60+");
+  OK([form.path isEqual:@"/nivogli/nivovk-compat/issues/new"] && ![form.query containsString:@"+"]);
+  if (getenv("FORM_OUT")) [form.absoluteString writeToFile:@(getenv("FORM_OUT")) atomically:YES encoding:NSUTF8StringEncoding error:nil];
+  NSDictionary *cur = [self selectedGame];
+  if (cur) {
+    runningAppid = nil;
+    compat = @[@{@"name": cur[@"name"], @"key": nivoCompatKey(cur[@"name"]), @"ids": @[], @"reports": @3, @"verdict": @"good", @"chips": @{}}];
+    [self refreshRating]; OK(!ratingRow.hidden && !btnRatings.hidden && [lbRating.stringValue isEqual:@"Runs well · 3 reports"]); shot(win, @"rating");
+    [cfg removeObjectForKey:@"compat_asked"];
+    for (int pass = 0; pass < 3; pass++) {   // too short; long enough; only once
+      askAppid = nil; [self notePlaying:cur[@"appid"]]; playedSince = [NSDate dateWithTimeIntervalSinceNow:pass ? -700 : -60];
+      [self notePlaying:cur[@"appid"]]; [self notePlaying:nil]; OK((askAppid != nil) == (pass == 1));
+      if (pass == 1) { [self refreshRating]; OK([lbRating.stringValue isEqual:@"How did it run?"]); }
+    }
+    [self onRate:nil]; spinFor(1); shot(win, @"rate"); OK(win.attachedSheet && !btnRateOK.enabled);
+    NSPopUpButton *pop = nil; NSMutableArray *todo = [NSMutableArray arrayWithObject:win.attachedSheet.contentView];
+    while (todo.count) { NSView *v = todo.lastObject; [todo removeLastObject]; if ([v isKindOfClass:NSPopUpButton.class]) pop = (id)v; [todo addObjectsFromArray:v.subviews]; }
+    OK(pop.numberOfItems == 5); [pop selectItemAtIndex:1]; [self onRatingChosen:pop]; OK(btnRateOK.enabled);
+    [win endSheet:win.attachedSheet returnCode:NSAlertSecondButtonReturn]; spinFor(1); OK(!win.attachedSheet);
+  } else { fails++; fprintf(stderr, "FAIL no game selected for the rating test\n"); }
   // The corrections to Wine's ntdll.so: wherever the bytes are, but only when they are there exactly once
   NSMutableData *one = [NSMutableData dataWithBytes:"xabcdefgh" length:9], *two = [NSMutableData dataWithBytes:"abcdabcd" length:8];
   OK(nivoPatchCode(one, "abcdefgh", 8, 4, "1234") && !memcmp(one.bytes, "xabcd1234", 9) && !nivoPatchCode(one, "abcdefgh", 8, 4, "1234"));

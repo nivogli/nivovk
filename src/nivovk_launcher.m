@@ -2775,6 +2775,7 @@ static NSDictionary *nivoEffectiveProfile(NSDictionary *profile) {
 
 static void nivoPrintDoctor(FILE *o, BOOL listGames);
 #include "report.h"
+#include "compat.h"
 
 static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSString * __autoreleasing *outErr) {
   NSString *wine = nivoFindWine();

@@ -1,0 +1,45 @@
+name: How a game runs
+description: Tell others how a game runs in NivoVK on your Mac.
+title: "Report: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        NivoVK fills in this form: choose **Rate…** next to a game. Check it, then submit. Your GitHub name and this report are public.
+  - type: input
+    id: game
+    attributes: {label: Game}
+    validations: {required: true}
+  - type: input
+    id: ids
+    attributes: {label: Game ID, description: "From NivoVK, for example steam:1203620. Leave it empty if you don't know it."}
+  - type: input
+    id: rating
+    attributes: {label: Rating, description: "One of: Runs well, Playable with problems, Starts but not playable, Doesn't start"}
+    validations: {required: true}
+  - type: input
+    id: chip
+    attributes: {label: Chip, placeholder: Apple M4 Pro}
+    validations: {required: true}
+  - type: input
+    id: memory
+    attributes: {label: Memory, placeholder: 24 GB}
+  - type: input
+    id: macos
+    attributes: {label: macOS, placeholder: "27.2"}
+  - type: input
+    id: nivovk
+    attributes: {label: NivoVK, placeholder: 0.4.6}
+    validations: {required: true}
+  - type: input
+    id: wine
+    attributes: {label: Wine, placeholder: mach9-v0.8.0}
+  - type: input
+    id: settings
+    attributes: {label: Settings}
+  - type: input
+    id: fps
+    attributes: {label: FPS, description: "About how many, and where in the game", placeholder: "60"}
+  - type: textarea
+    id: notes
+    attributes: {label: Notes, description: "What works, what doesn't, and what helped"}

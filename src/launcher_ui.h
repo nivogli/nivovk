@@ -68,6 +68,12 @@ static NSToolbarItemIdentifier const kTbSteam = @"steam", kTbPanel = @"panel", k
   NSView *detailPane, *emptyPane;
   NivoArtView *art;
   NSButton *btnReport;               // after a game did not start
+  NSTextField *lbRating;             // how the game runs for others
+  NSButton *btnRatings, *btnRate, *btnRateOK;
+  NSStackView *ratingRow;
+  NSArray<NSDictionary *> *compat;   // the public list
+  NSString *playedAppid, *askAppid;  // the running game; the one to ask about
+  NSDate *playedSince, *playedLast, *lastPoll;
   NSTextField *lbGame, *lbStatus, *lbEmptyTitle, *lbEmptyText;
   NSProgressIndicator *spin;
   NSButton *btnPlay, *btnEmpty, *btnEmptyImport, *btnEmptyAdd, *btnAdd;
@@ -530,6 +536,7 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
   lbStatus.stringValue = text;
   lbStatus.hidden = !text.length;
   btnReport.hidden = !startNote || text != startNote;
+  [self refreshRating];
   spin.hidden = !busy;
   if (busy) [spin startAnimation:nil]; else [spin stopAnimation:nil];
   btnPlay.enabled = sel && !busy && !runningAppid;
@@ -640,7 +647,9 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
 - (void)pollState {
   [self refreshSubtitle];
   if (setupPending && ![self selectedGame] && nivoSteamInstalled() && nivoFindWine()) [self refreshState];   // also while its installer is in front
-  if (!startingAppid && !NSApp.active) return;
+  // While a game has the screen, look once a minute only: enough to know how long it was played
+  if (!startingAppid && !NSApp.active && (!runningAppid || -lastPoll.timeIntervalSinceNow < 60)) return;
+  lastPoll = NSDate.date;
   NSArray<NSDictionary *> *list = games;
   NSString *starting = launching ? nil : startingAppid;   // nothing to judge until Steam has been asked
   NSDate *since = startingSince;
@@ -657,6 +666,7 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
     BOOL steam = watch && nivoFindSteam(nil) != 0;
     dispatch_async(dispatch_get_main_queue(), ^{
       self->runningAppid = run;
+      [self notePlaying:run];
       if (run || (opened && since == self->startingSince)) { self->startingAppid = nil; self->startNote = nil; }
       else if (starting && since == self->startingSince) [self noteStartOf:starting ended:ended steam:steam];
       [self refreshState];
@@ -665,6 +675,73 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
 }
 
 // A game that Steam closed again, a Steam that went away, or three minutes of nothing: give Play back.
+// ---- How games run --------------------------------------------------------------------------
+
+// After a game was played for ten minutes, its page asks once how it ran. No window, no second time.
+- (void)notePlaying:(NSString *)run {
+  if (run && [run isEqual:playedAppid]) { playedLast = NSDate.date; return; }
+  if (playedAppid && [playedLast timeIntervalSinceDate:playedSince] >= 600 && ![cfg[@"compat_asked"] containsObject:playedAppid]) {
+    askAppid = playedAppid;
+    cfg[@"compat_asked"] = [cfg[@"compat_asked"] ?: @[] arrayByAddingObject:playedAppid];
+    nivoSaveConfig(cfg);
+  }
+  playedAppid = run;
+  playedSince = playedLast = run ? NSDate.date : nil;
+}
+
+- (void)refreshRating {
+  NSDictionary *g = [self selectedGame];
+  ratingRow.hidden = !g || nivoIsStoreApp(g);
+  if (ratingRow.hidden) return;
+  BOOL ask = [askAppid isEqual:g[@"appid"]] && !runningAppid;
+  NSDictionary *entry = nivoCompatFor(g, compat);
+  lbRating.stringValue = ask ? @"How did it run?" : nivoCompatText(entry, nivoChipFamily(nivoSysctl("machdep.cpu.brand_string")));
+  lbRating.toolTip = lbRating.stringValue;   // cut off in a small window
+  lbRating.textColor = ask ? NSColor.labelColor : NSColor.secondaryLabelColor;
+  btnRatings.hidden = !entry || ask;
+  [btnRatings.cell setRepresentedObject:nivoCompatPage(entry).absoluteString];
+}
+
+- (void)loadCompat:(BOOL)fetch {
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    if (fetch) nivoFetchCompat();
+    NSArray *l = nivoCompatGames([NSData dataWithContentsOfFile:nivoCompatFile()]);
+    dispatch_async(dispatch_get_main_queue(), ^{ self->compat = l; [self refreshRating]; });
+  });
+}
+
+- (void)onRatingChosen:(NSPopUpButton *)pop { btnRateOK.enabled = pop.indexOfSelectedItem > 0; }
+
+- (void)onRate:(id)sender {
+  NSDictionary *g = [self gameFor:sender];
+  if (!g || nivoIsStoreApp(g) || win.attachedSheet) return;
+  NSAlert *al = [[NSAlert alloc] init];
+  al.messageText = [NSString stringWithFormat:@"How does %@ run on this Mac?", g[@"name"]];
+  al.informativeText = @"NivoVK opens a form on GitHub, filled in with your Mac's chip and memory, the versions and the game's settings. "
+    @"Nothing is sent until you submit it there. It needs a free GitHub account, and your name there and the report are public.";
+  btnRateOK = [al addButtonWithTitle:@"Open GitHub"];
+  btnRateOK.enabled = NO;
+  [al addButtonWithTitle:@"Cancel"];
+  NSPopUpButton *pop = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 32, 260, 26) pullsDown:NO];
+  [pop addItemsWithTitles:[@[@"Choose…"] arrayByAddingObjectsFromArray:nivoRatings()]];
+  pop.target = self;
+  pop.action = @selector(onRatingChosen:);
+  pop.accessibilityLabel = @"Rating";
+  NSTextField *fps = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 260, 24)];
+  fps.placeholderString = @"FPS, if you know (optional)";
+  fps.accessibilityLabel = @"FPS";
+  NSView *box = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 260, 60)];
+  box.subviews = @[pop, fps];
+  al.accessoryView = box;
+  NSDictionary *p = [nivoGameProfile(cfg, g[@"appid"]) copy];
+  [al beginSheetModalForWindow:win completionHandler:^(NSModalResponse r) {
+    if (r != NSAlertFirstButtonReturn || pop.indexOfSelectedItem < 1) return;
+    if ([self->askAppid isEqual:g[@"appid"]]) self->askAppid = nil;
+    [self refreshRating];
+    [NSWorkspace.sharedWorkspace openURL:nivoCompatFormURL(g, p, pop.titleOfSelectedItem, fps.stringValue)];
+  }];
+}
+
 - (void)noteStartOf:(NSString *)appid ended:(BOOL)ended steam:(BOOL)steam {
   if (!startingAppid) return;
   if (steam) steamSeen = NSDate.date;
@@ -695,6 +772,7 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
   startingAppid = appid;
   startingSince = NSDate.date;
   startNote = nil;
+  askAppid = nil;
   steamLogStart = nivoFileSize(nivoSteamProcessLog());
   [self refreshState];
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -1496,7 +1574,7 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
 
     NSView *general = [self groupWithRows:@[
       [self rowTitle:[NSString stringWithFormat:@"NivoVK %@", kNivoVKVersion] caption:capUpdate control:btnUpdate],
-      [self rowTitle:@"Check for updates daily" caption:nuiCaption(@"Asks GitHub for the newest version. Sends nothing about you.") control:swAutoUpdate],
+      [self rowTitle:@"Check for updates daily" caption:nuiCaption(@"Asks GitHub for the newest version and the list of how games run. Sends nothing about you.") control:swAutoUpdate],
       [self rowTitle:@"NivoVK's files" caption:nuiCaption(@"Steam, games, presets and LUTs.") control:show],
       [self rowTitle:@"Steam" caption:nuiCaption(@"If Steam's window stays black or Steam won't start. Keeps your games and their settings.")
              control:[NSButton buttonWithTitle:@"Reinstall…" target:self action:@selector(onReinstallSteam:)]],
@@ -1707,6 +1785,15 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   btnReport.action = @selector(onReport:);
   btnReport.image = nil;
   btnReport.toolTip = @"Save a report about this and open a GitHub issue";
+  lbRating = nuiLabel(@"", 11, NSFontWeightRegular, NSColor.secondaryLabelColor);
+  lbRating.lineBreakMode = NSLineBreakByTruncatingTail;
+  [lbRating setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+  btnRatings = [self linkTitle:@"See reports" url:kCompatPageUrl];
+  btnRate = [self linkTitle:@"Rate…" url:nil];
+  btnRate.action = @selector(onRate:);
+  btnRate.image = nil;
+  btnRate.toolTip = @"Tell others how this game runs on your Mac";
+  ratingRow = nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 6, @[lbRating, btnRatings, btnRate]);
   btnPlay = [NSButton buttonWithTitle:@"Play" target:self action:@selector(onPlayGame:)];
   btnPlay.image = nuiSymbol(@"play.fill", nil);
   btnPlay.imagePosition = NSImageLeading;
@@ -1716,7 +1803,7 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   NSView *gap = [[NSView alloc] init];
   [gap setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
   NSStackView *names = nuiStack(NSUserInterfaceLayoutOrientationVertical, 2,
-    @[lbGame, nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 6, @[spin, lbStatus, btnReport])]);
+    @[lbGame, nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 6, @[spin, lbStatus, btnReport]), ratingRow]);
   NSStackView *head = nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 12, @[names, gap, btnPlay]);
 
   // Display
@@ -1887,7 +1974,8 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   [self performSelector:@selector(offerAddons) withObject:nil afterDelay:0.4];   // once the window is on screen
 
   BOOL autoCheck = cfg[@"auto_check_updates"] == nil || [cfg[@"auto_check_updates"] boolValue];
-  if (autoCheck && NSDate.date.timeIntervalSince1970 - [cfg[@"last_update_check"] doubleValue] >= 86400.0) [self checkForUpdates:NO];
+  if (autoCheck && NSDate.date.timeIntervalSince1970 - [cfg[@"last_update_check"] doubleValue] >= 86400.0) { [self checkForUpdates:NO]; [self loadCompat:YES]; }
+  else [self loadCompat:autoCheck && ![NSFileManager.defaultManager fileExistsAtPath:nivoCompatFile()]];
 }
 
 // A download that finished in Steam shows up when the user comes back, without a refresh button.
