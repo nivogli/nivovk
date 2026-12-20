@@ -722,6 +722,8 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
     NSString *gfx = nivoGameProfile(cfg, run)[@"gfx_backend"] ?: @"auto";
     if ([gfx isEqualToString:@"wined3d"]) now[@"route"] = @"wined3d";
     else if ([gfx isEqualToString:@"mach9_kk"]) now[@"route"] = @"kosmickrisp";
+    else if ([gfx isEqualToString:@"auto"] && playedSince && [NSDate.date timeIntervalSinceDate:playedSince] >= 5.0)
+      now[@"route"] = @"kosmickrisp";
   }
   NSDictionary *all = [cfg[@"last_run"] isKindOfClass:NSDictionary.class] ? cfg[@"last_run"] : @{};
   NSDictionary *prev = [all[run] isKindOfClass:NSDictionary.class] ? all[run] : nil;
