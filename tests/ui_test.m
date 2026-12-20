@@ -520,6 +520,19 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
     [fm removeItemAtPath:[nivoSupportDir() stringByAppendingFormat:@"/presets/%@.txt", gid] error:nil];
   if (ctrlWas) [ctrlWas writeToFile:nivoCtrlPath() atomically:YES encoding:NSUTF8StringEncoding error:nil];
   if (actWas) [actWas writeToFile:actPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+  // Graphics menu labels are plain-English and pre-launch scan detects DX12 + DLSS files
+  OK([[popGfx itemAtIndex:0].title containsString:@"Vulkan"] && [[popGfx itemAtIndex:0].title containsString:@"11/12"]);
+  OK([[popGfx itemAtIndex:2].title containsString:@"Legacy"] && [[popGfx itemAtIndex:3].title containsString:@"Fallback"]);
+  NSString *probeDir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"nivovk-probe-test"];
+  [fm removeItemAtPath:probeDir error:nil];
+  [fm createDirectoryAtPath:[probeDir stringByAppendingPathComponent:@"Binaries"] withIntermediateDirectories:YES attributes:nil error:nil];
+  [@"" writeToFile:[probeDir stringByAppendingPathComponent:@"Binaries/D3D12Core.dll"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+  [@"" writeToFile:[probeDir stringByAppendingPathComponent:@"Binaries/nvngx_dlss.dll"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+  NSDictionary *pr = nivoProbeGameFiles(probeDir);
+  OK([pr[@"dx12"] boolValue] && [pr[@"dlss"] boolValue] && ![pr[@"vulkan"] boolValue]);
+  NSDictionary *preTip = [self suggestedTipFor:@{@"appid": @"local-pre-test", @"name": @"PreTest", @"dir": probeDir}];
+  OK([preTip[@"id"] isEqual:@"pre_dx12_d3dmetal"] && [preTip[@"text"] containsString:@"Detected from game files"]);
+  [fm removeItemAtPath:probeDir error:nil];
   // Wine's lost floating-point mode: corrected once, in place, only where the code is as expected
   NSString *nt = [nivoInstalledWineDir() stringByAppendingPathComponent:@"lib/wine/aarch64-unix/ntdll.so"];
   NSData *ntWas = [NSData dataWithContentsOfFile:nt]; nivoFixWineNtdll(); NSData *ntNow = [NSData dataWithContentsOfFile:nt];

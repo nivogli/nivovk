@@ -482,6 +482,7 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   NSInteger gi = popGfx.indexOfSelectedItem;
   BOOL stock = (gi == 3);
   [popGfx itemAtIndex:1].enabled = nivoHasGptk4D3DMetal();
+  [popGfx itemAtIndex:1].title = nivoHasGptk4D3DMetal() ? @"DirectX 12 — D3DMetal 4" : @"DirectX 12 — D3DMetal 4 (not installed)";
   [popCpu itemAtIndex:1].enabled = nivoHasGptk4CrossArch();
   swHdr.enabled = swDlss.enabled = popCompiler.enabled = !stock;
   swMako.enabled = !stock;
@@ -490,10 +491,10 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   btnGetMako.title = oldMako ? @"Update…" : @"Get…";
   btnGetMako.accessibilityLabel = oldMako ? @"Update MAKO FG" : @"Get MAKO FG";
   NSString *gfx[] = {
-    @"Best choice for most games. Vulkan and DirectX 12 use NivoVK's own driver.",
-    @"Apple's DirectX 12 and 11 from your Game Porting Toolkit. Good for heavy Unreal Engine 5 games.",
-    @"For older DirectX 9, 10 and 11 games that show glitches.",
-    @"For troubleshooting. HDR, DLSS, MAKO and the panel's effects are off.",
+    @"Default for Vulkan, DirectX 11, and DirectX 12 using NivoVK's drivers.",
+    @"Apple's DirectX 12 and 11 driver from Game Porting Toolkit 4. Often best for heavy DX12 games.",
+    @"Legacy fallback for older DirectX 9/10/11 games. Disables NivoVK panel features.",
+    @"Troubleshooting fallback using Mach9's unmodified Vulkan driver. Disables NivoVK panel features.",
   };
   capGfx.stringValue = gfx[MAX(0, MIN(3, gi))];
   capCpu.stringValue = nivoHasGptk4CrossArch()
@@ -742,27 +743,73 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
 }
 
 // One actionable suggestion after the first launch, never applied without clicking Apply.
+// Fast, bounded, read-only scan of a game folder before first launch to spot DLSS / DX12 / Vulkan files.
+static NSDictionary *nivoProbeGameFiles(NSString *gameDir) {
+  if (!gameDir.length) return @{};
+  static NSMutableDictionary<NSString *, NSDictionary *> *cache;
+  if (!cache) cache = [NSMutableDictionary dictionary];
+  if (cache[gameDir]) return cache[gameDir];
+  NSFileManager *fm = NSFileManager.defaultManager;
+  BOOL isDir = NO;
+  if (![fm fileExistsAtPath:gameDir isDirectory:&isDir] || !isDir) return @{};
+  BOOL dlss = NO, dx12 = NO, vk = NO;
+  NSDirectoryEnumerator<NSURL *> *en = [fm enumeratorAtURL:[NSURL fileURLWithPath:gameDir]
+                                includingPropertiesForKeys:@[NSURLIsDirectoryKey]
+                                                   options:NSDirectoryEnumerationSkipsHiddenFiles | NSDirectoryEnumerationSkipsPackageDescendants
+                                              errorHandler:nil];
+  int seen = 0;
+  for (NSURL *u in en) {
+    if (++seen > 500) break;
+    if (en.level > 4) { [en skipDescendants]; continue; }
+    NSString *name = u.lastPathComponent.lowercaseString;
+    if ([name isEqualToString:@"nvngx_dlss.dll"] || [name isEqualToString:@"sl.dlss.dll"] || [name isEqualToString:@"sl.interposer.dll"]) dlss = YES;
+    else if ([name isEqualToString:@"d3d12.dll"] || [name isEqualToString:@"d3d12core.dll"]) dx12 = YES;
+    else if ([name isEqualToString:@"vulkan-1.dll"]) vk = YES;
+    if (dlss && dx12 && vk) break;
+  }
+  NSDictionary *res = @{@"dlss": @(dlss), @"dx12": @(dx12), @"vulkan": @(vk)};
+  cache[gameDir] = res;
+  return res;
+}
+
 - (NSDictionary *)suggestedTipFor:(NSDictionary *)g {
   if (!g || nivoIsStoreApp(g)) return nil;
   NSString *appid = g[@"appid"];
-  NSDictionary *all = [cfg[@"last_run"] isKindOfClass:NSDictionary.class] ? cfg[@"last_run"] : nil;
-  NSDictionary *l = [all[appid] isKindOfClass:NSDictionary.class] ? all[appid] : nil;
-  if (!l) return nil;
   NSDictionary *disAll = [cfg[@"dismissed_tips"] isKindOfClass:NSDictionary.class] ? cfg[@"dismissed_tips"] : nil;
   NSArray *dis = [disAll[appid] isKindOfClass:NSArray.class] ? disAll[appid] : @[];
   NSDictionary *p = nivoGameProfile(cfg, appid);
   NSString *gfx = p[@"gfx_backend"] ?: @"auto";
+  BOOL dlssOn = [p[@"dlss_hook"] boolValue];
+
+  NSDictionary *all = [cfg[@"last_run"] isKindOfClass:NSDictionary.class] ? cfg[@"last_run"] : nil;
+  NSDictionary *l = [all[appid] isKindOfClass:NSDictionary.class] ? all[appid] : nil;
+  if (!l) {
+    NSDictionary *probe = nivoProbeGameFiles(g[@"dir"]);
+    if ([probe[@"dx12"] boolValue] && ![probe[@"vulkan"] boolValue] && [gfx isEqualToString:@"auto"] && ![dis containsObject:@"pre_dx12_d3dmetal"]) {
+      if (nivoHasGptk4D3DMetal())
+        return @{@"id": @"pre_dx12_d3dmetal", @"action": @"gfx", @"value": @"d3dmetal", @"apply": @"Apply",
+                 @"text": @"Detected from game files: this game may use DirectX 12. Try DirectX 12 — D3DMetal 4."};
+      return @{@"id": @"pre_dx12_d3dmetal", @"action": @"settings", @"apply": @"Open Settings",
+               @"text": @"Detected from game files: this game may use DirectX 12. Add Game Porting Toolkit 4 in Settings for D3DMetal 4."};
+    }
+    if ([probe[@"dlss"] boolValue] && !dlssOn && ![dis containsObject:@"pre_dlss"]) {
+      return @{@"id": @"pre_dlss", @"action": @"dlss_on", @"apply": @"Apply",
+               @"text": @"Detected from game files: this game may support DLSS. Turn on DLSS upscaling to use MetalFX, FSR 4, or NivoFG."};
+    }
+    return nil;
+  }
   NSString *api = [l[@"api"] isKindOfClass:NSString.class] ? l[@"api"] : @"";
   NSString *route = [l[@"route"] isKindOfClass:NSString.class] ? l[@"route"] : @"";
   NSString *up = [l[@"upscale"] isKindOfClass:NSString.class] ? l[@"upscale"] : @"";
   BOOL retinaOn = (p[@"retina"] == nil || [p[@"retina"] boolValue]);
-  BOOL dlssOn = [p[@"dlss_hook"] boolValue];
   BOOL makoOn = [p[@"mako_fg"] boolValue];
   int playS = [l[@"play_s"] intValue], fps = [l[@"fps"] intValue];
 
   if ([l[@"start_failed"] boolValue] && ![dis containsObject:@"start_failed"]) {
     NSString *alt = [gfx isEqualToString:@"auto"] ? (nivoHasGptk4D3DMetal() ? @"d3dmetal" : @"wined3d") : @"auto";
-    NSString *altName = [alt isEqualToString:@"d3dmetal"] ? @"D3DMetal 4" : [alt isEqualToString:@"wined3d"] ? @"WineD3D" : @"Automatic";
+    NSString *altName = [alt isEqualToString:@"d3dmetal"] ? @"DirectX 12 — D3DMetal 4"
+                      : [alt isEqualToString:@"wined3d"] ? @"DirectX 9 / Legacy (WineD3D)"
+                      : @"Vulkan & DirectX 11/12 (Default)";
     return @{@"id": @"start_failed", @"action": @"gfx", @"value": alt, @"apply": @"Apply",
              @"text": [NSString stringWithFormat:@"This game didn't start last time. Try switching Graphics to %@ (takes effect next launch).", altName]};
   }
@@ -2131,7 +2178,7 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   swMako.accessibilityLabel = @"MAKO frame generation";
 
   // Compatibility
-  popGfx = [self makePopup:@[@"Automatic", @"D3DMetal 4", @"WineD3D", @"Mach9's own driver"]];
+  popGfx = [self makePopup:@[@"Vulkan & DirectX 11/12 (Default)", @"DirectX 12 — D3DMetal 4", @"DirectX 9 / Legacy (WineD3D)", @"Stock Vulkan (Fallback)"]];
   popCompiler = [self makePopup:@[@"Standard (MSL)", @"Fast (AIR)"]];
   popCpu = [self makePopup:@[@"FEX", @"CrossArch"]];
   capGfx = nuiCaption(@"");
