@@ -320,8 +320,16 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
   OK([[[listRows subarrayWithRange:NSMakeRange(4, 2)] valueForKey:@"appid"] isEqual:(@[@"store-epic", @"epic-abc123"])] && [[self selectedAppId] isEqual:@"epic-abc123"] && swRetina.state);
   OK(![self tableView:tblGames shouldSelectRow:3] && [self tableView:tblGames isGroupRow:3] && ![self gameAtRow:3] && ![self canDo:@selector(onRemoveGame:)]);
   shot(win, @"launcher-groups");
-  [self refreshGamesSelecting:@"store-gog" automatic:NO]; spinFor(1); OK(!swRetina.state && btnPlay.enabled && gPerf.hidden && gCompat.hidden);   // Retina is off in a store app until the user turns it on
+  [self refreshGamesSelecting:@"store-gog" automatic:NO]; spinFor(1); OK(!swRetina.state && btnPlay.enabled && gPerf.hidden && gCompat.hidden && !gStore.hidden);   // Retina is off in a store app until the user turns it on
   shot(win, @"launcher-store-app");
+  // Uninstalling GOG with deleteGames=NO removes GalaxyClient.exe but preserves GOG Galaxy/Games/
+  NSString *gogGamesKeep = [c stringByAppendingPathComponent:@"Program Files (x86)/GOG Galaxy/Games/KeepMe/game.exe"];
+  [fm createDirectoryAtPath:gogGamesKeep.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+  [@"" writeToFile:gogGamesKeep atomically:YES encoding:NSUTF8StringEncoding error:nil];
+  OK(nivoUninstallStore(@"store-gog", NO, nil));
+  OK(![fm fileExistsAtPath:[c stringByAppendingPathComponent:@"Program Files (x86)/GOG Galaxy/GalaxyClient.exe"]] && [fm fileExistsAtPath:gogGamesKeep]);
+  OK(nivoUninstallStore(@"store-gog", YES, nil));
+  OK(![fm fileExistsAtPath:gogGamesKeep]);
   [self profile][@"retina"] = @YES; [self showSelectedGame]; OK(swRetina.state); [[self profile] removeObjectForKey:@"retina"];
   OK(nivo_is_store_app("C:\\Program Files (x86)\\GOG Galaxy\\GalaxyClient Helper.exe") && nivo_is_store_app("\"C:\\x\\epicwebhelper.EXE\" --type=gpu") && nivo_is_store_app("upc.exe"));
   OK(nivo_is_store_app("C:\\Program Files\\Rockstar Games\\Launcher\\Launcher.exe") && !nivo_is_store_app("C:\\Games\\X\\Launcher.exe") && !nivo_is_store_app("C:\\GOG Galaxy\\Games\\a.exe") && !nivo_is_store_app(NULL));

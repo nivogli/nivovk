@@ -3335,6 +3335,55 @@ static NSString *nivoGetStoreInstaller(int kind, NSString * __autoreleasing *out
   return nil;
 }
 
+// Safely removes a store client (store-epic, store-gog, store-battlenet) inside the prefix.
+// Only deletes installed games when deleteGames is YES (and only paths inside drive_c).
+static BOOL nivoUninstallStore(NSString *appid, BOOL deleteGames, NSString * __autoreleasing *outErr) {
+  if (![appid hasPrefix:@"store-"]) return NO;
+  NSFileManager *fm = [NSFileManager defaultManager];
+  NSString *c = [[nivoPrefixDir() stringByAppendingPathComponent:@"drive_c"] stringByResolvingSymlinksInPath];
+  NSString *cPrefix = [c stringByAppendingString:@"/"];
+  if ([appid isEqualToString:@"store-epic"]) {
+    if (deleteGames) {
+      for (NSDictionary *g in nivoScanEpicGames()) {
+        NSString *d = [g[@"dir"] stringByResolvingSymlinksInPath];
+        if (d.length && [d hasPrefix:cPrefix]) [fm removeItemAtPath:d error:nil];
+      }
+      [fm removeItemAtPath:[c stringByAppendingPathComponent:@"ProgramData/Epic/EpicGamesLauncher/Data/Manifests"] error:nil];
+    }
+    for (NSString *rel in @[@"Program Files/Epic Games/Launcher", @"Program Files (x86)/Epic Games/Launcher",
+                            @"Program Files (x86)/Epic Games/Epic Online Services"])
+      [fm removeItemAtPath:[c stringByAppendingPathComponent:rel] error:nil];
+    for (NSString *parent in @[@"Program Files/Epic Games", @"Program Files (x86)/Epic Games"]) {
+      NSString *p = [c stringByAppendingPathComponent:parent];
+      NSArray *rest = [fm contentsOfDirectoryAtPath:p error:nil];
+      if (rest && rest.count == 0) [fm removeItemAtPath:p error:nil];
+    }
+    return YES;
+  }
+  if ([appid isEqualToString:@"store-gog"]) {
+    for (NSString *rel in @[@"Program Files (x86)/GOG Galaxy", @"Program Files/GOG Galaxy"]) {
+      NSString *p = [c stringByAppendingPathComponent:rel];
+      if (deleteGames) {
+        [fm removeItemAtPath:p error:nil];
+      } else {
+        for (NSString *item in [fm contentsOfDirectoryAtPath:p error:nil]) {
+          if ([item.lowercaseString isEqualToString:@"games"]) continue;   // preserve installed GOG games
+          [fm removeItemAtPath:[p stringByAppendingPathComponent:item] error:nil];
+        }
+      }
+    }
+    if (deleteGames) [fm removeItemAtPath:[c stringByAppendingPathComponent:@"GOG Games"] error:nil];
+    return YES;
+  }
+  if ([appid isEqualToString:@"store-battlenet"]) {
+    for (NSString *rel in @[@"Program Files (x86)/Battle.net", @"Program Files/Battle.net"])
+      [fm removeItemAtPath:[c stringByAppendingPathComponent:rel] error:nil];
+    return YES;
+  }
+  if (outErr) *outErr = @"Unknown store app.";
+  return NO;
+}
+
 // Runs a Windows installer in the prefix and waits until its window is closed.
 static BOOL nivoRunInstaller(NSString *exe, NSString * __autoreleasing *outErr) {
   NSString *wine = nivoFindWine();

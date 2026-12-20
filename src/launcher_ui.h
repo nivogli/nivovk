@@ -95,8 +95,8 @@ static NSToolbarItemIdentifier const kTbSteam = @"steam", kTbPanel = @"panel", k
   NSPopUpButton *popGfx, *popCompiler, *popCpu;
   NSString *shownAppid;   // the game whose options are on screen; the table's selection changes first
   NSTextField *tfArgs, *lbArgsNote, *capGfx, *capCpu, *capCompiler, *capDlss, *capMako;
-  NSView *gDisplay, *gPerf, *gCompat;
-  NSTextField *secPerf, *secCompat;
+  NSView *gDisplay, *gPerf, *gCompat, *gStore;
+  NSTextField *secPerf, *secCompat, *secStore;
   NSStackView *tipRows;
   NSTextField *lbTipHead;
   NSArray<NSDictionary *> *activeTips;
@@ -445,6 +445,7 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   if ([dispStack isKindOfClass:NSStackView.class])
     for (NSUInteger i = 1; i < dispStack.arrangedSubviews.count; i++) dispStack.arrangedSubviews[i].hidden = isStore;
   secPerf.hidden = gPerf.hidden = secCompat.hidden = gCompat.hidden = isStore;
+  secStore.hidden = gStore.hidden = !isStore;
   NSImage *hero = [heroes objectForKey:shownAppid];
   if (!hero) {
     NSString *path = nivoSteamArtPath(shownAppid, @"library_hero.jpg") ?: nivoSteamArtPath(shownAppid, @"library_header.jpg");
@@ -1364,6 +1365,55 @@ static int nivoSavedFpsCapFor(NSString *appid) {
 - (void)onGetEpic:(id)sender { (void)sender; [self getStore:kStoreEpic]; }
 - (void)onGetGog:(id)sender { (void)sender; [self getStore:kStoreGog]; }
 - (void)onGetBattleNet:(id)sender { (void)sender; [self getStore:kStoreBattleNet]; }
+
+- (void)onReinstallStore:(id)sender {
+  (void)sender;
+  NSString *appid = [self selectedAppId];
+  if ([appid isEqualToString:@"store-epic"]) [self getStore:kStoreEpic];
+  else if ([appid isEqualToString:@"store-gog"]) [self getStore:kStoreGog];
+  else if ([appid isEqualToString:@"store-battlenet"]) [self getStore:kStoreBattleNet];
+}
+
+- (void)onUninstallStore:(id)sender {
+  (void)sender;
+  NSDictionary *g = [self selectedGame];
+  NSString *appid = g[@"appid"];
+  if (!g || !nivoIsStoreApp(g) || win.attachedSheet) return;
+  if (runningAppid || launching || installing || updating) {
+    [self showError:@"Close any running game or installer first." title:@"NivoVK is busy" in:win];
+    return;
+  }
+  NSString *name = g[@"name"] ?: @"this store";
+  BOOL hasGamesOpt = ([appid isEqualToString:@"store-epic"] || [appid isEqualToString:@"store-gog"]);
+  NSAlert *al = [[NSAlert alloc] init];
+  al.alertStyle = NSAlertStyleWarning;
+  al.messageText = [NSString stringWithFormat:@"Uninstall %@?", name];
+  al.informativeText = hasGamesOpt
+    ? [NSString stringWithFormat:@"Removes %@ from NivoVK. Your installed games stay unless you check the box below.", name]
+    : [NSString stringWithFormat:@"Removes %@ from NivoVK. Games installed in other folders stay untouched.", name];
+  NSButton *delCheck = nil;
+  if (hasGamesOpt) {
+    delCheck = [NSButton checkboxWithTitle:[NSString stringWithFormat:@"Also delete games installed in %@", name] target:nil action:nil];
+    delCheck.state = NSControlStateValueOff;   // safe default: keep games
+    al.accessoryView = delCheck;
+  }
+  NSButton *bUninst = [al addButtonWithTitle:@"Uninstall"];
+  bUninst.hasDestructiveAction = YES;
+  [al addButtonWithTitle:@"Cancel"];
+  [al beginSheetModalForWindow:win completionHandler:^(NSModalResponse r) {
+    if (r != NSAlertFirstButtonReturn) return;
+    BOOL delGames = (delCheck && delCheck.state == NSControlStateValueOn);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      if (!nivoFindGame(@"")) nivoQuitWine(NULL);
+      NSString *err = nil;
+      BOOL ok = nivoUninstallStore(appid, delGames, &err);
+      dispatch_async(dispatch_get_main_queue(), ^{
+        [self refreshGamesSelecting:nil automatic:NO];
+        if (!ok && err) [self showError:err title:[NSString stringWithFormat:@"Could not uninstall %@", name] in:self->win];
+      });
+    });
+  }];
+}
 
 - (void)getStore:(int)kind {
   if (![self canDo:@selector(onRunInstaller:)] || win.attachedSheet) return;
@@ -2422,9 +2472,18 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
 
   secPerf = nuiLabel(@"Performance", 13, NSFontWeightSemibold, nil);
   secCompat = nuiLabel(@"Compatibility", 13, NSFontWeightSemibold, nil);
+  secStore = nuiLabel(@"Store", 13, NSFontWeightSemibold, nil);
+  NSButton *btnReinstStore = [NSButton buttonWithTitle:@"Reinstall…" target:self action:@selector(onReinstallStore:)];
+  NSButton *btnUninstStore = [NSButton buttonWithTitle:@"Uninstall…" target:self action:@selector(onUninstallStore:)];
+  gStore = [self groupWithRows:@[
+    [self rowTitle:@"Reinstall" caption:nuiCaption(@"Downloads the newest installer and repairs this store app. Your games stay untouched.") control:btnReinstStore],
+    [self rowTitle:@"Uninstall" caption:nuiCaption(@"Removes this store app from NivoVK. You can choose whether to keep or delete its games.") control:btnUninstStore],
+  ]];
+  secStore.hidden = gStore.hidden = YES;
   NSStackView *s = nuiStack(NSUserInterfaceLayoutOrientationVertical, 8, @[
     art, head, tipBox,
     nuiLabel(@"Display", 13, NSFontWeightSemibold, nil), gDisplay,
+    secStore, gStore,
     secPerf, gPerf,
     secCompat, gCompat,
   ]);
