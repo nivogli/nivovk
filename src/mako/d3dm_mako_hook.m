@@ -12,6 +12,8 @@
  * KosmicKrisp Vulkan MAKO FG). Zero Apple binaries are linked or bundled.
  */
 
+#include <mach/kern_return.h>
+#include <mach/mach_time.h>
 #include <stdatomic.h>
 #import <Cocoa/Cocoa.h>
 #import <Metal/MTL4CommandAllocator.h>
@@ -401,41 +403,141 @@ static double display_refresh_period_s(void) {
  * proxy and presenter as MAKO, so *out_mako below is "MAKO or NivoFG". */
 static bool g_want_warp = false;
 static _Atomic uint64_t g_last_upscale_ns = 0;
+static _Atomic int g_fps_cap = 0;
+
+static mach_timebase_info_data_t d3dm_timebase(void) {
+  static mach_timebase_info_data_t tb;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{ mach_timebase_info(&tb); });
+  return tb;
+}
+
+static void d3dm_wait_until_ticks(uint64_t target) {
+  while (mach_wait_until(target) == KERN_ABORTED && mach_absolute_time() < target) {}
+}
+
+struct d3dm_fps_pacer {
+  void *layer_key;
+  uint64_t deadline_ticks;
+  int last_cap;
+};
+static pthread_mutex_t g_pacer_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct d3dm_fps_pacer g_pacers[D3DM_MAX_LAYERS];
+static _Atomic bool g_pacer_any_active = false;
+
+static void d3dm_fps_cap_wait(CAMetalLayer *layer, int cap) {
+  if (cap <= 0) {
+    if (!atomic_load_explicit(&g_pacer_any_active, memory_order_relaxed)) return;
+    pthread_mutex_lock(&g_pacer_mu);
+    void *key = (__bridge void *)layer;
+    bool any = false;
+    for (int i = 0; i < D3DM_MAX_LAYERS; i++) {
+      if (g_pacers[i].layer_key == key) {
+        g_pacers[i].deadline_ticks = 0;
+        g_pacers[i].last_cap = 0;
+      }
+      if (g_pacers[i].deadline_ticks != 0) any = true;
+    }
+    atomic_store_explicit(&g_pacer_any_active, any, memory_order_relaxed);
+    pthread_mutex_unlock(&g_pacer_mu);
+    return;
+  }
+
+  mach_timebase_info_data_t tb = d3dm_timebase();
+  if (tb.numer == 0 || tb.denom == 0) return;
+  uint64_t period_ticks = (uint64_t)(((__uint128_t)1000000000ull * tb.denom) /
+                                     ((__uint128_t)(uint32_t)cap * tb.numer));
+  if (period_ticks == 0) return;
+
+  void *key = (__bridge void *)layer;
+  uint64_t now = mach_absolute_time();
+  uint64_t target = 0;
+
+  pthread_mutex_lock(&g_pacer_mu);
+  int slot = -1, free_slot = -1;
+  for (int i = 0; i < D3DM_MAX_LAYERS; i++) {
+    if (g_pacers[i].layer_key == key) { slot = i; break; }
+    if (free_slot < 0 && g_pacers[i].layer_key == NULL) free_slot = i;
+  }
+  if (slot < 0) slot = (free_slot >= 0) ? free_slot : 0;
+  struct d3dm_fps_pacer *p = &g_pacers[slot];
+  if (p->layer_key != key || p->last_cap != cap || p->deadline_ticks == 0) {
+    p->layer_key = key;
+    p->last_cap = cap;
+    p->deadline_ticks = now + period_ticks;
+    atomic_store_explicit(&g_pacer_any_active, true, memory_order_relaxed);
+    pthread_mutex_unlock(&g_pacer_mu);
+    return;
+  }
+  target = p->deadline_ticks;
+  pthread_mutex_unlock(&g_pacer_mu);
+
+  if (now < target) d3dm_wait_until_ticks(target);
+
+  uint64_t now_after = mach_absolute_time();
+  pthread_mutex_lock(&g_pacer_mu);
+  if (g_pacers[slot].layer_key == key && g_pacers[slot].last_cap == cap) {
+    if (now_after <= target + period_ticks / 4)
+      g_pacers[slot].deadline_ticks = target + period_ticks;
+    else
+      g_pacers[slot].deadline_ticks = now_after + period_ticks;
+  }
+  pthread_mutex_unlock(&g_pacer_mu);
+}
 
 static void d3dm_poll_ctrl_flags(bool *out_mako, bool *out_nr, bool *out_fsr4) {
-  static bool c_mako = false, c_nr = false, c_fsr4 = false;
+  static pthread_mutex_t ctrl_mu = PTHREAD_MUTEX_INITIALIZER;
+  static _Atomic bool c_mako = false, c_nr = false, c_fsr4 = false;
   static uint64_t last_ns = 0;
   uint64_t t = now_ns();
+  if (pthread_mutex_trylock(&ctrl_mu) != 0) {
+    if (out_mako) *out_mako = atomic_load_explicit(&c_mako, memory_order_relaxed);
+    if (out_nr) *out_nr = atomic_load_explicit(&c_nr, memory_order_relaxed);
+    if (out_fsr4) *out_fsr4 = atomic_load_explicit(&c_fsr4, memory_order_relaxed);
+    return;
+  }
   if (last_ns > 0 && (t - last_ns) < 500000000ull) {
-    if (out_mako) *out_mako = c_mako;
-    if (out_nr) *out_nr = c_nr;
-    if (out_fsr4) *out_fsr4 = c_fsr4;
+    bool m = atomic_load_explicit(&c_mako, memory_order_relaxed);
+    bool n = atomic_load_explicit(&c_nr, memory_order_relaxed);
+    bool f = atomic_load_explicit(&c_fsr4, memory_order_relaxed);
+    pthread_mutex_unlock(&ctrl_mu);
+    if (out_mako) *out_mako = m;
+    if (out_nr) *out_nr = n;
+    if (out_fsr4) *out_fsr4 = f;
     return;
   }
   last_ns = t;
   const char *p = getenv("MESA_KK_NR_CTRL");
   if (!p || !p[0]) {
-    c_mako = mtl_mako_enabled();
+    bool m = mtl_mako_enabled();
+    atomic_store_explicit(&c_mako, m, memory_order_relaxed);
     g_want_warp = false;
     d3dm_fgw_set_active(false);
-    c_nr = false;
-    c_fsr4 = false;
-    if (out_mako) *out_mako = c_mako;
-    if (out_nr) *out_nr = c_nr;
-    if (out_fsr4) *out_fsr4 = c_fsr4;
+    atomic_store_explicit(&c_nr, false, memory_order_relaxed);
+    atomic_store_explicit(&c_fsr4, false, memory_order_relaxed);
+    atomic_store_explicit(&g_fps_cap, 0, memory_order_relaxed);
+    pthread_mutex_unlock(&ctrl_mu);
+    if (out_mako) *out_mako = m;
+    if (out_nr) *out_nr = false;
+    if (out_fsr4) *out_fsr4 = false;
     return;
   }
   FILE *fp = fopen(p, "r");
   if (!fp) {
-    c_mako = false; c_nr = false; c_fsr4 = false;
+    atomic_store_explicit(&c_mako, false, memory_order_relaxed);
+    atomic_store_explicit(&c_nr, false, memory_order_relaxed);
+    atomic_store_explicit(&c_fsr4, false, memory_order_relaxed);
     g_want_warp = false;
     d3dm_fgw_set_active(false);
+    atomic_store_explicit(&g_fps_cap, 0, memory_order_relaxed);
+    pthread_mutex_unlock(&ctrl_mu);
     if (out_mako) *out_mako = false;
     if (out_nr) *out_nr = false;
     if (out_fsr4) *out_fsr4 = false;
     return;
   }
   bool fg_on = false, eng_mako = false, eng_warp = false, ane_on = false, color_mod = false, want_fsr4 = false;
+  int fps_cap = 0;
   char line[256];
   while (fgets(line, sizeof(line), fp)) {
     char *eq = strchr(line, '=');
@@ -451,23 +553,32 @@ static void d3dm_poll_ctrl_flags(bool *out_mako, bool *out_nr, bool *out_fsr4) {
     }
     else if (strcmp(line, "mode") == 0) ane_on = (strcmp(v, "on") == 0);
     else if (strcmp(line, "upscaler") == 0) want_fsr4 = (strcmp(v, "fsr4") == 0);
+    else if (strcmp(line, "fps_cap") == 0) {
+      int fv = atoi(v);
+      fps_cap = (fv > 0) ? (fv > 1000 ? 1000 : fv) : 0;
+    }
     else if (strcmp(line, "lut") == 0 && strcmp(v, "off") != 0 && v[0] != '\0') color_mod = true;
     else if ((strcmp(line, "sat") == 0 || strcmp(line, "contrast") == 0) && fabs(atof(v) - 1.0) > 0.01) color_mod = true;
     else if (strcmp(line, "detail") == 0 && fabs(atof(v) - 1.0) > 0.01) color_mod = true;
   }
   fclose(fp);
+  atomic_store_explicit(&g_fps_cap, fps_cap, memory_order_relaxed);
   g_want_warp = mtl_mako_enabled() && fg_on && eng_warp;
   d3dm_fgw_set_active(g_want_warp);
-  c_mako = mtl_mako_enabled() && fg_on && (eng_mako || eng_warp);
+  bool m = mtl_mako_enabled() && fg_on && (eng_mako || eng_warp);
   const char *nrLib = getenv("MESA_KK_NR_LIB");
   const char *nrDir = getenv("MESA_KK_NR_DIR");
-  c_nr = (nrLib && nrLib[0] && nrDir && nrDir[0]) && (ane_on || color_mod);
+  bool n = (nrLib && nrLib[0] && nrDir && nrDir[0]) && (ane_on || color_mod);
   const char *fsrEnv = getenv("MESA_KK_FSR4");
   const char *fsrRoot = getenv("FSR4_ROOT");
-  c_fsr4 = want_fsr4 && fsrEnv && fsrEnv[0] && strcmp(fsrEnv, "0") != 0 && fsrRoot && fsrRoot[0];
-  if (out_mako) *out_mako = c_mako;
-  if (out_nr) *out_nr = c_nr;
-  if (out_fsr4) *out_fsr4 = c_fsr4;
+  bool f = want_fsr4 && fsrEnv && fsrEnv[0] && strcmp(fsrEnv, "0") != 0 && fsrRoot && fsrRoot[0];
+  atomic_store_explicit(&c_mako, m, memory_order_relaxed);
+  atomic_store_explicit(&c_nr, n, memory_order_relaxed);
+  atomic_store_explicit(&c_fsr4, f, memory_order_relaxed);
+  pthread_mutex_unlock(&ctrl_mu);
+  if (out_mako) *out_mako = m;
+  if (out_nr) *out_nr = n;
+  if (out_fsr4) *out_fsr4 = f;
 }
 
 static void d3dm_fsr4_ensure_loaded(void) {
@@ -981,11 +1092,9 @@ static id<CAMetalDrawable> hook_layer_next_drawable(CAMetalLayer *self, SEL _cmd
   }
   bool want_mako = false, want_nr = false;
   d3dm_poll_ctrl_flags(&want_mako, &want_nr, NULL);
-  if (!want_mako && !want_nr) {
-    return ((id<CAMetalDrawable> (*)(id, SEL))g_orig_layer_next_drawable)(self, _cmd);
-  }
+  int fps_cap = atomic_load_explicit(&g_fps_cap, memory_order_relaxed);
   /* When loaded via DXMT (Auto backend), never double-hook a Vulkan game that already
-   * runs KosmicKrisp's native MAKO FG / Open NivoANE hook. */
+   * runs KosmicKrisp's native MAKO FG / Open NivoANE / real FPS cap hook. */
   const char *dxmt = getenv("NIVOVK_DXMT_HOOK");
   if (dxmt && dxmt[0] && d3dm_kosmickrisp_loaded()) {
     return ((id<CAMetalDrawable> (*)(id, SEL))g_orig_layer_next_drawable)(self, _cmd);
@@ -995,6 +1104,13 @@ static id<CAMetalDrawable> hook_layer_next_drawable(CAMetalLayer *self, SEL _cmd
   uint32_t w = (uint32_t)sz.width;
   uint32_t h = (uint32_t)sz.height;
   if (w < 320 || h < 200) {
+    return ((id<CAMetalDrawable> (*)(id, SEL))g_orig_layer_next_drawable)(self, _cmd);
+  }
+
+  /* Real FPS cap runs before FG multiplies frames and even when NivoANE/FG are both off. */
+  if (!d3dm_kosmickrisp_loaded()) d3dm_fps_cap_wait(self, fps_cap);
+
+  if (!want_mako && !want_nr) {
     return ((id<CAMetalDrawable> (*)(id, SEL))g_orig_layer_next_drawable)(self, _cmd);
   }
 
@@ -1263,7 +1379,9 @@ void nivovk_d3dm_mako_init(void) {
   const char *probeEnv = getenv("NIVOVK_FG_PROBE");
   const char *capEnv = getenv("NIVOVK_FG_CAPTURE");
   bool probe = (probeEnv && probeEnv[0] && strcmp(probeEnv, "0") != 0) || (capEnv && capEnv[0]);
-  if (!mtl_mako_enabled() && !nrAvail && !fsrAvail && !probe) return;
+  const char *ctrlEnv = getenv("MESA_KK_NR_CTRL");
+  bool ctrlAvail = (ctrlEnv && ctrlEnv[0]);
+  if (!mtl_mako_enabled() && !nrAvail && !fsrAvail && !probe && !ctrlAvail) return;
   pthread_mutex_lock(&g_mu);
   if (g_hooked) {
     pthread_mutex_unlock(&g_mu);

@@ -1780,6 +1780,12 @@ static void nivoBlockEpicOverlay(NSMutableDictionary *env) {
   env[@"WINEDLLOVERRIDES"] = old.length ? [old stringByAppendingFormat:@";%@", rule] : rule;
 }
 
+static NSString *const kDefaultCtrlPreset =
+  @"mode=on\nmodel=open-ane6\nupscaler=metalfx\nfsr_model=lite\nfg_engine=metalfx\nfg=off\n"
+  @"mako_factor=2\nmako_flow=1.00\nmako_period=1\nfps_cap=0\nfg_slow=100\nplacement=post\n"
+  @"strength=1.00\nvx_tone=1.00\nvx_gi=1.00\nvx_spec=1.00\n"
+  @"sat=1.00\ncontrast=1.00\ndetail=1.00\nlut=off\nlut_str=0.00\n";
+
 static void nivoSwitchGamePreset(NSString *appid) {
   if (!appid.length) return;
   NSFileManager *fm = [NSFileManager defaultManager];
@@ -1800,6 +1806,9 @@ static void nivoSwitchGamePreset(NSString *appid) {
   if ([fm fileExistsAtPath:nextSrc]) {
     NSData *saved = [NSData dataWithContentsOfFile:nextSrc];
     if (saved.length > 0) [saved writeToFile:ctrlPath atomically:YES];
+  } else if (![prevApp isEqualToString:appid]) {
+    // A brand-new game starts from clean defaults instead of inheriting the previous game's panel settings.
+    [kDefaultCtrlPreset writeToFile:ctrlPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
   }
   [appid writeToFile:activePath atomically:YES encoding:NSUTF8StringEncoding error:nil];
 }
@@ -3002,9 +3011,9 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
   if (nrLib && modelDir) {
     env[@"MESA_KK_NR_GENERIC"] = @"1";
     env[@"MESA_KK_NR_PAPER_X100"] = @"100";
-    NSString *d3dmHook = nivoFindD3dmMakoLib();
-    if (d3dmHook) env[@"NIVOVK_D3DM_MAKO_LIB"] = d3dmHook;
   }
+  NSString *d3dmHook = nivoFindD3dmMakoLib();
+  if (d3dmHook) env[@"NIVOVK_D3DM_MAKO_LIB"] = d3dmHook;
   NSString *fsrLib = nivoFindFsr4Lib();
   if (!fsrLib && [nivoLoadFsr4Meta()[@"source"] isEqualToString:@"download"] && [nivoFindFsr4Root() isEqual:nivoFsr4LegacyRoot()]) {
     NSString *bmsg = nil;

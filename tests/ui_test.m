@@ -504,6 +504,22 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
   OK(!nivoShouldFetchCompat(@{@"last_compat_check": @100000.0}, NO, 100500.0));
   OK(nivoShouldFetchCompat(@{@"last_compat_check": @100000.0}, NO, 186401.0));
   OK(!nivoShouldFetchCompat(@{@"auto_check_updates": @NO}, NO, 200000.0));
+  // Brand-new games start from clean defaults instead of inheriting the previous game's ctrl.txt
+  NSString *ctrlWas = [NSString stringWithContentsOfFile:nivoCtrlPath() encoding:NSUTF8StringEncoding error:nil];
+  NSString *actPath = [nivoSupportDir() stringByAppendingPathComponent:@"active_appid"];
+  NSString *actWas = [NSString stringWithContentsOfFile:actPath encoding:NSUTF8StringEncoding error:nil];
+  [@"game-a-test" writeToFile:actPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+  [@"mode=off\nfg=on\nfps_cap=60\n" writeToFile:nivoCtrlPath() atomically:YES encoding:NSUTF8StringEncoding error:nil];
+  nivoSwitchGamePreset(@"game-b-brandnew");
+  NSString *bCtrl = [NSString stringWithContentsOfFile:nivoCtrlPath() encoding:NSUTF8StringEncoding error:nil];
+  OK([bCtrl containsString:@"fps_cap=0\n"] && [bCtrl containsString:@"fg=off\n"] && [bCtrl containsString:@"mode=on\n"]);
+  nivoSwitchGamePreset(@"game-a-test");
+  NSString *aCtrl = [NSString stringWithContentsOfFile:nivoCtrlPath() encoding:NSUTF8StringEncoding error:nil];
+  OK([aCtrl containsString:@"fps_cap=60\n"] && [aCtrl containsString:@"fg=on\n"] && [aCtrl containsString:@"mode=off\n"]);
+  for (NSString *gid in @[@"game-a-test", @"game-b-brandnew"])
+    [fm removeItemAtPath:[nivoSupportDir() stringByAppendingFormat:@"/presets/%@.txt", gid] error:nil];
+  if (ctrlWas) [ctrlWas writeToFile:nivoCtrlPath() atomically:YES encoding:NSUTF8StringEncoding error:nil];
+  if (actWas) [actWas writeToFile:actPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
   // Wine's lost floating-point mode: corrected once, in place, only where the code is as expected
   NSString *nt = [nivoInstalledWineDir() stringByAppendingPathComponent:@"lib/wine/aarch64-unix/ntdll.so"];
   NSData *ntWas = [NSData dataWithContentsOfFile:nt]; nivoFixWineNtdll(); NSData *ntNow = [NSData dataWithContentsOfFile:nt];

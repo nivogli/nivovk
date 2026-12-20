@@ -150,9 +150,27 @@ Native macOS app that follows your light or dark appearance, plus a CLI (`nivovk
 Small floating window that stays above the game, shows which game it controls, and hides options that don't apply. Double-click a slider to reset it.
 - **Upscaler:** `MetalFX` | `FSR 4`, with a choice of four FSR 4 models
 - **Frame gen:** `Off` | `MetalFX 2×` | **`MAKO`** | **`NivoFG 2×`** *(NivoVK's own; Vulkan games, and DX12 games on D3DMetal 4 with DLSS on)* *(MAKO with `Frames` `2×`/`4×`, `Motion detail` `50%`/`80%`/`100%` and `Mode` `Quality`/`Balanced`/`Performance`/`Extra Performance`; default `2× · 100% · Quality`)*
+- **Real FPS cap:** `Off` | `30` | `40` | `45` | `60` | `90` | `120` — caps *real* rendered frames per second before frame generation (so `60` with 2× frame gen locks cleanly to 120 displayed FPS on a 120 Hz ProMotion screen)
 - **Open NivoANE v1.0:** on/off + `Strength`, `Tone`, `Shading` (GI and AO), `Highlights` (specular). It runs **100% on the idle Apple Neural Engine** at near-zero GPU cost ([read how it works & how to build on it →](docs/OPEN_NIVOANE_ARCHITECTURE.md))
 - **Picture:** `Saturation`, `Contrast`, `Detail`
 - **LUTs (`.cube`):** picker, `LUT strength` and a button that opens `~/Library/Application Support/NivoVK/luts/`
+
+## Feature Compatibility Matrix
+
+*(In NivoVK, **MetalFX FG** and **MetalFX Frame Interpolation** are the same Apple `MTLFXFrameInterpolator` path, shown as **MetalFX 2×** in the Control Panel.)*
+
+| Feature | Vulkan (`Auto` / KK) | DX12 (`Auto` / KK) | DX12 (`D3DMetal 4`) | DX11 (`Auto` DXMT / `D3DMetal 4`) | DX9 / `WineD3D` / `Mach9 Stock KK` | DLSS Requirement | Add-on Needed |
+|---|---|---|---|---|---|---|---|
+| **Open NivoANE v1.0** | Yes | Yes | Yes | Yes | No | Not needed (works on or off) | Built-in |
+| **MAKO FG (2× / 4×)** | Yes | Yes | Yes | Yes | No | Not needed (works on or off) | MAKO FG + Launcher toggle ON |
+| **Real FPS Cap** | Yes | Yes | Yes | Yes | No | Not needed (works on or off) | Built-in |
+| **MetalFX Upscaling** | Yes | Yes | Yes | No | No | **DLSS Hook ON + in-game DLSS ON** | Built-in |
+| **FSR 4 (5.1.3)** | Yes | Yes | Yes | No | No | **DLSS Hook ON + in-game DLSS ON** | FSR 4 |
+| **MetalFX 2× (Frame Interp)** | Yes | Yes | No *(use NivoFG or MAKO)* | No | No | **DLSS Hook ON + in-game DLSS ON** | Built-in |
+| **NivoFG 2×** | Yes | Yes | Yes *(needs Launcher MAKO toggle ON)* | No | No | **DLSS Hook ON + in-game DLSS ON** | Built-in *(GPTK 4 for D3DMetal)* |
+
+- **No DLSS in the game?** **Open NivoANE**, **MAKO FG**, and **Real FPS Cap** still work.
+- **Mach9 Stock KK** or **WineD3D** disables NivoVK's live panel controls.
 
 ## How the DLSS option works
 With **DLSS upscaling** turned on, the game's DLSS calls are answered by NivoVK's own open-source NGX stand-in (`dlss/ngxcore/ngxcore.c`), which hands the frame to MetalFX or FSR 4. No NVIDIA software is used or shipped.

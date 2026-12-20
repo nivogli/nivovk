@@ -35,7 +35,7 @@
 
 @interface NivoPanelController : NSObject <NSApplicationDelegate, NSWindowDelegate> {
   NSPanel *win;
-  NSStackView *stack, *rowFsrModel, *rowsMako, *rowsAne, *rowLutStr, *rowFgWhy, *rowAneWhy;
+  NSStackView *stack, *rowFsrModel, *rowsMako, *rowFpsCap, *rowsAne, *rowLutStr, *rowFgWhy, *rowAneWhy;
   NSTextField *lbGame;
   NSImageView *ivGame;
   NSButton *btnReset, *btnResetAne;
@@ -52,7 +52,7 @@
 
   NSButton *btnPin;
   NSSegmentedControl *segUpscaler, *segMakoFactor, *segMakoFlow;
-  NSPopUpButton *popFsrModel, *popFg, *popMakoPeriod;
+  NSPopUpButton *popFsrModel, *popFg, *popMakoPeriod, *popFpsCap;
   NSSwitch *swAne;
   NSSlider *slStr, *slTone, *slGi, *slSpec;
   NSSlider *slSat, *slCon, *slDet;
@@ -74,6 +74,7 @@
 // In the order of popFsrModel; the names that libnivovk_fsr4.dylib reads from ctrl.txt.
 static NSString *const kFsrModels[4] = {@"lite-rg", @"lite", @"full-rg", @"full"};
 enum { kFsrLite = 1 };
+static const int kFpsCaps[7] = {0, 30, 40, 45, 60, 90, 120};
 
 @implementation NivoPanelController
 
@@ -205,12 +206,13 @@ enum { kFsrLite = 1 };
   // Only Mach9 Stock KK swaps out NivoVK's KosmicKrisp; D3DMetal 4 / WineD3D only override DirectX,
   // so Vulkan games (and dual-API games running Vulkan) still use NivoVK KosmicKrisp live controls.
   BOOL kkActive = ![activeBackend isEqualToString:@"mach9_kk"];
-  for (NSControl *c in @[segUpscaler, popFsrModel, popFg, segMakoFactor, segMakoFlow, popMakoPeriod, swAne, popLut, slStr, slTone, slGi,
+  for (NSControl *c in @[segUpscaler, popFsrModel, popFg, segMakoFactor, segMakoFlow, popMakoPeriod, popFpsCap, swAne, popLut, slStr, slTone, slGi,
                          slSpec, slSat, slCon, slDet, slLutStr, btnReset, btnResetAne]) c.enabled = kkActive;
   [segUpscaler setEnabled:kkActive && hasFsr4 forSegment:1];
 
   rowFsrModel.hidden = !(hasFsrModels && segUpscaler.selectedSegment == 1);
   rowsMako.hidden = !(popFg.indexOfSelectedItem == 2 && hasMako);
+  rowFpsCap.hidden = [activeApp hasPrefix:@"store-"];
   rowsAne.hidden = btnResetAne.hidden = (swAne.state != NSControlStateValueOn);
   if (!btnResetAne.hidden)
     btnResetAne.hidden = slStr.doubleValue == 1.0 && slTone.doubleValue == 1.0 && slGi.doubleValue == 1.0 && slSpec.doubleValue == 1.0;
@@ -256,6 +258,7 @@ enum { kFsrLite = 1 };
     for (NSString *f in [NSFileManager.defaultManager contentsOfDirectoryAtPath:dir error:nil])
       if (f.length == 44 && [f hasSuffix:@".jpg"]) icon = [[NSImage alloc] initWithContentsOfFile:[dir stringByAppendingPathComponent:f]];
   ivGame.image = icon ?: nuiSymbol(@"gamecontroller", nil);
+  [self updateLabels];
 }
 
 - (void)loadBackendIfChanged {
@@ -305,6 +308,7 @@ enum { kFsrLite = 1 };
   loading = YES;
 
   [popFsrModel selectItemAtIndex:kFsrLite];   // a file from before the model choice: what the driver uses then
+  [popFpsCap selectItemAtIndex:0];
   BOOL fgOn = NO;
   NSString *fgEngVal = @"metalfx";
   for (NSString *raw in [txt componentsSeparatedByString:@"\n"]) {
@@ -327,6 +331,10 @@ enum { kFsrLite = 1 };
       segMakoFlow.selectedSegment = (fv < 0.65) ? 0 : ((fv < 0.90) ? 1 : 2);
     }
     else if ([k isEqualToString:@"mako_period"]) [popMakoPeriod selectItemAtIndex:MIN(3, MAX(0, val.intValue - 1))];
+    else if ([k isEqualToString:@"fps_cap"]) {
+      int fv = val.intValue;
+      for (NSInteger i = 0; i < 7; i++) if (kFpsCaps[i] == fv) [popFpsCap selectItemAtIndex:i];
+    }
     else if ([k isEqualToString:@"strength"]) slStr.doubleValue = MIN(1.0, MAX(0.0, val.doubleValue));
     else if ([k isEqualToString:@"vx_tone"])  slTone.doubleValue = MIN(1.5, MAX(0.0, val.doubleValue));
     else if ([k isEqualToString:@"vx_gi"])    slGi.doubleValue = MIN(1.5, MAX(0.0, val.doubleValue));
@@ -367,6 +375,8 @@ enum { kFsrLite = 1 };
   double mflow = (segMakoFlow.selectedSegment >= 0 && segMakoFlow.selectedSegment < 3) ? kMakoFlows[segMakoFlow.selectedSegment] : 0.50;
   int mfactor = (segMakoFactor.selectedSegment == 1) ? 4 : 2;
   int mperiod = (int)(popMakoPeriod.indexOfSelectedItem + 1);
+  NSInteger fi = popFpsCap.indexOfSelectedItem;
+  int fpsCap = (fi >= 0 && fi < 7) ? kFpsCaps[fi] : 0;
 
   NSMutableString *out = [NSMutableString string];
   [out appendFormat:@"mode=%@\n", swAne.state == NSControlStateValueOn ? @"on" : @"off"];
@@ -378,6 +388,7 @@ enum { kFsrLite = 1 };
   [out appendFormat:@"mako_factor=%d\n", mfactor];
   [out appendFormat:@"mako_flow=%.2f\n", mflow];
   [out appendFormat:@"mako_period=%d\n", mperiod];
+  [out appendFormat:@"fps_cap=%d\n", fpsCap];
   [out appendString:@"fg_slow=100\n"];
   [out appendString:@"placement=post\n"];
   [out appendFormat:@"strength=%.2f\n", slStr.doubleValue];
@@ -574,6 +585,9 @@ enum { kFsrLite = 1 };
   popMakoPeriod = [self popup:@[@"Quality", @"Balanced", @"Performance", @"Extra Performance"]];
   rowsMako = nuiStack(NSUserInterfaceLayoutOrientationVertical, 8, @[
     [self row:@"Frames" control:segMakoFactor], [self row:@"Motion detail" control:segMakoFlow], [self row:@"Mode" control:popMakoPeriod]]);
+  popFpsCap = [self popup:@[@"Off", @"30 FPS", @"40 FPS", @"45 FPS", @"60 FPS", @"90 FPS", @"120 FPS"]];
+  popFpsCap.toolTip = @"Caps real rendered frames per second before frame generation. With 2× frame gen, 60 gives a steady 120 FPS.";
+  rowFpsCap = [self row:@"Real FPS cap" control:popFpsCap];
 
   // NivoANE
   swAne = [[NSSwitch alloc] init];
@@ -601,7 +615,7 @@ enum { kFsrLite = 1 };
   NSView *l1 = [self line], *l2 = [self line];
   stack = nuiStack(NSUserInterfaceLayoutOrientationVertical, 8, @[
     head, lbStatus,
-    [self row:@"Upscaler" control:segUpscaler], rowFsrModel, [self row:@"Frame gen" control:popFg], rowFgWhy, rowsMako, l1,
+    [self row:@"Upscaler" control:segUpscaler], rowFsrModel, [self row:@"Frame gen" control:popFg], rowFgWhy, rowsMako, rowFpsCap, l1,
     [self header:@"NivoANE" accessories:@[btnResetAne, swAne]], rowAneWhy, rowsAne, l2,
     [self header:@"Picture" accessories:@[btnReset]],
     [self sliderRow:@"Saturation" min:0.5 max:1.5 val:1.0 help:@"Colour intensity." slider:&slSat label:&lbSat],

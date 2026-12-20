@@ -34,6 +34,15 @@ static void spinFor(double s) { [NSRunLoop.currentRunLoop runUntilDate:[NSDate d
   NSArray *flow = @[@"0.50", @"0.80", @"1.00"];
   for (NSInteger i = 0; i < 3; i++) { segMakoFlow.selectedSegment = i; [self onChanged:segMakoFlow]; OK([[self get:@"mako_flow"] isEqual:flow[(NSUInteger)i]]); }
   for (NSInteger i = 3; i >= 0; i--) { [popMakoPeriod selectItemAtIndex:i]; [self onChanged:popMakoPeriod]; OK([self get:@"mako_period"].intValue == i + 1); }
+  // Real FPS cap: all presets write fps_cap=<N>, tooltip explains real frames, hidden for store apps
+  OK([popFpsCap.toolTip containsString:@"real"] && [popFpsCap.toolTip containsString:@"120"]);
+  for (NSInteger i = 0; i < 7; i++) { [popFpsCap selectItemAtIndex:i]; [self onChanged:popFpsCap]; OK([self get:@"fps_cap"].intValue == kFpsCaps[i]); }
+  [popFpsCap selectItemAtIndex:0]; [self onChanged:popFpsCap]; OK([[self get:@"fps_cap"] isEqual:@"0"] && !rowFpsCap.hidden);
+  NSString *appWas = [NSString stringWithContentsOfFile:activeAppPath encoding:NSUTF8StringEncoding error:nil];
+  [@"store-epic" writeToFile:activeAppPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+  [self loadGameIfChanged]; [self updateLabels]; OK(rowFpsCap.hidden);
+  [appWas writeToFile:activeAppPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+  [self loadGameIfChanged]; [self updateLabels]; OK(!rowFpsCap.hidden);
   segUpscaler.selectedSegment = 0; [self onChanged:segUpscaler]; OK([[self get:@"upscaler"] isEqual:@"metalfx"]);
   if ([segUpscaler isEnabledForSegment:1]) { segUpscaler.selectedSegment = 1; [self onChanged:segUpscaler]; OK([[self get:@"upscaler"] isEqual:@"fsr4"]); }
   OK(rowFsrModel.hidden == !(hasFsrModels && segUpscaler.selectedSegment == 1));

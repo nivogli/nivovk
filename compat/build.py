@@ -109,10 +109,20 @@ details div {{ overflow-x: auto; }} table {{ border-collapse: collapse; font-siz
 </style>
 <h1>Games in NivoVK</h1>
 <p>How Windows games run on Apple Silicon Macs, reported by the people who play them. To add yours, choose <b>Rate…</b> next to a game in <a href="https://github.com/nivogli/nivovk">NivoVK</a>.</p>
+<details id="features"><summary><b>Feature Compatibility Matrix</b> <small>Which features work with Vulkan, DX12, DX11 &amp; DLSS</small></summary><div><table>
+<tr><th>Feature<th>Vulkan (Auto/KK)<th>DX12 (Auto/KK)<th>DX12 (D3DMetal 4)<th>DX11 (DXMT / D3DMetal)<th>DX9 / WineD3D / Stock KK<th>DLSS Requirement<th>Add-on</tr>
+<tr><td>Open NivoANE v1.0<td>Yes<td>Yes<td>Yes<td>Yes<td>No<td>Not needed<td>Built-in</tr>
+<tr><td>MAKO FG (2× / 4×)<td>Yes<td>Yes<td>Yes<td>Yes<td>No<td>Not needed<td>MAKO FG + toggle ON</tr>
+<tr><td>Real FPS Cap<td>Yes<td>Yes<td>Yes<td>Yes<td>No<td>Not needed<td>Built-in</tr>
+<tr><td>MetalFX Upscaling<td>Yes<td>Yes<td>Yes<td>No<td>No<td>DLSS Hook + in-game DLSS ON<td>Built-in</tr>
+<tr><td>FSR 4 (5.1.3)<td>Yes<td>Yes<td>Yes<td>No<td>No<td>DLSS Hook + in-game DLSS ON<td>FSR 4</tr>
+<tr><td>MetalFX 2× (Frame Interp)<td>Yes<td>Yes<td>No (use NivoFG / MAKO)<td>No<td>No<td>DLSS Hook + in-game DLSS ON<td>Built-in</tr>
+<tr><td>NivoFG 2×<td>Yes<td>Yes<td>Yes (Launcher MAKO toggle ON)<td>No<td>No<td>DLSS Hook + in-game DLSS ON<td>Built-in (GPTK 4 for D3DMetal)</tr>
+</table></div></details>
 <input id="q" type="search" placeholder="Search games" aria-label="Search games">
 {"".join(rows) or "<p>No ratings yet.</p>"}
 <script>
-const all = [...document.querySelectorAll("details")];
+const all = [...document.querySelectorAll("details:not(#features)")];
 q.oninput = () => all.forEach(d => d.hidden = !d.querySelector("b").textContent.toLowerCase().includes(q.value.toLowerCase().trim()));
 const open = () => {{ const d = document.getElementById(decodeURIComponent(location.hash.slice(1))); if (d) {{ d.open = true; d.scrollIntoView(); }} }};
 onhashchange = open; open();
