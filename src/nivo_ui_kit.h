@@ -97,3 +97,15 @@ __attribute__((unused)) static void nuiAddHideItems(NSMenu *m) {
   nuiItem(m, @"Hide Others", @selector(hideOtherApplications:), @"h", cmd | NSEventModifierFlagOption, NSApp);
   nuiItem(m, @"Show All", @selector(unhideAllApplications:), nil, 0, NSApp);
 }
+
+// Shared reasons for why a feature didn't run, used identically in the Launcher and Control Panel.
+__attribute__((unused)) static NSString *nuiFgWhyText(NSString *code) {
+  if ([code isEqualToString:@"noupscale"]) return @"No DLSS seen. Turn DLSS on in the game's settings, if it has it.";
+  return nil;
+}
+
+__attribute__((unused)) static NSString *nuiAneWhyText(NSString *code) {
+  if ([code isEqualToString:@"metal3"]) return @"This game's graphics aren't supported yet.";
+  if ([code isEqualToString:@"failed"]) return @"Could not be loaded.";
+  return nil;
+}

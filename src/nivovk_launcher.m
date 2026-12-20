@@ -1716,7 +1716,10 @@ static BOOL nivoEnsureMono(NSString *wine, NSString * __autoreleasing *outErr) {
     int rc = local && local[0] ? 0 :
       nivoRunTask(@"/usr/bin/curl", @[@"-fsSL", @"--proto", @"=https", @"--proto-redir", @"=https", @"--retry", @"2", @"-o", file,
                                       [NSString stringWithFormat:@"https://dl.winehq.org/wine/wine-mono/%@/%@", kMonoVersion, name]], nil, nil);
-    if (rc != 0) err = [NSString stringWithFormat:@"Wine Mono could not be downloaded (curl %d). Check the internet connection, then try again.", rc];
+    if (rc != 0) {
+      fprintf(stderr, "nivovk: Wine Mono download failed (curl %d)\n", rc);
+      err = @"Wine Mono (.NET) could not be downloaded. Check your internet connection, then try again.";
+    }
     else if (![nivoSha256File(file) isEqualToString:@(kMono[i].sha)]) err = @"The downloaded Wine Mono does not match the pinned SHA-256. Nothing was installed.";
     else [files addObject:file];
   }

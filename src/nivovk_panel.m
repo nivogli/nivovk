@@ -35,7 +35,7 @@
 
 @interface NivoPanelController : NSObject <NSApplicationDelegate, NSWindowDelegate> {
   NSPanel *win;
-  NSStackView *stack, *rowFsrModel, *rowsMako, *rowsAne, *rowLutStr;
+  NSStackView *stack, *rowFsrModel, *rowsMako, *rowsAne, *rowLutStr, *rowFgWhy, *rowAneWhy;
   NSTextField *lbGame;
   NSImageView *ivGame;
   NSButton *btnReset, *btnResetAne;
@@ -277,17 +277,20 @@ enum { kFsrLite = 1 };
     txt = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
   NSArray *lines = [txt componentsSeparatedByString:@"\n"];
   NSString *fg = @"", *ane = @"";
-  if (popFg.indexOfSelectedItem == 3 && [lines containsObject:@"fg=noupscale"])
-    fg = @"Not running: no DLSS seen. Turn DLSS on in the game's own settings, if it has it.";
+  if (popFg.indexOfSelectedItem == 3 && [lines containsObject:@"fg=noupscale"]) {
+    NSString *w = nuiFgWhyText(@"noupscale");
+    if (w) fg = [@"Not running: " stringByAppendingString:w];
+  }
   if (swAne.state == NSControlStateValueOn) {
-    if ([lines containsObject:@"nr=metal3"]) ane = @"Not running: NivoANE doesn't support this game's graphics yet.";
-    else if ([lines containsObject:@"nr=failed"]) ane = @"Not running: NivoANE could not be loaded.";
+    NSString *w = [lines containsObject:@"nr=metal3"] ? nuiAneWhyText(@"metal3")
+                : [lines containsObject:@"nr=failed"] ? nuiAneWhyText(@"failed") : nil;
+    if (w) ane = [@"Not running: " stringByAppendingString:w];
   }
   if ([fg isEqualToString:lbFgWhy.stringValue] && [ane isEqualToString:lbAneWhy.stringValue]) return;
   lbFgWhy.stringValue = fg;
   lbAneWhy.stringValue = ane;
-  lbFgWhy.hidden = !fg.length;
-  lbAneWhy.hidden = !ane.length;
+  rowFgWhy.hidden = lbFgWhy.hidden = !fg.length;
+  rowAneWhy.hidden = lbAneWhy.hidden = !ane.length;
   [self fitWindow];
 }
 
@@ -539,6 +542,18 @@ enum { kFsrLite = 1 };
   lbFgWhy = nuiCaption(@"");
   lbAneWhy = nuiCaption(@"");
   lbFgWhy.hidden = lbAneWhy.hidden = YES;
+  NSStackView *(^whyRow)(NSTextField *) = ^(NSTextField *lb) {
+    NSImageView *ic = [NSImageView imageViewWithImage:nuiSymbol(@"info.circle", nil)];
+    ic.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:11 weight:NSFontWeightRegular];
+    ic.contentTintColor = NSColor.secondaryLabelColor;
+    [ic setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+    NSStackView *r = nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 5, @[ic, lb]);
+    r.alignment = NSLayoutAttributeFirstBaseline;
+    r.hidden = YES;
+    return r;
+  };
+  rowFgWhy = whyRow(lbFgWhy);
+  rowAneWhy = whyRow(lbAneWhy);
 
   // Performance
   segUpscaler = [self segments:@[@"MetalFX", @"FSR 4"]];
@@ -586,8 +601,8 @@ enum { kFsrLite = 1 };
   NSView *l1 = [self line], *l2 = [self line];
   stack = nuiStack(NSUserInterfaceLayoutOrientationVertical, 8, @[
     head, lbStatus,
-    [self row:@"Upscaler" control:segUpscaler], rowFsrModel, [self row:@"Frame gen" control:popFg], lbFgWhy, rowsMako, l1,
-    [self header:@"NivoANE" accessories:@[btnResetAne, swAne]], lbAneWhy, rowsAne, l2,
+    [self row:@"Upscaler" control:segUpscaler], rowFsrModel, [self row:@"Frame gen" control:popFg], rowFgWhy, rowsMako, l1,
+    [self header:@"NivoANE" accessories:@[btnResetAne, swAne]], rowAneWhy, rowsAne, l2,
     [self header:@"Picture" accessories:@[btnReset]],
     [self sliderRow:@"Saturation" min:0.5 max:1.5 val:1.0 help:@"Colour intensity." slider:&slSat label:&lbSat],
     [self sliderRow:@"Contrast" min:0.5 max:1.5 val:1.0 help:@"Difference between light and dark." slider:&slCon label:&lbCon],

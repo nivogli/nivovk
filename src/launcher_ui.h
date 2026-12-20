@@ -94,7 +94,9 @@ static NSToolbarItemIdentifier const kTbSteam = @"steam", kTbPanel = @"panel", k
   NSButton *btnGetMako;
   NSPopUpButton *popGfx, *popCompiler, *popCpu;
   NSString *shownAppid;   // the game whose options are on screen; the table's selection changes first
-  NSTextField *tfArgs, *capGfx, *capCpu, *capCompiler, *capDlss, *capMako;
+  NSTextField *tfArgs, *lbArgsNote, *capGfx, *capCpu, *capCompiler, *capDlss, *capMako;
+  NSView *gDisplay, *gPerf, *gCompat;
+  NSTextField *secPerf, *secCompat;
 
   // Settings window
   NSStackView *addonList;
@@ -242,8 +244,8 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
 - (void)reportGame:(NSDictionary *)g {
   NSSavePanel *sp = [NSSavePanel savePanel];
   sp.title = @"Report a Problem";
-  sp.message = [NSString stringWithFormat:@"NivoVK saves a report about %@ and opens a new GitHub issue. Drag the file into it and describe the problem. "
-    @"Nothing is sent until you submit the issue, which needs a free GitHub account and is public.", g ? g[@"name"] : @"itself"];
+  sp.message = [NSString stringWithFormat:@"Saves a report about %@ and opens a new GitHub issue. Drag the file into it and describe the problem. "
+    @"Nothing is sent until you submit (needs a free GitHub account; issues are public).", g ? g[@"name"] : @"NivoVK"];
   sp.prompt = @"Save and Open GitHub";
   sp.allowedContentTypes = @[UTTypePlainText];
   NSString *safe = [[g[@"name"] componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"/:\\"]] componentsJoinedByString:@"-"];
@@ -433,8 +435,13 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
     [self refreshState];
     return;
   }
-  win.title = g[@"name"];
+  win.title = @"NivoVK";
   lbGame.stringValue = g[@"name"];
+  BOOL isStore = nivoIsStoreApp(g);
+  NSStackView *dispStack = (NSStackView *)((NSBox *)gDisplay).contentView.subviews.firstObject;
+  if ([dispStack isKindOfClass:NSStackView.class])
+    for (NSUInteger i = 1; i < dispStack.arrangedSubviews.count; i++) dispStack.arrangedSubviews[i].hidden = isStore;
+  secPerf.hidden = gPerf.hidden = secCompat.hidden = gCompat.hidden = isStore;
   NSImage *hero = [heroes objectForKey:shownAppid];
   if (!hero) {
     NSString *path = nivoSteamArtPath(shownAppid, @"library_hero.jpg") ?: nivoSteamArtPath(shownAppid, @"library_header.jpg");
@@ -461,10 +468,12 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   [popCompiler selectItemAtIndex:[[p[@"shader_compiler"] ?: @"msl" lowercaseString] isEqualToString:@"air"] ? 1 : 0];
   BOOL ca = [[p[@"cpu_emu"] ?: @"fex" lowercaseString] isEqualToString:@"crossarch"] && nivoHasGptk4CrossArch();
   [popCpu selectItemAtIndex:ca ? 1 : 0];
-  tfArgs.stringValue = g[@"epic"] ? @"" : p[@"extra_args"] ?: @"";
-  tfArgs.enabled = !g[@"epic"];   // Epic starts its games, with the arguments set there
-  tfArgs.placeholderString = g[@"epic"] ? @"Set in Epic" : @"-vulkan";
+  BOOL isEpic = (g[@"epic"] != nil);
+  tfArgs.stringValue = isEpic ? @"" : p[@"extra_args"] ?: @"";
+  tfArgs.hidden = isEpic;
+  lbArgsNote.hidden = !isEpic;   // Epic starts its games, with the arguments set there
   [self syncOptions];
+  [self refreshSteamItem];
   [self refreshState];
 }
 
@@ -725,9 +734,10 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   NSMutableArray *t = [NSMutableArray array];
   NSString *ar = nivoApiRouteText(l);
   if (ar.length) [t addObject:ar];
-  if ([l[@"fg"] isEqual:@"noupscale"]) [t addObject:@"NivoFG didn't run: no DLSS seen. Turn DLSS on in the game's settings, if it has it."];
-  if ([l[@"nr"] isEqual:@"metal3"]) [t addObject:@"NivoANE didn't run: it doesn't support this game's graphics yet."];
-  if ([l[@"nr"] isEqual:@"failed"]) [t addObject:@"NivoANE didn't run: it could not be loaded."];
+  NSString *fgWhy = nuiFgWhyText(l[@"fg"]);
+  if (fgWhy) [t addObject:[@"NivoFG didn't run: " stringByAppendingString:fgWhy]];
+  NSString *nrWhy = nuiAneWhyText(l[@"nr"]);
+  if (nrWhy) [t addObject:[@"NivoANE didn't run: " stringByAppendingString:nrWhy]];
   return [t componentsJoinedByString:@"\n"];
 }
 
@@ -743,6 +753,7 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   NSDictionary *p = nivoGameProfile(cfg, appid);
   NSString *gfx = p[@"gfx_backend"] ?: @"auto";
   NSString *api = [l[@"api"] isKindOfClass:NSString.class] ? l[@"api"] : @"";
+  NSString *route = [l[@"route"] isKindOfClass:NSString.class] ? l[@"route"] : @"";
   NSString *up = [l[@"upscale"] isKindOfClass:NSString.class] ? l[@"upscale"] : @"";
   BOOL retinaOn = (p[@"retina"] == nil || [p[@"retina"] boolValue]);
   BOOL dlssOn = [p[@"dlss_hook"] boolValue];
@@ -755,12 +766,12 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
     return @{@"id": @"start_failed", @"action": @"gfx", @"value": alt, @"apply": @"Apply",
              @"text": [NSString stringWithFormat:@"This game didn't start last time. Try switching Graphics to %@ (takes effect next launch).", altName]};
   }
-  if ([api isEqualToString:@"dx12"] && [gfx isEqualToString:@"auto"] && ![dis containsObject:@"dx12_d3dmetal"]) {
+  if ([api isEqualToString:@"dx12"] && [gfx isEqualToString:@"auto"] && ![route isEqualToString:@"d3dmetal"] && ![dis containsObject:@"dx12_d3dmetal"]) {
     if (nivoHasGptk4D3DMetal())
       return @{@"id": @"dx12_d3dmetal", @"action": @"gfx", @"value": @"d3dmetal", @"apply": @"Apply",
-               @"text": @"DirectX 12 was seen. Try D3DMetal 4 for this game (takes effect next launch)."};
+               @"text": @"This game uses DirectX 12. Try D3DMetal 4 for this game (takes effect next launch)."};
     return @{@"id": @"dx12_d3dmetal", @"action": @"settings", @"apply": @"Open Settings",
-             @"text": @"DirectX 12 was seen. Add the Game Porting Toolkit in Settings to try D3DMetal 4."};
+             @"text": @"This game uses DirectX 12. Add the Game Porting Toolkit in Settings to try D3DMetal 4."};
   }
   if (playS >= 180 && fps > 0 && fps < 45 && retinaOn && ![dis containsObject:@"low_fps_retina"]) {
     NSString *msg = dlssOn
@@ -965,6 +976,14 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
 
 - (void)onPlayGame:(id)sender { (void)sender; if (btnPlay.enabled) [self launch:[self selectedAppId]]; }
 - (void)onLaunchSteam:(id)sender { (void)sender; [self launch:nil]; }
+- (void)onOpenStore:(id)sender {
+  (void)sender;
+  NSString *grp = nivoGroupFor([self selectedGame]);
+  NSArray *have = [games valueForKey:@"appid"];
+  if ([grp isEqualToString:@"Epic"] && [have containsObject:@"store-epic"]) [self launch:@"store-epic"];
+  else if ([grp isEqualToString:@"GOG"] && [have containsObject:@"store-gog"]) [self launch:@"store-gog"];
+  else [self launch:nil];
+}
 
 - (void)onRowDoubleClick:(id)sender { (void)sender; if ([self gameAtRow:tblGames.clickedRow]) [self onPlayGame:nil]; }
 
@@ -1090,7 +1109,7 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   if (have) { [self refreshGamesSelecting:have automatic:NO]; return; }
   NSAlert *al = [[NSAlert alloc] init];
   al.messageText = @"Add this game?";
-  al.informativeText = [NSString stringWithFormat:@"%@ starts without Steam, with its own graphics options.", exe.lastPathComponent];
+  al.informativeText = [NSString stringWithFormat:@"NivoVK adds %@ as its own game, with its own graphics options.", exe.lastPathComponent];
   NSString *loose = nivoLooseFolderWarning(exe);
   if (loose) al.informativeText = [al.informativeText stringByAppendingFormat:@"\n\n%@", loose];
   [al addButtonWithTitle:@"Add"];
@@ -1198,9 +1217,21 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   if (stopping || win.attachedSheet) return;
   if (found) { [self askNameFor:found[@"exe"] name:found[@"name"]]; return; }
   NSAlert *al = [[NSAlert alloc] init];
+  if (noMono) {
+    al.alertStyle = NSAlertStyleWarning;
+    al.messageText = @"Wine Mono (.NET) could not be downloaded";
+    al.informativeText = [noMono stringByAppendingString:@"\n\nYou can retry in Settings under Add-ons. If the installer still finished, choose the game's .exe to add it."];
+    [al addButtonWithTitle:@"Open Settings"];
+    [al addButtonWithTitle:@"Choose Game…"];
+    [al addButtonWithTitle:@"Not Now"];
+    [al beginSheetModalForWindow:win completionHandler:^(NSModalResponse r) {
+      if (r == NSAlertFirstButtonReturn) [self performSelector:@selector(onSettings:) withObject:nil afterDelay:0];
+      else if (r == NSAlertSecondButtonReturn) [self performSelector:@selector(onAddGame:) withObject:nil afterDelay:0];
+    }];
+    return;
+  }
   al.messageText = @"Is the game installed?";
   al.informativeText = @"Choose the program that starts it, usually in Program Files, and NivoVK adds it to your games.";
-  if (noMono) al.informativeText = [al.informativeText stringByAppendingFormat:@"\n\nIf the installer asked for .NET: %@ You can also get it in Settings, under Add-ons.", noMono];
   [al addButtonWithTitle:@"Choose…"];
   [al addButtonWithTitle:@"Not Now"];
   [al beginSheetModalForWindow:win completionHandler:^(NSModalResponse r) {
@@ -1923,7 +1954,7 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   if (a == @selector(onRunInstaller:) || a == @selector(onGetEpic:) || a == @selector(onGetGog:)) return !busy && !installing && !updating && nivoFindWine() != nil;
   if (a == @selector(onRemoveGame:)) return nivoIsCustomGame(cfg, [self selectedAppId]);
   if (a == @selector(onPlayGame:)) return btnPlay.enabled;
-  if (a == @selector(onLaunchSteam:) || a == @selector(onQuitWine:)) return !busy;
+  if (a == @selector(onLaunchSteam:) || a == @selector(onOpenStore:) || a == @selector(onQuitWine:)) return !busy;
   if (a == @selector(onShowGameFiles:)) return [self selectedGame] != nil;
   if (a == @selector(onCheckUpdates:)) return !checkingUpdates && !updating && !restartNeeded && !gettingWine;
   return YES;
@@ -1950,7 +1981,7 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   if ([k isEqualToString:kTbSteam]) {
     i.label = i.title = nivoSteamInstalled() ? @"Open Steam" : @"Install Steam";
     i.toolTip = @"Open Steam to download, update or sign in";
-    i.action = @selector(onLaunchSteam:);
+    i.action = @selector(onOpenStore:);
   } else if ([k isEqualToString:kTbPanel]) {
     i.label = i.title = @"Control Panel";
     i.toolTip = @"Open the control panel for upscaling, frame generation and colour";
@@ -2080,7 +2111,7 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
                                                    target:self action:@selector(onOptionChanged:)];
   swRetina = [self makeSwitch];
   swHdr = [self makeSwitch];
-  NSView *gDisplay = [self groupWithRows:@[
+  gDisplay = [self groupWithRows:@[
     [self rowTitle:@"Full Retina resolution" caption:nuiCaption(@"Lets the game use every pixel. Turn it off for more speed.") control:swRetina],
     [self rowTitle:@"HDR" caption:nuiCaption(@"Also turn on HDR in the game's own settings.") control:swHdr],
     [self rowTitle:@"Performance overlay" caption:nuiCaption(@"Shift-F9 shows or hides it while you play.") control:segHud],
@@ -2091,8 +2122,8 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   swMako = [self makeSwitch];
   btnGetMako = [NSButton buttonWithTitle:@"Get…" target:self action:@selector(onGetMako:)];
   capDlss = nuiCaption(@"Runs the game's DLSS option on MetalFX or FSR 4. Keep it off in games with anti-cheat.");
-  capMako = nuiCaption(@"Adds frames for smoother motion. Choose 2× or 4× in the control panel.");
-  NSView *gPerf = [self groupWithRows:@[
+  capMako = nuiCaption(@"Optional add-on for 2× or 4× frame generation. NivoFG and MetalFX 2× are always available in the control panel.");
+  gPerf = [self groupWithRows:@[
     [self rowTitle:@"DLSS upscaling" caption:capDlss control:swDlss],
     [self rowTitle:@"MAKO frame generation" caption:capMako
            control:nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 0, @[swMako, btnGetMako])],
@@ -2110,11 +2141,13 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   tfArgs.placeholderString = @"-vulkan";
   tfArgs.delegate = self;
   [tfArgs.widthAnchor constraintEqualToConstant:190].active = YES;
-  NSView *gCompat = [self groupWithRows:@[
+  lbArgsNote = nuiLabel(@"Set in Epic", 13, NSFontWeightRegular, NSColor.secondaryLabelColor);
+  lbArgsNote.hidden = YES;
+  gCompat = [self groupWithRows:@[
     [self rowTitle:@"Graphics" caption:capGfx control:popGfx],
     [self rowTitle:@"Shader compiler" caption:capCompiler control:popCompiler],
     [self rowTitle:@"Processor translation" caption:capCpu control:popCpu],
-    [self rowTitle:@"Launch arguments" caption:nil control:tfArgs],
+    [self rowTitle:@"Launch arguments" caption:nil control:nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 0, @[tfArgs, lbArgsNote])],
   ]];
 
   // Suggestion card (hidden until a session is recorded and a suggestion applies)
@@ -2127,18 +2160,22 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   tipBox.contentViewMargins = NSZeroSize;
   tipBox.translatesAutoresizingMaskIntoConstraints = NO;
   tipBox.hidden = YES;
+  NSTextField *lbTipHead = nuiLabel(@"Suggestion", 11, NSFontWeightSemibold, NSColor.secondaryLabelColor);
   lbTip = nuiLabel(@"", 12, NSFontWeightRegular, nil);
   lbTip.lineBreakMode = NSLineBreakByWordWrapping;
   lbTip.maximumNumberOfLines = 0;
   [lbTip setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+  NSStackView *tipText = nuiStack(NSUserInterfaceLayoutOrientationVertical, 2, @[lbTipHead, lbTip]);
+  [tipText setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
   btnTipApply = [NSButton buttonWithTitle:@"Apply" target:self action:@selector(onApplyTip:)];
   btnTipApply.controlSize = NSControlSizeSmall;
+  btnTipApply.bezelColor = NSColor.controlAccentColor;
   btnTipDismiss = [NSButton buttonWithTitle:@"Not Now" target:self action:@selector(onDismissTip:)];
   btnTipDismiss.controlSize = NSControlSizeSmall;
   NSStackView *tipBtns = nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 6, @[btnTipDismiss, btnTipApply]);
   [tipBtns setHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
   [tipBtns setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
-  NSStackView *tipRow = nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 12, @[lbTip, tipBtns]);
+  NSStackView *tipRow = nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 12, @[tipText, tipBtns]);
   [tipBox.contentView addSubview:tipRow];
   [NSLayoutConstraint activateConstraints:@[
     [tipRow.leadingAnchor constraintEqualToAnchor:tipBox.contentView.leadingAnchor constant:12],
@@ -2147,11 +2184,13 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
     [tipRow.bottomAnchor constraintEqualToAnchor:tipBox.contentView.bottomAnchor constant:-10],
   ]];
 
+  secPerf = nuiLabel(@"Performance", 13, NSFontWeightSemibold, nil);
+  secCompat = nuiLabel(@"Compatibility", 13, NSFontWeightSemibold, nil);
   NSStackView *s = nuiStack(NSUserInterfaceLayoutOrientationVertical, 8, @[
     art, head, tipBox,
     nuiLabel(@"Display", 13, NSFontWeightSemibold, nil), gDisplay,
-    nuiLabel(@"Performance", 13, NSFontWeightSemibold, nil), gPerf,
-    nuiLabel(@"Compatibility", 13, NSFontWeightSemibold, nil), gCompat,
+    secPerf, gPerf,
+    secCompat, gCompat,
   ]);
   [s setCustomSpacing:16 afterView:art];
   [s setCustomSpacing:16 afterView:head];
@@ -2288,8 +2327,19 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
 }
 
 - (void)refreshSteamItem {
+  NSString *grp = nivoGroupFor([self selectedGame]);
+  NSArray *have = [games valueForKey:@"appid"];
+  NSString *title = nivoSteamInstalled() ? @"Open Steam" : @"Install Steam";
+  NSString *tip = @"Open Steam to download, update or sign in";
+  if ([grp isEqualToString:@"Epic"] && [have containsObject:@"store-epic"]) {
+    title = @"Open Epic";
+    tip = @"Open the Epic Games Launcher";
+  } else if ([grp isEqualToString:@"GOG"] && [have containsObject:@"store-gog"]) {
+    title = @"Open GOG Galaxy";
+    tip = @"Open GOG Galaxy";
+  }
   for (NSToolbarItem *i in win.toolbar.items)
-    if ([i.itemIdentifier isEqualToString:kTbSteam]) i.label = i.title = nivoSteamInstalled() ? @"Open Steam" : @"Install Steam";
+    if ([i.itemIdentifier isEqualToString:kTbSteam]) { i.label = i.title = title; i.toolTip = tip; }
 }
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app { (void)app; return YES; }

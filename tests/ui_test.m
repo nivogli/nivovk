@@ -251,8 +251,10 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
       [self onDismissTip:nil]; OK(tipBox.hidden);
       // DX12 on Auto suggests D3DMetal 4 (or GPTK in Settings); Apply switches backend
       [cfg removeObjectForKey:@"dismissed_tips"];
-      cfg[@"last_run"] = @{gid: @{@"api": @"dx12", @"route": @"kosmickrisp"}}; [self profile][@"gfx_backend"] = @"auto"; [self refreshRating];
+      cfg[@"last_run"] = @{gid: @{@"api": @"dx12", @"route": @"kosmickrisp"}}; [self profile][@"gfx_backend"] = @"auto"; [self showSelectedGame];
       OK(!tipBox.hidden && [lbTip.stringValue containsString:@"D3DMetal 4"]); shot(win, @"tip-dx12");
+      cfg[@"last_run"] = @{gid: @{@"api": @"dx12", @"route": @"d3dmetal"}}; [self refreshRating]; OK(tipBox.hidden);
+      cfg[@"last_run"] = @{gid: @{@"api": @"dx12", @"route": @"kosmickrisp"}}; [self refreshRating];
       if (nivoHasGptk4D3DMetal()) {
         [self onApplyTip:nil]; OK([saved(gid)[@"gfx_backend"] isEqual:@"d3dmetal"] && tipBox.hidden);
       } else { [self onDismissTip:nil]; }
@@ -312,7 +314,8 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
   OK([[[listRows subarrayWithRange:NSMakeRange(4, 2)] valueForKey:@"appid"] isEqual:(@[@"store-epic", @"epic-abc123"])] && [[self selectedAppId] isEqual:@"epic-abc123"] && swRetina.state);
   OK(![self tableView:tblGames shouldSelectRow:3] && [self tableView:tblGames isGroupRow:3] && ![self gameAtRow:3] && ![self canDo:@selector(onRemoveGame:)]);
   shot(win, @"launcher-groups");
-  [self refreshGamesSelecting:@"store-gog" automatic:NO]; spinFor(1); OK(!swRetina.state && btnPlay.enabled);   // Retina is off in a store app until the user turns it on
+  [self refreshGamesSelecting:@"store-gog" automatic:NO]; spinFor(1); OK(!swRetina.state && btnPlay.enabled && gPerf.hidden && gCompat.hidden);   // Retina is off in a store app until the user turns it on
+  shot(win, @"launcher-store-app");
   [self profile][@"retina"] = @YES; [self showSelectedGame]; OK(swRetina.state); [[self profile] removeObjectForKey:@"retina"];
   OK(nivo_is_store_app("C:\\Program Files (x86)\\GOG Galaxy\\GalaxyClient Helper.exe") && nivo_is_store_app("\"C:\\x\\epicwebhelper.EXE\" --type=gpu") && nivo_is_store_app("upc.exe"));
   OK(nivo_is_store_app("C:\\Program Files\\Rockstar Games\\Launcher\\Launcher.exe") && !nivo_is_store_app("C:\\Games\\X\\Launcher.exe") && !nivo_is_store_app("C:\\GOG Galaxy\\Games\\a.exe") && !nivo_is_store_app(NULL));
@@ -397,7 +400,7 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
   why = nil; OK([self hasAddon:@"mono"] && nivoEnsureMono(@"/nowhere/wine", &why) && !why);   // nothing to get
   [self refreshAddons]; [self onSettings:nil]; shot(settingsWin, @"settings-mono"); [settingsWin close];
   [fm removeItemAtPath:monoDir.stringByDeletingLastPathComponent error:nil];
-  nivoMonoProblem = @"Wine Mono could not be downloaded (curl 6). Check the internet connection, then try again.";
+  nivoMonoProblem = @"Wine Mono (.NET) could not be downloaded. Check your internet connection, then try again.";
   [self installerClosed:YES error:nil newGame:nil shortcut:nil]; spinFor(1);
   OK(win.attachedSheet && !nivoMonoProblem); shot(win, @"installer-no-mono"); [win endSheet:win.attachedSheet]; spinFor(0.5);
   // States
