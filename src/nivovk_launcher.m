@@ -359,12 +359,14 @@ static int nivoRunTask(NSString *exe, NSArray<NSString *> *args, NSDictionary *e
 }
 
 static void nivoStartWineServer(NSString *wine);
+static void nivoAddStoreRules(NSMutableDictionary *env);
 
 static int nivoRunWine(NSString *wine, NSArray<NSString *> *args) {
   nivoStartWineServer(wine);
   NSMutableDictionary *env = [NSProcessInfo.processInfo.environment mutableCopy];
   env[@"WINEPREFIX"] = nivoPrefixDir();
   env[@"WINEDEBUG"] = @"-all";
+  nivoAddStoreRules(env);   // ensure services.exe (booted by the first Wine process) inherits mscoree=b for rundll32.exe
   return nivoRunTask(wine, args, env, nil);
 }
 
@@ -1678,6 +1680,7 @@ static void nivoStartWineServer(NSString *wine) {
   NSMutableDictionary *env = [NSProcessInfo.processInfo.environment mutableCopy];
   env[@"WINEPREFIX"] = nivoPrefixDir();
   env[@"DYLD_INSERT_LIBRARIES"] = lib;
+  nivoAddStoreRules(env);
   nivoRunTask(ours, @[], env, nil);   // goes to the background by itself
 }
 
@@ -3424,6 +3427,18 @@ static BOOL nivoUninstallStore(NSString *appid, BOOL deleteGames, NSString * __a
       NSString *p = [c stringByAppendingPathComponent:parent];
       NSArray *rest = [fm contentsOfDirectoryAtPath:p error:nil];
       if (rest && rest.count == 0) [fm removeItemAtPath:p error:nil];
+    }
+    // Clear any 6-hour EOSH self-heal cooldown so a fresh Epic install installs EOS right away.
+    NSString *usersDir = [c stringByAppendingPathComponent:@"users"];
+    for (NSString *u in [fm contentsOfDirectoryAtPath:usersDir error:nil]) {
+      NSString *ini = [usersDir stringByAppendingPathComponent:[u stringByAppendingString:@"/AppData/Local/EpicGamesLauncher/Saved/Config/WindowsEditor/GameUserSettings.ini"]];
+      NSString *txt = [NSString stringWithContentsOfFile:ini encoding:NSUTF8StringEncoding error:nil];
+      if (txt && [txt containsString:@"LastEoshAutoRestartAttempt="]) {
+        NSMutableArray *kept = [NSMutableArray array];
+        for (NSString *l in [txt componentsSeparatedByString:@"\n"])
+          if (![l hasPrefix:@"LastEoshAutoRestartAttempt="]) [kept addObject:l];
+        [[kept componentsJoinedByString:@"\n"] writeToFile:ini atomically:YES encoding:NSUTF8StringEncoding error:nil];
+      }
     }
     return YES;
   }
