@@ -1093,10 +1093,9 @@ static id<CAMetalDrawable> hook_layer_next_drawable(CAMetalLayer *self, SEL _cmd
   bool want_mako = false, want_nr = false;
   d3dm_poll_ctrl_flags(&want_mako, &want_nr, NULL);
   int fps_cap = atomic_load_explicit(&g_fps_cap, memory_order_relaxed);
-  /* When loaded via DXMT (Auto backend), never double-hook a Vulkan game that already
-   * runs KosmicKrisp's native MAKO FG / Open NivoANE / real FPS cap hook. */
-  const char *dxmt = getenv("NIVOVK_DXMT_HOOK");
-  if (dxmt && dxmt[0] && d3dm_kosmickrisp_loaded()) {
+  /* Never double-hook a Vulkan/vkd3d game that already runs KosmicKrisp's native
+   * MAKO FG / Open NivoANE / real FPS cap hooks (even if the game loaded dxgi.dll). */
+  if (d3dm_kosmickrisp_loaded()) {
     return ((id<CAMetalDrawable> (*)(id, SEL))g_orig_layer_next_drawable)(self, _cmd);
   }
 
@@ -1195,8 +1194,10 @@ static void d3dm_report_status(enum d3dm_nr_why nr, bool native_mtl4) {
     if (g_want_warp) fg = (up && (t < up || t - up < 5000000000ull)) ? "ok" : (t - first_ns < 5000000000ull) ? "wait" : "noupscale";
     const char *dxmt = getenv("NIVOVK_DXMT_HOOK");
     bool is_dxmt = (dxmt && dxmt[0] != '\0');
-    const char *route = is_dxmt ? "dxmt" : "d3dmetal";
-    const char *api = is_dxmt ? "dx11" : (saw_mtl4 ? "dx12" : "dx11");
+    bool is_kk = d3dm_kosmickrisp_loaded();
+    const char *route = is_kk ? "kosmickrisp" : (is_dxmt ? "dxmt" : "d3dmetal");
+    const char *api = is_kk ? "vulkan" : (is_dxmt ? "dx11" : (saw_mtl4 ? "dx12" : "dx11"));
+    if (is_kk) fg = "off";
     const char *upscale = (up != 0) ? "yes" : "no";
     static const char *const names[] = {"off", "ok", "metal3", "failed"};
     char path[1100], tmp[1200];
@@ -1308,12 +1309,16 @@ static void hook_q4_signal_drawable(id self, SEL _cmd, id<MTLDrawable> drawable)
   probe_real_present(drawable, true);
   /* Zero-copy direct Open NivoANE path when MAKO FG is OFF and real CAMetalDrawable is used. */
   if (!g_nivovk_mako_internal_thread && [drawable conformsToProtocol:@protocol(CAMetalDrawable)]) {
-    bool want_mako = false, want_nr = false;
-    d3dm_poll_ctrl_flags(&want_mako, &want_nr, NULL);
-    bool reported = false;
-    if (want_nr && !want_mako) {
+    if (d3dm_kosmickrisp_loaded()) {
+      /* KosmicKrisp handles Vulkan presents natively. If D3DMetal was picked for a Vulkan game,
+       * report Vulkan · KosmicKrisp so the Launcher suggests switching back to Vulkan / DX 11 & 12. */
       const char *dxmt = getenv("NIVOVK_DXMT_HOOK");
-      if (!(dxmt && dxmt[0] && d3dm_kosmickrisp_loaded())) {
+      if (!(dxmt && dxmt[0])) d3dm_report_status(NR_OFF, true);
+    } else {
+      bool want_mako = false, want_nr = false;
+      d3dm_poll_ctrl_flags(&want_mako, &want_nr, NULL);
+      bool reported = false;
+      if (want_nr && !want_mako) {
         id<CAMetalDrawable> md = (id<CAMetalDrawable>)drawable;
         id<MTLTexture> tex = md.texture;
         CAMetalLayer *layer = md.layer;
@@ -1330,8 +1335,8 @@ static void hook_q4_signal_drawable(id self, SEL _cmd, id<MTLDrawable> drawable)
           }
         }
       }
+      if (!reported) d3dm_report_status(NR_OFF, true);
     }
-    if (!reported && !d3dm_kosmickrisp_loaded()) d3dm_report_status(NR_OFF, true);
   }
   if (!g_nivovk_mako_internal_thread) d3dm_cap_present(self, drawable);
   ((void (*)(id, SEL, id<MTLDrawable>))g_orig_q4_signal_drawable)(self, _cmd, drawable);
