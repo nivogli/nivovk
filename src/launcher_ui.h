@@ -754,12 +754,31 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
 - (void)onAddGame:(id)sender {
   (void)sender;
   NSString *c = [nivoPrefixDir() stringByAppendingPathComponent:@"drive_c"];
-  [self pickFile:@"Choose the program that starts the game. It stays where it is." type:@"exe"
+  [self pickFile:@"Choose the program that starts the game, or its installer." type:@"exe,msi"
             from:[NSFileManager.defaultManager fileExistsAtPath:c] ? c : NSHomeDirectory()
-              in:win then:^(NSString *path) { [self askNameFor:path]; }];
+              in:win then:^(NSString *path) { [self addOrInstall:path]; }];
 }
 
-- (void)askNameFor:(NSString *)exe {
+// The player may have chosen the installer instead of the game
+- (void)addOrInstall:(NSString *)path {
+  if (nivoGameIdForExe(path) || !nivoLooksLikeInstaller(path)) { [self askNameFor:path]; return; }
+  BOOL msi = nivoIsMsi(path);   // can only be installed
+  NSAlert *al = [[NSAlert alloc] init];
+  al.messageText = @"Install this game?";
+  al.informativeText = [NSString stringWithFormat:@"%@ looks like an installer. NivoVK runs it, then adds the game to your list.", path.lastPathComponent];
+  [al addButtonWithTitle:@"Run Installer"].enabled = [self canDo:@selector(onRunInstaller:)];
+  [al addButtonWithTitle:@"Cancel"];
+  if (!msi) [al addButtonWithTitle:@"Add as Game"];
+  [al beginSheetModalForWindow:win completionHandler:^(NSModalResponse r) {
+    if (r == NSAlertFirstButtonReturn) [self runInstaller:path];
+    else if (r == NSAlertThirdButtonReturn) [self performSelector:@selector(askNameFor:) withObject:path afterDelay:0];   // once this sheet is gone
+  }];
+}
+
+- (void)askNameFor:(NSString *)exe { [self askNameFor:exe name:nil]; }
+
+// `name` is set for a program that an installer just added
+- (void)askNameFor:(NSString *)exe name:(NSString *)name {
   NSString *why = nivoWhyNotAddable(exe);
   if (why) { [self showError:why title:@"This program can't be added" in:win]; return; }
   NSString *have = nivoGameIdForExe(exe);
@@ -771,14 +790,16 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
   if (loose) al.informativeText = [al.informativeText stringByAppendingFormat:@"\n\n%@", loose];
   [al addButtonWithTitle:@"Add"];
   [al addButtonWithTitle:@"Cancel"];
+  if (name) [al addButtonWithTitle:@"Choose Another…"];
   NSTextField *tf = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 260, 24)];
-  tf.stringValue = nivoNameForExe(exe);
+  tf.stringValue = name ?: nivoNameForExe(exe);
   tf.placeholderString = @"Name";
   tf.accessibilityLabel = @"Name";
   al.accessoryView = tf;
   al.window.initialFirstResponder = tf;
   [al beginSheetModalForWindow:win completionHandler:^(NSModalResponse r) {
     if (r == NSAlertFirstButtonReturn) [self addGame:exe name:tf.stringValue];
+    else if (r == NSAlertThirdButtonReturn) [self performSelector:@selector(onAddGame:) withObject:nil afterDelay:0];   // once this sheet is gone
   }];
 }
 
@@ -811,31 +832,35 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
 
 - (void)onRunInstaller:(id)sender {
   (void)sender;
-  [self pickFile:@"Choose the game's installer, for example one you downloaded from GOG." type:@"exe"
+  [self pickFile:@"Choose the game's installer, for example one you downloaded from GOG." type:@"exe,msi"
             from:nil in:win then:^(NSString *path) { [self runInstaller:path]; }];
 }
 
-// A GOG game appears by itself when its installer is done. For others the user shows which program it is.
+// A GOG game appears by itself when its installer is done. For others NivoVK suggests the program that the new
+// shortcut starts, or the user shows which one it is.
 - (void)runInstaller:(NSString *)path {
   if (![self canDo:@selector(onRunInstaller:)]) return;
   installing = YES;
   [self refreshSubtitle];
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
     NSSet *before = [NSSet setWithArray:[nivoScanLocalGames() valueForKey:@"appid"]];
+    NSDate *start = NSDate.date;
     NSString *err = nil;
     BOOL ok = nivoRunInstaller(path, &err);
     NSString *new = nil;
     for (NSDictionary *g in ok ? nivoScanLocalGames() : @[]) if (![before containsObject:g[@"appid"]]) new = g[@"appid"];
-    dispatch_async(dispatch_get_main_queue(), ^{ [self installerClosed:ok error:err newGame:new]; });
+    NSDictionary *found = ok && !new ? nivoNewShortcuts(start).firstObject : nil;
+    dispatch_async(dispatch_get_main_queue(), ^{ [self installerClosed:ok error:err newGame:new shortcut:found]; });
   });
 }
 
-- (void)installerClosed:(BOOL)ok error:(NSString *)err newGame:(NSString *)appid {
+- (void)installerClosed:(BOOL)ok error:(NSString *)err newGame:(NSString *)appid shortcut:(NSDictionary *)found {
   installing = NO;
   [self refreshSubtitle];
   if (!ok) { [self showError:err title:@"The installer could not start" in:win]; return; }
   if (appid) { [self refreshGamesSelecting:appid automatic:NO]; return; }
   if (stopping || win.attachedSheet) return;
+  if (found) { [self askNameFor:found[@"exe"] name:found[@"name"]]; return; }
   NSAlert *al = [[NSAlert alloc] init];
   al.messageText = @"Is the game installed?";
   al.informativeText = @"Choose the program that starts it, usually in Program Files, and NivoVK adds it to your games.";
@@ -1054,13 +1079,17 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
   [self pickFile:message type:ext from:nil in:w then:then];
 }
 
-// `folder` nil = Downloads
+// `folder` nil = Downloads; `ext` can be several, with commas
 - (void)pickFile:(NSString *)message type:(NSString *)ext from:(NSString *)folder in:(NSWindow *)w then:(void (^)(NSString *path))then {
 NSOpenPanel *op = [NSOpenPanel openPanel];
   op.message = message;
   op.directoryURL = folder ? [NSURL fileURLWithPath:folder] : [NSFileManager.defaultManager URLsForDirectory:NSDownloadsDirectory inDomains:NSUserDomainMask].firstObject;
-  UTType *t = [UTType typeWithFilenameExtension:ext];
-  if (t) op.allowedContentTypes = @[t];
+  NSMutableArray<UTType *> *types = [NSMutableArray array];
+  for (NSString *e in [ext componentsSeparatedByString:@","]) {
+    UTType *t = [UTType typeWithFilenameExtension:e];
+    if (t) [types addObject:t];
+  }
+  op.allowedContentTypes = types;
   [op beginSheetModalForWindow:w completionHandler:^(NSModalResponse r) {
     if (r != NSModalResponseOK || !op.URL) return;
     [op orderOut:nil];   // the next step may open a sheet of its own

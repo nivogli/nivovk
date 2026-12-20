@@ -146,6 +146,20 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
   [pe writeToFile:[c stringByAppendingPathComponent:@"loose.exe"] atomically:YES]; OK(nivoWhyNotAddable([c stringByAppendingPathComponent:@"loose.exe"])); [fm removeItemAtPath:[c stringByAppendingPathComponent:@"loose.exe"] error:nil];
   OK(!nivoLooseFolderWarning(ownExe) && !nivoLooseFolderWarning([NSHomeDirectory() stringByAppendingPathComponent:@"Downloads/Game/x.exe"]));
   OK([nivoLooseFolderWarning([NSHomeDirectory() stringByAppendingPathComponent:@"Downloads/x.exe"]) containsString:@"Downloads"] && [nivoLooseFolderWarning([NSHomeDirectory() stringByAppendingPathComponent:@"x.exe"]) containsString:@"home"]);
+  // Installers: known by name, by maker or as .msi; the shortcut they make leads to the game
+  NSString *inst = [own stringByAppendingPathComponent:@"setup_quest.exe"], *inno = [own stringByAppendingPathComponent:@"quest.bin.exe"], *msi = [own stringByAppendingPathComponent:@"quest.msi"];
+  NSMutableData *innoPe = [pe mutableCopy], *ole = [NSMutableData dataWithLength:1024]; [innoPe appendData:[@"Inno Setup" dataUsingEncoding:NSASCIIStringEncoding]]; memcpy(ole.mutableBytes, "\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1", 8);
+  [pe writeToFile:inst atomically:YES]; [innoPe writeToFile:inno atomically:YES]; [ole writeToFile:msi atomically:YES];
+  OK(nivoLooksLikeInstaller(inst) && nivoLooksLikeInstaller(inno) && nivoLooksLikeInstaller(msi) && !nivoLooksLikeInstaller(ownExe) && !nivoLooksLikeInstaller(info));
+  [self addOrInstall:inst]; shot(win, @"add-installer"); OK(win.attachedSheet); [win endSheet:win.attachedSheet returnCode:NSAlertSecondButtonReturn]; spinFor(0.5); OK(!win.attachedSheet && !installing);
+  NSString *desk = [c stringByAppendingPathComponent:@"users/tester/Desktop"], *lnk = [desk stringByAppendingPathComponent:@"Über Quest.lnk"]; [fm createDirectoryAtPath:desk withIntermediateDirectories:YES attributes:nil error:nil];
+  NSMutableData *lk = [NSMutableData dataWithLength:0x4C + 0x1C]; uint8_t *sb = lk.mutableBytes; sb[0] = 0x4C; sb[0x14] = 2; sb[0x4C + 8] = 1; sb[0x4C + 16] = 0x1C;
+  [lk appendData:[[nivoPosixToWinePath(ownExe) stringByAppendingString:@"\0"] dataUsingEncoding:NSWindowsCP1252StringEncoding]]; [lk writeToFile:lnk atomically:YES];
+  OK([nivoLnkTarget(lnk) isEqual:ownExe] && !nivoLnkTarget(info) && !nivoNewShortcuts([NSDate dateWithTimeIntervalSinceNow:60]).count);
+  OK([nivoNewShortcuts([NSDate dateWithTimeIntervalSinceNow:-60]) isEqual:(@[@{@"name": @"Über Quest", @"exe": ownExe}])]);
+  for (NSUInteger cut = 0; cut < lk.length; cut += 3) { [[lk subdataWithRange:NSMakeRange(0, cut)] writeToFile:lnk atomically:YES]; nivoLnkTarget(lnk); }   // cut-off files must not crash
+  [self installerClosed:YES error:nil newGame:nil shortcut:@{@"name": @"Über Quest", @"exe": ownExe}]; shot(win, @"installed-game"); OK(win.attachedSheet); [win endSheet:win.attachedSheet returnCode:NSAlertSecondButtonReturn]; spinFor(0.5);
+  for (NSString *f in @[inst, inno, msi, lnk]) [fm removeItemAtPath:f error:nil];
   [self askNameFor:info]; OK(win.attachedSheet); [win endSheet:win.attachedSheet]; spinFor(0.5);
   [self askNameFor:ownExe]; shot(win, @"add-game"); OK(win.attachedSheet); [win endSheet:win.attachedSheet returnCode:NSAlertSecondButtonReturn]; spinFor(0.5);
   OK(!nivoGameIdForExe(ownExe));
@@ -160,8 +174,8 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
   NSString *why = nil; [fm moveItemAtPath:ownExe toPath:[ownExe stringByAppendingString:@".x"] error:nil];
   OK(!nivoLaunchSteamOrGame(mine, @{}, &why) && [why containsString:@"missing"] && !nivoLaunchSteamOrGame(@"local-none", @{}, &why) && [why containsString:@"list"]);
   [fm moveItemAtPath:[ownExe stringByAppendingString:@".x"] toPath:ownExe error:nil];
-  [self installerClosed:YES error:nil newGame:@"gog-777"]; spinFor(1); OK([[self selectedAppId] isEqual:@"gog-777"] && ![self canDo:@selector(onRemoveGame:)]);
-  [self installerClosed:YES error:nil newGame:nil]; shot(win, @"installer-closed"); OK(win.attachedSheet); [win endSheet:win.attachedSheet returnCode:NSAlertSecondButtonReturn]; spinFor(0.5);
+  [self installerClosed:YES error:nil newGame:@"gog-777" shortcut:nil]; spinFor(1); OK([[self selectedAppId] isEqual:@"gog-777"] && ![self canDo:@selector(onRemoveGame:)]);
+  [self installerClosed:YES error:nil newGame:nil shortcut:nil]; shot(win, @"installer-closed"); OK(win.attachedSheet); [win endSheet:win.attachedSheet returnCode:NSAlertSecondButtonReturn]; spinFor(0.5);
   installing = YES; [self refreshSubtitle]; OK([win.subtitle containsString:@"Installer open"] && ![self canDo:@selector(onRunInstaller:)]); installing = NO; [self refreshSubtitle];
   [self refreshGamesSelecting:mine automatic:NO]; spinFor(1);
   [win makeFirstResponder:tfArgs]; [(NSTextView *)win.firstResponder insertText:@"-gone" replacementRange:NSMakeRange(0, 0)];

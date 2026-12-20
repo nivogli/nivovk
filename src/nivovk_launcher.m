@@ -2036,6 +2036,74 @@ static NSString *nivoNameForExe(NSString *exe) {
   return gog ? gog[@"name"] : exe.lastPathComponent.stringByDeletingPathExtension;
 }
 
+static BOOL nivoIsMsi(NSString *path) {
+  if (![path.pathExtension.lowercaseString isEqualToString:@"msi"]) return NO;
+  NSData *d = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil];
+  return d.length > 512 && memcmp(d.bytes, "\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1", 8) == 0;
+}
+
+// Whether a file looks like an installer: an .msi, a name that says so, or the mark of a common installer maker.
+// Only a guess, so the player is always asked.
+static BOOL nivoLooksLikeInstaller(NSString *path) {
+  if (nivoIsMsi(path)) return YES;
+  if (!nivoCheckPEDll(path, NULL)) return NO;
+  NSString *name = path.lastPathComponent.lowercaseString;
+  if ([name hasPrefix:@"unins"]) return NO;
+  if ([name hasPrefix:@"setup"] || [name containsString:@"install"] || [name hasSuffix:@"setup.exe"]) return YES;
+  NSData *d = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil];
+  NSRange head = NSMakeRange(0, MIN(d.length, (NSUInteger)4 << 20));   // the marks are in the program, before the packed files
+  for (NSString *mark in @[@"Inno Setup", @"NullsoftInst", @".wixburn", @"InstallShield"])
+    for (NSNumber *enc in @[@(NSASCIIStringEncoding), @(NSUTF16LittleEndianStringEncoding)])
+      if ([d rangeOfData:[mark dataUsingEncoding:enc.unsignedIntegerValue] options:0 range:head].location != NSNotFound) return YES;
+  return NO;
+}
+
+// The program a Windows shortcut (.lnk) starts, as a path on this Mac, or nil.
+static NSString *nivoLnkTarget(NSString *lnk) {
+  NSData *d = [NSData dataWithContentsOfFile:lnk];
+  const uint8_t *b = d.bytes;
+  size_t n = d.length, at = 0x4C;
+  if (n < at + 2 || n > 1 << 20 || b[0] != 0x4C || !(b[0x14] & 2)) return nil;   // 2 = has the target's path
+  if (b[0x14] & 1) at += 2 + (size_t)(b[at] | b[at + 1] << 8);
+  if (at + 0x1C > n) return nil;
+  uint32_t flags, off;
+  memcpy(&flags, b + at + 8, 4);
+  memcpy(&off, b + at + 16, 4);
+  if (!(flags & 1) || off >= n - at) return nil;
+  const char *path = (const char *)b + at + off;
+  size_t len = strnlen(path, n - at - off);
+  NSString *win = [[NSString alloc] initWithBytes:path length:len encoding:NSWindowsCP1252StringEncoding];
+  return win ? nivoWineToPosixPath(win) : nil;
+}
+
+// The programs that shortcuts made since `start` open: {name, exe}, desktop shortcuts first.
+static NSArray<NSDictionary *> *nivoNewShortcuts(NSDate *start) {
+  NSFileManager *fm = NSFileManager.defaultManager;
+  NSString *c = [nivoPrefixDir() stringByAppendingPathComponent:@"drive_c"], *users = [c stringByAppendingPathComponent:@"users"];
+  NSMutableArray<NSString *> *dirs = [NSMutableArray array];
+  NSArray<NSString *> *names = [fm contentsOfDirectoryAtPath:users error:nil];
+  for (NSString *u in names) [dirs addObject:[NSString stringWithFormat:@"%@/%@/Desktop", users, u]];
+  for (NSString *u in names) [dirs addObject:[NSString stringWithFormat:@"%@/%@/AppData/Roaming/Microsoft/Windows/Start Menu", users, u]];
+  [dirs addObject:[c stringByAppendingPathComponent:@"ProgramData/Microsoft/Windows/Start Menu"]];
+  NSMutableArray<NSDictionary *> *out = [NSMutableArray array];
+  NSMutableSet *seen = [NSMutableSet set];
+  for (NSString *dir in dirs) {
+    // A desktop folder can lead to the Mac's own: only files that are really in the Windows folder count.
+    if ([[fm attributesOfItemAtPath:dir error:nil].fileType isEqual:NSFileTypeSymbolicLink]) continue;
+    for (NSString *sub in [[fm subpathsAtPath:dir] sortedArrayUsingSelector:@selector(localizedStandardCompare:)]) {
+      if (![sub.pathExtension.lowercaseString isEqualToString:@"lnk"]) continue;
+      NSString *lnk = [dir stringByAppendingPathComponent:sub], *name = sub.lastPathComponent.stringByDeletingPathExtension.precomposedStringWithCanonicalMapping;
+      if ([[fm attributesOfItemAtPath:lnk error:nil].fileModificationDate compare:start] != NSOrderedDescending) continue;
+      NSString *exe = nivoLnkTarget(lnk);
+      if (!exe || [seen containsObject:exe.lowercaseString] || [name.lowercaseString containsString:@"uninstall"]) continue;
+      if ([exe.lastPathComponent.lowercaseString hasPrefix:@"unins"] || nivoWhyNotAddable(exe)) continue;
+      [seen addObject:exe.lowercaseString];
+      [out addObject:@{@"name": name, @"exe": exe}];
+    }
+  }
+  return out;
+}
+
 // Adds to cfg (the caller saves it) and returns the new game's id.
 static NSString *nivoAddCustomGame(NSMutableDictionary *cfg, NSString *name, NSString *exe) {
   NSString *appid = [@"local-" stringByAppendingString:NSUUID.UUID.UUIDString.lowercaseString];
@@ -2971,8 +3039,9 @@ static BOOL nivoRunInstaller(NSString *exe, NSString * __autoreleasing *outErr) 
     if (outErr) *outErr = @"Mach9 Wine not found. Run `nivovk setup` first.";
     return NO;
   }
-  if (!nivoCheckPEDll(exe, NULL)) {
-    if (outErr) *outErr = @"This is not a Windows program. Choose the installer's .exe file.";
+  BOOL msi = nivoIsMsi(exe);
+  if (!msi && !nivoCheckPEDll(exe, NULL)) {
+    if (outErr) *outErr = @"This is not a Windows installer. Choose the installer's .exe or .msi file.";
     return NO;
   }
   nivoEnsureDirs();
@@ -2982,7 +3051,7 @@ static BOOL nivoRunInstaller(NSString *exe, NSString * __autoreleasing *outErr) 
   nivoStartWineServer(wine);
   NSTask *t = [[NSTask alloc] init];
   t.executableURL = [NSURL fileURLWithPath:wine];
-  t.arguments = @[nivoPosixToWinePath(exe)];
+  t.arguments = msi ? @[@"msiexec", @"/i", nivoPosixToWinePath(exe)] : @[nivoPosixToWinePath(exe)];
   t.currentDirectoryURL = [NSURL fileURLWithPath:exe.stringByDeletingLastPathComponent];
   NSMutableDictionary *env = [NSProcessInfo.processInfo.environment mutableCopy];
   env[@"WINEPREFIX"] = nivoPrefixDir();
