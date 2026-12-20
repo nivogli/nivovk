@@ -12,6 +12,7 @@
  * KosmicKrisp Vulkan MAKO FG). Zero Apple binaries are linked or bundled.
  */
 
+#include <mach-o/dyld.h>
 #include <mach/kern_return.h>
 #include <mach/mach_time.h>
 #include <stdatomic.h>
@@ -1055,14 +1056,21 @@ static struct d3dm_layer_slot *get_or_init_slot(CAMetalLayer *layer,
 }
 
 static bool d3dm_kosmickrisp_loaded(void) {
-  // Looking takes about half a millisecond, too much for every frame. A driver that comes later is found within a second.
+  // Scan loaded dyld image paths at most once a second (dlopen RTLD_NOLOAD misses full-path ICD loads).
   static _Atomic bool found = false;
   static _Atomic uint64_t next_look = 0;
   if (found) return true;
   uint64_t t = now_ns();
   if (t < next_look) return false;
   next_look = t + 1000000000ull;
-  if (dlopen("libvulkan_kosmickrisp.dylib", RTLD_NOLOAD)) found = true;
+  uint32_t n = _dyld_image_count();
+  for (uint32_t i = 0; i < n; i++) {
+    const char *nm = _dyld_get_image_name(i);
+    if (nm && strstr(nm, "libvulkan_kosmickrisp")) {
+      found = true;
+      break;
+    }
+  }
   return found;
 }
 
