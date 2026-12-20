@@ -1115,14 +1115,6 @@ static NSDictionary *nivoProbeGameFiles(NSString *gameDir) {
 
 - (void)onPlayGame:(id)sender { (void)sender; if (btnPlay.enabled) [self launch:[self selectedAppId]]; }
 - (void)onLaunchSteam:(id)sender { (void)sender; [self launch:nil]; }
-- (void)onOpenStore:(id)sender {
-  (void)sender;
-  NSString *grp = nivoGroupFor([self selectedGame]);
-  NSArray *have = [games valueForKey:@"appid"];
-  if ([grp isEqualToString:@"Epic"] && [have containsObject:@"store-epic"]) [self launch:@"store-epic"];
-  else if ([grp isEqualToString:@"GOG"] && [have containsObject:@"store-gog"]) [self launch:@"store-gog"];
-  else [self launch:nil];
-}
 
 - (void)onRowDoubleClick:(id)sender { (void)sender; if ([self gameAtRow:tblGames.clickedRow]) [self onPlayGame:nil]; }
 
@@ -2093,7 +2085,7 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   if (a == @selector(onRunInstaller:) || a == @selector(onGetEpic:) || a == @selector(onGetGog:)) return !busy && !installing && !updating && nivoFindWine() != nil;
   if (a == @selector(onRemoveGame:)) return nivoIsCustomGame(cfg, [self selectedAppId]);
   if (a == @selector(onPlayGame:)) return btnPlay.enabled;
-  if (a == @selector(onLaunchSteam:) || a == @selector(onOpenStore:) || a == @selector(onQuitWine:)) return !busy;
+  if (a == @selector(onLaunchSteam:) || a == @selector(onQuitWine:)) return !busy;
   if (a == @selector(onShowGameFiles:)) return [self selectedGame] != nil;
   if (a == @selector(onCheckUpdates:)) return !checkingUpdates && !updating && !restartNeeded && !gettingWine;
   return YES;
@@ -2120,7 +2112,7 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   if ([k isEqualToString:kTbSteam]) {
     i.label = i.title = nivoSteamInstalled() ? @"Open Steam" : @"Install Steam";
     i.toolTip = @"Open Steam to download, update or sign in";
-    i.action = @selector(onOpenStore:);
+    i.action = @selector(onLaunchSteam:);
   } else if ([k isEqualToString:kTbPanel]) {
     i.label = i.title = @"Control Panel";
     i.toolTip = @"Open the control panel for upscaling, frame generation and colour";
@@ -2472,17 +2464,8 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
 }
 
 - (void)refreshSteamItem {
-  NSString *grp = nivoGroupFor([self selectedGame]);
-  NSArray *have = [games valueForKey:@"appid"];
   NSString *title = nivoSteamInstalled() ? @"Open Steam" : @"Install Steam";
   NSString *tip = @"Open Steam to download, update or sign in";
-  if ([grp isEqualToString:@"Epic"] && [have containsObject:@"store-epic"]) {
-    title = @"Open Epic";
-    tip = @"Open the Epic Games Launcher";
-  } else if ([grp isEqualToString:@"GOG"] && [have containsObject:@"store-gog"]) {
-    title = @"Open GOG Galaxy";
-    tip = @"Open GOG Galaxy";
-  }
   for (NSToolbarItem *i in win.toolbar.items)
     if ([i.itemIdentifier isEqualToString:kTbSteam]) { i.label = i.title = title; i.toolTip = tip; }
 }
