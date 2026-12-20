@@ -3305,11 +3305,13 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
     if (wantD3dMetal || [gfx isEqualToString:@"wined3d"])   // the store apps themselves stay on Mach9's DirectX
       for (size_t i = 0; i < sizeof(kStoreApps) / sizeof(*kStoreApps); i++)
         nivoAddCompatRule(env, [NSString stringWithFormat:@"exe=%s;dxgi=dxmt", kStoreApps[i].exe]);
+    BOOL bnetWasRunning = NO;
     if (store || epic || bnetCode) {
       // Like Steam, an open store app hands its own settings to every game it starts.
       NSMutableDictionary *wanted = [NSMutableDictionary dictionary];
       for (NSString *k in env) if (nivoIsManagedEnvKey(k)) wanted[k] = env[k];
-      if (nivoFindStoreApp() && ![wanted isEqual:[NSDictionary dictionaryWithContentsOfFile:nivoStoreEnvFile()]]) {
+      BOOL storeRunning = nivoFindStoreApp() != 0;
+      if (storeRunning && ![wanted isEqual:[NSDictionary dictionaryWithContentsOfFile:nivoStoreEnvFile()]]) {
         if (game) {
           if (outErr) *outErr = @"A game is still running with other NivoVK settings. Quit it first, then try again.";
           return NO;
@@ -3319,7 +3321,9 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
           if (outErr) *outErr = nivoWhyStillOpen();
           return NO;
         }
+        storeRunning = NO;
       }
+      bnetWasRunning = storeRunning && bnetCode != nil;
       [wanted writeToFile:nivoStoreEnvFile() atomically:YES];
     }
     [(NSString *)local[@"name"] writeToFile:[nivoSupportDir() stringByAppendingPathComponent:@"active_name"]   // for the panel
@@ -3343,6 +3347,19 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
     BOOL ok = [g launchAndReturnError:&e];
     started();
     if (!ok && outErr) *outErr = e.localizedDescription;
+    // A cold Battle.net often drops --exec=launch while signing in; re-send it once Battle.net is ready.
+    NSString *selfExe = [[NSBundle mainBundle] executablePath];
+    if (ok && bnetCode && bnetExe && !bnetWasRunning && [local[@"dir"] length] && selfExe) {
+      NSString *winDir = [nivoPosixToWinePath(local[@"dir"]) stringByAppendingString:@"\\"].lowercaseString.precomposedStringWithCanonicalMapping;
+      NSTask *w = [[NSTask alloc] init];
+      w.executableURL = [NSURL fileURLWithPath:selfExe];
+      w.arguments = @[@"__watch-bnet", winDir, wine, nivoPosixToWinePath(bnetExe), [NSString stringWithFormat:@"--exec=launch %@", bnetCode]];
+      w.environment = env;
+      w.standardInput = [NSFileHandle fileHandleWithNullDevice];
+      w.standardOutput = [NSFileHandle fileHandleWithNullDevice];
+      w.standardError = [NSFileHandle fileHandleWithNullDevice];
+      [w launchAndReturnError:nil];
+    }
     return ok;
   }
 
@@ -3724,6 +3741,27 @@ static int nivoWatchLaunch(int argc, const char *argv[]) {
   return 1;
 }
 
+// `nivovk __watch-bnet <winGameDir> <wine> <winBnetExe> <execArg>`: re-send --exec=launch after cold Battle.net signs in.
+static int nivoWatchBnetLaunch(int argc, const char *argv[]) {
+  if (argc < 6) return 2;
+  NSString *winDir = @(argv[2]);
+  NSString *wine = @(argv[3]);
+  NSArray<NSString *> *args = @[@(argv[4]), @(argv[5])];
+  NSDictionary *env = NSProcessInfo.processInfo.environment;
+  int noBnet = 0;
+  for (int sec = 1; sec <= 90; sec++) {
+    sleep(1);
+    pid_t gp = nivoFindPrefixProc(^BOOL(NSString *exe) {
+      return [exe.lowercaseString.precomposedStringWithCanonicalMapping hasPrefix:winDir];
+    }, nil);
+    if (gp) return 0;
+    if (!nivoFindStoreApp()) { if (++noBnet >= 15) return 1; continue; }
+    noBnet = 0;
+    if (sec == 12 || sec == 25 || sec == 45) nivoRunTask(wine, args, env, nil);
+  }
+  return 1;
+}
+
 // --- CLI Doctor ---
 
 static void nivoPrintDoctor(FILE *o, BOOL listGames) {
@@ -3954,6 +3992,8 @@ int main(int argc, const char *argv[]) {
         return 0;
       } else if ([cmd isEqualToString:@"__watch-launch"]) {
         return nivoWatchLaunch(argc, argv);
+      } else if ([cmd isEqualToString:@"__watch-bnet"]) {
+        return nivoWatchBnetLaunch(argc, argv);
       } else if ([cmd isEqualToString:@"setup"]) {
         nivoEnsureDirs();
         if (!nivoInstalledWineIsCurrent()) {

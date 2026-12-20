@@ -1077,7 +1077,9 @@ static int nivoSavedFpsCapFor(NSString *appid) {
 - (void)refreshRating {
   NSDictionary *g = [self selectedGame];
   ratingRow.hidden = !g || nivoIsStoreApp(g);
-  lbLast.stringValue = ratingRow.hidden ? @"" : [self lastRunText:g];
+  lbLast.stringValue = !g ? @"" : nivoIsStoreApp(g)
+    ? @"Use this to install or update games. Launch games from NivoVK's sidebar so their own graphics and Retina settings apply."
+    : [self lastRunText:g];
   lbLast.hidden = !lbLast.stringValue.length;
   [self refreshTip];
   if (ratingRow.hidden) return;
