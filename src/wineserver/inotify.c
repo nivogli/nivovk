@@ -89,10 +89,14 @@ static void watch_file(int kq, struct watch *w, struct entry *e) {
   file_fds++;
 }
 
-static struct entry *find_name(struct entry *list, size_t count, const char *name) {
-  for (size_t i = 0; i < count; i++)
-    if (!strcmp(list[i].name, name)) return &list[i];
-  return NULL;
+static int cmp_entry_name(const void *a, const void *b) {
+  return strcmp(((const struct entry *)a)->name, ((const struct entry *)b)->name);
+}
+
+static int cmp_entry_ptr_ino(const void *a, const void *b) {
+  ino_t ia = (*(const struct entry *const *)a)->ino;
+  ino_t ib = (*(const struct entry *const *)b)->ino;
+  return (ia > ib) - (ia < ib);
 }
 
 static void free_entries(struct entry *list, size_t count) {
@@ -128,33 +132,73 @@ static void scan(int kq, struct watch *w, bool report) {
   }
   closedir(d);
 
-  // Same name and same file: keep its descriptor.
-  for (size_t i = 0; i < count; i++) {
-    struct entry *was = find_name(w->entries, w->count, now[i].name);
-    if (!was) continue;
-    was->seen = now[i].seen = true;
-    if (was->ino == now[i].ino) {
-      now[i].fd = was->fd;
-      was->fd = -1;
-    } else if (report) {
-      push(w->wd, IN_MODIFY | (now[i].dir ? IN_ISDIR : 0), 0, now[i].name);  // replaced by another file
+  if (count > 1) qsort(now, count, sizeof(*now), cmp_entry_name);
+
+  // Same name and same file: keep its descriptor. Both arrays are sorted by name.
+  size_t wi = 0, ni = 0;
+  while (wi < w->count && ni < count) {
+    int c = strcmp(w->entries[wi].name, now[ni].name);
+    if (c < 0) {
+      wi++;
+    } else if (c > 0) {
+      ni++;
+    } else {
+      struct entry *was = &w->entries[wi++];
+      struct entry *cur = &now[ni++];
+      was->seen = cur->seen = true;
+      if (was->ino == cur->ino) {
+        cur->fd = was->fd;
+        was->fd = -1;
+      } else if (report) {
+        push(w->wd, IN_MODIFY | (cur->dir ? IN_ISDIR : 0), 0, cur->name);  // replaced by another file
+      }
     }
   }
-  for (size_t i = 0; report && i < w->count; i++) {
-    struct entry *was = &w->entries[i];
-    if (was->seen) continue;
-    uint32_t dir = was->dir ? IN_ISDIR : 0;
-    struct entry *to = NULL;
-    for (size_t j = 0; j < count && !to; j++)
-      if (!now[j].seen && now[j].ino == was->ino) to = &now[j];
-    if (to) {
-      to->seen = true;
-      to->fd = was->fd;
-      was->fd = -1;
-      push(w->wd, IN_MOVED_FROM | dir, ++last_cookie, was->name);
-      push(w->wd, IN_MOVED_TO | dir, last_cookie, to->name);
-    } else {
-      push(w->wd, IN_DELETE | dir, 0, was->name);
+  if (report) {
+    size_t del_n = 0, add_n = 0;
+    for (size_t i = 0; i < w->count; i++)
+      if (!w->entries[i].seen) del_n++;
+    for (size_t i = 0; i < count; i++)
+      if (!now[i].seen) add_n++;
+    if (del_n > 0) {
+      struct entry **del = add_n ? malloc(del_n * sizeof(*del)) : NULL;
+      struct entry **add = (del && add_n) ? malloc(add_n * sizeof(*add)) : NULL;
+      if (del && add) {
+        size_t di = 0, ai = 0;
+        for (size_t i = 0; i < w->count; i++)
+          if (!w->entries[i].seen) del[di++] = &w->entries[i];
+        for (size_t i = 0; i < count; i++)
+          if (!now[i].seen) add[ai++] = &now[i];
+        if (del_n > 1) qsort(del, del_n, sizeof(*del), cmp_entry_ptr_ino);
+        if (add_n > 1) qsort(add, add_n, sizeof(*add), cmp_entry_ptr_ino);
+        di = ai = 0;
+        while (di < del_n && ai < add_n) {
+          if (del[di]->ino < add[ai]->ino) {
+            push(w->wd, IN_DELETE | (del[di]->dir ? IN_ISDIR : 0), 0, del[di]->name);
+            di++;
+          } else if (del[di]->ino > add[ai]->ino) {
+            ai++;
+          } else {
+            struct entry *was = del[di++], *to = add[ai++];
+            uint32_t dir = was->dir ? IN_ISDIR : 0;
+            to->seen = true;
+            to->fd = was->fd;
+            was->fd = -1;
+            push(w->wd, IN_MOVED_FROM | dir, ++last_cookie, was->name);
+            push(w->wd, IN_MOVED_TO | dir, last_cookie, to->name);
+          }
+        }
+        while (di < del_n) {
+          push(w->wd, IN_DELETE | (del[di]->dir ? IN_ISDIR : 0), 0, del[di]->name);
+          di++;
+        }
+      } else {
+        for (size_t i = 0; i < w->count; i++)
+          if (!w->entries[i].seen)
+            push(w->wd, IN_DELETE | (w->entries[i].dir ? IN_ISDIR : 0), 0, w->entries[i].name);
+      }
+      free(del);
+      free(add);
     }
   }
   for (size_t i = 0; i < count; i++) {

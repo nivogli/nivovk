@@ -2313,8 +2313,14 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   [self performSelector:@selector(offerAddons) withObject:nil afterDelay:0.4];   // once the window is on screen
 
   BOOL autoCheck = cfg[@"auto_check_updates"] == nil || [cfg[@"auto_check_updates"] boolValue];
-  if (autoCheck && NSDate.date.timeIntervalSince1970 - [cfg[@"last_update_check"] doubleValue] >= 86400.0) { [self checkForUpdates:NO]; [self loadCompat:YES]; }
-  else [self loadCompat:autoCheck && ![NSFileManager.defaultManager fileExistsAtPath:nivoCompatFile()]];
+  double now = NSDate.date.timeIntervalSince1970;
+  if (autoCheck && now - [cfg[@"last_update_check"] doubleValue] >= 86400.0) [self checkForUpdates:NO];
+  BOOL fetchCompat = nivoShouldFetchCompat(cfg, [NSFileManager.defaultManager fileExistsAtPath:nivoCompatFile()], now);
+  if (fetchCompat) {
+    cfg[@"last_compat_check"] = @(now);
+    nivoSaveConfig(cfg);
+  }
+  [self loadCompat:fetchCompat];
 }
 
 // A download that finished in Steam shows up when the user comes back, without a refresh button.

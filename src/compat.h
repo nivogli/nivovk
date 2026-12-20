@@ -122,6 +122,14 @@ static NSURL *nivoCompatFormURL(NSDictionary *game, NSDictionary *profile, NSStr
   return u.URL;
 }
 
+// Fetch at most once a day, even if the last attempt failed (e.g. offline or not published yet).
+static BOOL nivoShouldFetchCompat(NSDictionary *cfg, BOOL fileExists, double now) {
+  if (cfg[@"auto_check_updates"] != nil && ![cfg[@"auto_check_updates"] boolValue]) return NO;
+  double last = [cfg[@"last_compat_check"] doubleValue];
+  if (last > 0 && now - last < 86400.0) return NO;
+  return !fileExists || now - last >= 86400.0;
+}
+
 // Keeps the old list when the new one can't be had or makes no sense.
 static BOOL nivoFetchCompat(void) {
   NSTask *t = [[NSTask alloc] init];

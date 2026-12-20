@@ -482,6 +482,28 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
   OK([nivoStableBinary(@"/nowhere/Cellar/nivovk/0.1/bin/nivovk") isEqual:@"/nowhere/Cellar/nivovk/0.1/bin/nivovk"] && [nivoStableBinary(@"/x/nivovk") isEqual:@"/x/nivovk"]);
   if ([fm isExecutableFileAtPath:@"/opt/homebrew/bin/nivovk"]) OK([nivoStableBinary(@"/opt/homebrew/Cellar/nivovk/0.1/bin/nivovk") isEqual:@"/opt/homebrew/bin/nivovk"]);
   OK([nivoShortcutTarget(@"#!/bin/zsh\nexec \"/a b/nivovk\" ui\n") isEqual:@"/a b/nivovk"] && !nivoShortcutTarget(@"") && !nivoShortcutTarget(@"exec \"\" ui"));
+  NSString *appTest = [NSTemporaryDirectory() stringByAppendingPathComponent:@"nivovk-shortcut-test.app"];
+  [fm removeItemAtPath:appTest error:nil];
+  nivoCreateSpotlightShortcutAt(appTest);
+  NSString *appExec = [appTest stringByAppendingPathComponent:@"Contents/MacOS/nivovk-launch"];
+  NSDictionary *appPlist = [NSDictionary dictionaryWithContentsOfFile:[appTest stringByAppendingPathComponent:@"Contents/Info.plist"]];
+  OK([fm isExecutableFileAtPath:appExec] && [appPlist[@"CFBundleExecutable"] isEqual:@"nivovk-launch"] && [appPlist[@"CFBundleIdentifier"] isEqual:@"com.nivogli.nivovk.launcher"]);
+  NSString *appScript = [NSString stringWithContentsOfFile:appExec encoding:NSUTF8StringEncoding error:nil];
+  OK(nivoShortcutTarget(appScript).length > 0 && [fm isExecutableFileAtPath:nivoShortcutTarget(appScript)]);
+  // Broken Cellar target is repaired; a valid target is left alone
+  [@"#!/bin/zsh\nexec \"/opt/homebrew/Cellar/nivovk/0.0.1/bin/nivovk\" ui\n" writeToFile:appExec atomically:YES encoding:NSUTF8StringEncoding error:nil];
+  nivoRepairSpotlightShortcutAt(appTest);
+  appScript = [NSString stringWithContentsOfFile:appExec encoding:NSUTF8StringEncoding error:nil];
+  OK([fm isExecutableFileAtPath:nivoShortcutTarget(appScript)] && ![nivoShortcutTarget(appScript) containsString:@"0.0.1"]);
+  [@"#!/bin/zsh\nexec \"/bin/sh\" ui\n" writeToFile:appExec atomically:YES encoding:NSUTF8StringEncoding error:nil];
+  nivoRepairSpotlightShortcutAt(appTest);
+  OK([nivoShortcutTarget([NSString stringWithContentsOfFile:appExec encoding:NSUTF8StringEncoding error:nil]) isEqual:@"/bin/sh"]);
+  [fm removeItemAtPath:appTest error:nil];
+  // Ratings list fetch is throttled to once a day even when offline (compat.json missing)
+  OK(nivoShouldFetchCompat(@{}, NO, 100000.0));
+  OK(!nivoShouldFetchCompat(@{@"last_compat_check": @100000.0}, NO, 100500.0));
+  OK(nivoShouldFetchCompat(@{@"last_compat_check": @100000.0}, NO, 186401.0));
+  OK(!nivoShouldFetchCompat(@{@"auto_check_updates": @NO}, NO, 200000.0));
   // Wine's lost floating-point mode: corrected once, in place, only where the code is as expected
   NSString *nt = [nivoInstalledWineDir() stringByAppendingPathComponent:@"lib/wine/aarch64-unix/ntdll.so"];
   NSData *ntWas = [NSData dataWithContentsOfFile:nt]; nivoFixWineNtdll(); NSData *ntNow = [NSData dataWithContentsOfFile:nt];

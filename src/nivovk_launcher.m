@@ -619,11 +619,10 @@ static NSString *nivoShortcutTarget(NSString *script) {
   return [script substringWithRange:NSMakeRange(NSMaxRange(a), b.location - NSMaxRange(a))];
 }
 
-static void nivoCreateSpotlightShortcut(void) {
+static void nivoCreateSpotlightShortcutAt(NSString *appDir) {
   NSString *selfBin = nivoStableBinary([[[NSBundle mainBundle] executablePath] stringByResolvingSymlinksInPath]);
   if (!selfBin.length) return;
 
-  NSString *appDir = nivoShortcutApp();
   NSString *macDir = [appDir stringByAppendingPathComponent:@"Contents/MacOS"];
   NSString *resDir = [appDir stringByAppendingPathComponent:@"Contents/Resources"];
   NSFileManager *fm = [NSFileManager defaultManager];
@@ -663,13 +662,17 @@ static void nivoCreateSpotlightShortcut(void) {
   printf("Spotlight / Dock shortcut created at: %s\n", appDir.UTF8String);
 }
 
+static void nivoCreateSpotlightShortcut(void) { nivoCreateSpotlightShortcutAt(nivoShortcutApp()); }
+
 // Shortcuts made before 0.5 start a version that Homebrew has removed since: point them here again.
-static void nivoRepairSpotlightShortcut(void) {
-  NSString *script = [NSString stringWithContentsOfFile:[nivoShortcutApp() stringByAppendingPathComponent:@"Contents/MacOS/nivovk-launch"]
+static void nivoRepairSpotlightShortcutAt(NSString *appDir) {
+  NSString *script = [NSString stringWithContentsOfFile:[appDir stringByAppendingPathComponent:@"Contents/MacOS/nivovk-launch"]
                                                encoding:NSUTF8StringEncoding error:nil];
   NSString *target = nivoShortcutTarget(script ?: @"");
-  if (target && ![NSFileManager.defaultManager isExecutableFileAtPath:target]) nivoCreateSpotlightShortcut();
+  if (target && ![NSFileManager.defaultManager isExecutableFileAtPath:target]) nivoCreateSpotlightShortcutAt(appDir);
 }
+
+static void nivoRepairSpotlightShortcut(void) { nivoRepairSpotlightShortcutAt(nivoShortcutApp()); }
 
 static void nivoInstallDefaultLuts(void) {
   NSString *selfDir = [[[NSBundle mainBundle] executablePath] stringByDeletingLastPathComponent];
