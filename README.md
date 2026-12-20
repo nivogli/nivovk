@@ -146,8 +146,8 @@ Native macOS app that follows your light or dark appearance, plus a CLI (`nivovk
 - **Smart suggestions & status:** Before first launch, NivoVK scans the game's folder to hint at DX12, Vulkan, or DLSS (preferring D3DMetal 4 on dual-API DX12+Vulkan games like Path of Exile 2). After you play, the game page shows the detected graphics API/driver and any feature that didn't run, with one-click **Apply** suggestions.
 - **Display (per game):** `Full Retina resolution`, `HDR`, and the `Performance overlay` (`Off` | `FPS` | `Full`; `Shift+F9` toggles it in the game).
 - **Performance (per game):**
-  - **DLSS upscaling** *(off by default)*: answers the game's DLSS with MetalFX or FSR 4, through the GPU ID spoof and clean-room NGX/NVAPI stand-in, or Apple's `D3DM_ENABLE_METALFX=1` under D3DMetal 4. Leave it **off** in games with kernel or online anti-cheat.
-  - **MAKO frame generation** *(off by default, needs the add-on)*: out-of-process MAKO FG for SDR and HDR10 games.
+  - **DLSS upscaling** *(on by default)*: answers the game's DLSS with MetalFX or FSR 4, through the GPU ID spoof and clean-room NGX/NVAPI stand-in, or Apple's `D3DM_ENABLE_METALFX=1` under D3DMetal 4. Turn it **off** in games with kernel or online anti-cheat.
+  - **MAKO frame generation** *(on by default when the add-on is installed)*: out-of-process MAKO FG for SDR and HDR10 games.
 - **Compatibility (per game):**
   - **Graphics:** `Vulkan / DX 11 & 12` (default: NivoVK KosmicKrisp + vkd3d-proton + DXMT) | `D3DMetal 4 (DX12)` *(with Game Porting Toolkit 4)* | `Legacy (WineD3D)` | `Fallback (Stock Vulkan)`
   - **Shader compiler:** `Fast (AIR)` (default) | `Standard (MSL)` *(fallback; only applies to `Vulkan / DX 11 & 12` — disabled for D3DMetal, Legacy, and Fallback)*

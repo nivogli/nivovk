@@ -737,11 +737,13 @@ static NSMutableDictionary *nivoGameProfile(NSMutableDictionary *cfg, NSString *
   }
   NSMutableDictionary *p = games[appid];
   if (![p isKindOfClass:[NSMutableDictionary class]]) {
+    BOOL isStore = nivoIsStoreApp(nivoLocalGame(appid));
     p = [@{
       @"hud": @"slim",       // off | slim | full
-      @"retina": @(!nivoIsStoreApp(nivoLocalGame(appid))),
+      @"retina": @(!isStore),
       @"hdr_linear": @YES,
-      @"dlss_hook": @NO,     // opt-in: NVIDIA spoof + NGX stub (avoid on anti-cheat games)
+      @"dlss_hook": @(!isStore), // NVIDIA spoof + NGX stand-in (turn off on anti-cheat games)
+      @"mako_fg": @(!isStore),   // active automatically when MAKO FG add-on is installed
       @"gfx_backend": @"auto", // auto | d3dmetal | mach9_kk | wined3d
       @"shader_compiler": @"air", // air | msl
       @"cpu_emu": @"crossarch",   // crossarch | fex (falls back to fex if GPTK 4 not installed)
