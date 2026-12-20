@@ -1961,7 +1961,9 @@ static NSArray<NSDictionary *> *nivoScanSteamGames(void) {
         // Skip Steamworks Common Redistributables
         if ([appid isEqualToString:@"228980"]) continue;
         [seen addObject:appid];
-        NSString *gdir = installdir.length ? [[dir stringByAppendingPathComponent:@"common"] stringByAppendingPathComponent:installdir] : @"";
+        BOOL safeDir = installdir.length > 0 && ![installdir containsString:@"/"] && ![installdir containsString:@"\\"] &&
+                       ![installdir isEqualToString:@".."] && ![installdir isEqualToString:@"."] && ![installdir containsString:@".."];
+        NSString *gdir = safeDir ? [[dir stringByAppendingPathComponent:@"common"] stringByAppendingPathComponent:installdir] : @"";
         [games addObject:@{@"appid": appid, @"name": name, @"installdir": installdir ?: @"", @"dir": gdir}];
       }
     }

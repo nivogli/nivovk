@@ -138,7 +138,7 @@ Native macOS app that follows your light or dark appearance, plus a CLI (`nivovk
   - **DLSS upscaling** *(off by default)*: answers the game's DLSS with MetalFX or FSR 4, through the GPU ID spoof and clean-room NGX/NVAPI stand-in, or Apple's `D3DM_ENABLE_METALFX=1` under D3DMetal 4. Leave it **off** in games with kernel or online anti-cheat.
   - **MAKO frame generation** *(off by default, needs the add-on)*: out-of-process MAKO FG for SDR and HDR10 games.
 - **Compatibility (per game):**
-  - **Graphics:** `Automatic` (NivoVK KosmicKrisp + vkd3d-proton + DXMT) | `D3DMetal 4` *(with Game Porting Toolkit 4)* | `WineD3D` | `Mach9 Stock KK`
+  - **Graphics:** `Vulkan / DX 11 & 12` (default: NivoVK KosmicKrisp + vkd3d-proton + DXMT) | `D3DMetal 4 (DX12)` *(with Game Porting Toolkit 4)* | `Legacy (WineD3D)` | `Fallback (Stock Vulkan)`
   - **Shader compiler:** `Standard (MSL)` (default) | `Fast (AIR)` *(experimental, shorter first loads)*
   - **Processor translation:** `FEX` (default) | `CrossArch` *(with Game Porting Toolkit 4)*
   - **Launch arguments**

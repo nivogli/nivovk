@@ -482,7 +482,7 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   NSInteger gi = popGfx.indexOfSelectedItem;
   BOOL stock = (gi == 3);
   [popGfx itemAtIndex:1].enabled = nivoHasGptk4D3DMetal();
-  [popGfx itemAtIndex:1].title = nivoHasGptk4D3DMetal() ? @"DirectX 12 — D3DMetal 4" : @"DirectX 12 — D3DMetal 4 (not installed)";
+  [popGfx itemAtIndex:1].title = nivoHasGptk4D3DMetal() ? @"D3DMetal 4 (DX12)" : @"D3DMetal 4 (not installed)";
   [popCpu itemAtIndex:1].enabled = nivoHasGptk4CrossArch();
   swHdr.enabled = swDlss.enabled = popCompiler.enabled = !stock;
   swMako.enabled = !stock;
@@ -757,11 +757,20 @@ static NSDictionary *nivoProbeGameFiles(NSString *gameDir) {
                                 includingPropertiesForKeys:@[NSURLIsDirectoryKey]
                                                    options:NSDirectoryEnumerationSkipsHiddenFiles | NSDirectoryEnumerationSkipsPackageDescendants
                                               errorHandler:nil];
+  NSSet<NSString *> *skipDirs = [NSSet setWithArray:@[
+    @"content", @"assets", @"data", @"movies", @"videos", @"audio", @"sound",
+    @"textures", @"shaders", @"localization", @"locale", @"saves", @"logs"
+  ]];
   int seen = 0;
   for (NSURL *u in en) {
-    if (++seen > 500) break;
-    if (en.level > 4) { [en skipDescendants]; continue; }
+    if (++seen > 2000) break;
     NSString *name = u.lastPathComponent.lowercaseString;
+    NSNumber *isSubDir = nil;
+    [u getResourceValue:&isSubDir forKey:NSURLIsDirectoryKey error:nil];
+    if (isSubDir.boolValue) {
+      if (en.level >= 10 || [skipDirs containsObject:name]) [en skipDescendants];
+      continue;
+    }
     if ([name isEqualToString:@"nvngx_dlss.dll"] || [name isEqualToString:@"sl.dlss.dll"] || [name isEqualToString:@"sl.interposer.dll"]) dlss = YES;
     else if ([name isEqualToString:@"d3d12.dll"] || [name isEqualToString:@"d3d12core.dll"]) dx12 = YES;
     else if ([name isEqualToString:@"vulkan-1.dll"]) vk = YES;
@@ -788,7 +797,7 @@ static NSDictionary *nivoProbeGameFiles(NSString *gameDir) {
     if ([probe[@"dx12"] boolValue] && ![probe[@"vulkan"] boolValue] && [gfx isEqualToString:@"auto"] && ![dis containsObject:@"pre_dx12_d3dmetal"]) {
       if (nivoHasGptk4D3DMetal())
         return @{@"id": @"pre_dx12_d3dmetal", @"action": @"gfx", @"value": @"d3dmetal", @"apply": @"Apply",
-                 @"text": @"Detected from game files: this game may use DirectX 12. Try DirectX 12 — D3DMetal 4."};
+                 @"text": @"Detected from game files: this game may use DirectX 12. Try D3DMetal 4 (DX12)."};
       return @{@"id": @"pre_dx12_d3dmetal", @"action": @"settings", @"apply": @"Open Settings",
                @"text": @"Detected from game files: this game may use DirectX 12. Add Game Porting Toolkit 4 in Settings for D3DMetal 4."};
     }
@@ -807,9 +816,9 @@ static NSDictionary *nivoProbeGameFiles(NSString *gameDir) {
 
   if ([l[@"start_failed"] boolValue] && ![dis containsObject:@"start_failed"]) {
     NSString *alt = [gfx isEqualToString:@"auto"] ? (nivoHasGptk4D3DMetal() ? @"d3dmetal" : @"wined3d") : @"auto";
-    NSString *altName = [alt isEqualToString:@"d3dmetal"] ? @"DirectX 12 — D3DMetal 4"
-                      : [alt isEqualToString:@"wined3d"] ? @"DirectX 9 / Legacy (WineD3D)"
-                      : @"Vulkan & DirectX 11/12 (Default)";
+    NSString *altName = [alt isEqualToString:@"d3dmetal"] ? @"D3DMetal 4 (DX12)"
+                      : [alt isEqualToString:@"wined3d"] ? @"Legacy (WineD3D)"
+                      : @"Vulkan / DX 11 & 12";
     return @{@"id": @"start_failed", @"action": @"gfx", @"value": alt, @"apply": @"Apply",
              @"text": [NSString stringWithFormat:@"This game didn't start last time. Try switching Graphics to %@ (takes effect next launch).", altName]};
   }
@@ -2178,7 +2187,7 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   swMako.accessibilityLabel = @"MAKO frame generation";
 
   // Compatibility
-  popGfx = [self makePopup:@[@"Vulkan & DirectX 11/12 (Default)", @"DirectX 12 — D3DMetal 4", @"DirectX 9 / Legacy (WineD3D)", @"Stock Vulkan (Fallback)"]];
+  popGfx = [self makePopup:@[@"Vulkan / DX 11 & 12", @"D3DMetal 4 (DX12)", @"Legacy (WineD3D)", @"Fallback (Stock Vulkan)"]];
   popCompiler = [self makePopup:@[@"Standard (MSL)", @"Fast (AIR)"]];
   popCpu = [self makePopup:@[@"FEX", @"CrossArch"]];
   capGfx = nuiCaption(@"");
