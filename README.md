@@ -8,7 +8,18 @@
 
 **NivoVK** is an open-source, Homebrew-distributed launcher and live control panel for running Windows **Vulkan and DX12/DX11** games on Apple Silicon Macs using **KosmicKrisp**, **Mach9 Wine** (**FEX** or optional Apple **CrossArchitecture**), **MetalFX**, **Open NivoANE v1.0**, optional **D3DMetal 4** (from Apple's **Game Porting Toolkit 4**), **NivoFG 2×** (NivoVK's own frame generation), and optional **FSR 4** and **MAKO FG**. The optional parts are 1-click downloads.
 
-> **Status: `v0.4.6`**
+> **Status: `v0.5.0`**
+> **What’s new in `v0.5.0`:**
+> - **More stores & non-Steam games *(early support)*:** 1-click **Get Epic Games…**, **Get GOG Galaxy…**, and **Get Battle.net…** downloads with live MB progress, **Reinstall / Uninstall** (with an optional checkbox to keep or delete games), automatic detection and per-game launch/settings for **Epic, GOG, and Battle.net** games, plus **Add Game…** / **Run Installer…** for standalone `.exe` / `.msi` games and automatic **Wine Mono (.NET)** setup.
+> - **Real FPS Cap (live in Control Panel):** `Off / 30 / 40 / 45 / 60 / 90 / 120` caps *real* rendered frames before frame generation on both Vulkan (KosmicKrisp) and DirectX (D3DMetal 4 / DXMT) — e.g., `60` with 2× frame gen locks cleanly to 120 FPS on 120 Hz ProMotion screens with lower heat and fan noise.
+> - **FSR 4 (OmniScale 5.1.3, 4 models):** Live model switching in the Control Panel (`Lite, Reduced Grid`, `Lite`, `Full, Reduced Grid`, `Full`) plus clean exit without macOS crash reports.
+> - **Open NivoANE on DX11 games:** Works on DirectX 11 games (D3DMetal / DXMT) via NivoVK's Metal 4 bridge queue, in addition to DX12 and Vulkan.
+> - **1-click Apple Game Porting Toolkit 4 (D3DMetal 4 & CrossArch):** Download directly from **Settings → Add-ons** (after accepting Apple's licence) or still import your own DMG.
+> - **Smarter, friendlier Launcher:** Plain-English Graphics labels, automatic **CrossArch** (when GPTK 4 is installed) and **Fast (AIR)** Vulkan shader compiler defaults, pre-launch & post-launch smart suggestions (detecting DX12/Vulkan/DLSS and dual-API games like PoE2), clear *"why a feature didn't run"* notes, **Community Ratings (`Rate…`)**, and **Report a Problem** with **email fallback** (`nivogli.nivovk@gmail.com`) for users without a GitHub account.
+> - **Epic & Battle.net reliability fixes (macOS 27):** Patched `wineserver` + `ncrypt.dll` so Epic stays signed in and installs games, Epic Online Services (`II-E1007`) and overlay crash fixes, and automatic Battle.net Update Agent permission repair (`BLZBNTBNA00000005`) + cold-launch game start.
+>
+> <details><summary>Older release notes (v0.3.0 – v0.4.6)</summary>
+>
 > **What’s new in `v0.4.6`:**
 > - **Clearer Launcher toolbar:** **Control Panel** is now a labelled button instead of a slider icon, and a new **Settings** (gear) button opens Steam, add-on and update settings, the same window as ⌘,.
 > - **Support NivoVK:** a ♥ button in the toolbar and a **Support ☕** link at the bottom of the game list open NivoVK's [Ko-fi page](https://ko-fi.com/nivogli).
@@ -36,8 +47,6 @@
 > - **Driver fixes:** shader results with 8 and 16-bit shifts and NaNs, and graphics shaders that could be mixed up in the pipeline cache.
 > - **Open NivoANE on D3DMetal 4 without MAKO FG:** runs directly on the game's image when macOS allows it, and no longer reuses or frees memory the GPU is still working on. Tested in Path of Exile 2 (DX12, SDR); HDR is not tested yet.
 >
-<details><summary>Older release notes (v0.3.0 – v0.3.2)</summary>
-
 > **What’s new in `v0.3.2`:**
 > - **Full NivoVK stack on D3DMetal 4 (DX12/DX11) & DXMT (DX10/11):** Standalone Apache-2.0 Metal 4 interposer (`libnivovk_d3dm_mako.dylib`) adds **MAKO FG 2×/4×** (offscreen proxy drawable ring), **Open NivoANE v1.0 + Color/Clarity/LUTs** (SDR + HDR10 PQ + scRGB FP16), and **FSR 4.1.2** (via `MTL4FXTemporalScaler` hook) on top of Apple's D3DMetal 4 + MetalFX DLSS translation — verified live together in Path of Exile 2 DX12.
 > - **D3DMetal 4 NVIDIA DLSS & Reflex unlocking:** Automatically configures `D3DM_MTL4=1`, `D3DM_ENABLE_METALFX=1`, and Apple's `nvngx.dll` + `nvapi64.dll` in the prefix when launching with **D3DMetal 4 + DLSS Hook**, and cleans them up when switching back to Vulkan/DXMT.
@@ -127,21 +136,22 @@ Do not use sudo and do not modify any existing CrossOver bottles or Steam instal
 Native macOS app that follows your light or dark appearance, plus a CLI (`nivovk setup | doctor | steam | play <id> | add-game <exe> [name] | check-update | get-fsr4 | get-mako | remove-mako | get-mono | get-gptk4 | import-gptk4 <dmg> | reinstall-steam | panel | dlss <on|off> | report [id]`):
 - **Isolated Steam Prefix:** Creates a clean Wine prefix at `~/Library/Application Support/NivoVK/prefix/` (never touches CrossOver bottles or existing Steam installs).
 - **Auto-Detected Game Library:** Scans `steamapps/appmanifest_*.acf` and `libraryfolders.vdf` (automatically finds games on external SSDs too).
-- **How games run:** each game shows how it runs for other people, for example "Runs well · 12 ratings · 4 on M5", with a link to them all. **Rate…** adds yours: it opens a GitHub form filled in with your Mac's chip and memory, the versions and the game's settings, and you check and submit it there. NivoVK sends nothing itself. It downloads the whole list once a day (off with **Settings → Check for updates daily**), so nobody learns which games you have. After you have played a game for ten minutes, its page asks once how it ran.
-- **Report a Problem:** **Help → Report a Problem…** (also in a game's right-click menu, and next to the message when a game doesn't start) saves one text file and opens a new GitHub issue to attach it to. The file has your Mac's model, macOS and NivoVK versions, the game's settings, recent crashes, and the end of the last logs. Names, folders, e-mail and IP addresses, and sign-in details are taken out, but look it over first: issues are public. NivoVK sends nothing itself. In Terminal: `nivovk report [id]`. The logs stay on your Mac, in NivoVK's `logs` folder.
-- **Games without Steam:** **Add… → Add Game…** puts any Windows game in the list: choose its `.exe` and it gets the same options and control panel as a Steam game. If the game comes as an installer (`.exe` or `.msi`), choose that instead: NivoVK runs it and then suggests the program to add. Games from GOG's offline installers appear by themselves, with their name and icon. Removing a game from the list never deletes its files.
-- **Epic and GOG:** the list is grouped by store. Epic's installed games appear by themselves, with the same options as Steam games. **Play** starts them through the Epic Games Launcher and, like Steam, restarts it first if it is open with other settings. The Epic Games Launcher and GOG Galaxy themselves are at the top of their groups once installed. To install them, choose **Add… → Get Epic Games…** or **Get GOG Galaxy…**: NivoVK downloads the store's newest installer and opens it. The first time you use Epic or **Run Installer…**, NivoVK downloads the Wine project's Wine Mono (about 170 MB, checked by SHA-256): Epic installs no game without it, and some installers, such as GOG Galaxy's, ask for .NET. If a game from elsewhere asks for .NET, get it in **Settings → Add-ons** (or run `nivovk get-mono`).
-- **Fixes for Epic and Battle.net** *(macOS 27)*: NivoVK corrects what keeps them from working in Wine: Epic stays signed in and can install games, and Battle.net opens. On macOS 26, which uses an older Wine, Epic does not have these fixes yet.
-- **Store apps stay light:** Steam, Epic, GOG Galaxy and the other store apps run without Retina, the performance overlay, frame generation and NivoANE. Games get these when you start them in NivoVK. A game started inside a store app runs without Retina, because Wine has one Retina setting for everything that is open.
+- **How games run:** each game shows how it runs for other people, for example "Runs well · 12 ratings · 4 on M5", with a link to them all. **Rate…** adds yours: it opens a pre-filled GitHub form — or an email draft to `nivogli.nivovk@gmail.com` if you don't have a GitHub account — with your Mac's chip and memory, the versions and the game's settings, and you check and submit it yourself. NivoVK sends nothing automatically. It downloads the whole list once a day (off with **Settings → Check for updates daily**), so nobody learns which games you have. After you have played a game for ten minutes, its page asks once how it ran.
+- **Report a Problem:** **Help → Report a Problem…** (also in a game's right-click menu, and next to the message when a game doesn't start) saves one text file and opens a new GitHub issue — or an email draft to `nivogli.nivovk@gmail.com` if you check **Send by email instead (no GitHub account)** — to attach it to. The file has your Mac's model, macOS and NivoVK versions, the game's settings, recent crashes, and the end of the last logs. Names, folders, e-mail and IP addresses, and sign-in details are taken out, but look it over first. NivoVK sends nothing itself. In Terminal: `nivovk report [id]`. The logs stay on your Mac, in NivoVK's `logs` folder.
+- **Games without Steam *(early support)*:** **Add… → Add Game…** puts any Windows game in the list: choose its `.exe` and it gets the same options and control panel as a Steam game. If the game comes as an installer (`.exe` or `.msi`), choose that instead: NivoVK runs it and then suggests the program to add. Games from GOG's offline installers appear by themselves, with their name and icon. Removing a game from the list never deletes its files.
+- **Epic Games, GOG Galaxy & Battle.net *(early support)*:** the sidebar is grouped by store. Installed Epic, GOG, and Battle.net games appear automatically with the same per-game options as Steam games. **Play** starts them through their store launcher (restarting it first if open with different NivoVK settings). To install a store, choose **Add… → Get Epic Games…**, **Get GOG Galaxy…**, or **Get Battle.net…**: NivoVK downloads the store's newest installer with live MB progress and opens it. Store pages also include **Reinstall…** and **Uninstall…** (with an optional checkbox to keep or delete installed games) and remind you to launch games from NivoVK's sidebar so per-game graphics and Retina settings apply. The first time you use Epic or **Run Installer…**, NivoVK downloads Wine Mono (.NET, ~170 MB, SHA-256 verified); you can also get it anytime in **Settings → Add-ons** (`nivovk get-mono`).
+- **Fixes for Epic and Battle.net** *(macOS 27)*: NivoVK fixes what keeps them from working in Wine: Epic stays signed in, installs Epic Online Services cleanly without overlay crashes, and can install games; Battle.net opens, auto-repairs Update Agent permissions (`BLZBNTBNA00000005`), detects installed games automatically, and launches them even on cold start. On macOS 26, which uses an older Wine, Epic does not have these fixes yet.
+- **Store apps stay light:** Steam, Epic, GOG Galaxy and Battle.net run without Retina, the performance overlay, frame generation, Real FPS cap, and NivoANE. Games get these when you start them from their own entry in NivoVK's sidebar.
+- **Smart suggestions & status:** Before first launch, NivoVK scans the game's folder to hint at DX12, Vulkan, or DLSS (preferring D3DMetal 4 on dual-API DX12+Vulkan games like Path of Exile 2). After you play, the game page shows the detected graphics API/driver and any feature that didn't run, with one-click **Apply** suggestions.
 - **Display (per game):** `Full Retina resolution`, `HDR`, and the `Performance overlay` (`Off` | `FPS` | `Full`; `Shift+F9` toggles it in the game).
 - **Performance (per game):**
   - **DLSS upscaling** *(off by default)*: answers the game's DLSS with MetalFX or FSR 4, through the GPU ID spoof and clean-room NGX/NVAPI stand-in, or Apple's `D3DM_ENABLE_METALFX=1` under D3DMetal 4. Leave it **off** in games with kernel or online anti-cheat.
   - **MAKO frame generation** *(off by default, needs the add-on)*: out-of-process MAKO FG for SDR and HDR10 games.
 - **Compatibility (per game):**
   - **Graphics:** `Vulkan / DX 11 & 12` (default: NivoVK KosmicKrisp + vkd3d-proton + DXMT) | `D3DMetal 4 (DX12)` *(with Game Porting Toolkit 4)* | `Legacy (WineD3D)` | `Fallback (Stock Vulkan)`
-  - **Shader compiler:** `Standard (MSL)` (default) | `Fast (AIR)` *(experimental, shorter first loads)*
-  - **Processor translation:** `FEX` (default) | `CrossArch` *(with Game Porting Toolkit 4)*
-  - **Launch arguments**
+  - **Shader compiler:** `Fast (AIR)` (default) | `Standard (MSL)` *(fallback; only applies to `Vulkan / DX 11 & 12` — disabled for D3DMetal, Legacy, and Fallback)*
+  - **Processor translation:** `CrossArch` *(default when Game Porting Toolkit 4 is installed)* | `FEX` *(automatic fallback)*
+  - **Launch arguments** *(or `Set in Epic` / `Set in Battle.net` for store-launched games)*
 - **Settings (`⌘,`):** the FSR 4, MAKO FG and Game Porting Toolkit 4 add-ons, the daily update check, and **Steam → Reinstall…** for a Steam that stays black or won't start. While an add-on is missing or older than the version this NivoVK uses, the Launcher offers it when it opens; **Don't show this again** turns that off until a newer version of an add-on you have comes out.
 
 ### 2. Live Control Panel (`nivovk-panel`)
@@ -159,18 +169,19 @@ Small floating window that stays above the game, shows which game it controls, a
 
 *(In NivoVK, **MetalFX FG** and **MetalFX Frame Interpolation** are the same Apple `MTLFXFrameInterpolator` path, shown as **MetalFX 2×** in the Control Panel.)*
 
-| Feature | Vulkan (`Auto` / KK) | DX12 (`Auto` / KK) | DX12 (`D3DMetal 4`) | DX11 (`Auto` DXMT / `D3DMetal 4`) | DX9 / `WineD3D` / `Mach9 Stock KK` | DLSS Requirement | Add-on Needed |
+| Feature | Vulkan (`Vulkan / DX 11 & 12`) | DX12 (`Vulkan / DX 11 & 12`) | DX12 (`D3DMetal 4 (DX12)`) | DX11 (`DXMT` / `D3DMetal 4`) | `Legacy (WineD3D)` / `Fallback (Stock Vulkan)` | DLSS Requirement | Add-on Needed |
 |---|---|---|---|---|---|---|---|
 | **Open NivoANE v1.0** | Yes | Yes | Yes | Yes | No | Not needed (works on or off) | Built-in |
 | **MAKO FG (2× / 4×)** | Yes | Yes | Yes | Yes | No | Not needed (works on or off) | MAKO FG + Launcher toggle ON |
 | **Real FPS Cap** | Yes | Yes | Yes | Yes | No | Not needed (works on or off) | Built-in |
-| **MetalFX Upscaling** | Yes | Yes | Yes | No | No | **DLSS Hook ON + in-game DLSS ON** | Built-in |
-| **FSR 4 (5.1.3)** | Yes | Yes | Yes | No | No | **DLSS Hook ON + in-game DLSS ON** | FSR 4 |
-| **MetalFX 2× (Frame Interp)** | Yes | Yes | No *(use NivoFG or MAKO)* | No | No | **DLSS Hook ON + in-game DLSS ON** | Built-in |
-| **NivoFG 2×** | Yes | Yes | Yes *(needs Launcher MAKO toggle ON)* | No | No | **DLSS Hook ON + in-game DLSS ON** | Built-in *(GPTK 4 for D3DMetal)* |
+| **Fast (AIR) Shaders** | Yes *(default)* | Yes *(default)* | No *(Vulkan only)* | No *(Vulkan only)* | No | Not needed | Built-in |
+| **MetalFX Upscaling** | Yes | Yes | Yes | No | No | **DLSS upscaling ON + in-game DLSS ON** | Built-in |
+| **FSR 4 (5.1.3, 4 models)** | Yes | Yes | Yes | No | No | **DLSS upscaling ON + in-game DLSS ON** | FSR 4 |
+| **MetalFX 2× (Frame Interp)** | Yes | Yes | No *(use NivoFG or MAKO)* | No | No | **DLSS upscaling ON + in-game DLSS ON** | Built-in |
+| **NivoFG 2×** | Yes | Yes | Yes *(needs Launcher MAKO toggle ON)* | No | No | **DLSS upscaling ON + in-game DLSS ON** | Built-in *(GPTK 4 for D3DMetal)* |
 
 - **No DLSS in the game?** **Open NivoANE**, **MAKO FG**, and **Real FPS Cap** still work.
-- **Mach9 Stock KK** or **WineD3D** disables NivoVK's live panel controls.
+- **`Legacy (WineD3D)`** or **`Fallback (Stock Vulkan)`** disables NivoVK's live panel controls.
 
 ## How the DLSS option works
 With **DLSS upscaling** turned on, the game's DLSS calls are answered by NivoVK's own open-source NGX stand-in (`dlss/ngxcore/ngxcore.c`), which hands the frame to MetalFX or FSR 4. No NVIDIA software is used or shipped.
@@ -221,8 +232,8 @@ VSync and automatic render scale matter most: with VSync on, frame rates that mi
 1. Open **Settings → Add-ons** in the Launcher and get **Game Porting Toolkit 4** (or run `nivovk get-gptk4`). NivoVK shows Apple's licence first and downloads only if you agree to it.
 2. The download (28 MB, 4.0 beta 4) is a file of its own on NivoVK's GitHub page, not part of the NivoVK package: the toolkit's `/redist` folder with Apple's licence and acknowledgements, unchanged. NivoVK checks its SHA-256 and installs it in `~/Library/Application Support/NivoVK/gptk4/`.
 3. If you prefer Apple's own download, or want another version: get the disk image from [Apple Developer Downloads](https://developer.apple.com/download/all/?q=Game%20Porting%20Toolkit) with a free Apple Account, then choose **Use a File…** in the same place (or run `nivovk import-gptk4 <dmg>`).
-4. **D3DMetal 4 (GPTK 4)** unlocks in the per-game **Graphics** menu — ideal for heavy DX12 / UE5 games (scoped strictly to the launched game via Mach9 `compatdb`, so Steam stays on DXMT). With **DLSS upscaling** on, DLSS goes to Apple's MetalFX (`D3DM_ENABLE_METALFX=1`); Open NivoANE, FSR 4 and MAKO FG work here too, through NivoVK's own Metal 4 interposer.
-5. **CrossArch** unlocks in the per-game **Processor translation** menu (`FEX` | `CrossArch`) — Apple's native ARM64EC x86-64 translator, usable with both KosmicKrisp Vulkan and D3DMetal 4 games.
+4. **`D3DMetal 4 (DX12)`** unlocks in the per-game **Graphics** menu — ideal for heavy DX12 / UE5 games (scoped strictly to the launched game via Mach9 `compatdb`, so Steam stays on DXMT). With **DLSS upscaling** on, DLSS goes to Apple's MetalFX (`D3DM_ENABLE_METALFX=1`); Open NivoANE, FSR 4, NivoFG 2×, Real FPS Cap, and MAKO FG work here too, through NivoVK's own Metal 4 interposer.
+5. **`CrossArch`** unlocks in the per-game **Processor translation** menu (`CrossArch` | `FEX`) and becomes the automatic default — Apple's native ARM64EC x86-64 translator, usable with both KosmicKrisp Vulkan and D3DMetal 4 games.
 
 > **Licence note (Game Porting Toolkit):** it is Apple's software, not covered by NivoVK's Apache-2.0 licence. Apple's licence allows using it only for developing, testing or evaluating games, and passing it on only non-commercially. NivoVK is free, and support on Ko-fi doesn't buy the toolkit or anything else.
 

@@ -27,7 +27,7 @@
 
 #include "store_apps.h"
 
-static NSString *const kNivoVKVersion = @"0.4.6";
+static NSString *const kNivoVKVersion = @"0.5.0";
 
 // --- Paths & Config Helpers ---
 

@@ -108,17 +108,18 @@ details div {{ overflow-x: auto; }} table {{ border-collapse: collapse; font-siz
 .good {{ color: light-dark(#17702f, #5fd47c); }} .ok {{ color: light-dark(#8a5a00, #f0b54a); }} .bad, .none {{ color: light-dark(#b3261e, #ff8a80); }}
 </style>
 <h1>Games in NivoVK</h1>
-<p>How Windows games run on Apple Silicon Macs, reported by the people who play them. To add yours, choose <b>Rate…</b> next to a game in <a href="https://github.com/nivogli/nivovk">NivoVK</a>.</p>
-<details id="features"><summary><b>Feature Compatibility Matrix</b> <small>Which features work with Vulkan, DX12, DX11 &amp; DLSS</small></summary><div><table>
-<tr><th>Feature<th>Vulkan (Auto/KK)<th>DX12 (Auto/KK)<th>DX12 (D3DMetal 4)<th>DX11 (DXMT / D3DMetal)<th>DX9 / WineD3D / Stock KK<th>DLSS Requirement<th>Add-on</tr>
+<p>How Windows games run on Apple Silicon Macs, reported by the people who play them. Supports Steam, plus early support for Epic Games, GOG Galaxy, Battle.net, and standalone Windows games. To add yours, choose <b>Rate…</b> next to a game in <a href="https://github.com/nivogli/nivovk">NivoVK</a> (via GitHub or email — no GitHub account required).</p>
+<details id="features"><summary><b>Feature Compatibility Matrix</b> <small>Which features work with Vulkan, DX12, DX11 &amp; DLSS (NivoVK 0.5.0)</small></summary><div><table>
+<tr><th>Feature<th>Vulkan (Vulkan / DX 11 &amp; 12)<th>DX12 (Vulkan / DX 11 &amp; 12)<th>DX12 (D3DMetal 4)<th>DX11 (DXMT / D3DMetal 4)<th>Legacy (WineD3D) / Fallback (Stock Vulkan)<th>DLSS Requirement<th>Add-on</tr>
 <tr><td>Open NivoANE v1.0<td>Yes<td>Yes<td>Yes<td>Yes<td>No<td>Not needed<td>Built-in</tr>
 <tr><td>MAKO FG (2× / 4×)<td>Yes<td>Yes<td>Yes<td>Yes<td>No<td>Not needed<td>MAKO FG + toggle ON</tr>
 <tr><td>Real FPS Cap<td>Yes<td>Yes<td>Yes<td>Yes<td>No<td>Not needed<td>Built-in</tr>
-<tr><td>MetalFX Upscaling<td>Yes<td>Yes<td>Yes<td>No<td>No<td>DLSS Hook + in-game DLSS ON<td>Built-in</tr>
-<tr><td>FSR 4 (5.1.3)<td>Yes<td>Yes<td>Yes<td>No<td>No<td>DLSS Hook + in-game DLSS ON<td>FSR 4</tr>
-<tr><td>MetalFX 2× (Frame Interp)<td>Yes<td>Yes<td>No (use NivoFG / MAKO)<td>No<td>No<td>DLSS Hook + in-game DLSS ON<td>Built-in</tr>
-<tr><td>NivoFG 2×<td>Yes<td>Yes<td>Yes (Launcher MAKO toggle ON)<td>No<td>No<td>DLSS Hook + in-game DLSS ON<td>Built-in (GPTK 4 for D3DMetal)</tr>
-</table></div></details>
+<tr><td>Fast (AIR) Shaders<td>Yes (default)<td>Yes (default)<td>No (Vulkan only)<td>No (Vulkan only)<td>No<td>Not needed<td>Built-in</tr>
+<tr><td>MetalFX Upscaling<td>Yes<td>Yes<td>Yes<td>No<td>No<td>DLSS upscaling + in-game DLSS ON<td>Built-in</tr>
+<tr><td>FSR 4 (5.1.3, 4 models)<td>Yes<td>Yes<td>Yes<td>No<td>No<td>DLSS upscaling + in-game DLSS ON<td>FSR 4</tr>
+<tr><td>MetalFX 2× (Frame Interp)<td>Yes<td>Yes<td>No (use NivoFG / MAKO)<td>No<td>No<td>DLSS upscaling + in-game DLSS ON<td>Built-in</tr>
+<tr><td>NivoFG 2×<td>Yes<td>Yes<td>Yes (Launcher MAKO toggle ON)<td>No<td>No<td>DLSS upscaling + in-game DLSS ON<td>Built-in (GPTK 4 for D3DMetal)</tr>
+</table><p><small>Defaults: <b>CrossArch</b> CPU translation (when GPTK 4 is installed, else FEX) and <b>Fast (AIR)</b> Vulkan shader compiler. Store apps (Steam, Epic, GOG, Battle.net) stay lightweight; launch games from NivoVK's sidebar for per-game graphics and Retina settings.</small></p></div></details>
 <input id="q" type="search" placeholder="Search games" aria-label="Search games">
 {"".join(rows) or "<p>No ratings yet.</p>"}
 <script>
