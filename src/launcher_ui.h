@@ -521,6 +521,7 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   else if (sender == tfArgs) p[@"extra_args"] = tfArgs.stringValue ?: @"";
   nivoSaveConfig(cfg);
   [self syncOptions];
+  [self refreshTip];
   [self refreshState];
 }
 
@@ -743,7 +744,66 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
 }
 
 // One actionable suggestion after the first launch, never applied without clicking Apply.
-// Fast, bounded, read-only scan of a game folder before first launch to spot DLSS / DX12 / Vulkan files.
+// Read only the PE import directory DLL names of a Windows .exe (bounds-checked, < 1 ms).
+static void nivoProbePeImports(NSString *exePath, BOOL *outDx12, BOOL *outVk) {
+  FILE *fp = fopen(exePath.fileSystemRepresentation, "rb");
+  if (!fp) return;
+  uint8_t dos[64];
+  if (fread(dos, 1, sizeof(dos), fp) != sizeof(dos) || dos[0] != 'M' || dos[1] != 'Z') { fclose(fp); return; }
+  uint32_t peOff = (uint32_t)dos[60] | ((uint32_t)dos[61] << 8) | ((uint32_t)dos[62] << 16) | ((uint32_t)dos[63] << 24);
+  if (peOff > 0x100000 || fseek(fp, (long)peOff, SEEK_SET) != 0) { fclose(fp); return; }
+  uint8_t pe[24];
+  if (fread(pe, 1, sizeof(pe), fp) != sizeof(pe) || memcmp(pe, "PE\0\0", 4) != 0) { fclose(fp); return; }
+  uint16_t nSec = (uint16_t)pe[6] | ((uint16_t)pe[7] << 8);
+  uint16_t optSize = (uint16_t)pe[20] | ((uint16_t)pe[21] << 8);
+  if (nSec == 0 || nSec > 96 || optSize < 120 || optSize > 4096) { fclose(fp); return; }
+  uint8_t opt[256];
+  size_t optRead = optSize < sizeof(opt) ? optSize : sizeof(opt);
+  if (fread(opt, 1, optRead, fp) != optRead) { fclose(fp); return; }
+  uint16_t magic = (uint16_t)opt[0] | ((uint16_t)opt[1] << 8);
+  size_t impDirOff = (magic == 0x20b) ? 120 : (magic == 0x10b ? 104 : 0);   // PE32+ vs PE32
+  if (!impDirOff || impDirOff + 8 > optRead) { fclose(fp); return; }
+  uint32_t impRva = (uint32_t)opt[impDirOff] | ((uint32_t)opt[impDirOff + 1] << 8) |
+                    ((uint32_t)opt[impDirOff + 2] << 16) | ((uint32_t)opt[impDirOff + 3] << 24);
+  if (!impRva) { fclose(fp); return; }
+  if (fseek(fp, (long)(peOff + 24 + optSize), SEEK_SET) != 0) { fclose(fp); return; }
+  struct { uint32_t vaddr, vsize, rawptr, rawsize; } secs[96], *sp = secs;
+  for (uint16_t i = 0; i < nSec; i++) {
+    uint8_t sh[40];
+    if (fread(sh, 1, 40, fp) != 40) { fclose(fp); return; }
+    secs[i].vsize   = (uint32_t)sh[8]  | ((uint32_t)sh[9]  << 8) | ((uint32_t)sh[10] << 16) | ((uint32_t)sh[11] << 24);
+    secs[i].vaddr   = (uint32_t)sh[12] | ((uint32_t)sh[13] << 8) | ((uint32_t)sh[14] << 16) | ((uint32_t)sh[15] << 24);
+    secs[i].rawsize = (uint32_t)sh[16] | ((uint32_t)sh[17] << 8) | ((uint32_t)sh[18] << 16) | ((uint32_t)sh[19] << 24);
+    secs[i].rawptr  = (uint32_t)sh[20] | ((uint32_t)sh[21] << 8) | ((uint32_t)sh[22] << 16) | ((uint32_t)sh[23] << 24);
+  }
+  uint64_t (^rvaToOff)(uint32_t) = ^uint64_t(uint32_t rva) {
+    for (uint16_t i = 0; i < nSec; i++) {
+      uint32_t span = sp[i].vsize > sp[i].rawsize ? sp[i].vsize : sp[i].rawsize;
+      if (rva >= sp[i].vaddr && rva - sp[i].vaddr < span) {
+        uint32_t delta = rva - sp[i].vaddr;
+        if (delta < sp[i].rawsize) return (uint64_t)sp[i].rawptr + delta;
+      }
+    }
+    return UINT64_MAX;
+  };
+  uint64_t impOff = rvaToOff(impRva);
+  if (impOff == UINT64_MAX) { fclose(fp); return; }
+  for (int i = 0; i < 256; i++) {
+    uint8_t desc[20];
+    if (fseek(fp, (long)(impOff + (uint64_t)i * 20), SEEK_SET) != 0 || fread(desc, 1, 20, fp) != 20) break;
+    uint32_t nameRva = (uint32_t)desc[12] | ((uint32_t)desc[13] << 8) | ((uint32_t)desc[14] << 16) | ((uint32_t)desc[15] << 24);
+    if (!nameRva) break;
+    uint64_t nameOff = rvaToOff(nameRva);
+    if (nameOff == UINT64_MAX || fseek(fp, (long)nameOff, SEEK_SET) != 0) continue;
+    char nm[64] = {0};
+    if (fread(nm, 1, sizeof(nm) - 1, fp) == 0) continue;
+    if (strcasecmp(nm, "d3d12.dll") == 0) *outDx12 = YES;
+    else if (strcasecmp(nm, "vulkan-1.dll") == 0) *outVk = YES;
+  }
+  fclose(fp);
+}
+
+// Fast, bounded, breadth-first read-only scan of a game folder before first launch to spot DLSS / DX12 / Vulkan.
 static NSDictionary *nivoProbeGameFiles(NSString *gameDir) {
   if (!gameDir.length) return @{};
   static NSMutableDictionary<NSString *, NSDictionary *> *cache;
@@ -753,29 +813,44 @@ static NSDictionary *nivoProbeGameFiles(NSString *gameDir) {
   BOOL isDir = NO;
   if (![fm fileExistsAtPath:gameDir isDirectory:&isDir] || !isDir) return @{};
   BOOL dlss = NO, dx12 = NO, vk = NO;
-  NSDirectoryEnumerator<NSURL *> *en = [fm enumeratorAtURL:[NSURL fileURLWithPath:gameDir]
-                                includingPropertiesForKeys:@[NSURLIsDirectoryKey]
-                                                   options:NSDirectoryEnumerationSkipsHiddenFiles | NSDirectoryEnumerationSkipsPackageDescendants
-                                              errorHandler:nil];
   NSSet<NSString *> *skipDirs = [NSSet setWithArray:@[
-    @"content", @"assets", @"data", @"movies", @"videos", @"audio", @"sound",
-    @"textures", @"shaders", @"localization", @"locale", @"saves", @"logs"
+    @"art", @"bundles2", @"content", @"assets", @"data", @"media", @"movies", @"videos",
+    @"audio", @"sound", @"fmod", @"textures", @"shaders", @"localization", @"locale",
+    @"saves", @"logs", @"backup", @"crash_dumps", @"redist", @"_commonredist"
   ]];
-  int seen = 0;
-  for (NSURL *u in en) {
-    if (++seen > 2000) break;
-    NSString *name = u.lastPathComponent.lowercaseString;
-    NSNumber *isSubDir = nil;
-    [u getResourceValue:&isSubDir forKey:NSURLIsDirectoryKey error:nil];
-    if (isSubDir.boolValue) {
-      if (en.level >= 10 || [skipDirs containsObject:name]) [en skipDescendants];
-      continue;
+  NSString *bestExe = nil;
+  unsigned long long bestExeSize = 0;
+  NSMutableArray<NSArray *> *queue = [NSMutableArray arrayWithObject:@[gameDir, @0]];
+  int dirsScanned = 0;
+  for (NSUInteger qi = 0; qi < queue.count && dirsScanned < 120; qi++) {
+    NSString *cur = queue[qi][0];
+    int depth = [queue[qi][1] intValue];
+    dirsScanned++;
+    NSArray<NSURL *> *items = [fm contentsOfDirectoryAtURL:[NSURL fileURLWithPath:cur]
+                                includingPropertiesForKeys:@[NSURLIsDirectoryKey, NSURLFileSizeKey]
+                                                   options:NSDirectoryEnumerationSkipsHiddenFiles
+                                                     error:nil];
+    int inDir = 0;
+    for (NSURL *u in items) {
+      if (++inDir > 250) break;
+      NSString *name = u.lastPathComponent.lowercaseString;
+      NSNumber *sub = nil;
+      [u getResourceValue:&sub forKey:NSURLIsDirectoryKey error:nil];
+      if (sub.boolValue) {
+        if (depth < 9 && ![skipDirs containsObject:name]) [queue addObject:@[u.path, @(depth + 1)]];
+        continue;
+      }
+      if ([name isEqualToString:@"nvngx_dlss.dll"] || [name isEqualToString:@"sl.dlss.dll"] || [name isEqualToString:@"sl.interposer.dll"]) dlss = YES;
+      else if ([name isEqualToString:@"d3d12.dll"] || [name isEqualToString:@"d3d12core.dll"]) dx12 = YES;
+      else if ([name isEqualToString:@"vulkan-1.dll"]) vk = YES;
+      else if (depth <= 3 && [name hasSuffix:@".exe"] && ![name containsString:@"crash"] && ![name containsString:@"unins"]) {
+        NSNumber *sz = nil;
+        [u getResourceValue:&sz forKey:NSURLFileSizeKey error:nil];
+        if (sz.unsignedLongLongValue > bestExeSize) { bestExeSize = sz.unsignedLongLongValue; bestExe = u.path; }
+      }
     }
-    if ([name isEqualToString:@"nvngx_dlss.dll"] || [name isEqualToString:@"sl.dlss.dll"] || [name isEqualToString:@"sl.interposer.dll"]) dlss = YES;
-    else if ([name isEqualToString:@"d3d12.dll"] || [name isEqualToString:@"d3d12core.dll"]) dx12 = YES;
-    else if ([name isEqualToString:@"vulkan-1.dll"]) vk = YES;
-    if (dlss && dx12 && vk) break;
   }
+  if (bestExe && (!dx12 || !vk)) nivoProbePeImports(bestExe, &dx12, &vk);
   NSDictionary *res = @{@"dlss": @(dlss), @"dx12": @(dx12), @"vulkan": @(vk)};
   cache[gameDir] = res;
   return res;
@@ -794,6 +869,10 @@ static NSDictionary *nivoProbeGameFiles(NSString *gameDir) {
   NSDictionary *l = [all[appid] isKindOfClass:NSDictionary.class] ? all[appid] : nil;
   if (!l) {
     NSDictionary *probe = nivoProbeGameFiles(g[@"dir"]);
+    if ([probe[@"vulkan"] boolValue] && ![probe[@"dx12"] boolValue] && [gfx isEqualToString:@"d3dmetal"] && ![dis containsObject:@"pre_vk_auto"]) {
+      return @{@"id": @"pre_vk_auto", @"action": @"gfx", @"value": @"auto", @"apply": @"Apply",
+               @"text": @"Detected from game files: this game uses Vulkan. Switch Graphics to Vulkan / DX 11 & 12."};
+    }
     if ([probe[@"dx12"] boolValue] && ![probe[@"vulkan"] boolValue] && [gfx isEqualToString:@"auto"] && ![dis containsObject:@"pre_dx12_d3dmetal"]) {
       if (nivoHasGptk4D3DMetal())
         return @{@"id": @"pre_dx12_d3dmetal", @"action": @"gfx", @"value": @"d3dmetal", @"apply": @"Apply",
@@ -821,6 +900,10 @@ static NSDictionary *nivoProbeGameFiles(NSString *gameDir) {
                       : @"Vulkan / DX 11 & 12";
     return @{@"id": @"start_failed", @"action": @"gfx", @"value": alt, @"apply": @"Apply",
              @"text": [NSString stringWithFormat:@"This game didn't start last time. Try switching Graphics to %@ (takes effect next launch).", altName]};
+  }
+  if ([api isEqualToString:@"vulkan"] && [gfx isEqualToString:@"d3dmetal"] && ![dis containsObject:@"vk_auto"]) {
+    return @{@"id": @"vk_auto", @"action": @"gfx", @"value": @"auto", @"apply": @"Apply",
+             @"text": @"This game uses Vulkan. Switch Graphics to Vulkan / DX 11 & 12 (takes effect next launch)."};
   }
   if ([api isEqualToString:@"dx12"] && [gfx isEqualToString:@"auto"] && ![route isEqualToString:@"d3dmetal"] && ![dis containsObject:@"dx12_d3dmetal"]) {
     if (nivoHasGptk4D3DMetal())
