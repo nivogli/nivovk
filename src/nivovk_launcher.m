@@ -1983,7 +1983,7 @@ static NSArray<NSDictionary *> *nivoScanSteamGames(void) {
 // GOG Galaxy themselves are "store-epic" and "store-gog". A game that Epic has to start has Epic's link in `epic`.
 
 static BOOL nivoIsLocalId(NSString *appid) {
-  for (NSString *pre in @[@"local-", @"gog-", @"epic-", @"store-"]) if ([appid hasPrefix:pre]) return YES;
+  for (NSString *pre in @[@"local-", @"gog-", @"epic-", @"bnet-", @"store-"]) if ([appid hasPrefix:pre]) return YES;
   return NO;
 }
 
@@ -1995,7 +1995,7 @@ static NSString *nivoGroupFor(NSDictionary *g) {
   NSString *exe = [[g[@"exe"] lastPathComponent] lowercaseString];
   if ([g[@"appid"] hasPrefix:@"epic-"] || [exe isEqualToString:@"epicgameslauncher.exe"]) return @"Epic";
   if ([g[@"appid"] hasPrefix:@"gog-"] || [exe isEqualToString:@"galaxyclient.exe"]) return @"GOG";
-  if ([g[@"appid"] isEqualToString:@"store-battlenet"] || [exe hasPrefix:@"battle.net"]) return @"Battle.net";
+  if ([g[@"appid"] isEqualToString:@"store-battlenet"] || [g[@"appid"] hasPrefix:@"bnet-"] || [exe hasPrefix:@"battle.net"]) return @"Battle.net";
   return @"Other";
 }
 
@@ -2090,6 +2090,145 @@ static NSString *nivoEpicExe(void) {
   return nivoFindInDriveC(@[[@"Program Files/" stringByAppendingString:rel], [@"Program Files (x86)/" stringByAppendingString:rel]]);
 }
 
+static NSString *nivoBattleNetExe(void) {
+  return nivoFindInDriveC(@[@"Program Files (x86)/Battle.net/Battle.net.exe",
+                            @"Program Files (x86)/Battle.net/Battle.net Launcher.exe",
+                            @"Program Files/Battle.net/Battle.net.exe",
+                            @"Program Files/Battle.net/Battle.net Launcher.exe"]);
+}
+
+// Minimal protobuf wire-format helpers for Battle.net's Agent/product.db.
+static BOOL nivoPbVarint(const uint8_t *b, size_t len, size_t *pos, uint64_t *out) {
+  uint64_t v = 0; int shift = 0;
+  while (*pos < len && shift < 64) {
+    uint8_t c = b[(*pos)++];
+    v |= (uint64_t)(c & 0x7f) << shift;
+    if (!(c & 0x80)) { *out = v; return YES; }
+    shift += 7;
+  }
+  return NO;
+}
+
+static BOOL nivoPbNext(const uint8_t *b, size_t len, size_t *pos, uint32_t *field, uint32_t *wt, uint64_t *varint, const uint8_t **sub, size_t *subLen) {
+  if (*pos >= len) return NO;
+  uint64_t tag = 0;
+  if (!nivoPbVarint(b, len, pos, &tag)) return NO;
+  *field = (uint32_t)(tag >> 3);
+  *wt = (uint32_t)(tag & 7);
+  *varint = 0; *sub = NULL; *subLen = 0;
+  if (*wt == 0) return nivoPbVarint(b, len, pos, varint);
+  if (*wt == 1) { if (*pos + 8 > len) return NO; *pos += 8; return YES; }
+  if (*wt == 5) { if (*pos + 4 > len) return NO; *pos += 4; return YES; }
+  if (*wt == 2) {
+    uint64_t n = 0;
+    if (!nivoPbVarint(b, len, pos, &n) || n > len - *pos) return NO;
+    *sub = b + *pos; *subLen = (size_t)n; *pos += (size_t)n;
+    return YES;
+  }
+  return NO;
+}
+
+static NSString *nivoFindMainExeInDir(NSString *dir) {
+  NSFileManager *fm = NSFileManager.defaultManager;
+  NSArray<NSString *> *subDirs = @[@"", @"_retail_", @"_classic_", @"_classic_era_", @"Binaries/Win64"];
+  for (NSString *sub in subDirs) {
+    NSString *d = sub.length ? [dir stringByAppendingPathComponent:sub] : dir;
+    for (NSString *f in [[fm contentsOfDirectoryAtPath:d error:nil] sortedArrayUsingSelector:@selector(compare:)]) {
+      NSString *lo = f.lowercaseString;
+      if (![lo hasSuffix:@".exe"]) continue;
+      if ([lo containsString:@"unins"] || [lo containsString:@"crash"] || [lo containsString:@"error"] ||
+          [lo containsString:@"launcher"] || [lo containsString:@"redist"] || [lo containsString:@"setup"] ||
+          [lo containsString:@"helper"] || [lo containsString:@"updater"] || [lo containsString:@"browser"]) continue;
+      return [d stringByAppendingPathComponent:f];
+    }
+  }
+  return nil;
+}
+
+// Battle.net tracks installed games in ProgramData/Battle.net/Agent/product.db (protobuf).
+static NSArray<NSDictionary *> *nivoScanBattleNetGames(void) {
+  NSMutableArray<NSDictionary *> *games = [NSMutableArray array];
+  NSString *dbPath = [nivoPrefixDir() stringByAppendingPathComponent:@"drive_c/ProgramData/Battle.net/Agent/product.db"];
+  NSData *data = [NSData dataWithContentsOfFile:dbPath];
+  NSString *bnetExe = nivoBattleNetExe();
+  if (!data.length || !bnetExe) return games;
+  NSDictionary<NSString *, NSArray<NSString *> *> *known = @{
+    @"hs_beta": @[@"WTCG", @"Hearthstone"],
+    @"fenris": @[@"Fenris", @"Diablo IV"],
+    @"wow": @[@"WoW", @"World of Warcraft"],
+    @"wow_classic": @[@"WoWC", @"World of Warcraft Classic"],
+    @"wow_classic_era": @[@"WoWCE", @"World of Warcraft Classic Era"],
+    @"osi": @[@"OSI", @"Diablo II: Resurrected"],
+    @"d3": @[@"D3", @"Diablo III"],
+    @"anbs": @[@"ANBS", @"Diablo Immortal"],
+    @"pro": @[@"Pro", @"Overwatch 2"],
+    @"s2": @[@"S2", @"StarCraft II"],
+    @"s1": @[@"S1", @"StarCraft"],
+    @"w3": @[@"W3", @"Warcraft III: Reforged"],
+    @"hero": @[@"Hero", @"Heroes of the Storm"],
+    @"wlby": @[@"WLBY", @"Crash Bandicoot 4"],
+    @"rtro": @[@"RTRO", @"Blizzard Arcade Collection"],
+    @"gryphon": @[@"GRYPHON", @"Warcraft Rumble"],
+  };
+  NSMutableCharacterSet *plain = [NSMutableCharacterSet characterSetWithCharactersInString:@"-_."];
+  [plain addCharactersInString:@"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"];
+  NSFileManager *fm = NSFileManager.defaultManager;
+  const uint8_t *buf = data.bytes;
+  size_t len = data.length, pos = 0;
+  uint32_t f, wt; uint64_t vi; const uint8_t *sub; size_t sl;
+  while (nivoPbNext(buf, len, &pos, &f, &wt, &vi, &sub, &sl)) {
+    if (f != 1 || wt != 2) continue;   // repeated ProductInstall
+    NSString *uid = @"", *code = @"", *winPath = @"";
+    BOOL installed = NO, playable = NO;
+    size_t p1 = 0;
+    uint32_t f1, wt1; uint64_t v1; const uint8_t *s1; size_t sl1;
+    while (nivoPbNext(sub, sl, &p1, &f1, &wt1, &v1, &s1, &sl1)) {
+      if (f1 == 1 && wt1 == 2) uid = [[NSString alloc] initWithBytes:s1 length:sl1 encoding:NSUTF8StringEncoding] ?: @"";
+      else if (f1 == 2 && wt1 == 2) code = [[NSString alloc] initWithBytes:s1 length:sl1 encoding:NSUTF8StringEncoding] ?: @"";
+      else if (f1 == 3 && wt1 == 2) {   // UserSettings
+        size_t p2 = 0; uint32_t f2, wt2; uint64_t v2; const uint8_t *s2; size_t sl2;
+        while (nivoPbNext(s1, sl1, &p2, &f2, &wt2, &v2, &s2, &sl2))
+          if (f2 == 1 && wt2 == 2) winPath = [[NSString alloc] initWithBytes:s2 length:sl2 encoding:NSUTF8StringEncoding] ?: @"";
+      } else if (f1 == 4 && wt1 == 2) {   // CachedProductState
+        size_t p2 = 0; uint32_t f2, wt2; uint64_t v2; const uint8_t *s2; size_t sl2;
+        while (nivoPbNext(s1, sl1, &p2, &f2, &wt2, &v2, &s2, &sl2)) {
+          if (f2 == 1 && wt2 == 2) {   // BaseProductState
+            size_t p3 = 0; uint32_t f3, wt3; uint64_t v3; const uint8_t *s3; size_t sl3;
+            while (nivoPbNext(s2, sl2, &p3, &f3, &wt3, &v3, &s3, &sl3)) {
+              if (f3 == 1 && wt3 == 0 && v3) installed = YES;
+              if (f3 == 2 && wt3 == 0 && v3) playable = YES;
+            }
+          }
+        }
+      }
+    }
+    NSString *uidLo = uid.lowercaseString;
+    if (!uid.length || [uid rangeOfCharacterFromSet:plain.invertedSet].location != NSNotFound) continue;
+    if ([uidLo isEqualToString:@"agent"] || [uidLo isEqualToString:@"battle.net"] || [code.lowercaseString isEqualToString:@"bna"]) continue;
+    if (!winPath.length) continue;
+    NSString *where = nivoWineToPosixPath(winPath);
+    BOOL isDir = NO;
+    if (!where || ![fm fileExistsAtPath:where isDirectory:&isDir] || !isDir) continue;
+    NSString *mainExe = nivoFindMainExeInDir(where);
+    if (!installed && !playable && !mainExe) continue;   // skip unstarted/empty entries
+    NSArray<NSString *> *info = known[uidLo];
+    NSString *launchCode = info ? info[0] : (code.length ? code.uppercaseString : uid.uppercaseString);
+    NSString *name = info ? info[1] : where.lastPathComponent;
+    [games addObject:@{
+      @"appid": [@"bnet-" stringByAppendingString:uid],
+      @"name": name.length ? name : uid,
+      @"installdir": @"",
+      @"exe": mainExe ?: bnetExe,
+      @"dir": where,
+      @"workdir": where,
+      @"args": @"",
+      @"icon": @"",
+      @"bnet": launchCode,
+    }];
+  }
+  return games;
+}
+
 // Epic keeps one JSON file for each installed game. Extras have their own, with the name of their game.
 static NSArray<NSDictionary *> *nivoScanEpicGames(void) {
   NSMutableArray<NSDictionary *> *games = [NSMutableArray array];
@@ -2149,7 +2288,7 @@ static NSArray<NSDictionary *> *nivoScanLocalGames(void) {
     }
   }
   NSString *epic = nivoEpicExe(), *galaxy = nivoFindInDriveC(@[@"Program Files (x86)/GOG Galaxy/GalaxyClient.exe", @"Program Files/GOG Galaxy/GalaxyClient.exe"]);
-  NSString *bnet = nivoFindInDriveC(@[@"Program Files (x86)/Battle.net/Battle.net Launcher.exe", @"Program Files (x86)/Battle.net/Battle.net.exe", @"Program Files/Battle.net/Battle.net Launcher.exe"]);
+  NSString *bnet = nivoBattleNetExe();
   if (epic && ![exes containsObject:epic.lowercaseString])
     [games addObject:@{@"appid": @"store-epic", @"name": @"Epic Games", @"installdir": @"", @"exe": epic, @"icon": @"", @"args": @"",
                        @"dir": epic.stringByDeletingLastPathComponent, @"workdir": epic.stringByDeletingLastPathComponent}];
@@ -2160,6 +2299,8 @@ static NSArray<NSDictionary *> *nivoScanLocalGames(void) {
     [games addObject:@{@"appid": @"store-battlenet", @"name": @"Battle.net", @"installdir": @"", @"exe": bnet, @"icon": @"", @"args": @"",
                        @"dir": bnet.stringByDeletingLastPathComponent, @"workdir": bnet.stringByDeletingLastPathComponent}];
   for (NSDictionary *g in epic ? nivoScanEpicGames() : @[])
+    if (![ids containsObject:g[@"appid"]] && ![exes containsObject:[g[@"exe"] lowercaseString]]) { [ids addObject:g[@"appid"]]; [games addObject:g]; }
+  for (NSDictionary *g in bnet ? nivoScanBattleNetGames() : @[])
     if (![ids containsObject:g[@"appid"]] && ![exes containsObject:[g[@"exe"] lowercaseString]]) { [ids addObject:g[@"appid"]]; [games addObject:g]; }
   return games;
 }
@@ -2940,6 +3081,7 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
     return NO;
   }
   NSString *epic = local[@"epic"], *epicExe = epic ? nivoEpicExe() : nil;
+  NSString *bnetCode = local[@"bnet"], *bnetExe = bnetCode ? nivoBattleNetExe() : nil;
   if (local) {
     nivoEnsureDirs();
     nivoInitPrefixIfNeeded(wine);
@@ -3149,7 +3291,7 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
     if (wantD3dMetal || [gfx isEqualToString:@"wined3d"])   // the store apps themselves stay on Mach9's DirectX
       for (size_t i = 0; i < sizeof(kStoreApps) / sizeof(*kStoreApps); i++)
         nivoAddCompatRule(env, [NSString stringWithFormat:@"exe=%s;dxgi=dxmt", kStoreApps[i].exe]);
-    if (store || epic) {
+    if (store || epic || bnetCode) {
       // Like Steam, an open store app hands its own settings to every game it starts.
       NSMutableDictionary *wanted = [NSMutableDictionary dictionary];
       for (NSString *k in env) if (nivoIsManagedEnvKey(k)) wanted[k] = env[k];
@@ -3176,10 +3318,11 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
     NSTask *g = [[NSTask alloc] init];
     g.executableURL = [NSURL fileURLWithPath:wine];
     if (epic) g.arguments = @[nivoPosixToWinePath(epicExe), epic];   // Epic adds the sign-in that its games ask for
+    else if (bnetCode && bnetExe) g.arguments = @[nivoPosixToWinePath(bnetExe), [NSString stringWithFormat:@"--exec=launch %@", bnetCode]];
     else g.arguments = [[@[nivoPosixToWinePath(local[@"exe"])] arrayByAddingObjectsFromArray:nivoSplitArgs(local[@"args"])]
                     arrayByAddingObjectsFromArray:nivoSplitArgs(profile[@"extra_args"] ?: @"")];
     g.environment = env;
-    if (!epic && [[NSFileManager defaultManager] fileExistsAtPath:local[@"workdir"]])
+    if (!epic && !bnetCode && [[NSFileManager defaultManager] fileExistsAtPath:local[@"workdir"]])
       g.currentDirectoryURL = [NSURL fileURLWithPath:local[@"workdir"]];
     NSError *e = nil;
     void (^started)(void) = nivoLogTask(g, local[@"name"]);
@@ -3461,6 +3604,12 @@ static BOOL nivoUninstallStore(NSString *appid, BOOL deleteGames, NSString * __a
     return YES;
   }
   if ([appid isEqualToString:@"store-battlenet"]) {
+    if (deleteGames) {
+      for (NSDictionary *g in nivoScanBattleNetGames()) {
+        NSString *d = [g[@"dir"] stringByResolvingSymlinksInPath];
+        if (d.length && [d hasPrefix:cPrefix]) [fm removeItemAtPath:d error:nil];
+      }
+    }
     for (NSString *rel in @[@"Program Files (x86)/Battle.net", @"Program Files/Battle.net",
                             @"users/Public/Desktop/Battle.net.lnk",
                             @"ProgramData/Microsoft/Windows/Start Menu/Programs/Battle.net"])

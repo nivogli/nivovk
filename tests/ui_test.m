@@ -578,6 +578,28 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
   NSArray<NSString *> *epicGuids = nivoFindEpicMsiGuids();
   OK(epicGuids.count == 1 && [epicGuids[0] isEqual:@"{0716D12C-C7A6-4C1B-A5BB-E23B7160250D}"]);
   if (regWas) [regWas writeToFile:regPath atomically:YES]; else [fm removeItemAtPath:regPath error:nil];
+  // Battle.net product.db protobuf scanner detects installed games and maps launch codes
+  NSString *bnExe = [c stringByAppendingPathComponent:@"Program Files (x86)/Battle.net/Battle.net.exe"];
+  NSString *hsDir = [c stringByAppendingPathComponent:@"Program Files (x86)/Hearthstone"];
+  NSString *hsExe = [hsDir stringByAppendingPathComponent:@"Hearthstone.exe"];
+  NSString *bnDb  = [c stringByAppendingPathComponent:@"ProgramData/Battle.net/Agent/product.db"];
+  [fm createDirectoryAtPath:bnExe.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+  [fm createDirectoryAtPath:hsDir withIntermediateDirectories:YES attributes:nil error:nil];
+  [fm createDirectoryAtPath:bnDb.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+  [pe writeToFile:bnExe atomically:YES]; [pe writeToFile:hsExe atomically:YES];
+  // Protobuf: f1(msg){ f1="hs_beta", f2="hsb", f3(msg){ f1="C:/Program Files (x86)/Hearthstone" }, f4(msg){ f1(msg){ f1=1, f2=1 } } }
+  const uint8_t pbEntry[] = {
+    0x0a, 59,
+      0x0a, 7, 'h','s','_','b','e','t','a',
+      0x12, 3, 'h','s','b',
+      0x1a, 36, 0x0a, 34, 'C',':','/','P','r','o','g','r','a','m',' ','F','i','l','e','s',' ','(','x','8','6',')','/','H','e','a','r','t','h','s','t','o','n','e',
+      0x22, 6, 0x0a, 4, 0x08, 1, 0x10, 1
+  };
+  [[NSData dataWithBytes:pbEntry length:sizeof(pbEntry)] writeToFile:bnDb atomically:YES];
+  NSArray<NSDictionary *> *bnGames = nivoScanBattleNetGames();
+  OK(bnGames.count == 1 && [bnGames[0][@"appid"] isEqual:@"bnet-hs_beta"] &&
+     [bnGames[0][@"name"] isEqual:@"Hearthstone"] && [bnGames[0][@"bnet"] isEqual:@"WTCG"]);
+  [fm removeItemAtPath:bnDb error:nil]; [fm removeItemAtPath:hsDir error:nil]; [fm removeItemAtPath:bnExe.stringByDeletingLastPathComponent error:nil];
   // Wine's lost floating-point mode: corrected once, in place, only where the code is as expected
   NSString *nt = [nivoInstalledWineDir() stringByAppendingPathComponent:@"lib/wine/aarch64-unix/ntdll.so"];
   NSData *ntWas = [NSData dataWithContentsOfFile:nt]; nivoFixWineNtdll(); NSData *ntNow = [NSData dataWithContentsOfFile:nt];

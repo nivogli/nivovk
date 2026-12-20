@@ -478,10 +478,11 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   [popCompiler selectItemAtIndex:[[p[@"shader_compiler"] ?: @"msl" lowercaseString] isEqualToString:@"air"] ? 1 : 0];
   BOOL ca = [[p[@"cpu_emu"] ?: @"fex" lowercaseString] isEqualToString:@"crossarch"] && nivoHasGptk4CrossArch();
   [popCpu selectItemAtIndex:ca ? 1 : 0];
-  BOOL isEpic = (g[@"epic"] != nil);
-  tfArgs.stringValue = isEpic ? @"" : p[@"extra_args"] ?: @"";
-  tfArgs.hidden = isEpic;
-  lbArgsNote.hidden = !isEpic;   // Epic starts its games, with the arguments set there
+  BOOL storeManaged = (g[@"epic"] != nil || g[@"bnet"] != nil);
+  tfArgs.stringValue = storeManaged ? @"" : p[@"extra_args"] ?: @"";
+  tfArgs.hidden = storeManaged;
+  lbArgsNote.hidden = !storeManaged;   // Epic / Battle.net start their games, with arguments set there
+  if (storeManaged) lbArgsNote.stringValue = g[@"bnet"] ? @"Set in Battle.net" : @"Set in Epic";
   [self syncOptions];
   [self refreshSteamItem];
   [self refreshState];
@@ -1140,6 +1141,8 @@ static int nivoSavedFpsCapFor(NSString *appid) {
   NSString *name = [self nameFor:appid], *note = nil;
   if ([appid hasPrefix:@"epic-"]) {   // Epic may update itself or the game first
     if (-startingSince.timeIntervalSinceNow > 180) note = [NSString stringWithFormat:@"%@ has not started. Check the Epic Games Launcher for a message.", name];
+  } else if ([appid hasPrefix:@"bnet-"]) {
+    if (-startingSince.timeIntervalSinceNow > 180) note = [NSString stringWithFormat:@"%@ has not started. Check Battle.net for a message.", name];
   } else if (nivoIsLocalId(appid)) {   // no Steam that could still be busy with it
     if (-startingSince.timeIntervalSinceNow > 30) note = [NSString stringWithFormat:@"%@ did not start, or closed right away.", name];
   } else if (endedPolls >= 2) note = [NSString stringWithFormat:@"%@ closed right after it started.", name];
@@ -1398,7 +1401,7 @@ static int nivoSavedFpsCapFor(NSString *appid) {
     return;
   }
   NSString *name = g[@"name"] ?: @"this store";
-  BOOL hasGamesOpt = ([appid isEqualToString:@"store-epic"] || [appid isEqualToString:@"store-gog"]);
+  BOOL hasGamesOpt = ([appid isEqualToString:@"store-epic"] || [appid isEqualToString:@"store-gog"] || [appid isEqualToString:@"store-battlenet"]);
   NSAlert *al = [[NSAlert alloc] init];
   al.alertStyle = NSAlertStyleWarning;
   al.messageText = [NSString stringWithFormat:@"Uninstall %@?", name];

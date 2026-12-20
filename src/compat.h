@@ -22,7 +22,7 @@ static NSString *nivoCompatKey(NSString *name) {
 
 static NSString *nivoCompatId(NSDictionary *game) {
   NSString *a = game[@"appid"];
-  for (NSString *s in @[@"epic", @"gog"])
+  for (NSString *s in @[@"epic", @"gog", @"bnet"])
     if ([a hasPrefix:[s stringByAppendingString:@"-"]]) return [NSString stringWithFormat:@"%@:%@", s, [a substringFromIndex:s.length + 1]];
   return !a.length || nivoIsLocalId(a) ? @"" : [@"steam:" stringByAppendingString:a];
 }

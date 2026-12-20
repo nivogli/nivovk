@@ -143,6 +143,7 @@ static NSString *nivoStoreText(NSDictionary *game) {
   NSString *ident = game[@"appid"];
   if (nivoIsStoreApp(game)) return @"store app";
   if ([ident hasPrefix:@"epic-"]) return @"Epic";
+  if ([ident hasPrefix:@"bnet-"]) return @"Battle.net";
   if ([ident hasPrefix:@"gog-"]) return @"GOG";
   return nivoIsLocalId(ident) ? @"added by hand" : [@"Steam " stringByAppendingString:ident ?: @""];
 }
