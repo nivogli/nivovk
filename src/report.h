@@ -252,6 +252,8 @@ static NSString *nivoReportText(NSDictionary *game, NSDictionary *cfg, NSArray<N
           stringByAppendingString:nivoRedact(s)];
 }
 
+static NSString *const kSupportEmail = @"nivogli.nivovk@gmail.com";
+
 static NSURL *nivoReportURL(NSDictionary *game, NSString *file) {
   NSMutableString *b = [NSMutableString stringWithFormat:
     @"**What went wrong?**\n\n\n**What did you do just before? Does it happen every time?**\n\n\n**Report file**\nDrag “%@” from Finder into this box.\n\n---\n", file];
@@ -259,6 +261,21 @@ static NSURL *nivoReportURL(NSDictionary *game, NSString *file) {
   [b appendFormat:@"NivoVK %@, %@\n%@, %@\n", kNivoVKVersion, nivoWineText(), nivoMacOSText(), nivoMacText()];
   NSURLComponents *u = [NSURLComponents componentsWithString:@"https://github.com/nivogli/nivovk/issues/new"];
   u.queryItems = @[[NSURLQueryItem queryItemWithName:@"title" value:game ? [game[@"name"] stringByAppendingString:@": "] : @""],
+                   [NSURLQueryItem queryItemWithName:@"body" value:nivoRedact(b)]];
+  u.percentEncodedQuery = [u.percentEncodedQuery stringByReplacingOccurrencesOfString:@"+" withString:@"%2B"];
+  return u.URL;
+}
+
+static NSURL *nivoReportMailURL(NSDictionary *game, NSString *file) {
+  NSMutableString *b = [NSMutableString stringWithFormat:
+    @"What went wrong?\n\n\nWhat did you do just before? Does it happen every time?\n\n\nReport file: please attach “%@” from Finder.\n\n---\n", file];
+  if (game) [b appendFormat:@"Game: %@ (%@)\n", game[@"name"], nivoStoreText(game)];
+  [b appendFormat:@"NivoVK %@, %@\n%@, %@\n", kNivoVKVersion, nivoWineText(), nivoMacOSText(), nivoMacText()];
+  NSURLComponents *u = [[NSURLComponents alloc] init];
+  u.scheme = @"mailto";
+  u.path = kSupportEmail;
+  NSString *subj = game ? [NSString stringWithFormat:@"NivoVK Problem: %@", game[@"name"]] : @"NivoVK Problem Report";
+  u.queryItems = @[[NSURLQueryItem queryItemWithName:@"subject" value:subj],
                    [NSURLQueryItem queryItemWithName:@"body" value:nivoRedact(b)]];
   u.percentEncodedQuery = [u.percentEncodedQuery stringByReplacingOccurrencesOfString:@"+" withString:@"%2B"];
   return u.URL;

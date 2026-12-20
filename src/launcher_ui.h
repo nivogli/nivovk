@@ -74,7 +74,7 @@ static NSToolbarItemIdentifier const kTbSteam = @"steam", kTbPanel = @"panel", k
   NSButton *btnTipApply, *btnTipDismiss;
   NSDictionary *activeTip;
   NSTextField *lbRating;             // how the game runs for others
-  NSButton *btnRatings, *btnRate, *btnRateOK;
+  NSButton *btnRatings, *btnRate, *btnRateOK, *btnRateMail;
   NSStackView *ratingRow;
   NSArray<NSDictionary *> *compat;   // the public list
   NSString *playedAppid, *askAppid;  // the running game; the one to ask about
@@ -247,9 +247,14 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
 - (void)reportGame:(NSDictionary *)g {
   NSSavePanel *sp = [NSSavePanel savePanel];
   sp.title = @"Report a Problem";
-  sp.message = [NSString stringWithFormat:@"Saves a report about %@ and opens a new GitHub issue. Drag the file into it and describe the problem. "
-    @"Nothing is sent until you submit (needs a free GitHub account; issues are public).", g ? g[@"name"] : @"NivoVK"];
-  sp.prompt = @"Save and Open GitHub";
+  sp.message = [NSString stringWithFormat:@"Saves a report about %@ and opens a new GitHub issue (or an email draft to %@ if you don't have a GitHub account). Attach the saved file and describe the problem.", g ? g[@"name"] : @"NivoVK", kSupportEmail];
+  sp.prompt = @"Save Report";
+  NSButton *chkEmail = [NSButton checkboxWithTitle:@"Send by email instead (no GitHub account)" target:nil action:nil];
+  chkEmail.state = NSControlStateValueOff;
+  NSView *acc = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 420, 28)];
+  chkEmail.frame = NSMakeRect(12, 4, 396, 20);
+  [acc addSubview:chkEmail];
+  sp.accessoryView = acc;
   sp.allowedContentTypes = @[UTTypePlainText];
   NSString *safe = [[g[@"name"] componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"/:\\"]] componentsJoinedByString:@"-"];
   sp.nameFieldStringValue = safe.length ? [NSString stringWithFormat:@"NivoVK report - %@.txt", safe] : @"NivoVK report.txt";
@@ -257,8 +262,9 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   [sp beginSheetModalForWindow:win completionHandler:^(NSModalResponse r) {
     if (r != NSModalResponseOK || !sp.URL) return;
     NSURL *to = sp.URL;
+    BOOL useMail = (chkEmail.state == NSControlStateValueOn);
     [self saveReportAbout:g to:to then:^{
-      [NSWorkspace.sharedWorkspace openURL:nivoReportURL(g, to.lastPathComponent)];
+      [NSWorkspace.sharedWorkspace openURL:useMail ? nivoReportMailURL(g, to.lastPathComponent) : nivoReportURL(g, to.lastPathComponent)];
       [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[to]];
     }];
   }];
@@ -1087,17 +1093,22 @@ static int nivoSavedFpsCapFor(NSString *appid) {
   });
 }
 
-- (void)onRatingChosen:(NSPopUpButton *)pop { btnRateOK.enabled = pop.indexOfSelectedItem > 0; }
+- (void)onRatingChosen:(NSPopUpButton *)pop {
+  BOOL ok = pop.indexOfSelectedItem > 0;
+  btnRateOK.enabled = ok;
+  btnRateMail.enabled = ok;
+}
 
 - (void)onRate:(id)sender {
   NSDictionary *g = [self gameFor:sender];
   if (!g || nivoIsStoreApp(g) || win.attachedSheet) return;
   NSAlert *al = [[NSAlert alloc] init];
   al.messageText = [NSString stringWithFormat:@"How does %@ run on this Mac?", g[@"name"]];
-  al.informativeText = @"NivoVK opens a form on GitHub, filled in with your Mac's chip and memory, the versions and the game's settings. "
-    @"Nothing is sent until you submit it there. It needs a free GitHub account, and your name there and the report are public.";
+  al.informativeText = [NSString stringWithFormat:@"Opens a pre-filled form on GitHub (needs a free GitHub account; public) or an email draft to %@. Nothing is sent until you submit.", kSupportEmail];
   btnRateOK = [al addButtonWithTitle:@"Open GitHub"];
   btnRateOK.enabled = NO;
+  btnRateMail = [al addButtonWithTitle:@"Send by Email"];
+  btnRateMail.enabled = NO;
   [al addButtonWithTitle:@"Cancel"];
   NSPopUpButton *pop = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 32, 260, 26) pullsDown:NO];
   [pop addItemsWithTitles:[@[@"Choose…"] arrayByAddingObjectsFromArray:nivoRatings()]];
@@ -1112,10 +1123,13 @@ static int nivoSavedFpsCapFor(NSString *appid) {
   al.accessoryView = box;
   NSDictionary *p = [nivoGameProfile(cfg, g[@"appid"]) copy];
   [al beginSheetModalForWindow:win completionHandler:^(NSModalResponse r) {
-    if (r != NSAlertFirstButtonReturn || pop.indexOfSelectedItem < 1) return;
+    if ((r != NSAlertFirstButtonReturn && r != NSAlertSecondButtonReturn) || pop.indexOfSelectedItem < 1) return;
     if ([self->askAppid isEqual:g[@"appid"]]) self->askAppid = nil;
     [self refreshRating];
-    [NSWorkspace.sharedWorkspace openURL:nivoCompatFormURL(g, p, pop.titleOfSelectedItem, fps.stringValue)];
+    NSURL *url = (r == NSAlertSecondButtonReturn)
+      ? nivoCompatMailURL(g, p, pop.titleOfSelectedItem, fps.stringValue)
+      : nivoCompatFormURL(g, p, pop.titleOfSelectedItem, fps.stringValue);
+    [NSWorkspace.sharedWorkspace openURL:url];
   }];
 }
 

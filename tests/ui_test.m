@@ -284,11 +284,15 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
       [self notePlaying:cur[@"appid"]]; [self notePlaying:nil]; OK((askAppid != nil) == (pass == 1));
       if (pass == 1) { [self refreshRating]; OK([lbRating.stringValue isEqual:@"How did it run?"]); }
     }
-    [self onRate:nil]; spinFor(1); shot(win, @"rate"); OK(win.attachedSheet && !btnRateOK.enabled);
+    [self onRate:nil]; spinFor(1); shot(win, @"rate"); OK(win.attachedSheet && !btnRateOK.enabled && !btnRateMail.enabled);
     NSPopUpButton *pop = nil; NSMutableArray *todo = [NSMutableArray arrayWithObject:win.attachedSheet.contentView];
     while (todo.count) { NSView *v = todo.lastObject; [todo removeLastObject]; if ([v isKindOfClass:NSPopUpButton.class]) pop = (id)v; [todo addObjectsFromArray:v.subviews]; }
-    OK(pop.numberOfItems == 5); [pop selectItemAtIndex:1]; [self onRatingChosen:pop]; OK(btnRateOK.enabled);
-    [win endSheet:win.attachedSheet returnCode:NSAlertSecondButtonReturn]; spinFor(1); OK(!win.attachedSheet);
+    OK(pop.numberOfItems == 5); [pop selectItemAtIndex:1]; [self onRatingChosen:pop]; OK(btnRateOK.enabled && btnRateMail.enabled);
+    [win endSheet:win.attachedSheet returnCode:NSAlertThirdButtonReturn]; spinFor(1); OK(!win.attachedSheet);
+    NSURL *rmail = nivoCompatMailURL(cur, nivoGameProfile(cfg, cur[@"appid"]), @"Runs well", @"60");
+    NSURL *pmail = nivoReportMailURL(cur, @"report.txt");
+    OK([rmail.absoluteString hasPrefix:@"mailto:nivogli.nivovk@gmail.com?"] && [rmail.absoluteString containsString:@"Runs%20well"]);
+    OK([pmail.absoluteString hasPrefix:@"mailto:nivogli.nivovk@gmail.com?"] && [pmail.absoluteString containsString:@"report.txt"]);
   } else { fails++; fprintf(stderr, "FAIL no game selected for the rating test\n"); }
   // The corrections to Wine's ntdll.so: wherever the bytes are, but only when they are there exactly once
   NSMutableData *one = [NSMutableData dataWithBytes:"xabcdefgh" length:9], *two = [NSMutableData dataWithBytes:"abcdabcd" length:8];

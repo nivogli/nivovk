@@ -99,7 +99,7 @@ static NSString *nivoCompatSettings(NSDictionary *p, NSString *ctrl) {
   return [a componentsJoinedByString:@", "];
 }
 
-static NSURL *nivoCompatFormURL(NSDictionary *game, NSDictionary *profile, NSString *rating, NSString *fps) {
+static NSArray<NSString *> *nivoCompatFields(NSDictionary *game, NSDictionary *profile, NSString *rating, NSString *fps) {
   NSOperatingSystemVersion v = NSProcessInfo.processInfo.operatingSystemVersion;
   // The panel's settings are the last started game's; those of the others are put away (nivoSwitchGamePreset)
   NSString *home = nivoSupportDir(), *act = [NSString stringWithContentsOfFile:[home stringByAppendingPathComponent:@"active_appid"] encoding:NSUTF8StringEncoding error:nil];
@@ -110,15 +110,35 @@ static NSURL *nivoCompatFormURL(NSDictionary *game, NSDictionary *profile, NSStr
   NSDictionary *allRuns = [nivoLoadConfig()[@"last_run"] isKindOfClass:NSDictionary.class] ? nivoLoadConfig()[@"last_run"] : nil;
   NSString *apiRoute = nivoApiRouteText(allRuns[game[@"appid"]]);
   if (apiRoute.length) settings = [NSString stringWithFormat:@"%@, %@", settings, apiRoute];
-  NSArray *f = @[@"template", @"report.yml", @"title", [@"Report: " stringByAppendingString:game[@"name"]], @"game", game[@"name"], @"ids", nivoCompatId(game),
-    @"rating", rating, @"chip", nivoSysctl("machdep.cpu.brand_string"),
-    @"memory", [NSString stringWithFormat:@"%llu GB", NSProcessInfo.processInfo.physicalMemory >> 30],
-    @"macos", [NSString stringWithFormat:@"%ld.%ld%@", (long)v.majorVersion, (long)v.minorVersion, v.patchVersion ? [NSString stringWithFormat:@".%ld", (long)v.patchVersion] : @""],
-    @"nivovk", kNivoVKVersion, @"wine", nivoWineText(), @"settings", settings, @"fps", fps ?: @""];
+  return @[@"game", game[@"name"] ?: @"", @"ids", nivoCompatId(game), @"rating", rating ?: @"",
+           @"chip", nivoSysctl("machdep.cpu.brand_string"),
+           @"memory", [NSString stringWithFormat:@"%llu GB", NSProcessInfo.processInfo.physicalMemory >> 30],
+           @"macos", [NSString stringWithFormat:@"%ld.%ld%@", (long)v.majorVersion, (long)v.minorVersion, v.patchVersion ? [NSString stringWithFormat:@".%ld", (long)v.patchVersion] : @""],
+           @"nivovk", kNivoVKVersion, @"wine", nivoWineText(), @"settings", settings, @"fps", fps ?: @""];
+}
+
+static NSURL *nivoCompatFormURL(NSDictionary *game, NSDictionary *profile, NSString *rating, NSString *fps) {
+  NSArray *base = @[@"template", @"report.yml", @"title", [@"Report: " stringByAppendingString:game[@"name"] ?: @""]];
+  NSArray *f = [base arrayByAddingObjectsFromArray:nivoCompatFields(game, profile, rating, fps)];
   NSMutableArray *q = [NSMutableArray array];
   for (NSUInteger i = 0; i + 1 < f.count; i += 2) if ([f[i + 1] length]) [q addObject:[NSURLQueryItem queryItemWithName:f[i] value:f[i + 1]]];
   NSURLComponents *u = [NSURLComponents componentsWithString:kCompatFormUrl];
   u.queryItems = q;
+  u.percentEncodedQuery = [u.percentEncodedQuery stringByReplacingOccurrencesOfString:@"+" withString:@"%2B"];
+  return u.URL;
+}
+
+static NSURL *nivoCompatMailURL(NSDictionary *game, NSDictionary *profile, NSString *rating, NSString *fps) {
+  NSArray *f = nivoCompatFields(game, profile, rating, fps);
+  NSMutableString *b = [NSMutableString stringWithString:@"Game rating for NivoVK:\n\n"];
+  for (NSUInteger i = 0; i + 1 < f.count; i += 2)
+    if ([f[i + 1] length]) [b appendFormat:@"%@: %@\n", f[i], f[i + 1]];
+  [b appendString:@"\nNotes (optional):\n"];
+  NSURLComponents *u = [[NSURLComponents alloc] init];
+  u.scheme = @"mailto";
+  u.path = kSupportEmail;
+  u.queryItems = @[[NSURLQueryItem queryItemWithName:@"subject" value:[NSString stringWithFormat:@"NivoVK Rating: %@", game[@"name"] ?: @""]],
+                   [NSURLQueryItem queryItemWithName:@"body" value:b]];
   u.percentEncodedQuery = [u.percentEncodedQuery stringByReplacingOccurrencesOfString:@"+" withString:@"%2B"];
   return u.URL;
 }
