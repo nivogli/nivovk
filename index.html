@@ -101,6 +101,7 @@ footer a:hover{text-decoration:underline;text-underline-offset:4px}
 
 <nav class="in" aria-label="Main">
   <a class="name" href="#top"><img src="icon.png" alt="">NivoVK</a>
+  <a href="https://nivogli.github.io/nivovk-compat/">Games</a>
   <a href="https://github.com/nivogli/nivovk">GitHub</a>
   <a href="https://ko-fi.com/nivogli">Support</a>
   <a href="#get">Install</a>
@@ -109,7 +110,7 @@ footer a:hover{text-decoration:underline;text-underline-offset:4px}
 <main id="top">
 <header class="hero in">
   <h1>Windows games.<br>On your Mac.</h1>
-  <p>NivoVK opens your Steam games on Apple silicon and lets you tune the picture while you play. It’s free and open source.</p>
+  <p>NivoVK opens your Steam games — plus early support for Epic, GOG, Battle.net and standalone games — on Apple silicon, with smart suggestions and live picture tuning. It’s free and open source.</p>
   <div class="go"><a class="btn" href="#get">Install</a><a class="txt" href="https://github.com/nivogli/nivovk">View on GitHub</a></div>
   <div class="film">
     <video id="film" poster="poster.jpg" width="1920" height="1246" muted loop playsinline preload="metadata" aria-label="Path of Exile 2 running on a Mac with the NivoVK control panel open"><source src="showcase-small.mp4" type="video/mp4" media="(max-width:760px)"><source src="showcase.mp4" type="video/mp4"></video>
@@ -132,7 +133,7 @@ footer a:hover{text-decoration:underline;text-underline-offset:4px}
 <section class="mist">
   <div class="in">
     <h2>Pick a game. Press Play.</h2>
-    <p class="lead">NivoVK sets up Steam in its own space and finds the games you install. Each game keeps its own settings.</p>
+    <p class="lead">NivoVK sets up Steam in its own space, finds games from Steam, Epic, GOG and Battle.net automatically, and suggests the best graphics settings for each one. CrossArch and Fast (AIR) shaders are ready out of the box.</p>
     <img src="launcher.webp" width="1720" height="1560" loading="lazy" alt="The NivoVK Launcher showing Enshrouded, with a Play button and switches for Retina resolution, HDR and upscaling">
   </div>
 </section>
@@ -142,8 +143,9 @@ footer a:hover{text-decoration:underline;text-underline-offset:4px}
     <h2>Change the picture, not the game.</h2>
     <p class="lead">The control panel floats above the game. Move a slider and you see it right away.</p>
     <dl>
-      <div><dt>Upscaling</dt><dd>MetalFX, or FSR 4 as a one-click add-on.</dd></div>
-      <div><dt>NivoANE</dt><dd>Refines light and shading with a model that runs on the Neural Engine.</dd></div>
+      <div><dt>Upscaling</dt><dd>MetalFX, or FSR 4 (4 live-switchable models) as a one-click add-on.</dd></div>
+      <div><dt>Real FPS cap</dt><dd>Cap real rendered frames (30–120) before frame generation for locked 120 Hz pacing and quieter fans.</dd></div>
+      <div><dt>NivoANE</dt><dd>Refines light and shading on the Neural Engine across Vulkan, DirectX 12 and DirectX 11.</dd></div>
       <div><dt>Colour</dt><dd>Saturation, contrast, detail and your own LUTs.</dd></div>
     </dl>
   </div>
@@ -157,26 +159,25 @@ footer a:hover{text-decoration:underline;text-underline-offset:4px}
     <li><strong>Enshrouded</strong><span>Vulkan</span></li>
     <li><strong>Windrose</strong><span>DirectX 12</span></li>
   </ul>
-  <p>Other games may work too. Keep DLSS upscaling off in games with anti-cheat. Tried one that isn’t here? <a href="https://github.com/nivogli/nivovk/issues">Tell us how it went</a>.</p>
+  <p>Other games may work too. Turn DLSS upscaling off in games with anti-cheat. Browse community ratings and the full feature matrix on <a href="https://nivogli.github.io/nivovk-compat/">Games in NivoVK</a>, or rate a game right from the Launcher.</p>
 </section>
 
 <section class="get" id="get">
   <div class="in">
     <h2>Yours in a few lines.</h2>
-    <p class="lead">Paste this into Terminal. You need <a href="https://brew.sh">Homebrew</a> first.</p>
+    <p class="lead">Paste this into Terminal. You need <a href="https://brew.sh">Homebrew</a> first — NivoVK sets up Wine and Steam from the window.</p>
     <div class="code"><pre id="cmd">brew tap nivogli/tap
 brew trust --formula nivogli/tap/nivovk
 brew install nivovk
-nivovk setup
 nivovk</pre></div>
     <button class="copy" id="copy" type="button">Copy</button>
-    <p class="need">Apple silicon, M3 or later recommended. macOS 26 or later.<br>DirectX 12 through D3DMetal needs Apple’s Game Porting Toolkit 4, which you add yourself.</p>
+    <p class="need">Apple silicon, M3 or later recommended. macOS 26 or later.<br>DirectX 12 through D3DMetal and CrossArch use Apple’s Game Porting Toolkit 4 — a one-click add-on in Settings.</p>
   </div>
 </section>
 </main>
 
 <footer><div class="in">
-  <div><a href="https://github.com/nivogli/nivovk">GitHub</a><a href="https://github.com/nivogli/nivovk/releases">Releases</a><a href="https://github.com/nivogli/nivovk/issues">Report a problem</a><a href="https://ko-fi.com/nivogli">Support on Ko-fi</a></div>
+  <div><a href="https://github.com/nivogli/nivovk">GitHub</a><a href="https://nivogli.github.io/nivovk-compat/">Games &amp; Matrix</a><a href="https://github.com/nivogli/nivovk/releases">Releases</a><a href="https://github.com/nivogli/nivovk/issues">Report a problem</a><a href="https://ko-fi.com/nivogli">Support on Ko-fi</a></div>
   <p>NivoVK is open source under Apache 2.0. Add-ons have their own licences. It isn’t affiliated with Apple, Valve, AMD, NVIDIA or the makers of the games shown. Game images and names belong to their owners.</p>
 </div></footer>
 
