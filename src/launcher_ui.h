@@ -580,7 +580,7 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
   BOOL crossOver = [NSFileManager.defaultManager fileExistsAtPath:nivoCrossOverBottles()];
   lbEmptyTitle.stringValue = setupPending ? @"Welcome to NivoVK" : @"No Games Yet";
   lbEmptyText.stringValue = setupPending
-    ? @"NivoVK plays your Windows Steam games. It needs two things first, and gets both for you."
+    ? @"NivoVK plays Windows games from Steam and other stores. It needs two things first, and gets both for you."
     : crossOver ? @"Install a game in Steam, import one you already have in CrossOver, or add a game that doesn't use Steam."
                 : @"Install a game in Steam, or add a game that doesn't use Steam.";
   btnEmpty.title = !wine ? @"Set Up NivoVK" : steam ? @"Open Steam" : @"Install Steam";
@@ -680,9 +680,10 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
 // After a game was played for ten minutes, its page asks once how it ran. No window, no second time.
 - (void)notePlaying:(NSString *)run {
   if (run && [run isEqual:playedAppid]) { playedLast = NSDate.date; return; }
-  if (playedAppid && [playedLast timeIntervalSinceDate:playedSince] >= 600 && ![cfg[@"compat_asked"] containsObject:playedAppid]) {
+  NSArray *asked = [cfg[@"compat_asked"] isKindOfClass:NSArray.class] ? cfg[@"compat_asked"] : @[];
+  if (playedAppid && [playedLast timeIntervalSinceDate:playedSince] >= 600 && ![asked containsObject:playedAppid]) {
     askAppid = playedAppid;
-    cfg[@"compat_asked"] = [cfg[@"compat_asked"] ?: @[] arrayByAddingObject:playedAppid];
+    cfg[@"compat_asked"] = [asked arrayByAddingObject:playedAppid];
     nivoSaveConfig(cfg);
   }
   playedAppid = run;
@@ -788,9 +789,16 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
         [self showError:err title:appid ? [NSString stringWithFormat:@"%@ could not start", [self nameFor:appid]]
                                         : @"Steam could not start" in:self->win];
       }
+      else [self showMonoProblem];
       [self refreshState];
     });
   });
+}
+
+- (void)showMonoProblem {
+  NSString *why = nivoMonoProblem;
+  nivoMonoProblem = nil;
+  if (why) [self showError:why title:@"Epic can't install games yet" in:win];
 }
 
 - (void)onPlayGame:(id)sender { (void)sender; if (btnPlay.enabled) [self launch:[self selectedAppId]]; }
@@ -824,7 +832,7 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
   if (askingStop || stopping) return;
   askingStop = YES;
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-    BOOL game = nivoFindGame(@"") != 0;
+    BOOL game = nivoFindGame(@"") != 0 || nivoInstallerOpen || nivoOpenProgram();
     dispatch_async(dispatch_get_main_queue(), ^{
       if (game) { [self confirmStop]; return; }
       self->askingStop = NO;
@@ -835,8 +843,8 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
 
 - (void)confirmStop {
   NSAlert *al = [[NSAlert alloc] init];
-  al.messageText = @"Force quit the game and Steam?";
-  al.informativeText = @"Progress you have not saved is lost. To keep it, quit from the game's own menu first.";
+  al.messageText = @"Force quit everything?";
+  al.informativeText = @"This closes the running game or installer, Steam and the other store apps. Progress you have not saved is lost. To keep it, quit from the game's own menu first.";
   [al addButtonWithTitle:@"Force Quit"].hasDestructiveAction = YES;
   [al addButtonWithTitle:@"Cancel"];
   [al beginSheetModalForWindow:win completionHandler:^(NSModalResponse r) {
@@ -855,6 +863,7 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
 
 - (void)onShowGameFiles:(id)sender {
   NSDictionary *g = [self gameFor:sender];
+  if (!g) return;
   if (g[@"exe"]) {
     if ([NSFileManager.defaultManager fileExistsAtPath:g[@"exe"]])
       [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:g[@"exe"]]]];
@@ -989,6 +998,7 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
   installing = NO;
   [self refreshSubtitle];
   if (!ok) { [self showError:err title:@"The installer could not start" in:win]; return; }
+  [self showMonoProblem];
   if (appid) { [self refreshGamesSelecting:appid automatic:NO]; return; }
   if (stopping || win.attachedSheet) return;
   if (found) { [self askNameFor:found[@"exe"] name:found[@"name"]]; return; }
@@ -1177,7 +1187,7 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];
   [self onSettings:nil];
   NSAlert *al = [[NSAlert alloc] init];
   al.messageText = @"Reinstall Steam?";
-  al.informativeText = @"NivoVK closes Steam and installs a fresh copy from Valve.\n\nKept: your installed games, their settings and saves, and your library folders.\nReset: Steam's own settings. Steam asks you to sign in again.";
+  al.informativeText = @"NivoVK closes Steam and the other store apps, then installs a fresh copy from Valve.\n\nKept: your installed games, their settings and saves, and your library folders.\nReset: Steam's own settings. Steam asks you to sign in again.";
   [al addButtonWithTitle:@"Reinstall"];
   [al addButtonWithTitle:@"Cancel"];
   [al beginSheetModalForWindow:settingsWin completionHandler:^(NSModalResponse r) {
@@ -1662,6 +1672,7 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   return YES;
 }
 - (BOOL)validateMenuItem:(NSMenuItem *)i {
+  if (i.action == @selector(onShowGameFiles:)) return [self gameFor:i] != nil;
   if (i.action == @selector(onRemoveGame:)) return nivoIsCustomGame(cfg, [self gameFor:i][@"appid"]);
   return [self canDo:i.action];
 }
@@ -1788,7 +1799,7 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   lbRating = nuiLabel(@"", 11, NSFontWeightRegular, NSColor.secondaryLabelColor);
   lbRating.lineBreakMode = NSLineBreakByTruncatingTail;
   [lbRating setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
-  btnRatings = [self linkTitle:@"See reports" url:kCompatPageUrl];
+  btnRatings = [self linkTitle:@"See ratings" url:kCompatPageUrl];
   btnRate = [self linkTitle:@"Rate…" url:nil];
   btnRate.action = @selector(onRate:);
   btnRate.image = nil;
@@ -1880,7 +1891,7 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   lbEmptyText.alignment = NSTextAlignmentCenter;
   btnEmpty = [NSButton buttonWithTitle:@"" target:self action:@selector(onLaunchSteam:)];
   btnEmptyImport = [NSButton buttonWithTitle:@"Import from CrossOver…" target:self action:@selector(onImportGame:)];
-  btnEmptyAdd = [NSButton buttonWithTitle:@"Add Game…" target:self action:@selector(onAddMenu:)];
+  btnEmptyAdd = [NSButton buttonWithTitle:@"Add Game…" target:self action:@selector(onAddGame:)];
   btnEmpty.controlSize = btnEmptyImport.controlSize = btnEmptyAdd.controlSize = NSControlSizeLarge;
   setupList = nuiStack(NSUserInterfaceLayoutOrientationVertical, 0, @[]);
   NSStackView *buttons = nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 10, @[btnEmpty, btnEmptyImport, btnEmptyAdd]);

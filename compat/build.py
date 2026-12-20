@@ -93,7 +93,7 @@ def page(games):
             f'<td>{e(r["fps"])}</td><td>{e(r["settings"])}</td><td>{e(r["nivovk"])} / macOS {e(r["macos"])}</td>'
             f'<td><a href="{e(r["url"])}">{e(r["date"])}</a></td></tr>' for r in reversed(g["reports"]))
         n = len(g["reports"])
-        rows.append(f'<details id="{e(g["key"])}"><summary><b>{e(g["name"])}</b> <span class="{v}">{TEXT[v]}</span> <small>{n} report{"" if n == 1 else "s"}</small></summary>'
+        rows.append(f'<details id="{e(g["key"])}"><summary><b>{e(g["name"])}</b> <span class="{v}">{TEXT[v]}</span> <small>{n} rating{"" if n == 1 else "s"}</small></summary>'
                     f'<div><table><tr><th>Rating<th>Mac<th>FPS<th>Settings<th>NivoVK<th>Report</tr>{rep}</table></div></details>')
     return f"""<!DOCTYPE html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
@@ -110,7 +110,7 @@ details div {{ overflow-x: auto; }} table {{ border-collapse: collapse; font-siz
 <h1>Games in NivoVK</h1>
 <p>How Windows games run on Apple Silicon Macs, reported by the people who play them. To add yours, choose <b>Rate…</b> next to a game in <a href="https://github.com/nivogli/nivovk">NivoVK</a>.</p>
 <input id="q" type="search" placeholder="Search games" aria-label="Search games">
-{"".join(rows) or "<p>No reports yet.</p>"}
+{"".join(rows) or "<p>No ratings yet.</p>"}
 <script>
 const all = [...document.querySelectorAll("details")];
 q.oninput = () => all.forEach(d => d.hidden = !d.querySelector("b").textContent.toLowerCase().includes(q.value.toLowerCase().trim()));

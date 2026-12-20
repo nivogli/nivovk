@@ -52,9 +52,9 @@ static NSDictionary *nivoCompatFor(NSDictionary *game, NSArray<NSDictionary *> *
 
 // "Runs well · 12 reports · 4 on M5"; when this chip does better or worse, that is said too.
 static NSString *nivoCompatText(NSDictionary *entry, NSString *family) {
-  if (!entry) return @"No reports yet";
+  if (!entry) return @"No ratings yet";
   long n = [entry[@"reports"] longValue];
-  NSString *s = [NSString stringWithFormat:@"%@ · %ld report%s", nivoRatingText(entry[@"verdict"]), n, n == 1 ? "" : "s"];
+  NSString *s = [NSString stringWithFormat:@"%@ · %ld rating%s", nivoRatingText(entry[@"verdict"]), n, n == 1 ? "" : "s"];
   NSDictionary *c = family ? entry[@"chips"][family] : nil;
   if (![c isKindOfClass:NSDictionary.class] || ![c[@"reports"] isKindOfClass:NSNumber.class]) return s;
   s = [s stringByAppendingFormat:@" · %ld on %@", [c[@"reports"] longValue], family];
@@ -89,7 +89,11 @@ static NSString *nivoCompatSettings(NSDictionary *p, NSString *ctrl) {
 
 static NSURL *nivoCompatFormURL(NSDictionary *game, NSDictionary *profile, NSString *rating, NSString *fps) {
   NSOperatingSystemVersion v = NSProcessInfo.processInfo.operatingSystemVersion;
-  NSString *ctrl = [NSString stringWithContentsOfFile:nivoCtrlPath() encoding:NSUTF8StringEncoding error:nil];
+  // The panel's settings are the last started game's; those of the others are put away (nivoSwitchGamePreset)
+  NSString *home = nivoSupportDir(), *act = [NSString stringWithContentsOfFile:[home stringByAppendingPathComponent:@"active_appid"] encoding:NSUTF8StringEncoding error:nil];
+  BOOL active = [[act stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] isEqual:game[@"appid"]];
+  NSString *ctrl = [NSString stringWithContentsOfFile:active ? nivoCtrlPath() : [home stringByAppendingFormat:@"/presets/%@.txt", game[@"appid"]]
+                                             encoding:NSUTF8StringEncoding error:nil];
   NSArray *f = @[@"template", @"report.yml", @"title", [@"Report: " stringByAppendingString:game[@"name"]], @"game", game[@"name"], @"ids", nivoCompatId(game),
     @"rating", rating, @"chip", nivoSysctl("machdep.cpu.brand_string"),
     @"memory", [NSString stringWithFormat:@"%llu GB", NSProcessInfo.processInfo.physicalMemory >> 30],

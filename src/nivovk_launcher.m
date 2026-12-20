@@ -1649,6 +1649,7 @@ static const struct { const char *arch, *sha; } kMono[] = {
 static NSString *const kMonoVersion = @"11.3.0";
 
 static BOOL nivoGettingMono;   // for the window
+static NSString *nivoMonoProblem;   // Epic opens without Mono, so this doesn't stop the start: the window shows it after that
 
 static BOOL nivoHasMono(void) {
   return [[NSFileManager defaultManager] fileExistsAtPath:[nivoPrefixDir() stringByAppendingPathComponent:@"drive_c/windows/mono/mono-2.0"]];
@@ -1682,6 +1683,7 @@ static BOOL nivoEnsureMono(NSString *wine, NSString * __autoreleasing *outErr) {
   [fm removeItemAtPath:tmp error:nil];
   if (!err && !nivoHasMono()) err = @"Wine Mono, which Epic needs to install games, could not be installed.";
   nivoGettingMono = NO;
+  nivoMonoProblem = err;
   if (err && outErr) *outErr = err;
   return !err;
 }
@@ -2426,10 +2428,11 @@ static BOOL nivoInstallSteamInPrefix(NSString * __autoreleasing *outErr) {
   nivoSyncControllerFixInPrefix(wine);
   NSString *installer = nivoEnsureSteamSetup(outErr);
   if (!installer) return NO;
-  nivoSetRetinaMode(wine, YES);
+  nivoSetRetinaMode(wine, NO);   // readable text
+  nivoStartWineServer(wine);
   NSTask *t = [[NSTask alloc] init];
   t.executableURL = [NSURL fileURLWithPath:wine];
-  t.arguments = @[installer];
+  t.arguments = @[nivoPosixToWinePath(installer)];
   NSMutableDictionary *env = [NSProcessInfo.processInfo.environment mutableCopy];
   env[@"WINEPREFIX"] = nivoPrefixDir();
   t.environment = env;
@@ -2494,7 +2497,7 @@ static BOOL nivoProcInfo(pid_t pid, NSString * __autoreleasing *outExe, NSDictio
   for (size_t j = 0; j < plen; j++) if (p[j] == '/') base = p + j + 1;
   if (strncmp(base, "wine", 4) != 0) { free(buf); return NO; }
   p += plen;                                     // executable path
-  NSString *exe = nil;
+  NSString *exe = nil, *bare = nil;
   NSMutableDictionary *env = [NSMutableDictionary dictionary];
   while (p < end) {
     size_t len = strnlen(p, (size_t)(end - p));
@@ -2502,6 +2505,8 @@ static BOOL nivoProcInfo(pid_t pid, NSString * __autoreleasing *outExe, NSDictio
       NSString *str = [[NSString alloc] initWithBytes:p length:len encoding:NSUTF8StringEncoding];
       if (!exe && len > 3 && isalpha((unsigned char)p[0]) && p[1] == ':' && (p[2] == '\\' || p[2] == '/')) {
         exe = [str stringByReplacingOccurrencesOfString:@"/" withString:@"\\"];   // Epic starts games with C:/…
+      } else if (!bare && str.length > 4 && [str.lowercaseString hasSuffix:@".exe"] && [str rangeOfString:@"="].location == NSNotFound) {
+        bare = str;   // started by its Mac path, or by its name from its own folder
       } else if (str && (isupper((unsigned char)p[0]) || p[0] == '_')) {
         NSRange eq = [str rangeOfString:@"="];
         if (eq.location != NSNotFound) {
@@ -2516,7 +2521,7 @@ static BOOL nivoProcInfo(pid_t pid, NSString * __autoreleasing *outExe, NSDictio
     p += len + 1;
   }
   free(buf);
-  if (outExe) *outExe = exe;
+  if (outExe) *outExe = exe ?: [bare hasPrefix:@"/"] ? nivoPosixToWinePath(bare) : bare;
   if (outEnv) *outEnv = env;
   return YES;
 }
@@ -2651,14 +2656,49 @@ static BOOL nivoShutdownSteam(NSString *wine) {
   return NO;
 }
 
+// Whether a Windows program is part of Wine, Steam or a store app, or only works in the background. Anything else can be
+// a game, also one that NivoVK doesn't list (Battle.net and Rockstar games).
+static BOOL nivoIsHelperProgram(NSString *exe) {
+  NSString *e = exe.lowercaseString;
+  if ([e hasPrefix:@"c:\\windows\\"] || [e hasPrefix:@"c:\\programdata\\"] || nivo_is_store_app(e.UTF8String)) return YES;
+  for (NSString *d in @[@"\\steamapps\\common\\", @"\\gog galaxy\\games\\", @"\\ubisoft game launcher\\games\\"])
+    if ([e containsString:d]) return NO;
+  for (NSString *d in @[@"\\appdata\\", @"\\common files\\", @"\\microsoft gameinput\\", @"\\microsoft\\edge", @"\\easyanticheat", @"\\steam\\", @"\\epic games\\launcher\\",
+                         @"\\epic games\\epic online services\\", @"\\gog galaxy\\", @"\\gog.com\\", @"\\battle.net\\", @"\\electronic arts\\",
+                         @"\\ubisoft game launcher\\", @"\\rockstar games\\launcher\\", @"\\rockstar games\\social club\\"])
+    if ([e containsString:d]) return YES;
+  // A bare name says nothing about the folder: Wine's own programs are in system32
+  if (![e containsString:@"\\"]) return [NSFileManager.defaultManager fileExistsAtPath:[nivoPrefixDir() stringByAppendingFormat:@"/drive_c/windows/system32/%@", e]];
+  return NO;
+}
+
+// The name of a program that may be a game, or nil when none is running.
+static NSString *nivoOpenProgram(void) {
+  __block NSString *name = nil;
+  nivoFindPrefixProc(^BOOL(NSString *exe) {
+    if (nivoIsHelperProgram(exe)) return NO;
+    name = [exe componentsSeparatedByString:@"\\"].lastObject;
+    return YES;
+  }, nil);
+  return name;
+}
+
 static NSString *nivoStoreEnvFile(void) { return [nivoSupportDir() stringByAppendingPathComponent:@"active_store.plist"]; }
 
-// Ends every program in the prefix: Steam and the store apps are asked first, so they can save. The caller makes sure
-// that no game is running.
 static BOOL nivoInstallerOpen;   // one that this program started: see nivoRunInstaller
 
+// Why nivoStopPrefix returned NO.
+static NSString *nivoWhyStillOpen(void) {
+  if (nivoInstallerOpen) return @"Finish or close the installer first, then try again.";
+  NSString *open = nivoOpenProgram();
+  return open ? [NSString stringWithFormat:@"%@ is still running and would be closed. Quit it first, then try again.", open]
+              : @"Steam or a store app did not close. Quit it, then try again.";
+}
+
+// Ends every program in the prefix: Steam and the store apps are asked first, so they can save. Does nothing while an
+// installer or something that may be a game is open.
 static BOOL nivoStopPrefix(NSString *wine) {
-  if (nivoInstallerOpen) return NO;
+  if (nivoInstallerOpen || nivoOpenProgram()) return NO;
   if (nivoFindSteam(nil) && !nivoShutdownSteam(wine)) return NO;
   NSMutableDictionary *env = [NSProcessInfo.processInfo.environment mutableCopy];
   env[@"WINEPREFIX"] = nivoPrefixDir();
@@ -2838,8 +2878,7 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
       return NO;
     }
     if (!nivoSetRetinaMode(wine, retina)) {
-      if (outErr) *outErr = nivoInstallerOpen ? @"Finish or close the installer first, then try again."
-                                              : @"Steam or a store app did not close. Quit it, then try again.";
+      if (outErr) *outErr = nivoWhyStillOpen();
       return NO;
     }
   }
@@ -3030,8 +3069,7 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
         }
         fprintf(stderr, "nivovk: restarting the store app to apply these settings\n");
         if (!nivoStopPrefix(wine)) {
-          if (outErr) *outErr = nivoInstallerOpen ? @"Finish or close the installer first, then try again."
-                                                  : @"The store app did not close. Quit it, then try again.";
+          if (outErr) *outErr = nivoWhyStillOpen();
           return NO;
         }
       }
@@ -3359,10 +3397,10 @@ static BOOL nivoRunUpdateNow(BOOL appUpdate, BOOL wineUpdate, NSString * __autor
     if (outMsg) *outMsg = @"A game is currently running. Quit it first, then update.";
     return NO;
   }
-  if (wineUpdate && nivoFindSteam(NULL) != 0) {
+  if (wineUpdate && nivoFindPrefixProc(^BOOL(NSString *exe) { (void)exe; return YES; }, nil)) {   // the new Wine can't join the old one
     NSString *wine = nivoFindWine();
-    if (!wine || !nivoShutdownSteam(wine)) {
-      if (outMsg) *outMsg = @"Steam is still running. Quit Steam (Steam ▸ Exit), then update Wine.";
+    if (!wine || !nivoStopPrefix(wine)) {
+      if (outMsg) *outMsg = nivoWhyStillOpen();
       return NO;
     }
   }

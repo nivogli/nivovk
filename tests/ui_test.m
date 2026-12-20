@@ -213,10 +213,22 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
   OK(cg.count == 1 && !nivoCompatGames([@"[]" dataUsingEncoding:NSUTF8StringEncoding]) && !nivoCompatGames([@"<html>" dataUsingEncoding:NSUTF8StringEncoding]) && !nivoCompatGames(nil));
   OK([nivoCompatKey(@"\u00dcBER  Quest\u2122: II") isEqual:@"uberquesttmii"] && [nivoCompatKey(nil) isEqual:@""]);
   OK(nivoCompatFor(@{@"appid": @"77", @"name": @"x"}, cg) && nivoCompatFor(@{@"appid": @"local-1", @"name": @"Uber Quest!"}, cg) && !nivoCompatFor(@{@"appid": @"78", @"name": @"y"}, cg) && !nivoCompatFor(@{@"appid": @"local-2", @"name": @"!"}, cg));
-  OK([nivoCompatText(cg[0], @"M5") isEqual:@"Runs well · 12 reports · 4 on M5: Playable with problems"] && [nivoCompatText(cg[0], @"M3") isEqual:@"Runs well · 12 reports · 1 on M3"] && [nivoCompatText(cg[0], @"M1") isEqual:@"Runs well · 12 reports"] && [nivoCompatText(nil, @"M5") isEqual:@"No reports yet"]);
+  OK([nivoCompatText(cg[0], @"M5") isEqual:@"Runs well · 12 ratings · 4 on M5: Playable with problems"] && [nivoCompatText(cg[0], @"M3") isEqual:@"Runs well · 12 ratings · 1 on M3"] && [nivoCompatText(cg[0], @"M1") isEqual:@"Runs well · 12 ratings"] && [nivoCompatText(nil, @"M5") isEqual:@"No ratings yet"]);
   OK([nivoChipFamily(@"Apple M5 Pro") isEqual:@"M5"] && !nivoChipFamily(@"Intel Core i7"));
   OK([nivoCompatId(@{@"appid": @"epic-ab"}) isEqual:@"epic:ab"] && [nivoCompatId(@{@"appid": @"gog-12"}) isEqual:@"gog:12"] && [nivoCompatId(@{@"appid": @"12"}) isEqual:@"steam:12"] && [nivoCompatId(@{@"appid": @"local-x"}) isEqual:@""]);
   OK([nivoCompatSettings(@{@"retina": @NO, @"dlss_hook": @YES, @"extra_args": @"-secret"}, @"mode=on\nfg=2x\n") isEqual:@"Graphics: Automatic, Retina off, DLSS on, Frame generation"] && [nivoCompatSettings(@{}, @"mode=off\nfg=2x") isEqual:@"Graphics: Automatic, Retina on"]);
+  // The settings in a rating are the rated game's, not those of the game that was started last
+  NSString *preset = [nivoSupportDir() stringByAppendingPathComponent:@"presets/local-rated.txt"];
+  [@"mode=on\nfg=x2\n" writeToFile:preset atomically:YES encoding:NSUTF8StringEncoding error:nil];
+  OK([nivoCompatFormURL(@{@"appid": @"local-rated", @"name": @"R"}, @{}, @"Runs well", @"").absoluteString containsString:@"Frame%20generation"]);
+  [NSFileManager.defaultManager removeItemAtPath:preset error:nil];
+  // Programs that NivoVK may close by itself
+  for (NSString *x in @[@"C:\\windows\\system32\\services.exe", @"C:\\Program Files (x86)\\Steam\\bin\\cef\\steamwebhelper.exe", @"C:\\ProgramData\\Battle.net\\Agent\\Agent.exe",
+                         @"C:\\Program Files\\Electronic Arts\\EA Desktop\\EA Desktop\\EABackgroundService.exe", @"C:\\Program Files\\Rockstar Games\\Launcher\\RockstarService.exe"])
+    OK(nivoIsHelperProgram(x));
+  for (NSString *x in @[@"C:\\Program Files (x86)\\Overwatch\\_retail_\\Overwatch.exe", @"C:\\Program Files\\Rockstar Games\\Grand Theft Auto V\\GTA5.exe",
+                         @"Z:\\Volumes\\X\\Steam\\steamapps\\common\\G\\g.exe", @"Z:\\Users\\me\\Downloads\\setup.exe", @"C:\\Program Files\\Microsoft Flight Simulator\\FlightSimulator.exe"])
+    OK(!nivoIsHelperProgram(x));
   NSURL *form = nivoCompatFormURL(@{@"appid": @"77", @"name": @"C&A + \u00dcber"}, @{}, @"Doesn't start", @"60+");
   OK([form.path isEqual:@"/nivogli/nivovk-compat/issues/new"] && ![form.query containsString:@"+"]);
   if (getenv("FORM_OUT")) [form.absoluteString writeToFile:@(getenv("FORM_OUT")) atomically:YES encoding:NSUTF8StringEncoding error:nil];
@@ -224,7 +236,7 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
   if (cur) {
     runningAppid = nil;
     compat = @[@{@"name": cur[@"name"], @"key": nivoCompatKey(cur[@"name"]), @"ids": @[], @"reports": @3, @"verdict": @"good", @"chips": @{}}];
-    [self refreshRating]; OK(!ratingRow.hidden && !btnRatings.hidden && [lbRating.stringValue isEqual:@"Runs well · 3 reports"]); shot(win, @"rating");
+    [self refreshRating]; OK(!ratingRow.hidden && !btnRatings.hidden && [lbRating.stringValue isEqual:@"Runs well · 3 ratings"]); shot(win, @"rating");
     [cfg removeObjectForKey:@"compat_asked"];
     for (int pass = 0; pass < 3; pass++) {   // too short; long enough; only once
       askAppid = nil; [self notePlaying:cur[@"appid"]]; playedSince = [NSDate dateWithTimeIntervalSinceNow:pass ? -700 : -60];
@@ -379,7 +391,7 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
   OK([btnEmpty.title isEqual:@"Open Steam"] && setupList.hidden && btnEmpty.keyEquivalent.length == 0);
   BOOL co = [fm fileExistsAtPath:nivoCrossOverBottles()];
   OK(!btnAdd.hidden && btnAdd.enabled && !btnEmptyAdd.hidden && btnEmptyImport.hidden == !co && btnEmptyImport.enabled);
-  OK(btnAdd.action == @selector(onAddMenu:) && btnEmptyAdd.action == @selector(onAddMenu:) && btnEmptyImport.action == @selector(onImportGame:));
+  OK(btnAdd.action == @selector(onAddMenu:) && btnEmptyAdd.action == @selector(onAddGame:) && btnEmptyImport.action == @selector(onImportGame:));
   OK([self addMenu].numberOfItems == (co ? 3 : 2));
   importing = @"Some Game"; [self refreshSubtitle]; OK(!btnEmptyImport.enabled && btnAdd.enabled); importing = nil; [self refreshSubtitle]; OK(btnEmptyImport.enabled);
   // First start, in a folder of its own: nothing there, a download that is not the pinned file, then each part arriving
