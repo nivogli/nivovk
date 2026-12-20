@@ -10,12 +10,13 @@
 
 > **Status: `v0.5.0`**
 > **What’s new in `v0.5.0`:**
-> - **More stores & non-Steam games *(early support)*:** 1-click **Get Epic Games…**, **Get GOG Galaxy…**, and **Get Battle.net…** downloads with live MB progress, **Reinstall / Uninstall** (with an optional checkbox to keep or delete games), automatic detection and per-game launch/settings for **Epic, GOG, and Battle.net** games, plus **Add Game…** / **Run Installer…** for standalone `.exe` / `.msi` games and automatic **Wine Mono (.NET)** setup.
+> - **Automatic game detection & per-game launch/settings:** Steam, Epic, GOG, and Battle.net games appear automatically in the sidebar with their own per-game graphics, Retina, upscaling, and Control Panel presets.
+> - **More stores & non-Steam games *(early support)*:** 1-click **Get Epic Games…**, **Get GOG Galaxy…**, and **Get Battle.net…**, plus **Add Game…** / **Run Installer…** for standalone `.exe` / `.msi` games and automatic **Wine Mono (.NET)** setup.
 > - **Real FPS Cap (live in Control Panel):** `Off / 30 / 40 / 45 / 60 / 90 / 120` caps *real* rendered frames before frame generation on both Vulkan (KosmicKrisp) and DirectX (D3DMetal 4 / DXMT) — e.g., `60` with 2× frame gen locks cleanly to 120 FPS on 120 Hz ProMotion screens with lower heat and fan noise.
 > - **FSR 4 (OmniScale 5.1.3, 4 models):** Live model switching in the Control Panel (`Lite, Reduced Grid`, `Lite`, `Full, Reduced Grid`, `Full`) plus clean exit without macOS crash reports.
 > - **Open NivoANE on DX11 games:** Works on DirectX 11 games (D3DMetal / DXMT) via NivoVK's Metal 4 bridge queue, in addition to DX12 and Vulkan.
 > - **1-click Apple Game Porting Toolkit 4 (D3DMetal 4 & CrossArch):** Download directly from **Settings → Add-ons** (after accepting Apple's licence) or still import your own DMG.
-> - **Smarter, friendlier Launcher:** Plain-English Graphics labels, automatic **CrossArch** (when GPTK 4 is installed) and **Fast (AIR)** Vulkan shader compiler defaults, pre-launch & post-launch smart suggestions (detecting DX12/Vulkan/DLSS and dual-API games like PoE2), clear *"why a feature didn't run"* notes, **Community Ratings (`Rate…`)**, and **Report a Problem** with **email fallback** (`nivogli.nivovk@gmail.com`) for users without a GitHub account.
+> - **Smart suggestions & better defaults:** Pre-launch & post-launch smart suggestions (detecting DX12/Vulkan/DLSS and dual-API games like PoE2), clear *"why a feature didn't run"* notes, automatic **CrossArch** (when GPTK 4 is installed) and **Fast (AIR)** Vulkan shader compiler defaults, **Community Ratings (`Rate…`)**, and **Report a Problem** (via GitHub or email).
 > - **Epic & Battle.net reliability fixes (macOS 27):** Patched `wineserver` + `ncrypt.dll` so Epic stays signed in and installs games, Epic Online Services (`II-E1007`) and overlay crash fixes, and automatic Battle.net Update Agent permission repair (`BLZBNTBNA00000005`) + cold-launch game start.
 >
 > <details><summary>Older release notes (v0.3.0 – v0.4.6)</summary>
