@@ -1606,6 +1606,14 @@ static BOOL nivoHasBattleNet(void) {
   return nivoInstallingBattleNet || [[NSFileManager defaultManager] fileExistsAtPath:[nivoPrefixDir() stringByAppendingPathComponent:@"drive_c/Program Files (x86)/Battle.net"]];
 }
 
+// Battle.net's Update Agent sets Windows ACLs on ProgramData/Battle.net/Agent that Wine maps to POSIX mode 0000,
+// locking out Agent.exe (error=5 / BLZBNTBNA00000005 "Update Agent went to sleep"). Restore owner rwX before launch.
+static void nivoFixBattleNetAgentPerms(void) {
+  NSString *agentDir = [nivoPrefixDir() stringByAppendingPathComponent:@"drive_c/ProgramData/Battle.net/Agent"];
+  if ([[NSFileManager defaultManager] fileExistsAtPath:agentDir])
+    nivoRunTask(@"/bin/chmod", @[@"-R", @"u+rwX", agentDir], nil, nil);
+}
+
 // Corrects two things in Wine's ntdll.so. A new Wine download replaces the file, so this runs at every start.
 // - Wine on ARM loses the floating-point mode (FPCR: rounding, flush to zero) each time Windows calls back into a program:
 //   it packs that register and the status bits (FPSR) into one value, but puts FPSR over FPCR. A status bit can then make
@@ -3128,6 +3136,7 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
   NSString *why = nil;   // Epic itself works without it, so a failure doesn't stop the start
   if ((epic || (store && [local[@"exe"] isEqual:nivoEpicExe()])) && !nivoEnsureMono(wine, &why)) fprintf(stderr, "nivovk: %s\n", why.UTF8String);
   nivoMonoProblem = why;
+  if (bnetCode || [appid isEqualToString:@"store-battlenet"]) nivoFixBattleNetAgentPerms();
 
   NSMutableDictionary *env = [NSProcessInfo.processInfo.environment mutableCopy];
   env[@"WINEPREFIX"] = nivoPrefixDir();
@@ -3663,6 +3672,7 @@ static BOOL nivoRunInstaller(NSString *exe, NSString * __autoreleasing *outErr) 
   }
   if (!nivoFindStoreApp()) [NSFileManager.defaultManager removeItemAtPath:nivoStoreEnvFile() error:nil];   // the installer may start one
   nivoInstallingBattleNet = [name containsString:@"battle.net"];
+  if (nivoInstallingBattleNet) nivoFixBattleNetAgentPerms();
   if (msi && [name containsString:@"epic"] && nivoFindEpicMsiGuids().count > 0) {
     nivoUninstallEpicMsi(wine);   // clear existing/stale MSI registration so Epic does a clean install
   }
