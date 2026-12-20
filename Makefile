@@ -30,11 +30,13 @@ $(BUILD_DIR)/libnivovk_d3dm_mako.dylib: src/mako/d3dm_mako_hook.m src/mako/d3dm_
 		-o $@ src/mako/d3dm_mako_hook.m src/mako/d3dm_fg_probe.m src/mako/d3dm_fg_cap.m src/mako/mtl_mako_fg.m src/mako/d3dm_fgwarp.m src/fgwarp/mtl_fgwarp.m
 	codesign --force --sign - $@
 
-# Stands in for Wine's winemac.so, which it loads as winemac-mach9.so beside it (see src/winemac/game_name.m)
-$(BUILD_DIR)/libnivovk_winemac.dylib: src/winemac/game_name.m src/store_apps.h src/winemac/winemac.tbd | $(BUILD_DIR)
+# Stands in for Wine's winemac.so, which it loads as winemac-mach9.so beside it (see src/winemac/game_name.m).
+# It is in every game, so it also holds the guard against FSR 4's crash on quitting (src/winemac/fsr4_exit_guard.cpp).
+$(BUILD_DIR)/libnivovk_winemac.dylib: src/winemac/game_name.m src/winemac/fsr4_exit_guard.cpp src/store_apps.h src/winemac/winemac.tbd | $(BUILD_DIR)
+	$(CC) -std=c++17 -O2 -Wall -Werror -arch arm64 -mmacosx-version-min=26.0 -c -o $(BUILD_DIR)/fsr4_exit_guard.o src/winemac/fsr4_exit_guard.cpp
 	$(CC) -fobjc-arc -O2 -Wall -Werror -arch arm64 -mmacosx-version-min=26.0 -dynamiclib \
 		-install_name @rpath/winemac.so -Wl,-rpath,@loader_path \
-		-Wl,-reexport_library,src/winemac/winemac.tbd -framework Cocoa -o $@ src/winemac/game_name.m
+		-Wl,-reexport_library,src/winemac/winemac.tbd -framework Cocoa -lc++ -o $@ src/winemac/game_name.m $(BUILD_DIR)/fsr4_exit_guard.o
 	codesign --force --sign - $@
 
 # Stands in for the winemetal.so link in DXMT's folder (see src/dxmt/winemetal_hook.c)
