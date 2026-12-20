@@ -532,8 +532,8 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
   [@"" writeToFile:[deepDlss stringByAppendingPathComponent:@"nvngx_dlss.dll"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
   NSDictionary *pr = nivoProbeGameFiles(probeDir);
   OK([pr[@"dx12"] boolValue] && [pr[@"dlss"] boolValue] && ![pr[@"vulkan"] boolValue]);
-  NSDictionary *preTip = [self suggestedTipFor:@{@"appid": @"local-pre-test", @"name": @"PreTest", @"dir": probeDir}];
-  OK([preTip[@"id"] isEqual:@"pre_dx12_d3dmetal"] && [preTip[@"text"] containsString:@"Detected from game files"]);
+  NSArray *preTips = [self suggestedTipsFor:@{@"appid": @"local-pre-test", @"name": @"PreTest", @"dir": probeDir}];
+  OK(preTips.count == 2 && [preTips[0][@"id"] isEqual:@"pre_dx12_d3dmetal"] && [preTips[1][@"id"] isEqual:@"pre_dlss"]);
   [fm removeItemAtPath:probeDir error:nil];
   // Wine's lost floating-point mode: corrected once, in place, only where the code is as expected
   NSString *nt = [nivoInstalledWineDir() stringByAppendingPathComponent:@"lib/wine/aarch64-unix/ntdll.so"];

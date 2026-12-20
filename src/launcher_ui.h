@@ -97,6 +97,9 @@ static NSToolbarItemIdentifier const kTbSteam = @"steam", kTbPanel = @"panel", k
   NSTextField *tfArgs, *lbArgsNote, *capGfx, *capCpu, *capCompiler, *capDlss, *capMako;
   NSView *gDisplay, *gPerf, *gCompat;
   NSTextField *secPerf, *secCompat;
+  NSStackView *tipRows;
+  NSTextField *lbTipHead;
+  NSArray<NSDictionary *> *activeTips;
 
   // Settings window
   NSStackView *addonList;
@@ -856,35 +859,37 @@ static NSDictionary *nivoProbeGameFiles(NSString *gameDir) {
   return res;
 }
 
-- (NSDictionary *)suggestedTipFor:(NSDictionary *)g {
-  if (!g || nivoIsStoreApp(g)) return nil;
+- (NSArray<NSDictionary *> *)suggestedTipsFor:(NSDictionary *)g {
+  if (!g || nivoIsStoreApp(g)) return @[];
   NSString *appid = g[@"appid"];
   NSDictionary *disAll = [cfg[@"dismissed_tips"] isKindOfClass:NSDictionary.class] ? cfg[@"dismissed_tips"] : nil;
   NSArray *dis = [disAll[appid] isKindOfClass:NSArray.class] ? disAll[appid] : @[];
   NSDictionary *p = nivoGameProfile(cfg, appid);
   NSString *gfx = p[@"gfx_backend"] ?: @"auto";
   BOOL dlssOn = [p[@"dlss_hook"] boolValue];
+  NSMutableArray<NSDictionary *> *tips = [NSMutableArray array];
 
   NSDictionary *all = [cfg[@"last_run"] isKindOfClass:NSDictionary.class] ? cfg[@"last_run"] : nil;
   NSDictionary *l = [all[appid] isKindOfClass:NSDictionary.class] ? all[appid] : nil;
   if (!l) {
     NSDictionary *probe = nivoProbeGameFiles(g[@"dir"]);
     if ([probe[@"vulkan"] boolValue] && ![probe[@"dx12"] boolValue] && [gfx isEqualToString:@"d3dmetal"] && ![dis containsObject:@"pre_vk_auto"]) {
-      return @{@"id": @"pre_vk_auto", @"action": @"gfx", @"value": @"auto", @"apply": @"Apply",
-               @"text": @"Detected from game files: this game uses Vulkan. Switch Graphics to Vulkan / DX 11 & 12."};
+      [tips addObject:@{@"id": @"pre_vk_auto", @"action": @"gfx", @"value": @"auto", @"apply": @"Apply",
+                        @"text": @"Detected from game files: this game uses Vulkan. Switch Graphics to Vulkan / DX 11 & 12."}];
     }
     if ([probe[@"dx12"] boolValue] && ![probe[@"vulkan"] boolValue] && [gfx isEqualToString:@"auto"] && ![dis containsObject:@"pre_dx12_d3dmetal"]) {
       if (nivoHasGptk4D3DMetal())
-        return @{@"id": @"pre_dx12_d3dmetal", @"action": @"gfx", @"value": @"d3dmetal", @"apply": @"Apply",
-                 @"text": @"Detected from game files: this game may use DirectX 12. Try D3DMetal 4 (DX12)."};
-      return @{@"id": @"pre_dx12_d3dmetal", @"action": @"settings", @"apply": @"Open Settings",
-               @"text": @"Detected from game files: this game may use DirectX 12. Add Game Porting Toolkit 4 in Settings for D3DMetal 4."};
+        [tips addObject:@{@"id": @"pre_dx12_d3dmetal", @"action": @"gfx", @"value": @"d3dmetal", @"apply": @"Apply",
+                          @"text": @"Detected from game files: this game may use DirectX 12. Try D3DMetal 4 (DX12)."}];
+      else
+        [tips addObject:@{@"id": @"pre_dx12_d3dmetal", @"action": @"settings", @"apply": @"Open Settings",
+                          @"text": @"Detected from game files: this game may use DirectX 12. Add Game Porting Toolkit 4 in Settings for D3DMetal 4."}];
     }
     if ([probe[@"dlss"] boolValue] && !dlssOn && ![dis containsObject:@"pre_dlss"]) {
-      return @{@"id": @"pre_dlss", @"action": @"dlss_on", @"apply": @"Apply",
-               @"text": @"Detected from game files: this game may support DLSS. Turn on DLSS upscaling to use MetalFX, FSR 4, or NivoFG."};
+      [tips addObject:@{@"id": @"pre_dlss", @"action": @"dlss_on", @"apply": @"Apply",
+                        @"text": @"Detected from game files: this game may support DLSS. Turn on DLSS upscaling to use MetalFX, FSR 4, or NivoFG."}];
     }
-    return nil;
+    return tips;
   }
   NSString *api = [l[@"api"] isKindOfClass:NSString.class] ? l[@"api"] : @"";
   NSString *route = [l[@"route"] isKindOfClass:NSString.class] ? l[@"route"] : @"";
@@ -898,52 +903,92 @@ static NSDictionary *nivoProbeGameFiles(NSString *gameDir) {
     NSString *altName = [alt isEqualToString:@"d3dmetal"] ? @"D3DMetal 4 (DX12)"
                       : [alt isEqualToString:@"wined3d"] ? @"Legacy (WineD3D)"
                       : @"Vulkan / DX 11 & 12";
-    return @{@"id": @"start_failed", @"action": @"gfx", @"value": alt, @"apply": @"Apply",
-             @"text": [NSString stringWithFormat:@"This game didn't start last time. Try switching Graphics to %@ (takes effect next launch).", altName]};
+    [tips addObject:@{@"id": @"start_failed", @"action": @"gfx", @"value": alt, @"apply": @"Apply",
+                      @"text": [NSString stringWithFormat:@"This game didn't start last time. Try switching Graphics to %@ (takes effect next launch).", altName]}];
   }
   if ([api isEqualToString:@"vulkan"] && [gfx isEqualToString:@"d3dmetal"] && ![dis containsObject:@"vk_auto"]) {
-    return @{@"id": @"vk_auto", @"action": @"gfx", @"value": @"auto", @"apply": @"Apply",
-             @"text": @"This game uses Vulkan. Switch Graphics to Vulkan / DX 11 & 12 (takes effect next launch)."};
+    [tips addObject:@{@"id": @"vk_auto", @"action": @"gfx", @"value": @"auto", @"apply": @"Apply",
+                      @"text": @"This game uses Vulkan. Switch Graphics to Vulkan / DX 11 & 12 (takes effect next launch)."}];
   }
   if ([api isEqualToString:@"dx12"] && [gfx isEqualToString:@"auto"] && ![route isEqualToString:@"d3dmetal"] && ![dis containsObject:@"dx12_d3dmetal"]) {
     if (nivoHasGptk4D3DMetal())
-      return @{@"id": @"dx12_d3dmetal", @"action": @"gfx", @"value": @"d3dmetal", @"apply": @"Apply",
-               @"text": @"This game uses DirectX 12. Try D3DMetal 4 for this game (takes effect next launch)."};
-    return @{@"id": @"dx12_d3dmetal", @"action": @"settings", @"apply": @"Open Settings",
-             @"text": @"This game uses DirectX 12. Add the Game Porting Toolkit in Settings to try D3DMetal 4."};
+      [tips addObject:@{@"id": @"dx12_d3dmetal", @"action": @"gfx", @"value": @"d3dmetal", @"apply": @"Apply",
+                        @"text": @"This game uses DirectX 12. Try D3DMetal 4 for this game (takes effect next launch)."}];
+    else
+      [tips addObject:@{@"id": @"dx12_d3dmetal", @"action": @"settings", @"apply": @"Open Settings",
+                        @"text": @"This game uses DirectX 12. Add the Game Porting Toolkit in Settings to try D3DMetal 4."}];
   }
   if (playS >= 180 && fps > 0 && fps < 45 && retinaOn && ![dis containsObject:@"low_fps_retina"]) {
     NSString *msg = dlssOn
       ? [NSString stringWithFormat:@"Frame rate was around %d FPS at full Retina. Turn off Full Retina resolution for more speed (takes effect next launch).", fps]
       : [NSString stringWithFormat:@"Frame rate was around %d FPS at full Retina. Turn off Full Retina resolution or enable DLSS in the game (takes effect next launch).", fps];
-    return @{@"id": @"low_fps_retina", @"action": @"retina_off", @"apply": @"Apply", @"text": msg};
+    [tips addObject:@{@"id": @"low_fps_retina", @"action": @"retina_off", @"apply": @"Apply", @"text": msg}];
   }
   if ([up isEqualToString:@"yes"] && ![dis containsObject:@"upscale_yes"]) {
     if (!dlssOn)
-      return @{@"id": @"upscale_yes", @"action": @"dlss_on", @"apply": @"Apply",
-               @"text": @"Upscaling was seen. Turn on DLSS upscaling to use NivoFG, MetalFX, or FSR 4 (takes effect next launch)."};
-    return @{@"id": @"upscale_yes", @"action": @"panel", @"apply": @"Open Panel",
-             @"text": @"Upscaling was seen. You can pick NivoFG, MetalFX, or FSR 4 in the Control Panel."};
+      [tips addObject:@{@"id": @"upscale_yes", @"action": @"dlss_on", @"apply": @"Apply",
+                        @"text": @"Upscaling was seen. Turn on DLSS upscaling to use NivoFG, MetalFX, or FSR 4 (takes effect next launch)."}];
+    else
+      [tips addObject:@{@"id": @"upscale_yes", @"action": @"panel", @"apply": @"Open Panel",
+                        @"text": @"Upscaling was seen. You can pick NivoFG, MetalFX, or FSR 4 in the Control Panel."}];
   }
   if ([up isEqualToString:@"no"] && ![dis containsObject:@"upscale_no"]) {
     if (hasMako && !makoOn)
-      return @{@"id": @"upscale_no", @"action": @"mako_on", @"apply": @"Apply",
-               @"text": @"No upscaler was seen. Check DLSS in the game's menu, or turn on MAKO frame generation (takes effect next launch)."};
-    return @{@"id": @"upscale_no", @"action": @"none",
-             @"text": @"No upscaler was seen. Check DLSS in the game's own settings if it has one."};
+      [tips addObject:@{@"id": @"upscale_no", @"action": @"mako_on", @"apply": @"Apply",
+                        @"text": @"No upscaler was seen. Check DLSS in the game's menu, or turn on MAKO frame generation (takes effect next launch)."}];
+    else
+      [tips addObject:@{@"id": @"upscale_no", @"action": @"none",
+                        @"text": @"No upscaler was seen. Check DLSS in the game's own settings if it has one."}];
   }
-  return nil;
+  return tips;
 }
+
+- (NSDictionary *)suggestedTipFor:(NSDictionary *)g { return [self suggestedTipsFor:g].firstObject; }
 
 - (void)refreshTip {
   NSDictionary *g = [self selectedGame];
-  activeTip = [self suggestedTipFor:g];
-  tipBox.hidden = (activeTip == nil);
-  if (!activeTip) return;
-  lbTip.stringValue = activeTip[@"text"];
-  NSString *apply = activeTip[@"apply"];
-  btnTipApply.hidden = !apply.length;
-  if (apply.length) btnTipApply.title = apply;
+  activeTips = [self suggestedTipsFor:g];
+  activeTip = activeTips.firstObject;
+  tipBox.hidden = (activeTips.count == 0);
+  if (!activeTips.count) return;
+  lbTipHead.stringValue = activeTips.count > 1 ? @"Suggestions" : @"Suggestion";
+  lbTip.stringValue = activeTip[@"text"] ?: @"";
+  for (NSView *v in [tipRows.arrangedSubviews copy]) { [tipRows removeArrangedSubview:v]; [v removeFromSuperview]; }
+  [tipRows addArrangedSubview:lbTipHead];
+  for (NSUInteger i = 0; i < activeTips.count; i++) {
+    if (i > 0) {
+      NSBox *sep = [[NSBox alloc] init];
+      sep.boxType = NSBoxSeparator;
+      sep.translatesAutoresizingMaskIntoConstraints = NO;
+      [tipRows addArrangedSubview:sep];
+      [sep.widthAnchor constraintEqualToAnchor:tipRows.widthAnchor].active = YES;
+    }
+    NSDictionary *tip = activeTips[i];
+    NSTextField *lb = nuiLabel(tip[@"text"] ?: @"", 12, NSFontWeightRegular, nil);
+    lb.lineBreakMode = NSLineBreakByWordWrapping;
+    lb.maximumNumberOfLines = 0;
+    [lb setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+    NSButton *bDis = [NSButton buttonWithTitle:@"Not Now" target:self action:@selector(onDismissTip:)];
+    bDis.controlSize = NSControlSizeSmall;
+    bDis.tag = (NSInteger)i;
+    NSMutableArray<NSView *> *btns = [NSMutableArray arrayWithObject:bDis];
+    NSString *apply = tip[@"apply"];
+    if (apply.length) {
+      NSButton *bApp = [NSButton buttonWithTitle:apply target:self action:@selector(onApplyTip:)];
+      bApp.controlSize = NSControlSizeSmall;
+      bApp.bezelColor = NSColor.controlAccentColor;
+      bApp.tag = (NSInteger)i;
+      [btns addObject:bApp];
+      if (i == 0) btnTipApply = bApp;
+    }
+    if (i == 0) btnTipDismiss = bDis;
+    NSStackView *btnBox = nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 6, btns);
+    [btnBox setHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [btnBox setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+    NSStackView *row = nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 12, @[lb, btnBox]);
+    [tipRows addArrangedSubview:row];
+    [row.widthAnchor constraintEqualToAnchor:tipRows.widthAnchor].active = YES;
+  }
 }
 
 - (void)dismissTipId:(NSString *)tipId forApp:(NSString *)appid {
@@ -958,8 +1003,8 @@ static NSDictionary *nivoProbeGameFiles(NSString *gameDir) {
 }
 
 - (void)onApplyTip:(id)sender {
-  (void)sender;
-  NSDictionary *tip = activeTip;
+  NSUInteger idx = [sender isKindOfClass:NSButton.class] ? (NSUInteger)((NSButton *)sender).tag : 0;
+  NSDictionary *tip = idx < activeTips.count ? activeTips[idx] : activeTip;
   NSString *appid = [self selectedAppId];
   if (!tip || !appid) return;
   NSString *act = tip[@"action"];
@@ -989,8 +1034,9 @@ static NSDictionary *nivoProbeGameFiles(NSString *gameDir) {
 }
 
 - (void)onDismissTip:(id)sender {
-  (void)sender;
-  [self dismissTipId:activeTip[@"id"] forApp:[self selectedAppId]];
+  NSUInteger idx = [sender isKindOfClass:NSButton.class] ? (NSUInteger)((NSButton *)sender).tag : 0;
+  NSDictionary *tip = idx < activeTips.count ? activeTips[idx] : activeTip;
+  [self dismissTipId:tip[@"id"] forApp:[self selectedAppId]];
 }
 
 - (void)refreshRating {
@@ -2281,7 +2327,7 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
     [self rowTitle:@"Launch arguments" caption:nil control:nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 0, @[tfArgs, lbArgsNote])],
   ]];
 
-  // Suggestion card (hidden until a session is recorded and a suggestion applies)
+  // Suggestion card (lists all applicable suggestions stacked vertically)
   tipBox = [[NSBox alloc] init];
   tipBox.boxType = NSBoxCustom;
   tipBox.titlePosition = NSNoTitle;
@@ -2291,28 +2337,15 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   tipBox.contentViewMargins = NSZeroSize;
   tipBox.translatesAutoresizingMaskIntoConstraints = NO;
   tipBox.hidden = YES;
-  NSTextField *lbTipHead = nuiLabel(@"Suggestion", 11, NSFontWeightSemibold, NSColor.secondaryLabelColor);
+  lbTipHead = nuiLabel(@"Suggestion", 11, NSFontWeightSemibold, NSColor.secondaryLabelColor);
   lbTip = nuiLabel(@"", 12, NSFontWeightRegular, nil);
-  lbTip.lineBreakMode = NSLineBreakByWordWrapping;
-  lbTip.maximumNumberOfLines = 0;
-  [lbTip setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
-  NSStackView *tipText = nuiStack(NSUserInterfaceLayoutOrientationVertical, 2, @[lbTipHead, lbTip]);
-  [tipText setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
-  btnTipApply = [NSButton buttonWithTitle:@"Apply" target:self action:@selector(onApplyTip:)];
-  btnTipApply.controlSize = NSControlSizeSmall;
-  btnTipApply.bezelColor = NSColor.controlAccentColor;
-  btnTipDismiss = [NSButton buttonWithTitle:@"Not Now" target:self action:@selector(onDismissTip:)];
-  btnTipDismiss.controlSize = NSControlSizeSmall;
-  NSStackView *tipBtns = nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 6, @[btnTipDismiss, btnTipApply]);
-  [tipBtns setHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
-  [tipBtns setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
-  NSStackView *tipRow = nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 12, @[tipText, tipBtns]);
-  [tipBox.contentView addSubview:tipRow];
+  tipRows = nuiStack(NSUserInterfaceLayoutOrientationVertical, 8, @[lbTipHead]);
+  [tipBox.contentView addSubview:tipRows];
   [NSLayoutConstraint activateConstraints:@[
-    [tipRow.leadingAnchor constraintEqualToAnchor:tipBox.contentView.leadingAnchor constant:12],
-    [tipRow.trailingAnchor constraintEqualToAnchor:tipBox.contentView.trailingAnchor constant:-12],
-    [tipRow.topAnchor constraintEqualToAnchor:tipBox.contentView.topAnchor constant:10],
-    [tipRow.bottomAnchor constraintEqualToAnchor:tipBox.contentView.bottomAnchor constant:-10],
+    [tipRows.leadingAnchor constraintEqualToAnchor:tipBox.contentView.leadingAnchor constant:12],
+    [tipRows.trailingAnchor constraintEqualToAnchor:tipBox.contentView.trailingAnchor constant:-12],
+    [tipRows.topAnchor constraintEqualToAnchor:tipBox.contentView.topAnchor constant:10],
+    [tipRows.bottomAnchor constraintEqualToAnchor:tipBox.contentView.bottomAnchor constant:-10],
   ]];
 
   secPerf = nuiLabel(@"Performance", 13, NSFontWeightSemibold, nil);
