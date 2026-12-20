@@ -1055,23 +1055,34 @@ static struct d3dm_layer_slot *get_or_init_slot(CAMetalLayer *layer,
   return sl;
 }
 
-static bool d3dm_kosmickrisp_loaded(void) {
-  // Scan loaded dyld image paths at most once a second (dlopen RTLD_NOLOAD misses full-path ICD loads).
-  static _Atomic bool found = false;
-  static _Atomic uint64_t next_look = 0;
-  if (found) return true;
-  uint64_t t = now_ns();
-  if (t < next_look) return false;
-  next_look = t + 1000000000ull;
-  uint32_t n = _dyld_image_count();
-  for (uint32_t i = 0; i < n; i++) {
-    const char *nm = _dyld_get_image_name(i);
-    if (nm && strstr(nm, "libvulkan_kosmickrisp")) {
-      found = true;
-      break;
+/* Check whether the direct caller of a swizzled Metal method lives inside KosmicKrisp.
+ * Checking whether KosmicKrisp is loaded in the process is wrong for dual-API games (like PoE2),
+ * which load KosmicKrisp to enumerate Vulkan adapters even while rendering with D3DMetal 4.
+ * A tiny 4-entry return-address cache keeps steady-state overhead to a few pointer comparisons. */
+static bool d3dm_caller_is_kosmickrisp(void *ra) {
+  if (!ra) return false;
+  static pthread_mutex_t ra_mu = PTHREAD_MUTEX_INITIALIZER;
+  static struct { void *ra; bool is_kk; } cache[8];
+  static int count = 0;
+  pthread_mutex_lock(&ra_mu);
+  for (int i = 0; i < count; i++) {
+    if (cache[i].ra == ra) {
+      bool r = cache[i].is_kk;
+      pthread_mutex_unlock(&ra_mu);
+      return r;
     }
   }
-  return found;
+  pthread_mutex_unlock(&ra_mu);
+  Dl_info info;
+  bool is_kk = (dladdr(ra, &info) != 0 && info.dli_fname && strstr(info.dli_fname, "libvulkan_kosmickrisp") != NULL);
+  pthread_mutex_lock(&ra_mu);
+  if (count < 8) {
+    bool dup = false;
+    for (int i = 0; i < count; i++) if (cache[i].ra == ra) { dup = true; break; }
+    if (!dup) { cache[count].ra = ra; cache[count].is_kk = is_kk; count++; }
+  }
+  pthread_mutex_unlock(&ra_mu);
+  return is_kk;
 }
 
 static struct d3dm_layer_slot *get_or_init_nr_slot(CAMetalLayer *layer) {
@@ -1101,9 +1112,9 @@ static id<CAMetalDrawable> hook_layer_next_drawable(CAMetalLayer *self, SEL _cmd
   bool want_mako = false, want_nr = false;
   d3dm_poll_ctrl_flags(&want_mako, &want_nr, NULL);
   int fps_cap = atomic_load_explicit(&g_fps_cap, memory_order_relaxed);
-  /* Never double-hook a Vulkan/vkd3d game that already runs KosmicKrisp's native
-   * MAKO FG / Open NivoANE / real FPS cap hooks (even if the game loaded dxgi.dll). */
-  if (d3dm_kosmickrisp_loaded()) {
+  /* Never double-hook a Vulkan/vkd3d present coming from KosmicKrisp itself,
+   * while still hooking D3DMetal / DXMT presents in dual-API games like PoE2. */
+  if (d3dm_caller_is_kosmickrisp(__builtin_return_address(0))) {
     return ((id<CAMetalDrawable> (*)(id, SEL))g_orig_layer_next_drawable)(self, _cmd);
   }
 
@@ -1115,7 +1126,7 @@ static id<CAMetalDrawable> hook_layer_next_drawable(CAMetalLayer *self, SEL _cmd
   }
 
   /* Real FPS cap runs before FG multiplies frames and even when NivoANE/FG are both off. */
-  if (!d3dm_kosmickrisp_loaded()) d3dm_fps_cap_wait(self, fps_cap);
+  d3dm_fps_cap_wait(self, fps_cap);
 
   if (!want_mako && !want_nr) {
     return ((id<CAMetalDrawable> (*)(id, SEL))g_orig_layer_next_drawable)(self, _cmd);
@@ -1178,7 +1189,7 @@ static id<CAMetalDrawable> hook_layer_next_drawable(CAMetalLayer *self, SEL _cmd
 /* Tell the panel which features that are switched on do not run here, and why: status.txt next to the ctrl file,
  * written every 2 s while the game presents. The panel ignores an old one. */
 enum d3dm_nr_why { NR_OFF, NR_OK, NR_METAL3, NR_FAILED };
-static void d3dm_report_status(enum d3dm_nr_why nr, bool native_mtl4) {
+static void d3dm_report_status_ex(enum d3dm_nr_why nr, bool native_mtl4, bool is_kk) {
   static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
   static uint64_t first_ns = 0, last_ns = 0;
   static uint64_t presents = 0, last_presents = 0;
@@ -1202,7 +1213,6 @@ static void d3dm_report_status(enum d3dm_nr_why nr, bool native_mtl4) {
     if (g_want_warp) fg = (up && (t < up || t - up < 5000000000ull)) ? "ok" : (t - first_ns < 5000000000ull) ? "wait" : "noupscale";
     const char *dxmt = getenv("NIVOVK_DXMT_HOOK");
     bool is_dxmt = (dxmt && dxmt[0] != '\0');
-    bool is_kk = d3dm_kosmickrisp_loaded();
     const char *route = is_kk ? "kosmickrisp" : (is_dxmt ? "dxmt" : "d3dmetal");
     const char *api = is_kk ? "vulkan" : (is_dxmt ? "dx11" : (saw_mtl4 ? "dx12" : "dx11"));
     if (is_kk) fg = "off";
@@ -1221,6 +1231,10 @@ static void d3dm_report_status(enum d3dm_nr_why nr, bool native_mtl4) {
     }
   }
   pthread_mutex_unlock(&mu);
+}
+
+static void d3dm_report_status(enum d3dm_nr_why nr, bool native_mtl4) {
+  d3dm_report_status_ex(nr, native_mtl4, false);
 }
 
 static bool enqueue_proxy_present(void *queue_or_cb, bool is_mtl4, id drawable, double min_dur_s) {
@@ -1317,11 +1331,11 @@ static void hook_q4_signal_drawable(id self, SEL _cmd, id<MTLDrawable> drawable)
   probe_real_present(drawable, true);
   /* Zero-copy direct Open NivoANE path when MAKO FG is OFF and real CAMetalDrawable is used. */
   if (!g_nivovk_mako_internal_thread && [drawable conformsToProtocol:@protocol(CAMetalDrawable)]) {
-    if (d3dm_kosmickrisp_loaded()) {
+    if (d3dm_caller_is_kosmickrisp(__builtin_return_address(0))) {
       /* KosmicKrisp handles Vulkan presents natively. If D3DMetal was picked for a Vulkan game,
        * report Vulkan · KosmicKrisp so the Launcher suggests switching back to Vulkan / DX 11 & 12. */
       const char *dxmt = getenv("NIVOVK_DXMT_HOOK");
-      if (!(dxmt && dxmt[0])) d3dm_report_status(NR_OFF, true);
+      if (!(dxmt && dxmt[0])) d3dm_report_status_ex(NR_OFF, true, true);
     } else {
       bool want_mako = false, want_nr = false;
       d3dm_poll_ctrl_flags(&want_mako, &want_nr, NULL);
@@ -1351,10 +1365,10 @@ static void hook_q4_signal_drawable(id self, SEL _cmd, id<MTLDrawable> drawable)
 }
 
 /* A game that presents through Metal 3 on a real drawable (FG off). KosmicKrisp has its own NivoANE. */
-static void d3dm_report_metal3(id<MTLDrawable> drawable) {
+static void d3dm_report_metal3(id<MTLDrawable> drawable, void *ra) {
   bool want_nr = false;
   d3dm_poll_ctrl_flags(NULL, &want_nr, NULL);
-  if (g_nivovk_mako_internal_thread || d3dm_kosmickrisp_loaded()) return;
+  if (g_nivovk_mako_internal_thread || d3dm_caller_is_kosmickrisp(ra)) return;
   if (want_nr && [drawable conformsToProtocol:@protocol(CAMetalDrawable)]) {
     CAMetalLayer *layer = ((id<CAMetalDrawable>)drawable).layer;
     struct d3dm_layer_slot *sl = get_or_init_nr_slot(layer);
@@ -1371,14 +1385,14 @@ static void d3dm_report_metal3(id<MTLDrawable> drawable) {
 static void hook_cb3_present(id self, SEL _cmd, id<MTLDrawable> drawable) {
   if (enqueue_proxy_present((__bridge void *)self, false, drawable, 0.0)) return;
   probe_real_present(drawable, false);
-  d3dm_report_metal3(drawable);
+  d3dm_report_metal3(drawable, __builtin_return_address(0));
   ((void (*)(id, SEL, id<MTLDrawable>))g_orig_cb3_present)(self, _cmd, drawable);
 }
 
 static void hook_cb3_present_min_dur(id self, SEL _cmd, id<MTLDrawable> drawable, CFTimeInterval dur) {
   if (enqueue_proxy_present((__bridge void *)self, false, drawable, dur)) return;
   probe_real_present(drawable, false);
-  d3dm_report_metal3(drawable);
+  d3dm_report_metal3(drawable, __builtin_return_address(0));
   ((void (*)(id, SEL, id<MTLDrawable>, CFTimeInterval))g_orig_cb3_present_min_dur)(self, _cmd, drawable, dur);
 }
 
