@@ -1785,9 +1785,9 @@ static void nivoAddStoreRules(NSMutableDictionary *env) {
 }
 
 // Epic's in-game overlay, which comes with Epic Online Services, hooks Direct3D by writing x86 code over it. Mach9's
-// d3d11 is ARM code, so the first call after that crashes the program. Programs run without the overlay when it can't load.
+// d3d11 is ARM code, so the first call after that crashes the program (EXCEPTION_ILLEGAL_INSTRUCTION). Block it even
+// before the EOS folder exists, because Epic installs EOS and restarts itself in the same session.
 static void nivoBlockEpicOverlay(NSMutableDictionary *env) {
-  if (![[NSFileManager defaultManager] fileExistsAtPath:[nivoPrefixDir() stringByAppendingPathComponent:@"drive_c/Program Files (x86)/Epic Games/Epic Online Services"]]) return;
   NSString *rule = @"EOSOVH-Win64-Shipping,EOSOVH-Win32-Shipping=", *old = env[@"WINEDLLOVERRIDES"];
   env[@"WINEDLLOVERRIDES"] = old.length ? [old stringByAppendingFormat:@";%@", rule] : rule;
 }
