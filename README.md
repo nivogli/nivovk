@@ -276,8 +276,9 @@ Reduced Grid models can't do every size (8K, for example); NivoVK uses Lite ther
 | **Enshrouded** | Vulkan | Verified | Full KosmicKrisp + MetalFX / FSR 4 + MAKO FG 2×/4× or NivoFG 2× + Open NivoANE v1.0 (FEX & CrossArch) |
 | **Path of Exile 2** | Vulkan & DX12 | Verified | Vulkan: DLSS (Streamline) → MetalFX + HDR + MAKO FG or NivoFG 2× + Open NivoANE. DX12: D3DMetal 4 + CrossArch (GPTK 4) + NivoFG 2× (with DLSS on) |
 | **Windrose** | DX12 | Verified | DX12: D3DMetal 4 + CrossArch (GPTK 4) + MAKO FG + Open NivoANE + FSR 4 |
+| **Hearthstone** *(Battle.net)* | DX11 | Verified | Battle.net auto-detection & launch + D3DMetal 4 + CrossArch + Open NivoANE |
 
-*Tested another Vulkan game on NivoVK? Open an issue or discussion to add it to the table.*
+*Tested another game on NivoVK? Open an issue or discussion to add it to the table.*
 
 ---
 
