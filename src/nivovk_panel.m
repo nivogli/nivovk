@@ -19,6 +19,10 @@
 @interface NivoStickyPanel : NSPanel
 @end
 @implementation NivoStickyPanel
+// A game in full screen minimises itself when its window loses the keyboard focus, so a click in the panel must
+// not take it. Every control here works with the mouse alone. With the panel's app itself in front (Cmd-Tab, Dock)
+// the game has lost the focus already, and the panel can have the keyboard.
+- (BOOL)canBecomeKeyWindow { return NSApp.active; }
 - (void)cancelOperation:(id)sender { (void)sender; /* Ignore Esc so it never closes the panel */ }
 @end
 
