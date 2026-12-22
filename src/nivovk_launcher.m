@@ -1637,6 +1637,23 @@ static void nivoFixWineNtdll(void) {
   if (changed) nivoReplaceWineFile(lib, d, YES);
 }
 
+// Corrects one thing in Wine's Mac driver. When a minimized window comes back, macdrv_ShowWindow gives it the size that it
+// has on the Mac. In a full-screen game with a lower resolution that is wrong: Wine only pretends to change the display
+// mode, so 2294x1490 fills a window of 3024x1964. The game then gets a window that is larger than its screen, and flickers
+// or shows only a part of the picture. Without the check for WINDOW_DID_UNMINIMIZE, the window gets the size that it had
+// before, as in Windows.
+static void nivoFixWineMacDriver(void) {
+  // ldr w8, [x8, #8]; cmp w8, #WINDOW_FRAME_CHANGED; ccmp w8, #WINDOW_DID_UNMINIMIZE, #4, ne; b.ne done
+  static const uint32_t bad[] = {0xb9400908, 0x71004d1f, 0x7a501904, 0x54000641};
+  static const uint32_t nop = 0xd503201f;
+  NSString *unixDir = [nivoInstalledWineDir() stringByAppendingPathComponent:@"lib/wine/aarch64-unix"];
+  for (NSString *name in @[@"winemac.so", @"winemac-mach9.so"]) {   // the second is Wine's own after nivoSyncGameNames
+    NSString *lib = [unixDir stringByAppendingPathComponent:name];
+    NSMutableData *d = [NSMutableData dataWithContentsOfFile:lib];
+    if (d && nivoPatchCode(d, bad, sizeof bad, 8, &nop)) nivoReplaceWineFile(lib, d, YES);
+  }
+}
+
 // A part of Wine that NivoVK builds itself (wine-patches/ says which and why), or nil when there is none for the
 // installed Wine: they only fit the Mach9 release that their folder is named after.
 static NSString *nivoFindWinePart(NSString *name) {
@@ -1667,6 +1684,7 @@ static void nivoSyncNcrypt(void) {
 static void nivoStartWineServer(NSString *wine) {
   if (![wine hasPrefix:[nivoInstalledWineDir() stringByAppendingString:@"/"]]) return;
   nivoFixWineNtdll();
+  nivoFixWineMacDriver();
   nivoSyncNcrypt();
   NSString *lib = nivoFindOwnLib(@"libnivovk_loopback.dylib");
   if (!lib) return;
