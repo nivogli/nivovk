@@ -1094,6 +1094,24 @@ static bool d3dm_caller_is_kosmickrisp(void *ra) {
   return is_kk;
 }
 
+/* Who asked for the drawable. Wine's own layer class (WineMetalLayer) overrides nextDrawable and passes the call on, so for
+ * a layer of Wine the direct caller is always winemac: take the one before it. Otherwise a Vulkan game counts as a DirectX
+ * one here as soon as DXMT or D3DMetal is loaded too, and its frames get NivoANE and the FPS cap twice.
+ * fp is the hook's own frame: fp[0] is the caller's frame, fp[1] the address in it (every arm64 function on macOS that
+ * calls another keeps these). */
+static void *d3dm_drawable_caller(void *const *fp) {
+  static _Atomic(void *) winemac_ra;
+  void *ra = fp[1];
+  if (ra != atomic_load_explicit(&winemac_ra, memory_order_relaxed)) {
+    Dl_info info;
+    const char *f = dladdr(ra, &info) != 0 && info.dli_fname ? strrchr(info.dli_fname, '/') : NULL;
+    if (!f || strncmp(f + 1, "winemac", 7) != 0) return ra;
+    atomic_store_explicit(&winemac_ra, ra, memory_order_relaxed);
+  }
+  void *const *up = fp[0];
+  return up > fp ? up[1] : ra;
+}
+
 static struct d3dm_layer_slot *get_or_init_nr_slot(CAMetalLayer *layer) {
   if (!layer) return NULL;
   pthread_mutex_lock(&g_mu);
@@ -1123,7 +1141,7 @@ static id<CAMetalDrawable> hook_layer_next_drawable(CAMetalLayer *self, SEL _cmd
   int fps_cap = atomic_load_explicit(&g_fps_cap, memory_order_relaxed);
   /* Never double-hook a Vulkan/vkd3d present coming from KosmicKrisp itself,
    * while still hooking D3DMetal / DXMT presents in dual-API games like PoE2. */
-  if (d3dm_caller_is_kosmickrisp(__builtin_return_address(0))) {
+  if (d3dm_caller_is_kosmickrisp(d3dm_drawable_caller(__builtin_frame_address(0)))) {
     return ((id<CAMetalDrawable> (*)(id, SEL))g_orig_layer_next_drawable)(self, _cmd);
   }
 
