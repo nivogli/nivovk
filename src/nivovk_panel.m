@@ -19,10 +19,6 @@
 @interface NivoStickyPanel : NSPanel
 @end
 @implementation NivoStickyPanel
-// A game in full screen minimises itself when its window loses the keyboard focus, so a click in the panel must
-// not take it. Every control here works with the mouse alone. With the panel's app itself in front (Cmd-Tab, Dock)
-// the game has lost the focus already, and the panel can have the keyboard.
-- (BOOL)canBecomeKeyWindow { return NSApp.active; }
 - (void)cancelOperation:(id)sender { (void)sender; /* Ignore Esc so it never closes the panel */ }
 @end
 
@@ -34,6 +30,159 @@
 - (void)mouseDown:(NSEvent *)e {
   if (e.clickCount == 2) { self.doubleValue = _defaultValue; [self sendAction:self.action to:self.target]; }
   else [super mouseDown:e];
+}
+@end
+
+// A pop-up button that shows its choices in a small window of its own while a game is in front. A macOS menu takes the
+// keyboard focus away from the window that has it, even from another program's, and a full-screen game such as DOOM: The
+// Dark Ages then minimizes itself. With the panel itself in front, the normal menu opens.
+@interface NivoListPanel : NSPanel
+@end
+@implementation NivoListPanel
+- (BOOL)canBecomeKeyWindow { return NO; }
+@end
+
+@interface NivoListRow : NSView
+@property(nonatomic, strong) NSMenuItem *item;
+@property(nonatomic) BOOL checked, hot;
+@property(nonatomic, copy) void (^onPick)(NSMenuItem *);
+@end
+@implementation NivoListRow
+- (void)setHot:(BOOL)hot { if (_hot != hot) { _hot = hot; self.needsDisplay = YES; } }
+- (BOOL)acceptsFirstMouse:(NSEvent *)e { (void)e; return YES; }
+- (void)updateTrackingAreas {
+  [super updateTrackingAreas];
+  for (NSTrackingArea *t in self.trackingAreas.copy) [self removeTrackingArea:t];
+  [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect
+                                                     options:NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect
+                                                       owner:self userInfo:nil]];
+}
+- (void)mouseEntered:(NSEvent *)e { (void)e; self.hot = _item.enabled && !_item.separatorItem; }
+- (void)mouseExited:(NSEvent *)e { (void)e; self.hot = NO; }
+- (void)mouseDown:(NSEvent *)e { (void)e; }
+- (void)mouseUp:(NSEvent *)e {
+  if (!_item.enabled || _item.separatorItem || !NSPointInRect([self convertPoint:e.locationInWindow fromView:nil], self.bounds)) return;
+  void (^pick)(NSMenuItem *) = _onPick;
+  NSMenuItem *it = _item;
+  dispatch_async(dispatch_get_main_queue(), ^{ pick(it); });   // it closes the window that this row is in
+}
+- (void)drawRect:(NSRect)dirty {
+  (void)dirty;
+  NSRect b = self.bounds;
+  if (_item.separatorItem) {
+    [NSColor.separatorColor setFill];
+    NSRectFill(NSMakeRect(10, NSMidY(b), b.size.width - 20, 1));
+    return;
+  }
+  if (_hot) {
+    [NSColor.controlAccentColor setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(b, 5, 0) xRadius:4 yRadius:4] fill];
+  }
+  NSMutableParagraphStyle *ps = [[NSMutableParagraphStyle alloc] init];
+  ps.lineBreakMode = NSLineBreakByTruncatingMiddle;
+  NSColor *c = !_item.enabled ? NSColor.disabledControlTextColor : _hot ? NSColor.alternateSelectedControlTextColor : NSColor.labelColor;
+  NSDictionary *at = @{NSFontAttributeName: [NSFont menuFontOfSize:NSFont.smallSystemFontSize], NSForegroundColorAttributeName: c,
+                       NSParagraphStyleAttributeName: ps};
+  CGFloat h = [@"X" sizeWithAttributes:at].height, y = (b.size.height - h) / 2;
+  if (_checked) [@"\u2713" drawInRect:NSMakeRect(10, y, 14, h) withAttributes:at];
+  [_item.title drawInRect:NSMakeRect(25, y, b.size.width - 35, h) withAttributes:at];
+}
+@end
+
+@interface NivoPopUp : NSPopUpButton
+@end
+@implementation NivoPopUp {
+  NivoListPanel *list;
+  NSArray<NivoListRow *> *rows;
+  id inside, outside, moved;
+}
+- (void)closeList {
+  if (inside) [NSEvent removeMonitor:inside];
+  if (outside) [NSEvent removeMonitor:outside];
+  if (moved) [NSNotificationCenter.defaultCenter removeObserver:moved];
+  inside = outside = moved = nil;
+  [self.window removeChildWindow:list];
+  [list orderOut:nil];
+  list = nil; rows = nil;
+}
+- (void)pick:(NSMenuItem *)item {
+  [self closeList];
+  [self selectItem:item];
+  [self sendAction:self.action to:self.target];
+}
+- (void)openList {
+  id<NSMenuDelegate> del = self.menu.delegate;
+  if ([del respondsToSelector:@selector(menuNeedsUpdate:)]) [del menuNeedsUpdate:self.menu];
+  NSRect at = [self.window convertRectToScreen:[self convertRect:self.bounds toView:nil]];
+  NSRect scr = (self.window.screen ?: NSScreen.mainScreen).frame;
+  const CGFloat rowH = 20, pad = 5, width = MAX(at.size.width, 170);
+  CGFloat total = 0;
+  for (NSMenuItem *it in self.itemArray) total += it.separatorItem ? 9 : rowH;
+  NSView *doc = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, width, total)];
+  NSMutableArray *all = [NSMutableArray array];
+  CGFloat y = total, selY = total;
+  __weak NivoPopUp *me = self;
+  for (NSMenuItem *it in self.itemArray) {
+    CGFloat h = it.separatorItem ? 9 : rowH;
+    y -= h;
+    NivoListRow *r = [[NivoListRow alloc] initWithFrame:NSMakeRect(0, y, width, h)];
+    r.item = it; r.toolTip = it.toolTip; r.checked = it == self.selectedItem;
+    r.onPick = ^(NSMenuItem *picked) { [me pick:picked]; };
+    if (r.checked) selY = y;
+    [doc addSubview:r]; [all addObject:r];
+  }
+  rows = all;
+  // Below the button, or above it when there is more room.
+  CGFloat below = NSMinY(at) - NSMinY(scr) - 8, above = NSMaxY(scr) - NSMaxY(at) - 8, want = total + 2 * pad;
+  BOOL down = want <= below || below >= above;
+  CGFloat h = MIN(want, down ? below : above);
+  NSRect f = NSMakeRect(MIN(NSMinX(at), NSMaxX(scr) - width - 4), down ? NSMinY(at) - h - 2 : NSMaxY(at) + 2, width, h);
+  list = [[NivoListPanel alloc] initWithContentRect:f styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+                                            backing:NSBackingStoreBuffered defer:NO];
+  list.releasedWhenClosed = NO; list.opaque = NO; list.backgroundColor = NSColor.clearColor; list.hasShadow = YES;
+  list.hidesOnDeactivate = NO; list.collectionBehavior = self.window.collectionBehavior; list.appearance = self.window.effectiveAppearance;
+  NSVisualEffectView *bg = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, width, h)];
+  bg.material = NSVisualEffectMaterialMenu; bg.state = NSVisualEffectStateActive; bg.wantsLayer = YES;
+  bg.layer.cornerRadius = 7; bg.layer.masksToBounds = YES;
+  NSScrollView *sv = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, pad, width, h - 2 * pad)];
+  sv.drawsBackground = NO; sv.hasVerticalScroller = want > h; sv.documentView = doc;
+  [bg addSubview:sv];
+  list.contentView = bg;
+  [doc scrollRectToVisible:NSMakeRect(0, selY, 1, rowH)];
+  [self.window addChildWindow:list ordered:NSWindowAbove];
+  list.level = self.window.level + 1;
+
+  inside = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown handler:^NSEvent *(NSEvent *e) {
+    NivoPopUp *p = me;
+    if (!p || e.window == p->list) return e;
+    [p closeList];
+    BOOL again = e.window == p.window && NSPointInRect([p convertPoint:e.locationInWindow fromView:nil], p.bounds);
+    return again ? nil : e;   // a second click on the button only closes the list
+  }];
+  outside = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown handler:^(NSEvent *e) {
+    (void)e; [me closeList];
+  }];
+  moved = [NSNotificationCenter.defaultCenter addObserverForName:NSWindowWillCloseNotification object:self.window queue:nil
+                                                      usingBlock:^(NSNotification *n) { (void)n; [me closeList]; }];
+}
+- (void)mouseDown:(NSEvent *)e {
+  if (NSApp.active) { [super mouseDown:e]; return; }
+  if (!self.enabled) return;
+  [self openList];
+  // Holding the button, moving to a choice and letting go works as in a menu.
+  for (;;) {
+    NSEvent *n = [self.window nextEventMatchingMask:NSEventMaskLeftMouseDragged | NSEventMaskLeftMouseUp];
+    NSPoint at = [list convertPointFromScreen:NSEvent.mouseLocation];
+    NivoListRow *over = nil;
+    for (NivoListRow *r in rows) {
+      BOOL hit = r.item.enabled && !r.item.separatorItem && NSPointInRect([r convertPoint:at fromView:nil], r.visibleRect);
+      r.hot = hit;
+      if (hit) over = r;
+    }
+    if (n.type != NSEventTypeLeftMouseUp) continue;
+    if (over) [self pick:over.item];
+    return;
+  }
 }
 @end
 
@@ -118,7 +267,7 @@ static const int kFpsCaps[7] = {0, 30, 40, 45, 60, 90, 120};
 }
 
 - (NSPopUpButton *)popup:(NSArray<NSString *> *)titles {
-  NSPopUpButton *p = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+  NSPopUpButton *p = [[NivoPopUp alloc] initWithFrame:NSZeroRect pullsDown:NO];
   p.controlSize = NSControlSizeSmall;
   p.font = [NSFont systemFontOfSize:[NSFont systemFontSizeForControlSize:NSControlSizeSmall]];
   p.autoenablesItems = NO;
