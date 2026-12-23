@@ -1,12 +1,20 @@
 <p align="center">
-  <img src="assets/nivovk-banner.png" alt="NivoVK — Vulkan on Apple Silicon · Open NivoANE" width="100%">
+  <img src="assets/nivovk-banner.png" alt="NivoVK — Windows games on Mac · Vulkan and DirectX" width="100%">
 </p>
 
-# NivoVK — Vulkan Gaming on Apple Silicon (Metal 4)
+# NivoVK — Windows Games on Apple Silicon (Vulkan, DirectX 12 and 11)
 
 <p align="center"><a href="https://ko-fi.com/nivogli"><img src="https://img.shields.io/badge/Support%20NivoVK-Ko--fi-FF5E5B?logo=ko-fi&logoColor=white" alt="Support NivoVK on Ko-fi"></a></p>
 
-**NivoVK** is an open-source, Homebrew-distributed launcher and live control panel for running Windows **Vulkan and DX12/DX11** games on Apple Silicon Macs using **KosmicKrisp**, **Mach9 Wine** (**FEX** or optional Apple **CrossArchitecture**), **MetalFX**, **Open NivoANE v1.0**, optional **D3DMetal 4** (from Apple's **Game Porting Toolkit 4**), **NivoFG 2×** (NivoVK's own frame generation), and optional **FSR 4** and **MAKO FG**. The optional parts are 1-click downloads.
+**NivoVK** is an open-source launcher and live control panel for playing Windows games on Apple Silicon Macs, from Steam, Epic Games, GOG and Battle.net or from their own `.exe`. It started with Vulkan games and now runs **DirectX 12 and 11** games too:
+
+| The game uses | It runs through | Choose under **Graphics** |
+|---|---|---|
+| **Vulkan** | KosmicKrisp, with NivoVK's own improvements | `Vulkan / DX 11 & 12` (default) |
+| **DirectX 12** | Apple's D3DMetal 4, or vkd3d-proton on KosmicKrisp | `D3DMetal 4 (DX12)` or `Vulkan / DX 11 & 12` |
+| **DirectX 11** | DXMT, or Apple's D3DMetal 4 | `Vulkan / DX 11 & 12` or `D3DMetal 4 (DX12)` |
+
+On top of these come upscaling (**MetalFX** or **FSR 4**), frame generation (**NivoFG 2×**, **MetalFX 2×** or **MAKO FG**), **Open NivoANE v1.0** and a cap on real FPS. The [compatibility matrix](#feature-compatibility-matrix) shows what works with which. Windows itself comes from **Mach9 Wine**, with **FEX** or Apple's **CrossArchitecture** for the processor. D3DMetal 4 and CrossArchitecture (both from Apple's **Game Porting Toolkit 4**), FSR 4 and MAKO FG are optional 1-click downloads.
 
 > **Status: `v0.5.0`**
 > **What’s new in `v0.5.0`:**
@@ -119,7 +127,7 @@ Help me install and verify NivoVK on my Apple Silicon Mac:
 1. Check if Homebrew is installed (`command -v brew`); if not, tell me how to install it from https://brew.sh and wait before continuing.
 2. Run `brew tap nivogli/tap`, then `brew trust --formula nivogli/tap/nivovk` (Homebrew 7+; skip it if brew says the command does not exist), then `brew install nivovk`. If brew says the Command Line Tools are missing or outdated, tell me how to update them and wait.
 3. Run `nivovk setup` and `nivovk doctor` and show me the output.
-4. Confirm macOS 26+ (Metal 4), KosmicKrisp ICD, Mach9 Wine, and Open NivoANE v1.0 are all detected cleanly.
+4. Confirm macOS 26+ (Metal 4), the KosmicKrisp Vulkan driver, Mach9 Wine, and Open NivoANE v1.0 are all detected cleanly. For DirectX 12 games, tell me about the optional Game Porting Toolkit 4 under Settings → Add-ons.
 5. Once verified, launch the NivoVK Launcher (`nivovk`) so I can open Steam and install my games.
 Do not use sudo and do not modify any existing CrossOver bottles or Steam installs.
 ```
@@ -162,7 +170,7 @@ Native macOS app that follows your light or dark appearance, plus a CLI (`nivovk
 
 Small floating window that stays above the game, shows which game it controls, and hides options that don't apply. Double-click a slider to reset it.
 - **Upscaler:** `MetalFX` | `FSR 4`, with a choice of four FSR 4 models
-- **Frame gen:** `Off` | `MetalFX 2×` | **`MAKO`** | **`NivoFG 2×`** *(NivoVK's own; Vulkan games, and DX12 games on D3DMetal 4 with DLSS on)* *(MAKO with `Frames` `2×`/`4×`, `Motion detail` `50%`/`80%`/`100%` and `Mode` `Quality`/`Balanced`/`Performance`/`Extra Performance`; default `2× · 100% · Quality`)*
+- **Frame gen:** `Off` | `MetalFX 2×` | **`MAKO`** | **`NivoFG 2×`** *(NivoVK's own; Vulkan games, and DX12 games on D3DMetal 4 with DLSS on)* *(MAKO with `Frames` `2×`/`4×`, `Resolution` `Full`/`Half`, `Motion detail` `50%`/`80%`/`100%` and `Mode` `Quality`/`Balanced`/`Performance`/`Extra Performance`; default `2× · 100% · Quality`)*
 - **Real FPS cap:** `Off` | `30` | `40` | `45` | `60` | `90` | `120` — caps *real* rendered frames per second before frame generation (so `60` with 2× frame gen locks cleanly to 120 displayed FPS on a 120 Hz ProMotion screen)
 - **Open NivoANE v1.0:** on/off + `Strength`, `Tone`, `Shading` (GI and AO), `Highlights` (specular). It runs **100% on the idle Apple Neural Engine** at near-zero GPU cost ([read how it works & how to build on it →](docs/OPEN_NIVOANE_ARCHITECTURE.md))
 - **Picture:** `Saturation`, `Contrast`, `Detail`
@@ -242,8 +250,8 @@ VSync and automatic render scale matter most: with VSync on, frame rates that mi
 
 ## Optional: MAKO FG by Eugenio Segala (1-click download)
 Open **Settings → Add-ons** in the Launcher and get **MAKO FG** (or run `nivovk get-mako`).
-1. NivoVK downloads the unmodified Apple Silicon MAKO FG runtime (~1.9 MB) directly from Eugenio Segala's pinned Hugging Face commit (`54e08490`, `MAKO-FG-macos-arm64.zip`).
-2. Both the archive SHA-256 (`c6eafb46…83db5e`) and the extracted `mako-fg-host` binary SHA-256 (`394b03da…52389c`) are verified before installation into `~/Library/Application Support/NivoVK/mako-fg/MAKOFGHost.xpc` (keeping all notices intact).
+1. NivoVK downloads the unmodified Apple Silicon MAKO FG runtime (MAKO FG 1.34, 1.7 MB) directly from Eugenio Segala's pinned Hugging Face commit (`6de4b10a`, `MAKO-FG-macos-arm64.zip`).
+2. Both the archive SHA-256 (`000ca4eb…ffb021`) and the extracted `mako-fg-host` binary SHA-256 (`b25e2ba2…82881b`) are verified before installation into `~/Library/Application Support/NivoVK/mako-fg/MAKOFGHost.xpc` (keeping all notices intact).
 3. Turn on **MAKO frame generation** for a game in the Launcher before clicking **Play**, then choose **`MAKO`** in `nivovk-panel` ( requires VSync **Off** / `IMMEDIATE` or `MAILBOX` present mode).
 4. Run `nivovk remove-mako` anytime to unload the Mach service LaunchAgent and remove the downloaded runtime.
 
@@ -285,7 +293,7 @@ Reduced Grid models can't do every size (8K, for example); NivoVK uses Lite ther
 ---
 
 ## Troubleshooting & Uninstall
-- **First launch & shader caching:** The first time you load into a game (or enter a new zone), KosmicKrisp compiles and caches Vulkan → Metal shaders on the fly. Depending on the game, this first load can take **1–5 minutes** with high CPU usage — this is normal. Subsequent launches and zones load much faster from the local shader cache.
+- **First launch & shader caching:** The first time you load into a game (or enter a new zone), its shaders are compiled for Metal, on Vulkan and on DirectX. Depending on the game, this first load can take **1–5 minutes** with high CPU usage — this is normal. Every game keeps its compiled shaders, so later launches load much faster.
 - **Steam window stays black or Steam won't start:** NivoVK turns Steam's GPU web views back on before each start. If it still happens, use **Settings → Steam → Reinstall…**; your games, their settings and saves stay.
 - **Health check:** Run `nivovk doctor` to inspect macOS version, Apple GPU model, KosmicKrisp ICD, Mach9 Wine, Open NivoANE v1.0, the DLSS stand-in, and detected Steam games.
 - **Toggle Metal HUD in-game:** Press `Shift+F9` (when **Performance overlay** is `FPS` or `Full` in the Launcher).
