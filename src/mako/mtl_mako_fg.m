@@ -608,11 +608,11 @@ mako_stream_ready_or_start_open(struct mtl_mako_session *s)
             s->last_fail_ns = mako_now_ns();
             s->reconnect_attempts++;
             /* A helper before 1.34 does not know the option: open the next
-             * stream without it. */
-            if (req_half_res) {
-               s->half_res_failed = true;
-               fprintf(stderr, "[kk-mako-fg] going on at full resolution\n");
-            }
+             * stream without it. If that fails too, the option was not the
+             * reason, so ask for it again. */
+            s->half_res_failed = req_half_res;
+            if (req_half_res)
+               fprintf(stderr, "[kk-mako-fg] trying at full resolution\n");
          }
       }
       pthread_mutex_unlock(&s->conn_mu);
