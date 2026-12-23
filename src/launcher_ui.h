@@ -1741,6 +1741,10 @@ static int nivoSavedFpsCapFor(NSString *appid) {
                                                   : [old[0] stringByAppendingString:@" update available in Settings"]];
     }
   }
+  NSArray *bottles = nivoBottles();
+  if (bottles.count > 1) {
+    for (NSDictionary *b in bottles) if ([b[@"id"] isEqual:nivoActiveBottle()]) [now addObject:[@"Bottle: " stringByAppendingString:b[@"name"]]];
+  }
   win.subtitle = [now componentsJoinedByString:@"  ·  "];
   [self refreshImport];
 }

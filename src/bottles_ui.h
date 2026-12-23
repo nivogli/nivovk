@@ -247,6 +247,8 @@
   (void)sender;
   NSDictionary *b = [self selected];
   if (!b || working) return;
+  NSString *why = [b[@"id"] isEqual:nivoActiveBottle()] ? [app whyNoBottleChange] : nil;
+  if (why) { [self fail:why title:@"NivoVK is busy"]; return; }
   [self askName:[NSString stringWithFormat:@"Duplicate %@?", b[@"name"]]
            text:@"The copy is signed in to the same accounts. Games on other disks are not copied: both bottles use the same files there."
            name:[b[@"name"] stringByAppendingString:@" copy"] button:@"Duplicate" then:^(NSString *n) {
