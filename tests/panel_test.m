@@ -3,6 +3,7 @@
 #define main nivovk_main
 #include "../src/nivovk_panel.m"
 #undef main
+#include "test_home.h"
 static int fails;
 #define OK(c) do { if (!(c)) { fails++; fprintf(stderr, "FAIL %d: %s\n", __LINE__, #c); } } while (0)
 static void spinFor(double s) { [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:s]]; }
@@ -90,7 +91,8 @@ static void spinFor(double s) { [NSRunLoop.currentRunLoop runUntilDate:[NSDate d
 @end
 int main(int argc, const char *argv[]) {
   @autoreleasepool {
-    if (argc < 2 || !getenv("NIVOVK_HOME")) return 2;
+    if (argc < 2) return 2;
+    testRequireHome();
     [NSApplication.sharedApplication setActivationPolicy:NSApplicationActivationPolicyRegular];
     NivoPanelController *d = [[NivoPanelController alloc] init];
     NSApp.delegate = d;

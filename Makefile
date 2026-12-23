@@ -8,7 +8,7 @@ LDFLAGS = -framework Cocoa -framework QuartzCore -framework UniformTypeIdentifie
 
 BUILD_DIR = build
 
-.PHONY: all clean install ui-test known-test
+.PHONY: all clean install ui-test known-test home-test
 
 all: $(BUILD_DIR)/nivovk $(BUILD_DIR)/nivovk-panel $(BUILD_DIR)/libnivovk_d3dm_mako.dylib $(BUILD_DIR)/libnivovk_winemac.dylib $(BUILD_DIR)/libnivovk_winemetal.dylib $(BUILD_DIR)/libnivovk_loopback.dylib $(BUILD_DIR)/libnivovk_fsr4.dylib
 
@@ -83,8 +83,15 @@ known-test: | $(BUILD_DIR)
 	$(CC) -fobjc-arc -O1 -Wno-unused-function -mmacosx-version-min=15.0 $(LDFLAGS) -o $(BUILD_DIR)/known_test tests/known_test.m
 	$(BUILD_DIR)/known_test $(if $(OUT),"$(OUT)")
 
+# Checks that the window tests refuse the real NivoVK folder: make home-test
+home-test: | $(BUILD_DIR)
+	$(CC) -fobjc-arc -O1 -Wall -Werror -mmacosx-version-min=15.0 -framework Foundation -o $(BUILD_DIR)/home_test tests/home_test.m
+	$(BUILD_DIR)/home_test
+
 # Opens both windows on a copy of your settings and checks every control: make ui-test TEST_HOME=<copy> OUT=<folder>
-ui-test: | $(BUILD_DIR)
+# The tests delete games, stores and add-ons in TEST_HOME. They only run in a copy with a file named .nivovk-test-home.
+ui-test: home-test | $(BUILD_DIR)
+	@test -n "$(TEST_HOME)" && test -n "$(OUT)" || { echo "Usage: make ui-test TEST_HOME=<copy> OUT=<folder>"; exit 2; }
 	$(CC) -fobjc-arc -O1 -Wno-unused-function -mmacosx-version-min=15.0 $(LDFLAGS) -o $(BUILD_DIR)/ui_test tests/ui_test.m
 	$(CC) -fobjc-arc -O1 -Wno-unused-function -mmacosx-version-min=15.0 $(LDFLAGS) -o $(BUILD_DIR)/panel_test tests/panel_test.m
 	NIVOVK_HOME="$(TEST_HOME)" $(BUILD_DIR)/ui_test "$(OUT)"

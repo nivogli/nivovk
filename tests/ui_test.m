@@ -4,6 +4,7 @@
 #define main nivovk_main
 #include "../src/nivovk_launcher.m"
 #undef main
+#include "test_home.h"
 
 static int fails;
 #define OK(c) do { if (!(c)) { fails++; fprintf(stderr, "FAIL %d: %s\n", __LINE__, #c); } } while (0)
@@ -628,7 +629,8 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
 @end
 int main(int argc, const char *argv[]) {
   @autoreleasepool {
-    if (argc < 2 || !getenv("NIVOVK_HOME")) return 2;
+    if (argc < 2) return 2;
+    testRequireHome();
     NSProcessInfo.processInfo.processName = @"NivoVK";
     [NSApplication.sharedApplication setActivationPolicy:NSApplicationActivationPolicyRegular];
     NivoLauncherApp *d = [[NivoLauncherApp alloc] init];
