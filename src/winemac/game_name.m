@@ -9,6 +9,10 @@
  * library. Steam's SteamAppId variable is no help: Wine passes it to Windows code only, getenv doesn't see it.
  * Other programs keep Wine's name.
  *
+ * It gives every game its own folder for Metal's compiled shaders. Metal otherwise keeps them per bundle identifier,
+ * so all games share files that hold 1 GiB each. Once those are full, a game's shaders are compiled again at a later
+ * start. The folder has to be set before the process opens its first Metal device, and Wine loads this library before any graphics.
+ *
  * It also turns Metal's FPS counter on in games that a store app starts. The store app would show the counter too if it
  * had MTL_HUD_ENABLED itself, so the launcher gives it NIVOVK_HUD, which only means something here.
  */
@@ -16,6 +20,8 @@
 #import <Cocoa/Cocoa.h>
 #import <dlfcn.h>
 #import <sys/sysctl.h>
+#import <limits.h>
+#import <unistd.h>
 
 #include "../store_apps.h"
 
@@ -86,17 +92,45 @@ static void setGameName(void *unused) {
   }
 }
 
+// "C:\\Games\\Foo\\foo.exe -arg" gives "foo.exe-<hash of the path>": many games call their program the same.
+static NSString *cacheName(NSString *line) {
+  NSRange exe = [line rangeOfString:@".exe" options:NSCaseInsensitiveSearch];
+  if (exe.location == NSNotFound) return nil;
+  NSString *path = [[[line substringToIndex:NSMaxRange(exe)] stringByReplacingOccurrencesOfString:@"/" withString:@"\\"]
+    stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"\" "]].lowercaseString;
+  NSString *name = [path componentsSeparatedByString:@"\\"].lastObject;
+  if (name.length <= 4 || name.length > 100) return nil;
+  uint32_t hash = 2166136261u;   // FNV-1a
+  for (const char *c = path.UTF8String; c && *c; c++) hash = (hash ^ (uint8_t)*c) * 16777619u;
+  return [name stringByAppendingFormat:@"-%08x", hash];
+}
+
+static void setShaderCache(NSString *line) {
+  NSString *name = cacheName(line);
+  char base[PATH_MAX];
+  size_t n = confstr(_CS_DARWIN_USER_CACHE_DIR, base, sizeof(base));
+  if (!name || !n || n > sizeof(base)) return;
+  // No public header has this function. DXMT calls it for its own games. Without it nothing changes.
+  void *metal = dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_LAZY);
+  void (*setPath)(NSString *) = metal ? dlsym(metal, "MTLSetShaderCachePath") : NULL;
+  NSString *dir = [@(base) stringByAppendingPathComponent:[@"io.nivovk.shaders" stringByAppendingPathComponent:name]];
+  if (setPath && [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil])
+    setPath(dir);
+}
+
 // Runs while Windows code is still loading its libraries, so it only queues the work: the main queue starts
 // to run once Wine has handed the main thread to Cocoa.
 __attribute__((constructor)) static void nivovk_game_name_init(void) {
-  const char *hud = getenv("NIVOVK_HUD");
-  if (hud && *hud) {
-    @autoreleasepool {
-      NSString *line = commandLine();
-      if (line && !nivo_is_store_app(line.UTF8String) && [line rangeOfString:@":\\windows\\" options:NSCaseInsensitiveSearch].location == NSNotFound) {
+  @autoreleasepool {
+    NSString *line = commandLine();
+    if (line && !nivo_is_store_app(line.UTF8String) &&
+        [line rangeOfString:@":\\windows\\" options:NSCaseInsensitiveSearch].location == NSNotFound) {
+      const char *hud = getenv("NIVOVK_HUD");
+      if (hud && *hud) {
         setenv("MTL_HUD_ENABLED", "1", 1);
         if (!strcmp(hud, "slim")) setenv("MTL_HUD_ELEMENTS", "fps", 1);
       }
+      setShaderCache(line);
     }
   }
   dispatch_async_f(dispatch_get_main_queue(), NULL, setGameName);

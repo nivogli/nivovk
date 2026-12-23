@@ -130,12 +130,39 @@ static void spinFor(double s) { [NSRunLoop.currentRunLoop runUntilDate:[NSDate d
 }
 @end
 
+// The old shader cache: sizes and deleting, on folders of its own
+static void testShaderCache(void) {
+  NSFileManager *fm = NSFileManager.defaultManager;
+  NSString *t = [NSTemporaryDirectory() stringByAppendingPathComponent:[@"nivovk-cache-test." stringByAppendingString:NSUUID.UUID.UUIDString]];
+  NSString *cache = [t stringByAppendingPathComponent:@"old"], *other = [t stringByAppendingPathComponent:@"other"], *link = [t stringByAppendingPathComponent:@"link"];
+  for (NSString *d in @[[cache stringByAppendingPathComponent:@"sub"], other]) [fm createDirectoryAtPath:d withIntermediateDirectories:YES attributes:nil error:nil];
+  [[NSMutableData dataWithLength:200000] writeToFile:[cache stringByAppendingPathComponent:@"sub/a"] atomically:YES];
+  [[NSMutableData dataWithLength:900000] writeToFile:[other stringByAppendingPathComponent:@"b"] atomically:YES];
+  [fm createSymbolicLinkAtPath:[cache stringByAppendingPathComponent:@"out"] withDestinationPath:other error:nil];
+  [fm createSymbolicLinkAtPath:link withDestinationPath:other error:nil];
+  unsigned long long n = nivoDiskUse(cache);
+  OK(n >= 200000 && n < 400000);   // without what the link points to
+  OK(nivoDiskUse(nil) == 0 && nivoDiskUse([t stringByAppendingPathComponent:@"none"]) == 0);
+  NSString *msg = nil;
+  if (nivoFindWineProc(nil, ^BOOL(NSString *exe) { (void)exe; return YES; }, nil)) {
+    OK(!nivoDeleteOldShaderCache(cache, &msg) && msg && [fm fileExistsAtPath:cache]);
+    printf("a Windows program runs: only the refusal was tested\n");
+  } else {
+    OK(!nivoDeleteOldShaderCache(link, &msg) && msg && [fm fileExistsAtPath:link]);
+    OK(nivoDeleteOldShaderCache(cache, &msg) && ![fm fileExistsAtPath:cache]);
+    OK(nivoDeleteOldShaderCache(cache, &msg));   // already gone
+  }
+  OK([fm fileExistsAtPath:[other stringByAppendingPathComponent:@"b"]]);
+  [fm removeItemAtPath:t error:nil];
+}
+
 int main(int argc, const char *argv[]) {
   @autoreleasepool {
     char home[] = "/tmp/nivovk-known-test.XXXXXX";
     if (!mkdtemp(home)) return 2;
     setenv("NIVOVK_HOME", home, 1);
     testList();
+  testShaderCache();
     testCard();
     if (argc < 2) {
       [NSFileManager.defaultManager removeItemAtPath:@(home) error:nil];

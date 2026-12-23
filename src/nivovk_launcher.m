@@ -2792,13 +2792,12 @@ static BOOL nivoProcInfo(pid_t pid, NSString * __autoreleasing *outExe, NSDictio
 typedef BOOL (^NivoProcMatch)(NSString *exe);
 
 // First process in the NivoVK prefix whose Windows program path matches; its environment in outEnv.
-static pid_t nivoFindPrefixProc(NivoProcMatch match, NSDictionary * __autoreleasing *outEnv) {
+static pid_t nivoFindWineProc(NSString *prefix, NivoProcMatch match, NSDictionary * __autoreleasing *outEnv) {
   int n = proc_listallpids(NULL, 0);
   if (n <= 0) return 0;
   pid_t *pids = calloc((size_t)n + 64, sizeof(pid_t));
   if (!pids) return 0;
   n = proc_listallpids(pids, (int)(((size_t)n + 64) * sizeof(pid_t)));
-  NSString *prefix = [nivoPrefixDir() stringByStandardizingPath];
   uid_t me = getuid();
   pid_t found = 0;
   for (int i = 0; i < n && !found; i++) {
@@ -2808,11 +2807,58 @@ static pid_t nivoFindPrefixProc(NivoProcMatch match, NSDictionary * __autoreleas
     NSDictionary *env = nil;
     if (!nivoProcInfo(pids[i], &exe, &env) || !exe) continue;
     NSString *wp = env[@"WINEPREFIX"];
-    if (!wp || ![[wp stringByStandardizingPath] isEqualToString:prefix]) continue;
+    if (!wp || (prefix && ![[wp stringByStandardizingPath] isEqualToString:prefix])) continue;
     if (match(exe)) { found = pids[i]; if (outEnv) *outEnv = env; }
   }
   free(pids);
   return found;
+}
+
+static pid_t nivoFindPrefixProc(NivoProcMatch match, NSDictionary * __autoreleasing *outEnv) {
+  return nivoFindWineProc([nivoPrefixDir() stringByStandardizingPath], match, outEnv);
+}
+
+// ---- Metal's compiled shaders ---------------------------------------------------------------
+// Every game has its own folder (src/winemac/game_name.m). Before 0.5.1 all of them shared the one macOS keeps for the
+// Wine loader, which a separate copy of Mach9 uses too.
+
+static NSString *nivoUserCacheDir(void) {
+  char base[PATH_MAX];
+  size_t n = confstr(_CS_DARWIN_USER_CACHE_DIR, base, sizeof(base));
+  return n && n <= sizeof(base) ? @(base) : nil;
+}
+
+static NSString *nivoShaderCacheDir(void) { return [nivoUserCacheDir() stringByAppendingPathComponent:@"io.nivovk.shaders"]; }
+static NSString *nivoOldShaderCacheDir(void) { return [nivoUserCacheDir() stringByAppendingPathComponent:@"app.mach9.loader/com.apple.metal"]; }
+
+// What a folder takes on the disk. Links are not followed.
+static unsigned long long nivoDiskUse(NSString *dir) {
+  if (!dir) return 0;
+  unsigned long long sum = 0;
+  for (NSURL *u in [NSFileManager.defaultManager enumeratorAtURL:[NSURL fileURLWithPath:dir]
+                                      includingPropertiesForKeys:@[NSURLTotalFileAllocatedSizeKey] options:0 errorHandler:nil]) {
+    NSNumber *size = nil;
+    if ([u getResourceValue:&size forKey:NSURLTotalFileAllocatedSizeKey error:nil]) sum += size.unsignedLongLongValue;
+  }
+  return sum;
+}
+
+// Deletes the old shared folder, unless a Windows program (NivoVK's or another Mach9's) may have it open.
+static BOOL nivoDeleteOldShaderCache(NSString *dir, NSString * __autoreleasing *outMsg) {
+  if (nivoFindWineProc(nil, ^BOOL(NSString *exe) { (void)exe; return YES; }, nil)) {
+    if (outMsg) *outMsg = @"A Windows program is still running. Quit your game, Steam and the other store apps first.";
+    return NO;
+  }
+  NSError *err = nil;
+  NSString *type = [NSFileManager.defaultManager attributesOfItemAtPath:dir ?: @"" error:nil][NSFileType];
+  if (!type) return YES;
+  if (![type isEqualToString:NSFileTypeDirectory]) {
+    if (outMsg) *outMsg = @"The cache is not a normal folder, so NivoVK left it alone.";
+    return NO;
+  }
+  if ([NSFileManager.defaultManager removeItemAtPath:dir error:&err]) return YES;
+  if (outMsg) *outMsg = err.localizedDescription;
+  return NO;
 }
 
 static pid_t nivoFindSteam(NSDictionary * __autoreleasing *outEnv) {

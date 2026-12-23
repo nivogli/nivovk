@@ -106,7 +106,9 @@ static NSToolbarItemIdentifier const kTbSteam = @"steam", kTbPanel = @"panel", k
   NSStackView *addonList;
   NSSwitch *swAutoUpdate;
   NSButton *btnUpdate;
-  NSTextField *capUpdate;
+  NSTextField *capUpdate, *capShaders;
+  NSButton *btnOldShaders;
+  BOOL deletingShaders;
   NSMutableDictionary<NSString *, NSString *> *addonBusy;   // add-on id -> what it is doing
 
   // Add-ons sheet shown at start while something is missing
@@ -2211,6 +2213,55 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
 - (void)openWeb:(NSMenuItem *)sender { [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:sender.representedObject]]; }
 - (void)onShowData:(id)sender { (void)sender; [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:nivoSupportDir()]]; }
 
+- (void)onShowShaders:(id)sender {
+  (void)sender;
+  NSString *dir = nivoShaderCacheDir();
+  [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+  [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:dir]];
+}
+
+- (void)refreshShaderRow {
+  if (deletingShaders) return;
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    unsigned long long now = nivoDiskUse(nivoShaderCacheDir()), old = nivoDiskUse(nivoOldShaderCacheDir());
+    dispatch_async(dispatch_get_main_queue(), ^{
+      if (self->deletingShaders) return;
+      NSString *(^text)(unsigned long long) = ^(unsigned long long n) {
+        return [NSByteCountFormatter stringFromByteCount:(long long)n countStyle:NSByteCountFormatterCountStyleFile];
+      };
+      NSString *s = [NSString stringWithFormat:@"%@. Lets games start without compiling their shaders again.", text(now)];
+      BOOL show = old >= 100000000ULL;
+      if (show) s = [s stringByAppendingFormat:@" The old cache of earlier versions still takes %@.", text(old)];
+      self->capShaders.stringValue = s;
+      self->btnOldShaders.hidden = !show;
+      self->btnOldShaders.enabled = YES;
+    });
+  });
+}
+
+- (void)onDeleteOldShaders:(id)sender {
+  (void)sender;
+  NSAlert *al = [[NSAlert alloc] init];
+  al.messageText = @"Delete the old shader cache?";
+  al.informativeText = @"Your games no longer use it. The games themselves, saves and settings stay.\n\nIf you also use Mach9 without NivoVK, its games compile their shaders once more.";
+  [al addButtonWithTitle:@"Delete"].hasDestructiveAction = YES;
+  [al addButtonWithTitle:@"Cancel"];
+  [al beginSheetModalForWindow:settingsWin completionHandler:^(NSModalResponse r) {
+    if (r != NSAlertFirstButtonReturn || self->deletingShaders) return;
+    self->deletingShaders = YES;
+    self->btnOldShaders.enabled = NO;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      NSString *msg = nil;
+      BOOL ok = nivoDeleteOldShaderCache(nivoOldShaderCacheDir(), &msg);
+      dispatch_async(dispatch_get_main_queue(), ^{
+        self->deletingShaders = NO;
+        if (!ok) [self showError:msg title:@"The old shader cache could not be deleted" in:self->settingsWin];
+        [self refreshShaderRow];
+      });
+    });
+  }];
+}
+
 - (void)onAbout:(id)sender {
   (void)sender;
   NSAttributedString *credits = [[NSAttributedString alloc] initWithString:
@@ -2240,12 +2291,18 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
     btnUpdate = [NSButton buttonWithTitle:@"Check Now" target:self action:@selector(onCheckUpdates:)];
     capUpdate = nuiCaption(@"");
     NSButton *show = [NSButton buttonWithTitle:@"Show in Finder" target:self action:@selector(onShowData:)];
+    capShaders = nuiCaption(@"Counting…");
+    btnOldShaders = [NSButton buttonWithTitle:@"Delete Old…" target:self action:@selector(onDeleteOldShaders:)];
+    btnOldShaders.hidden = YES;
+    NSStackView *shaders = nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 8, @[
+      btnOldShaders, [NSButton buttonWithTitle:@"Show in Finder" target:self action:@selector(onShowShaders:)]]);
     addonList = nuiStack(NSUserInterfaceLayoutOrientationVertical, 0, @[]);
 
     NSView *general = [self groupWithRows:@[
       [self rowTitle:[NSString stringWithFormat:@"NivoVK %@", kNivoVKVersion] caption:capUpdate control:btnUpdate],
       [self rowTitle:@"Check for updates daily" caption:nuiCaption(@"Asks GitHub for the newest version and the list of how games run. Sends nothing about you.") control:swAutoUpdate],
       [self rowTitle:@"NivoVK's files" caption:nuiCaption(@"Steam, games, presets and LUTs.") control:show],
+      [self rowTitle:@"Shader cache" caption:capShaders control:shaders],
       [self rowTitle:@"Steam" caption:nuiCaption(@"If Steam's window stays black or Steam won't start. Keeps your games and their settings.")
              control:[NSButton buttonWithTitle:@"Reinstall…" target:self action:@selector(onReinstallSteam:)]],
     ]];
@@ -2269,6 +2326,7 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
     [settingsWin center];
   }
   [self refreshUpdateRow];
+  [self refreshShaderRow];
   [settingsWin makeKeyAndOrderFront:nil];
 }
 
