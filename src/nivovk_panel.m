@@ -462,6 +462,7 @@ static const int kFpsCaps[7] = {0, 30, 40, 45, 60, 90, 120};
 
   [popFsrModel selectItemAtIndex:kFsrLite];   // a file from before the model choice: what the driver uses then
   [popFpsCap selectItemAtIndex:0];
+  segMakoRes.selectedSegment = 0;
   BOOL fgOn = NO;
   NSString *fgEngVal = @"metalfx";
   for (NSString *raw in [txt componentsSeparatedByString:@"\n"]) {

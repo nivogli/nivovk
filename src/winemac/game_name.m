@@ -105,6 +105,11 @@ static NSString *cacheName(NSString *line) {
   return [name stringByAppendingFormat:@"-%08x", hash];
 }
 
+// NivoVK turns ray tracing off for whatever Steam and the store apps start. These games don't start without it.
+static BOOL needsRayTracing(NSString *line) {
+  return [line rangeOfString:@"\\doomthedarkages.exe" options:NSCaseInsensitiveSearch].location != NSNotFound;
+}
+
 static void setShaderCache(NSString *line) {
   NSString *name = cacheName(line);
   char base[PATH_MAX];
@@ -131,6 +136,7 @@ __attribute__((constructor)) static void nivovk_game_name_init(void) {
         if (!strcmp(hud, "slim")) setenv("MTL_HUD_ELEMENTS", "fps", 1);
       }
       setShaderCache(line);
+      if (needsRayTracing(line)) unsetenv("MESA_KK_RT");   // the driver is loaded later
     }
   }
   dispatch_async_f(dispatch_get_main_queue(), NULL, setGameName);

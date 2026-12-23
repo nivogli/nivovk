@@ -1820,7 +1820,7 @@ static void nivoBlockEpicOverlay(NSMutableDictionary *env) {
 
 static NSString *const kDefaultCtrlPreset =
   @"mode=on\nmodel=open-ane6\nupscaler=metalfx\nfsr_model=lite\nfg_engine=metalfx\nfg=off\n"
-  @"mako_factor=2\nmako_flow=1.00\nmako_period=1\nfps_cap=0\nfg_slow=100\nplacement=post\n"
+  @"mako_factor=2\nmako_flow=1.00\nmako_period=1\nmako_res=full\nfps_cap=0\nfg_slow=100\nplacement=post\n"
   @"strength=1.00\nvx_tone=1.00\nvx_gi=1.00\nvx_spec=1.00\n"
   @"sat=1.00\ncontrast=1.00\ndetail=1.00\nlut=off\nlut_str=0.00\n";
 
@@ -3273,6 +3273,8 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
     env[@"MTL_HUD_ENABLED"] = @"1";
   }
   // Hides ray tracing from the game. Only NivoVK's own Vulkan driver has this switch.
+  // Also for Steam and the store apps, whose own windows can start any game. src/winemac/game_name.m gives it back to
+  // the games that need it.
   if ([gfx isEqualToString:@"auto"] && ![profile[@"ray_tracing"] boolValue]) env[@"MESA_KK_RT"] = @"0";
   if ([profile[@"hdr_linear"] boolValue]) env[@"MESA_KK_HDR_LINEAR"] = @"1";
   // HDR brightness on Vulkan: the nits shown as normal white. The driver's 200 is right for Enshrouded; Path of
