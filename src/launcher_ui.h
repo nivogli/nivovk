@@ -77,6 +77,7 @@ static NSToolbarItemIdentifier const kTbSteam = @"steam", kTbPanel = @"panel", k
   NSButton *btnRatings, *btnRate, *btnRateOK, *btnRateMail;
   NSStackView *ratingRow;
   NSArray<NSDictionary *> *compat;   // the public list
+  NSArray<NSDictionary *> *known;    // the games tested by NivoVK, from the same file
   NSString *playedAppid, *askAppid;  // the running game; the one to ask about
   NSDate *playedSince, *playedLast, *lastPoll;
   NSTextField *lbGame, *lbStatus, *lbEmptyTitle, *lbEmptyText;
@@ -90,11 +91,11 @@ static NSToolbarItemIdentifier const kTbSteam = @"steam", kTbPanel = @"panel", k
   BOOL setupPending, gettingWine, installerOpened;
   NSTimer *wineTimer;
   NSSegmentedControl *segHud;
-  NSSwitch *swRetina, *swHdr, *swDlss, *swMako;
+  NSSwitch *swRetina, *swHdr, *swDlss, *swMako, *swRt;
   NSButton *btnGetMako;
   NSPopUpButton *popGfx, *popCompiler, *popCpu;
   NSString *shownAppid;   // the game whose options are on screen; the table's selection changes first
-  NSTextField *tfArgs, *lbArgsNote, *capGfx, *capCpu, *capCompiler, *capDlss, *capMako;
+  NSTextField *tfArgs, *lbArgsNote, *capGfx, *capCpu, *capCompiler, *capRt, *capDlss, *capMako;
   NSView *gDisplay, *gPerf, *gCompat, *gStore;
   NSTextField *secPerf, *secCompat, *secStore;
   NSStackView *tipRows;
@@ -470,6 +471,7 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   swHdr.state = [p[@"hdr_linear"] boolValue];
   swDlss.state = [p[@"dlss_hook"] boolValue];
   swMako.state = [p[@"mako_fg"] boolValue] && hasMako;
+  swRt.state = !p[@"ray_tracing"] || [p[@"ray_tracing"] boolValue];
   NSString *gfx = p[@"gfx_backend"] ?: @"auto";
   NSInteger gi = 0;
   if ([gfx isEqualToString:@"d3dmetal"] && nivoHasGptk4D3DMetal()) gi = 1;
@@ -497,7 +499,7 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   [popGfx itemAtIndex:1].title = nivoHasGptk4D3DMetal() ? @"D3DMetal 4 (DX12)" : @"D3DMetal 4 (not installed)";
   [popCpu itemAtIndex:1].enabled = nivoHasGptk4CrossArch();
   swHdr.enabled = swDlss.enabled = !stock;
-  popCompiler.enabled = (gi == 0);
+  popCompiler.enabled = swRt.enabled = (gi == 0);   // only NivoVK's own Vulkan driver has them
   swMako.enabled = !stock;
   swMako.hidden = !hasMako;
   btnGetMako.hidden = hasMako;
@@ -514,6 +516,9 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
     ? (popCpu.indexOfSelectedItem == 1 ? @"Default. Apple's x86-64 translator from your Game Porting Toolkit."
                                        : @"Open-source translator that comes with NivoVK. Try if a game has issues with CrossArch.")
     : @"CrossArch needs the Game Porting Toolkit add-on. Using FEX.";
+  capRt.stringValue = (gi != 0)
+    ? @"Only works for Vulkan / DX 11 & 12 (KosmicKrisp)."
+    : @"Turn it off for more speed. Games that require ray tracing won't start without it.";
   capCompiler.stringValue = (gi != 0)
     ? @"Only works for Vulkan / DX 11 & 12 (KosmicKrisp)."
     : (popCompiler.indexOfSelectedItem == 1
@@ -530,6 +535,7 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   else if (sender == swHdr) p[@"hdr_linear"] = @(swHdr.state == NSControlStateValueOn);
   else if (sender == swDlss) p[@"dlss_hook"] = @(swDlss.state == NSControlStateValueOn);
   else if (sender == swMako) p[@"mako_fg"] = @(swMako.state == NSControlStateValueOn);
+  else if (sender == swRt) p[@"ray_tracing"] = @(swRt.state == NSControlStateValueOn);
   else if (sender == popGfx) p[@"gfx_backend"] = @[@"auto", @"d3dmetal", @"wined3d", @"mach9_kk"][(NSUInteger)popGfx.indexOfSelectedItem];
   else if (sender == popCompiler) p[@"shader_compiler"] = popCompiler.indexOfSelectedItem == 1 ? @"air" : @"msl";
   else if (sender == popCpu) p[@"cpu_emu"] = popCpu.indexOfSelectedItem == 1 ? @"crossarch" : @"fex";
@@ -972,7 +978,26 @@ static int nivoSavedFpsCapFor(NSString *appid) {
                         @"text": @"Detected from game files: this game may support DLSS. Turn on DLSS upscaling to use MetalFX, FSR 4, or NivoFG."}];
     }
   }
-  return tips;
+
+  NSDictionary *k = nivoCompatFor(g, known);
+  if (!k) return tips;
+  NSDictionary *tip = nivoKnownTip(k, g, p, nivoHasGptk4D3DMetal(), nivoHasGptk4CrossArch(), hasMako);
+  BOOL offers = [@[@"known", @"settings"] containsObject:tip[@"action"] ?: @""], show = tip && ![dis containsObject:tip[@"id"]];
+  NSMutableArray<NSDictionary *> *out = [NSMutableArray array];
+  if (show) [out addObject:tip];
+  for (NSDictionary *t in tips) {
+    if (nivoKnownOverrides(k, t)) continue;
+    if ([t[@"id"] isEqual:@"start_failed"] && k[@"set"][@"gfx_backend"]) {
+      if (offers && show) continue;   // the tested settings are the better try
+      if (!offers) {   // it has them already
+        [out addObject:@{@"id": @"start_failed", @"action": @"report", @"apply": @"Report a Problem…",
+                          @"text": @"This game didn't start last time, although its settings are the tested ones."}];
+        continue;
+      }
+    }
+    [out addObject:t];
+  }
+  return out;
 }
 
 - (NSDictionary *)suggestedTipFor:(NSDictionary *)g { return [self suggestedTipsFor:g].firstObject; }
@@ -1057,6 +1082,15 @@ static int nivoSavedFpsCapFor(NSString *appid) {
     p[@"mako_fg"] = @YES;
     nivoSaveConfig(cfg);
     [self showSelectedGame];
+  } else if ([act isEqualToString:@"known"] && p) {
+    NSDictionary *g = [self selectedGame];
+    nivoKnownApply(p, tip[@"value"], g[@"epic"] || g[@"bnet"]);
+    nivoSaveConfig(cfg);
+    [self showSelectedGame];
+    [self refreshTip];
+  } else if ([act isEqualToString:@"report"]) {
+    [self dismissTipId:tip[@"id"] forApp:appid];
+    [self reportGame:[self selectedGame]];
   } else if ([act isEqualToString:@"settings"]) {
     [self onSettings:nil];
     [self dismissTipId:tip[@"id"] forApp:appid];
@@ -1084,19 +1118,24 @@ static int nivoSavedFpsCapFor(NSString *appid) {
   [self refreshTip];
   if (ratingRow.hidden) return;
   BOOL ask = [askAppid isEqual:g[@"appid"]] && !runningAppid;
-  NSDictionary *entry = nivoCompatFor(g, compat);
-  lbRating.stringValue = ask ? @"How did it run?" : nivoCompatText(entry, nivoChipFamily(nivoSysctl("machdep.cpu.brand_string")));
-  lbRating.toolTip = lbRating.stringValue;   // cut off in a small window
+  NSDictionary *entry = nivoCompatFor(g, compat), *k = nivoCompatFor(g, known);
+  NSString *ratings = nivoCompatText(entry, nivoChipFamily(nivoSysctl("machdep.cpu.brand_string")));
+  lbRating.stringValue = ask ? @"How did it run?" : !k ? ratings : !entry ? nivoKnownText(k)
+    : [NSString stringWithFormat:@"%@ · %@", nivoKnownText(k), ratings];
+  // cut off in a small window
+  lbRating.toolTip = k && !ask ? [NSString stringWithFormat:@"%@\n%@", lbRating.stringValue, nivoKnownTested(k)] : lbRating.stringValue;
   lbRating.textColor = ask ? NSColor.labelColor : NSColor.secondaryLabelColor;
-  btnRatings.hidden = !entry || ask;
-  [btnRatings.cell setRepresentedObject:nivoCompatPage(entry).absoluteString];
+  btnRatings.hidden = !(entry || k) || ask;
+  [btnRatings.cell setRepresentedObject:nivoCompatPage(entry ?: k).absoluteString];
 }
 
 - (void)loadCompat:(BOOL)fetch {
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
     if (fetch) nivoFetchCompat();
-    NSArray *l = nivoCompatGames([NSData dataWithContentsOfFile:nivoCompatFile()]);
-    dispatch_async(dispatch_get_main_queue(), ^{ self->compat = l; [self refreshRating]; });
+    NSData *d = [NSData dataWithContentsOfFile:nivoCompatFile()];
+    NSArray *l = nivoCompatGames(d);
+    NSArray *t = nivoKnownGames(d, kNivoVKVersion, NSProcessInfo.processInfo.operatingSystemVersion.majorVersion);
+    dispatch_async(dispatch_get_main_queue(), ^{ self->compat = l; self->known = t; [self refreshRating]; });
   });
 }
 
@@ -2456,6 +2495,8 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   // Performance
   swDlss = [self makeSwitch];
   swMako = [self makeSwitch];
+  swRt = [self makeSwitch];
+  capRt = nuiCaption(@"");
   btnGetMako = [NSButton buttonWithTitle:@"Get…" target:self action:@selector(onGetMako:)];
   capDlss = nuiCaption(@"Runs the game's DLSS option on MetalFX or FSR 4. Keep it off in games with anti-cheat.");
   capMako = nuiCaption(@"Optional add-on for 2× or 4× frame generation. NivoFG and MetalFX 2× are always available in the control panel.");
@@ -2463,6 +2504,7 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
     [self rowTitle:@"DLSS upscaling" caption:capDlss control:swDlss],
     [self rowTitle:@"MAKO frame generation" caption:capMako
            control:nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 0, @[swMako, btnGetMako])],
+    [self rowTitle:@"Ray tracing" caption:capRt control:swRt],
   ]];
   swMako.accessibilityLabel = @"MAKO frame generation";
 

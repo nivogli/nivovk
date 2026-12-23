@@ -144,10 +144,12 @@ Native macOS app that follows your light or dark appearance, plus a CLI (`nivovk
 - **Fixes for Epic and Battle.net** *(macOS 27)*: NivoVK fixes what keeps them from working in Wine: Epic stays signed in, installs Epic Online Services cleanly without overlay crashes, and can install games; Battle.net opens, auto-repairs Update Agent permissions (`BLZBNTBNA00000005`), detects installed games automatically, and launches them even on cold start. On macOS 26, which uses an older Wine, Epic does not have these fixes yet.
 - **Store apps stay light:** Steam, Epic, GOG Galaxy and Battle.net run without Retina, the performance overlay, frame generation, Real FPS cap, and NivoANE. Games get these when you start them from their own entry in NivoVK's sidebar.
 - **Smart suggestions & status:** Before first launch, NivoVK scans the game's folder to hint at DX12, Vulkan, or DLSS (preferring D3DMetal 4 on dual-API DX12+Vulkan games like Path of Exile 2). After you play, the game page shows the detected graphics API/driver and any feature that didn't run, with one-click **Apply** suggestions.
+- **Tested by NivoVK:** games we tested ourselves say so next to their ratings, and one click applies the settings we used. Nothing changes without **Apply**.
 - **Display (per game):** `Full Retina resolution`, `HDR`, and the `Performance overlay` (`Off` | `FPS` | `Full`; `Shift+F9` toggles it in the game).
 - **Performance (per game):**
   - **DLSS upscaling** *(on by default)*: answers the game's DLSS with MetalFX or FSR 4, through the GPU ID spoof and clean-room NGX/NVAPI stand-in, or Apple's `D3DM_ENABLE_METALFX=1` under D3DMetal 4. Turn it **off** in games with kernel or online anti-cheat.
   - **MAKO frame generation** *(on by default when the add-on is installed)*: out-of-process MAKO FG for SDR and HDR10 games.
+  - **Ray tracing** *(on by default; `Vulkan / DX 11 & 12` only)*: turn it off to hide ray tracing from the game. Games that require it won't start without it.
 - **Compatibility (per game):**
   - **Graphics:** `Vulkan / DX 11 & 12` (default: NivoVK KosmicKrisp + vkd3d-proton + DXMT) | `D3DMetal 4 (DX12)` *(with Game Porting Toolkit 4)* | `Legacy (WineD3D)` | `Fallback (Stock Vulkan)`
   - **Shader compiler:** `Fast (AIR)` (default) | `Standard (MSL)` *(fallback; only applies to `Vulkan / DX 11 & 12` — disabled for D3DMetal, Legacy, and Fallback)*

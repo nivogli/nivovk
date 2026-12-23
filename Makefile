@@ -8,7 +8,7 @@ LDFLAGS = -framework Cocoa -framework QuartzCore -framework UniformTypeIdentifie
 
 BUILD_DIR = build
 
-.PHONY: all clean install ui-test
+.PHONY: all clean install ui-test known-test
 
 all: $(BUILD_DIR)/nivovk $(BUILD_DIR)/nivovk-panel $(BUILD_DIR)/libnivovk_d3dm_mako.dylib $(BUILD_DIR)/libnivovk_winemac.dylib $(BUILD_DIR)/libnivovk_winemetal.dylib $(BUILD_DIR)/libnivovk_loopback.dylib $(BUILD_DIR)/libnivovk_fsr4.dylib
 
@@ -76,6 +76,12 @@ install: all
 	install -m 644 dlss/ngxcore/_nvngx.dll $(DESTDIR)$(PREFIX)/share/nivovk/dlss/ngxcore/
 	install -m 644 dlss/ngxcore/ngxtrust.exe $(DESTDIR)$(PREFIX)/share/nivovk/dlss/ngxcore/
 	install -m 644 dlss/nvapi/nvapi64.dll $(DESTDIR)$(PREFIX)/share/nivovk/dlss/nvapi/
+
+# The tested games and the Ray tracing option, in an empty settings folder of its own: make known-test [OUT=<folder for pictures>]
+known-test: | $(BUILD_DIR)
+	python3 -m unittest discover compat/tests
+	$(CC) -fobjc-arc -O1 -Wno-unused-function -mmacosx-version-min=15.0 $(LDFLAGS) -o $(BUILD_DIR)/known_test tests/known_test.m
+	$(BUILD_DIR)/known_test $(if $(OUT),"$(OUT)")
 
 # Opens both windows on a copy of your settings and checks every control: make ui-test TEST_HOME=<copy> OUT=<folder>
 ui-test: | $(BUILD_DIR)
