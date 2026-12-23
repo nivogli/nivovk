@@ -2695,6 +2695,15 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
 
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
   (void)n;
+  if (!nivoMacOSHasMetal4()) {
+    NSAlert *al = [[NSAlert alloc] init];
+    al.messageText = @"NivoVK needs macOS 26.4 or newer";
+    al.informativeText = @"Its graphics driver is built on Metal 4, which this version of macOS does not have. Update macOS in System Settings → General → Software Update, then open NivoVK again.";
+    [al addButtonWithTitle:@"Quit"];
+    [al runModal];
+    [NSApp terminate:nil];
+    return;
+  }
   nivoEnsureDirs();
   if (!getenv("NIVOVK_HOME")) nivoRepairSpotlightShortcut();
   cfg = nivoLoadConfig();

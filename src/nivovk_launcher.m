@@ -790,6 +790,11 @@ static NSString *const kWine27Url =
   @"https://github.com/athei/mach9/releases/download/v0.8.0/wine-v0.8.0-macos-arm64.tar.xz";
 static NSString *const kWine27Sha = @"59ad449a083849a3e08cd6211b73f41812b4a6764be35bd067bdaab1c39b440c";
 
+// Metal 4, which the driver is built on, came with macOS 26.
+static BOOL nivoMacOSHasMetal4(void) {
+  return NSProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 26;
+}
+
 static BOOL nivoUseMacOS27Wine(void) {
   return [NSProcessInfo processInfo].operatingSystemVersion.majorVersion >= 27;
 }
@@ -3851,7 +3856,8 @@ static void nivoPrintDoctor(FILE *o, BOOL listGames) {
 
   fprintf(o, "NivoVK %s — System Doctor\n", kNivoVKVersion.UTF8String);
   fprintf(o, "  macOS:          %ld.%ld.%ld %s\n", (long)v.majorVersion, (long)v.minorVersion, (long)v.patchVersion,
-         v.majorVersion >= 26 ? "(Metal 4 OK)" : "(WARNING: macOS 26+ recommended)");
+         !nivoMacOSHasMetal4() ? "(NOT SUPPORTED: NivoVK needs macOS 26.4 or newer, for Metal 4)" :
+         v.majorVersion == 26 && v.minorVersion < 4 ? "(WARNING: the driver is built for macOS 26.4 or newer)" : "(Metal 4 OK)");
   fprintf(o, "  Hardware:       %s\n", hw[0] ? hw : "unknown");
   NSString *icd = nivoFindKKIcd();
   fprintf(o, "  KosmicKrisp:    %s\n", icd ? icd.UTF8String : "MISSING");

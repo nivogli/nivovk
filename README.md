@@ -85,7 +85,7 @@ On top of these come upscaling (**MetalFX** or **FSR 4**), frame generation (**N
 
 ## Requirements
 - **Mac:** Apple Silicon (M3 / M4 / M5 recommended)
-- **OS:** macOS 26+ (Metal 4)
+- **OS:** macOS 26.4 or newer (Metal 4); macOS 27 recommended
 - **Package manager:** [Homebrew](https://brew.sh)
 - **Build tools:** Apple's Command Line Tools for your macOS version (Homebrew builds NivoVK from source). Install with `xcode-select --install`; Xcode also works.
 
@@ -127,7 +127,7 @@ Help me install and verify NivoVK on my Apple Silicon Mac:
 1. Check if Homebrew is installed (`command -v brew`); if not, tell me how to install it from https://brew.sh and wait before continuing.
 2. Run `brew tap nivogli/tap`, then `brew trust --formula nivogli/tap/nivovk` (Homebrew 7+; skip it if brew says the command does not exist), then `brew install nivovk`. If brew says the Command Line Tools are missing or outdated, tell me how to update them and wait.
 3. Run `nivovk setup` and `nivovk doctor` and show me the output.
-4. Confirm macOS 26+ (Metal 4), the KosmicKrisp Vulkan driver, Mach9 Wine, and Open NivoANE v1.0 are all detected cleanly. For DirectX 12 games, tell me about the optional Game Porting Toolkit 4 under Settings → Add-ons.
+4. Confirm macOS 26.4+ (Metal 4), the KosmicKrisp Vulkan driver, Mach9 Wine, and Open NivoANE v1.0 are all detected cleanly. For DirectX 12 games, tell me about the optional Game Porting Toolkit 4 under Settings → Add-ons.
 5. Once verified, launch the NivoVK Launcher (`nivovk`) so I can open Steam and install my games.
 Do not use sudo and do not modify any existing CrossOver bottles or Steam installs.
 ```
