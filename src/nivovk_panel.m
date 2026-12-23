@@ -11,6 +11,8 @@
 //   - LUT (.cube):      Picker + Open Folder + Strength
 
 #import "nivo_ui_kit.h"
+#include "phone.h"
+#include <libproc.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -221,6 +223,13 @@
   time_t lastMtSec;
   long lastMtNsec;
   BOOL loading;
+
+  NivoPhone *phone;
+  NSButton *btnPhone;
+  NSStackView *rowPhone;
+  NSImageView *ivPhone;
+  NSTextField *lbPhone;
+  BOOL phoneSawWine;
 }
 @end
 
@@ -598,6 +607,121 @@ static const int kFpsCaps[7] = {0, 30, 40, 45, 60, 90, 120};
   [self scanLuts];
 }
 
+// ---- Phone ----------------------------------------------------------------------------------
+
+// What the phone shows: name in ctrl.txt, title, control, the row that hides it. Everything goes through the panel's own controls.
+- (NSArray<NSArray *> *)phoneRows {
+  return @[
+    @[@"upscaler", @"Upscaler", segUpscaler, segUpscaler], @[@"fsr_model", @"FSR 4 model", popFsrModel, rowFsrModel],
+    @[@"fg", @"Frame gen", popFg, popFg], @[@"mako_factor", @"Frames", segMakoFactor, rowsMako], @[@"mako_res", @"Resolution", segMakoRes, rowsMako],
+    @[@"mako_flow", @"Motion detail", segMakoFlow, rowsMako], @[@"mako_period", @"Mode", popMakoPeriod, rowsMako],
+    @[@"fps_cap", @"Real FPS cap", popFpsCap, rowFpsCap],
+    @[@"NivoANE"], @[@"mode", @"On", swAne, swAne], @[@"strength", @"Strength", slStr, rowsAne], @[@"vx_tone", @"Tone", slTone, rowsAne],
+    @[@"vx_gi", @"Shading", slGi, rowsAne], @[@"vx_spec", @"Highlights", slSpec, rowsAne],
+    @[@"Picture"], @[@"sat", @"Saturation", slSat, slSat], @[@"contrast", @"Contrast", slCon, slCon], @[@"detail", @"Detail", slDet, slDet],
+    @[@"lut", @"LUT", popLut, popLut], @[@"lut_str", @"LUT strength", slLutStr, rowLutStr],
+  ];
+}
+
+- (NSDictionary *)phoneState {
+  NSMutableArray *rows = [NSMutableArray array];
+  for (NSArray *r in [self phoneRows]) {
+    if (r.count == 1) { [rows addObject:@{@"type": @"head", @"label": r[0]}]; continue; }
+    if ([r[3] isHidden]) continue;
+    NSMutableDictionary *d = [@{@"k": r[0], @"label": r[1]} mutableCopy];
+    NSMutableArray *opts = [NSMutableArray array], *on = [NSMutableArray array];
+    if ([r[2] isKindOfClass:NSSegmentedControl.class]) {
+      NSSegmentedControl *s = r[2];
+      for (NSInteger i = 0; i < s.segmentCount; i++) { [opts addObject:[s labelForSegment:i] ?: @""]; [on addObject:@(s.enabled && [s isEnabledForSegment:i])]; }
+      [d addEntriesFromDictionary:@{@"type": @"seg", @"v": @(s.selectedSegment), @"opts": opts, @"on": on}];
+    } else if ([r[2] isKindOfClass:NSPopUpButton.class]) {
+      NSPopUpButton *p = r[2];
+      for (NSMenuItem *it in p.itemArray) { [opts addObject:it.title]; [on addObject:@(p.enabled && it.enabled)]; }
+      [d addEntriesFromDictionary:@{@"type": @"list", @"v": @(p.indexOfSelectedItem), @"opts": opts, @"on": on}];
+    } else if ([r[2] isKindOfClass:NSSwitch.class]) {
+      [d addEntriesFromDictionary:@{@"type": @"switch", @"v": @([(NSSwitch *)r[2] state] == NSControlStateValueOn)}];
+    } else {
+      NSSlider *s = r[2];
+      [d addEntriesFromDictionary:@{@"type": @"range", @"v": @(round(s.doubleValue * 100) / 100), @"min": @(s.minValue), @"max": @(s.maxValue)}];
+    }
+    [rows addObject:d];
+  }
+  NSMutableArray *note = [NSMutableArray array];
+  for (NSTextField *l in @[lbStatus, lbFgWhy, lbAneWhy]) if (!l.hidden && l.stringValue.length) [note addObject:l.stringValue];
+  return @{@"game": lbGame.stringValue, @"note": [note componentsJoinedByString:@" "], @"rows": rows};
+}
+
+- (BOOL)phoneSet:(NSString *)key value:(double)v title:(NSString *)title {
+  for (NSArray *r in [self phoneRows]) {
+    if (r.count == 1 || ![r[0] isEqual:key]) continue;
+    NSControl *c = r[2];
+    if (!c.enabled || [r[3] isHidden]) return NO;
+    if ([c isKindOfClass:NSSlider.class]) {
+      NSSlider *s = (NSSlider *)c;
+      s.doubleValue = MIN(s.maxValue, MAX(s.minValue, v));
+    } else if ([c isKindOfClass:NSSwitch.class]) {
+      ((NSSwitch *)c).state = v != 0 ? NSControlStateValueOn : NSControlStateValueOff;
+    } else {   // the title too: the list of LUTs may have changed since the phone read it
+      if (v < 0 || v > 9999 || v != floor(v)) return NO;
+      NSInteger i = (NSInteger)v;
+      if ([c isKindOfClass:NSSegmentedControl.class]) {
+        NSSegmentedControl *s = (NSSegmentedControl *)c;
+        if (i >= s.segmentCount || ![s isEnabledForSegment:i] || ![[s labelForSegment:i] isEqual:title]) return NO;
+        s.selectedSegment = i;
+      } else {
+        NSPopUpButton *p = (NSPopUpButton *)c;
+        if (i >= p.numberOfItems || ![p itemAtIndex:i].enabled || ![[p itemTitleAtIndex:i] isEqual:title]) return NO;
+        [p selectItemAtIndex:i];
+      }
+    }
+    [self onChanged:c];
+    return YES;
+  }
+  return NO;
+}
+
+static BOOL nivoWineRuns(void) {
+  static pid_t pids[8192];
+  int n = proc_listallpids(pids, sizeof pids);
+  char name[64];
+  for (int i = 0; i < n; i++) if (proc_name(pids[i], name, sizeof name) > 0 && !strcmp(name, "wineserver")) return YES;
+  return NO;
+}
+
+- (void)onPhone:(id)sender {
+  (void)sender;
+  if (!rowPhone.hidden) { [phone stop]; [self showPhone:nil]; return; }
+  if (!phone) {
+    phone = [[NivoPhone alloc] init];
+    __weak NivoPanelController *me = self;
+    phone.state = ^NSDictionary *{ return [me phoneState] ?: @{}; };
+    phone.set = ^BOOL(NSString *k, double v, NSString *t) { return [me phoneSet:k value:v title:t]; };
+    phone.changed = ^{ NivoPanelController *o = me; if (o) [o showPhone:o->phone.address ? @"" : nil]; };
+  }
+  phoneSawWine = nivoWineRuns();
+  if (![phone startOn:nil]) [self showPhone:@"Connect this Mac to your home network, then try again."];
+}
+
+// "" shows the code, nil hides the row, anything else is a message in its place.
+- (void)showPhone:(NSString *)message {
+  rowPhone.hidden = !message;
+  ivPhone.hidden = message.length > 0;
+  ivPhone.image = message && !message.length ? nivoQrImage(phone.address, 150) : nil;
+  lbPhone.stringValue = message.length ? message : @"Scan with your phone's camera. It must be on the same Wi-Fi network.";
+  btnPhone.contentTintColor = message ? NSColor.controlAccentColor : NSColor.secondaryLabelColor;
+  btnPhone.accessibilityValue = message ? @"On" : @"Off";
+  [self fitWindow];
+}
+
+// Off again when the game and Steam have ended, or in another network
+- (void)checkPhone {
+  static int tick;
+  if (!phone.address || ++tick % 10) return;
+  BOOL wine = nivoWineRuns();
+  if ((phoneSawWine && !wine) || phone.networkIsGone) [phone stop];
+  phoneSawWine |= wine;
+}
+
 - (void)onOpenSupport:(id)sender {
   (void)sender;
   [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:@"https://ko-fi.com/nivogli"]];
@@ -703,7 +827,15 @@ static const int kFpsCaps[7] = {0, 30, 40, 45, 60, 90, 120};
   [lbGame setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
   [lbGame setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
   btnPin = [self iconButton:@"pin.fill" help:@"Keep on top" action:@selector(onPin:)];
-  NSStackView *head = nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 6, @[ivGame, lbGame, btnPin]);
+  btnPhone = [self iconButton:@"iphone" help:@"Use your phone as the panel" action:@selector(onPhone:)];
+  NSStackView *head = nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 6, @[ivGame, lbGame, btnPhone, btnPin]);
+  ivPhone = [[NSImageView alloc] init];
+  ivPhone.accessibilityLabel = @"QR code for your phone";
+  lbPhone = nuiCaption(@"");
+  lbPhone.alignment = NSTextAlignmentCenter;
+  rowPhone = nuiStack(NSUserInterfaceLayoutOrientationVertical, 6, @[ivPhone, lbPhone]);
+  rowPhone.alignment = NSLayoutAttributeCenterX;
+  rowPhone.hidden = YES;
   lbStatus = nuiCaption(@"");
   lbStatus.textColor = NSColor.systemOrangeColor;
   lbFgWhy = nuiCaption(@"");
@@ -772,7 +904,7 @@ static const int kFpsCaps[7] = {0, 30, 40, 45, 60, 90, 120};
 
   NSView *l1 = [self line], *l2 = [self line];
   stack = nuiStack(NSUserInterfaceLayoutOrientationVertical, 8, @[
-    head, lbStatus,
+    head, rowPhone, lbStatus,
     [self row:@"Upscaler" control:segUpscaler], rowFsrModel, [self row:@"Frame gen" control:popFg], rowFgWhy, rowsMako, rowFpsCap, l1,
     [self header:@"NivoANE" accessories:@[btnResetAne, swAne]], rowAneWhy, rowsAne, l2,
     [self header:@"Picture" accessories:@[btnReset]],
@@ -811,6 +943,7 @@ static const int kFpsCaps[7] = {0, 30, 40, 45, 60, 90, 120};
     [self loadCtrlIfChanged];
     [self loadBackendIfChanged];
     [self loadWhy];
+    [self checkPhone];
   }];
 
   [win makeKeyAndOrderFront:nil];

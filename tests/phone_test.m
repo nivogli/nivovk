@@ -1,0 +1,119 @@
+// The phone page (src/phone.h) against the real panel, in a folder of its own and only on this Mac's loopback address.
+// Copyright 2026 Sercan Firat, Nivogli · SPDX-License-Identifier: Apache-2.0
+#define main nivovk_main
+#include "../src/nivovk_panel.m"
+#undef main
+#import <WebKit/WebKit.h>
+static int fails;
+#define OK(c) do { if (!(c)) { fails++; fprintf(stderr, "FAIL %d: %s\n", __LINE__, #c); } } while (0)
+static void spinFor(double s) { [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:s]]; }
+
+// curl's output, with the status code on the last line
+static NSString *curl(NSArray *args) {
+  NSTask *t = [[NSTask alloc] init]; NSPipe *p = [NSPipe pipe];
+  t.executableURL = [NSURL fileURLWithPath:@"/usr/bin/curl"];
+  t.arguments = [@[@"-s", @"-m", @"8", @"-w", @"\n%{http_code}"] arrayByAddingObjectsFromArray:args];
+  t.standardOutput = p;
+  [t launchAndReturnError:nil];
+  while (t.running) spinFor(0.01);
+  return [[NSString alloc] initWithData:[p.fileHandleForReading readDataToEndOfFile] encoding:NSUTF8StringEncoding];
+}
+static BOOL code(NSString *r, int c) { return [r hasSuffix:[NSString stringWithFormat:@"\n%03d", c]]; }
+
+@implementation NivoPanelController (Test)
+- (NSString *)get:(NSString *)k {
+  for (NSString *l in [[NSString stringWithContentsOfFile:ctrlPath encoding:NSUTF8StringEncoding error:nil] componentsSeparatedByString:@"\n"])
+    if ([l hasPrefix:[k stringByAppendingString:@"="]]) return [l substringFromIndex:k.length + 1];
+  return nil;
+}
+- (void)test:(NSString *)out {
+  OK(!phone && rowPhone.hidden);
+  [self onPhone:nil]; [phone stop]; [self showPhone:nil];   // sets it up; the test then uses the loopback address
+  OK([phone startOn:@"127.0.0.1"]);
+  for (int i = 0; i < 100 && !phone.address; i++) spinFor(0.02);
+  NSArray *a = [phone.address componentsSeparatedByString:@"/#"];
+  OK(a.count == 2 && [a[1] length] == 32 && !rowPhone.hidden && ivPhone.image);
+  if (a.count != 2) return;
+  NSString *base = a[0], *key = [@"X-Nivo-Key: " stringByAppendingString:a[1]], *state = [base stringByAppendingString:@"/state"], *set = [base stringByAppendingString:@"/set"];
+  NSString *(^post)(NSString *) = ^(NSString *b) { return curl(@[@"-H", key, @"--data-raw", b, set]); };
+  // Who may ask
+  NSString *page = curl(@[base]);
+  OK(code(page, 200) && [page containsString:@"<main"] && ![page containsString:a[1]]);
+  OK(code(curl(@[state]), 403) && code(curl(@[@"-H", @"X-Nivo-Key: 00", state]), 403) && code(curl(@[@"-H", key, @"-H", @"Host: evil.example", state]), 403));
+  OK(code(curl(@[@"--data-raw", @"{\"k\":\"sat\",\"v\":1.2}", set]), 403) && [[self get:@"sat"] doubleValue] != 1.2);
+  OK(code(curl(@[@"-H", key, [base stringByAppendingString:@"/../etc/passwd"]]), 404));
+  // Reading
+  NSString *s = curl(@[@"-H", key, state]);
+  NSDictionary *d = [NSJSONSerialization JSONObjectWithData:[[s substringToIndex:s.length - 4] dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+  OK(code(s, 200) && [d[@"rows"] count] > 8);
+  // Setting: slider, limits, switch, list, choices that don't exist or aren't available
+  OK(code(post(@"{\"k\":\"sat\",\"v\":1.23}"), 200) && [[self get:@"sat"] isEqual:@"1.23"]);
+  post(@"{\"k\":\"sat\",\"v\":99}"); OK([[self get:@"sat"] isEqual:@"1.50"]);
+  post(@"{\"k\":\"mode\",\"v\":0}"); OK([[self get:@"mode"] isEqual:@"off"]);
+  post(@"{\"k\":\"strength\",\"v\":0.5}"); OK([[self get:@"strength"] isEqual:@"1.00"]);   // hidden while NivoANE is off
+  post(@"{\"k\":\"mode\",\"v\":1}"); OK([[self get:@"mode"] isEqual:@"on"]);
+  post(@"{\"k\":\"fg\",\"v\":3,\"t\":\"NivoFG 2×\"}"); OK([[self get:@"fg_engine"] isEqual:@"warp"] && [[self get:@"fg"] isEqual:@"on"]);
+  post(@"{\"k\":\"fg\",\"v\":2,\"t\":\"MAKO (not installed)\"}"); OK([[self get:@"fg_engine"] isEqual:@"warp"]);
+  post(@"{\"k\":\"fg\",\"v\":1,\"t\":\"Something else\"}"); OK([[self get:@"fg_engine"] isEqual:@"warp"]);
+  for (NSString *bad in @[@"{\"k\":\"fg\",\"v\":-1,\"t\":\"Off\"}", @"{\"k\":\"fg\",\"v\":1e300,\"t\":\"Off\"}", @"{\"k\":\"model\",\"v\":1}", @"{\"k\":\"fps_cap\",\"v\":2.5,\"t\":\"40 FPS\"}"]) OK(code(post(bad), 200));
+  OK([[self get:@"fg"] isEqual:@"on"] && [[self get:@"model"] isEqual:@"open-ane6"] && [[self get:@"fps_cap"] isEqual:@"0"]);
+  for (NSString *bad in @[@"[]", @"{\"k\":1,\"v\":1}", @"{\"k\":\"sat\"}", @"{\"k\":\"sat\",\"v\":\"1\"}", @"x"]) OK(code(post(bad), 400));
+  OK(code(post([@"" stringByPaddingToLength:3000 withString:@"x" startingAtIndex:0]), 400));
+  // The page itself, as a phone shows it
+  WKWebView *w = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, 390, 844)];
+  NSWindow *off = [[NSWindow alloc] initWithContentRect:w.frame styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+  off.releasedWhenClosed = NO; off.contentView = w; [off setFrameOrigin:NSMakePoint(-3000, 0)]; [off orderBack:nil];
+  [w loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:phone.address]]];
+  spinFor(3);
+  __block id got = nil;
+  [w evaluateJavaScript:@"[document.querySelectorAll('.r').length,document.getElementById('n').textContent,document.documentElement.scrollWidth].join('|')" completionHandler:^(id r, NSError *e) { got = r ?: e; }];
+  spinFor(0.5);
+  NSArray *g = [[got description] componentsSeparatedByString:@"|"];
+  OK(g.count == 3 && [g[0] intValue] > 8 && ![g[1] containsString:@"onnect"] && [g[2] intValue] <= 390);
+  if (g.count != 3) fprintf(stderr, "page: %s\n", [got description].UTF8String);
+  [w evaluateJavaScript:@"{const e=document.getElementById('c-contrast');e.value=1.4;e.dispatchEvent(new Event('input'))}0" completionHandler:nil];
+  [w evaluateJavaScript:@"document.querySelector('#c-upscaler button').click()" completionHandler:nil];
+  spinFor(1); OK([[self get:@"contrast"] isEqual:@"1.40"] && [[self get:@"upscaler"] isEqual:@"metalfx"]);
+  if (out) {
+    for (int i = 0; i < 2; i++) {
+      if (i) { [w evaluateJavaScript:@"scrollTo(0,9999)" completionHandler:nil]; spinFor(0.4); }
+      [w takeSnapshotWithConfiguration:nil completionHandler:^(NSImage *im, NSError *e) { (void)e;
+        [[[NSBitmapImageRep imageRepWithData:im.TIFFRepresentation] representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:[out stringByAppendingFormat:@"/phone-%d.png", i] atomically:YES]; }];
+      spinFor(0.8);
+    }
+    NSView *v = win.contentView; NSBitmapImageRep *r = [v bitmapImageRepForCachingDisplayInRect:v.bounds];
+    [v cacheDisplayInRect:v.bounds toBitmapImageRep:r];
+    [[r representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:[out stringByAppendingPathComponent:@"phone-panel.png"] atomically:YES];
+  }
+  // The code on the panel is the address
+  CIImage *q = [CIImage imageWithData:ivPhone.image.TIFFRepresentation];
+  NSArray *f = [[CIDetector detectorOfType:CIDetectorTypeQRCode context:nil options:nil] featuresInImage:q];
+  OK(f.count == 1 && [[(CIQRCodeFeature *)f[0] messageString] isEqual:phone.address]);
+  // Off: nobody answers, and the old key doesn't come back
+  [phone stop]; spinFor(0.2);
+  OK(!phone.address && rowPhone.hidden && code(curl(@[@"-H", key, state]), 0));
+  OK([phone startOn:@"127.0.0.1"]); for (int i = 0; i < 100 && !phone.address; i++) spinFor(0.02);
+  OK(phone.address && ![phone.address hasSuffix:a[1]]);
+  [phone stop];
+  NSString *home = nivoHomeAddress(NULL);
+  if (home) OK([home hasPrefix:@"192.168."] || [home hasPrefix:@"10."] || [home hasPrefix:@"172."]);
+}
+@end
+
+int main(int argc, const char *argv[]) {
+  @autoreleasepool {
+    char h[] = "/tmp/nivovk-phone-test.XXXXXX";
+    if (!mkdtemp(h)) return 2;
+    setenv("NIVOVK_HOME", h, 1); unsetenv("MESA_KK_NR_CTRL"); unsetenv("NIVOVK_LUTS_DIR"); unsetenv("NIVOVK_MAKO_HOST"); unsetenv("FSR4_ROOT");
+    NSApplication *app = NSApplication.sharedApplication;
+    [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    NivoPanelController *c = [[NivoPanelController alloc] init];
+    app.delegate = c;
+    [c applicationDidFinishLaunching:[NSNotification notificationWithName:@"x" object:nil]];
+    spinFor(0.5);
+    [c test:argc > 1 ? @(argv[1]) : nil];
+    [NSFileManager.defaultManager removeItemAtPath:@(h) error:nil];
+    fprintf(stderr, "phone_test: %d failed\n", fails);
+    return fails ? 1 : 0;
+  }
+}
