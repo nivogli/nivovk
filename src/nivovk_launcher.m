@@ -1018,6 +1018,8 @@ static BOOL nivoBuildFsr4Lib(NSString *root, NSString * __autoreleasing *outMsg)
 
 // Download the pinned OmniScale release and keep only its FSR 4 models, their weights and the licence notices:
 // curl (https only) -> SHA-256 check -> extract into a staging folder -> check -> swap into place -> fsr4_meta.json.
+#include "drivers.h"
+
 static BOOL nivoDownloadFsr4(NSString * __autoreleasing *outMsg) {
   nivoEnsureDirs();
   NSFileManager *fm = [NSFileManager defaultManager];
@@ -3187,6 +3189,11 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
   NSString *activeIcd = [gfx isEqualToString:@"mach9_kk"] ? nivoFindMach9KKIcd() : icd;
   if (!activeIcd) {
     if (outErr) *outErr = @"The installed Wine has no graphics driver of its own. Choose another Graphics option for this game.";
+    return NO;
+  }
+  NSString *older = nivoChosenDriver(profile);
+  if (older && !(activeIcd = nivoOlderDriverIcd(older))) {
+    if (outErr) *outErr = [NSString stringWithFormat:@"This game is set to the driver of NivoVK %@, which is not installed. Choose it again under Driver version, or choose Newest.", older];
     return NO;
   }
 

@@ -217,6 +217,8 @@ static NSString *nivoCompatSettings(NSDictionary *p, NSString *ctrl) {
   }
   BOOL on = ![c[@"mode"] isEqual:@"off"];
   if ([p[@"gfx_backend"] ?: @"auto" isEqual:@"auto"] && [p[@"ray_tracing"] boolValue]) [a addObject:@"Ray tracing on"];
+  if ([p[@"gfx_backend"] ?: @"auto" isEqual:@"auto"] && [p[@"driver"] isKindOfClass:NSString.class] && [p[@"driver"] length])
+    [a addObject:[@"Driver " stringByAppendingString:p[@"driver"]]];
   if ([p[@"dlss_hook"] boolValue]) [a addObject:@"DLSS on"];
   if ([p[@"mako_fg"] boolValue]) [a addObject:@"MAKO frame generation"];
   else if (on && c[@"fg"] && ![c[@"fg"] isEqual:@"off"]) [a addObject:@"Frame generation"];

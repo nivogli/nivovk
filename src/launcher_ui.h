@@ -92,6 +92,9 @@ static NSToolbarItemIdentifier const kTbSteam = @"steam", kTbPanel = @"panel", k
   NSTimer *wineTimer;
   NSSegmentedControl *segHud;
   NSSwitch *swRetina, *swHdr, *swDlss, *swMako, *swRt;
+  NSPopUpButton *popDriver;
+  NSTextField *capDriver;
+  BOOL gettingDriver;
   NSButton *btnGetMako;
   NSPopUpButton *popGfx, *popCompiler, *popCpu;
   NSString *shownAppid;   // the game whose options are on screen; the table's selection changes first
@@ -518,6 +521,15 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
     ? (popCpu.indexOfSelectedItem == 1 ? @"Default. Apple's x86-64 translator from your Game Porting Toolkit."
                                        : @"Open-source translator that comes with NivoVK. Try if a game has issues with CrossArch.")
     : @"CrossArch needs the Game Porting Toolkit add-on. Using FEX.";
+  NSString *older = nivoChosenDriver([self profile]);
+  NSUInteger di = 0;
+  for (NSUInteger i = 0; i < nivoOlderDrivers().count; i++) if ([nivoOlderDrivers()[i][0] isEqual:older]) di = i + 1;
+  [popDriver selectItemAtIndex:(NSInteger)di];
+  popDriver.enabled = (gi == 0) && !gettingDriver;
+  capDriver.stringValue = gettingDriver ? @"Downloading…"
+    : (gi != 0) ? @"Only works for Vulkan / DX 11 & 12 (KosmicKrisp)."
+    : older ? @"The Vulkan driver of an older NivoVK. Newer options may do nothing with it."
+            : @"Choose an older driver if this game got worse after an update.";
   capRt.stringValue = (gi != 0)
     ? @"Only works for Vulkan / DX 11 & 12 (KosmicKrisp)."
     : @"Slows most games down. Games that require ray tracing won't start without it.";
@@ -540,12 +552,35 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   else if (sender == swRt) p[@"ray_tracing"] = @(swRt.state == NSControlStateValueOn);
   else if (sender == popGfx) p[@"gfx_backend"] = @[@"auto", @"d3dmetal", @"wined3d", @"mach9_kk"][(NSUInteger)popGfx.indexOfSelectedItem];
   else if (sender == popCompiler) p[@"shader_compiler"] = popCompiler.indexOfSelectedItem == 1 ? @"air" : @"msl";
+  else if (sender == popDriver) {
+    NSInteger i = popDriver.indexOfSelectedItem;
+    NSString *v = i > 0 ? nivoOlderDrivers()[(NSUInteger)i - 1][0] : nil;
+    if (v && !nivoOlderDriverIcd(v)) { [self getDriver:v for:p]; return; }
+    p[@"driver"] = v;
+  }
   else if (sender == popCpu) p[@"cpu_emu"] = popCpu.indexOfSelectedItem == 1 ? @"crossarch" : @"fex";
   else if (sender == tfArgs) p[@"extra_args"] = tfArgs.stringValue ?: @"";
   nivoSaveConfig(cfg);
   [self syncOptions];
   [self refreshTip];
   [self refreshState];
+}
+
+// Older drivers are downloaded when a game first uses them. The choice is saved once the driver is there.
+- (void)getDriver:(NSString *)version for:(NSMutableDictionary *)p {
+  gettingDriver = YES;
+  [self syncOptions];
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    NSString *msg = nil;
+    BOOL ok = nivoDownloadDriver(version, &msg);
+    dispatch_async(dispatch_get_main_queue(), ^{
+      self->gettingDriver = NO;
+      if (ok) { p[@"driver"] = version; nivoSaveConfig(self->cfg); }
+      [self syncOptions];
+      [self refreshState];
+      if (!ok) [self showError:msg title:@"The driver could not be downloaded" in:self->win];
+    });
+  });
 }
 
 - (void)controlTextDidEndEditing:(NSNotification *)n {
@@ -2569,6 +2604,9 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   // Compatibility
   popGfx = [self makePopup:@[@"Vulkan / DX 11 & 12", @"D3DMetal 4 (DX12)", @"Legacy (WineD3D)", @"Fallback (Stock Vulkan)"]];
   popCompiler = [self makePopup:@[@"Standard (MSL)", @"Fast (AIR)"]];
+  popDriver = [self makePopup:[@[[NSString stringWithFormat:@"Newest (%@)", kNivoVKVersion]] arrayByAddingObjectsFromArray:[nivoOlderDrivers() valueForKey:@"firstObject"]]];
+  popDriver.accessibilityLabel = @"Driver version";
+  capDriver = nuiCaption(@"");
   popCpu = [self makePopup:@[@"FEX", @"CrossArch"]];
   capGfx = nuiCaption(@"");
   capCompiler = nuiCaption(@"");
@@ -2582,6 +2620,7 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   gCompat = [self groupWithRows:@[
     [self rowTitle:@"Graphics" caption:capGfx control:popGfx],
     [self rowTitle:@"Shader compiler" caption:capCompiler control:popCompiler],
+    [self rowTitle:@"Driver version" caption:capDriver control:popDriver],
     [self rowTitle:@"Processor translation" caption:capCpu control:popCpu],
     [self rowTitle:@"Launch arguments" caption:nil control:nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 0, @[tfArgs, lbArgsNote])],
   ]];
