@@ -9,7 +9,7 @@ PHONE_LIBS = -framework Network -framework Security -framework CoreImage
 
 BUILD_DIR = build
 
-.PHONY: all clean install fgwarp-test mfx-hook-test ui-test known-test home-test drivers-test phone-test report-test
+.PHONY: all clean install fgwarp-test mfx-hook-test ui-test known-test home-test drivers-test phone-test report-test bottles-test
 
 all: $(BUILD_DIR)/nivovk $(BUILD_DIR)/nivovk-panel $(BUILD_DIR)/nivovk-translate $(BUILD_DIR)/libnivovk_d3dm_mako.dylib $(BUILD_DIR)/libnivovk_winemac.dylib $(BUILD_DIR)/libnivovk_winemetal.dylib $(BUILD_DIR)/libnivovk_loopback.dylib $(BUILD_DIR)/libnivovk_fsr4.dylib
 
@@ -117,6 +117,11 @@ mfx-hook-test: $(BUILD_DIR)/libnivovk_d3dm_mako.dylib $(BUILD_DIR)/libnivovk_fsr
 phone-test: | $(BUILD_DIR)
 	$(CC) -fobjc-arc -O1 -Wno-unused-function -mmacosx-version-min=15.0 $(LDFLAGS) $(PHONE_LIBS) -framework WebKit -o $(BUILD_DIR)/phone_test tests/phone_test.m
 	$(BUILD_DIR)/phone_test $(if $(OUT),"$(OUT)")
+
+# Bottles, in a folder of its own: make bottles-test [OUT=<folder for pictures>]
+bottles-test: | $(BUILD_DIR)
+	$(CC) -fobjc-arc -O1 -Wno-unused-function -mmacosx-version-min=15.0 $(LDFLAGS) -o $(BUILD_DIR)/bottles_test tests/bottles_test.m
+	$(BUILD_DIR)/bottles_test $(if $(OUT),"$(OUT)")
 
 # Checks that the window tests refuse the real NivoVK folder: make home-test
 home-test: | $(BUILD_DIR)

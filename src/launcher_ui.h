@@ -54,8 +54,9 @@ static NSString *nivoSteamArtPath(NSString *appid, NSString *name) {
   return nil;
 }
 
-static NSToolbarItemIdentifier const kTbSteam = @"steam", kTbPanel = @"panel", kTbStop = @"stop", kTbSupport = @"support", kTbSettings = @"settings";
+static NSToolbarItemIdentifier const kTbSteam = @"steam", kTbPanel = @"panel", kTbBottles = @"bottles", kTbStop = @"stop", kTbSupport = @"support", kTbSettings = @"settings";
 
+@class NivoBottlesWindow;
 @interface NivoLauncherApp : NSObject <NSApplicationDelegate, NSTableViewDataSource, NSTableViewDelegate,
                                        NSToolbarDelegate, NSTextFieldDelegate, NSMenuItemValidation, NSToolbarItemValidation> {
   NSWindow *win, *settingsWin;
@@ -137,6 +138,7 @@ static NSToolbarItemIdentifier const kTbSteam = @"steam", kTbPanel = @"panel", k
   NSUInteger gamesScan;
   BOOL askedScan;                    // a refresh the user asked for is running: automatic ones must not replace it
   NSTimer *stateTimer;
+  NivoBottlesWindow *bottlesWin;
 }
 @end
 
@@ -149,6 +151,10 @@ static NSToolbarItemIdentifier const kTbSteam = @"steam", kTbPanel = @"panel", k
 @end
 
 static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // offered at start. Wine Mono ("mono") is only in Settings: it comes by itself when needed
+
+@interface NivoLauncherApp (Bottles)
+- (void)onBottles:(id)sender;
+@end
 
 @implementation NivoLauncherApp
 
@@ -2409,6 +2415,7 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   nuiItem(m, @"Show Game in Finder", @selector(onShowGameFiles:), nil, 0, self);
   nuiItem(m, @"Remove from NivoVK…", @selector(onRemoveGame:), nil, 0, self);
   [m addItem:NSMenuItem.separatorItem];
+  nuiItem(m, @"Bottles…", @selector(onBottles:), @"b", cmd, self);
   nuiItem(m, @"Open Control Panel", @selector(onOpenPanel:), @"p", cmd | opt, self);
   nuiItem(m, @"Open Steam", @selector(onLaunchSteam:), @"s", cmd | opt, self);
   [m addItem:NSMenuItem.separatorItem];
@@ -2448,7 +2455,7 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
 - (NSArray *)toolbarDefaultItemIdentifiers:(NSToolbar *)t {
   (void)t;
   return @[NSToolbarFlexibleSpaceItemIdentifier, NSToolbarToggleSidebarItemIdentifier, NSToolbarSidebarTrackingSeparatorItemIdentifier,
-           NSToolbarFlexibleSpaceItemIdentifier, kTbSteam, kTbPanel, kTbSettings, kTbStop, kTbSupport];
+           NSToolbarFlexibleSpaceItemIdentifier, kTbSteam, kTbPanel, kTbBottles, kTbSettings, kTbStop, kTbSupport];
 }
 - (NSArray *)toolbarAllowedItemIdentifiers:(NSToolbar *)t { return [self toolbarDefaultItemIdentifiers:t]; }
 
@@ -2465,6 +2472,11 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
     i.label = i.title = @"Control Panel";
     i.toolTip = @"Open the control panel for upscaling, frame generation and colour";
     i.action = @selector(onOpenPanel:);
+  } else if ([k isEqualToString:kTbBottles]) {
+    i.label = @"Bottles";
+    i.image = nuiSymbol(@"waterbottle", @"Bottles");
+    i.toolTip = @"Bottles: separate Windows folders, each with its own stores and games";
+    i.action = @selector(onBottles:);
   } else if ([k isEqualToString:kTbSettings]) {
     i.label = @"Settings";
     i.image = nuiSymbol(@"gearshape", @"Settings");
@@ -2857,3 +2869,5 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
 }
 
 @end
+
+#include "bottles_ui.h"

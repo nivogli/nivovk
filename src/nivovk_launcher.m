@@ -186,10 +186,20 @@ static NSString *nivoLutsDir(void) {
   return [nivoSupportDir() stringByAppendingPathComponent:@"luts"];
 }
 
+typedef BOOL (^NivoProcMatch)(NSString *exe);
+static pid_t nivoFindWineProc(NSString *prefix, NivoProcMatch match, NSDictionary * __autoreleasing *outEnv);
+static NSString *nivoAddCustomGame(NSMutableDictionary *cfg, NSString *name, NSString *exe);
+static NSMutableDictionary *nivoGameProfile(NSMutableDictionary *cfg, NSString *appid);
+static NSMutableDictionary *nivoLoadConfig(void);
+static NSString *nivoFindWine(void);
+static int nivoRunTask(NSString *exe, NSArray<NSString *> *args, NSDictionary *env, NSString *cwd);
+static NSString *nivoPrefixDir(void);
+#include "bottles.h"
+
 static NSString *nivoPrefixDir(void) {
   const char *env = getenv("NIVOVK_PREFIX");
   if (env && env[0]) return @(env);
-  return [nivoSupportDir() stringByAppendingPathComponent:@"prefix"];
+  return nivoBottleDir(nivoActiveBottle()) ?: nivoMainBottleDir();
 }
 
 // Installed data: <prefix>/share/nivovk next to <prefix>/bin/nivovk (Homebrew or `make install`).
@@ -2342,6 +2352,8 @@ static NSArray<NSDictionary *> *nivoScanLocalGames(void) {
     NSString *appid = g[@"appid"], *name = g[@"name"], *exe = g[@"exe"];
     if (![appid isKindOfClass:NSString.class] || ![name isKindOfClass:NSString.class] || ![exe isKindOfClass:NSString.class]) continue;
     if (!nivoIsLocalId(appid) || !name.length || !exe.length || [ids containsObject:appid]) continue;
+    NSString *in = nivoBottleOfFile(exe);
+    if (in && ![in isEqual:nivoActiveBottle()]) continue;   // comes back with its bottle
     [ids addObject:appid];
     [exes addObject:exe.lowercaseString];
     NSString *dir = exe.stringByDeletingLastPathComponent;
@@ -2688,7 +2700,11 @@ static BOOL nivoLaunchPanel(BOOL show) {
 static BOOL nivoStopPrefix(NSString *wine);
 static pid_t nivoFindPrefixProc(BOOL (^match)(NSString *exe), NSDictionary * __autoreleasing *outEnv);
 
-static NSString *nivoRetinaStamp(void) { return [nivoSupportDir() stringByAppendingPathComponent:@"active_retina"]; }
+// Every bottle has its own registry, so its own note too. The first one's stays where 0.5.0 looks for it.
+static NSString *nivoRetinaStamp(void) {
+  return [nivoActiveBottle() isEqual:kMainBottle] ? [nivoSupportDir() stringByAppendingPathComponent:@"active_retina"]
+                                                  : [nivoPrefixDir() stringByAppendingPathComponent:@".nivovk-retina"];
+}
 
 // Wine reads the screen's size once, when its first program starts, and all programs share it. With another setting
 // than that one a game would fill a quarter of the screen, so everything in the prefix has to end first.
@@ -2842,7 +2858,6 @@ static BOOL nivoProcInfo(pid_t pid, NSString * __autoreleasing *outExe, NSDictio
   return YES;
 }
 
-typedef BOOL (^NivoProcMatch)(NSString *exe);
 
 // First process in the NivoVK prefix whose Windows program path matches; its environment in outEnv.
 static pid_t nivoFindWineProc(NSString *prefix, NivoProcMatch match, NSDictionary * __autoreleasing *outEnv) {
