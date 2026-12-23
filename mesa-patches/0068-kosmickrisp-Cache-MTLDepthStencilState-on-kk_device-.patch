@@ -1,0 +1,629 @@
+From b324ad67f80f80321e3eacf9044b2a11b3ec92a9 Mon Sep 17 00:00:00 2001
+From: nivogli <224451320+nivogli@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 16:39:40 +0300
+Subject: [PATCH 068/144] kosmickrisp: Cache MTLDepthStencilState on kk_device
+ and narrow DS shader key
+
+In Metal, MTLRenderPipelineState does not depend on MTLDepthStencilState.
+Previously, kk_shader compiled and owned a static ds_handle and hashed
+the entire vk_depth_stencil_state in kk_fs_key, causing pipelines that
+differ only in depth/stencil state to miss the shader/pipeline cache and
+re-run SPIR-V -> NIR -> AIR and MTLRenderPipelineState compilation.
+
+Move MTLDepthStencilState creation into a deduplicated hash table cache
+on kk_device (also eliminating per-draw Metal state allocations on
+dynamic depth/stencil paths), remove ds_handle and DS fields from
+kk_shader_info, and replace full key->ds in kk_fs_key with the single
+1-bit ds_writes_depth_or_stencil condition actually read by NIR lowering
+(kk_fs_needs_forced_depth_write).
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/vulkan/kk_cmd_buffer.c |  11 +-
+ src/kosmickrisp/vulkan/kk_cmd_buffer.h |   9 +-
+ src/kosmickrisp/vulkan/kk_cmd_draw.c   |  28 ++--
+ src/kosmickrisp/vulkan/kk_cmd_meta.c   |   8 --
+ src/kosmickrisp/vulkan/kk_device.c     |  46 +++++++
+ src/kosmickrisp/vulkan/kk_device.h     |  24 ++++
+ src/kosmickrisp/vulkan/kk_shader.c     | 174 ++++++++++++++-----------
+ src/kosmickrisp/vulkan/kk_shader.h     |  13 --
+ 8 files changed, 188 insertions(+), 125 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index 098449e2de8..16f633786b4 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -48,7 +48,7 @@ kk_cmd_release_resources(struct kk_device *dev, struct kk_cmd_buffer *cmd)
+ {
+    struct kk_cmd_pool *pool = kk_cmd_buffer_pool(cmd);
+ 
+-   kk_cmd_release_dynamic_ds_state(cmd);
++   cmd->state.gfx.depth_stencil_state = NULL;
+    kk_descriptor_state_fini(cmd, &cmd->state.gfx.descriptors);
+    kk_descriptor_state_fini(cmd, &cmd->state.cs.descriptors);
+ 
+@@ -1108,15 +1108,6 @@ kk_CmdPushConstants2KHR(VkCommandBuffer commandBuffer,
+       kk_push_constants(cmd, &cmd->state.cs.descriptors, pPushConstantsInfo);
+ }
+ 
+-void
+-kk_cmd_release_dynamic_ds_state(struct kk_cmd_buffer *cmd)
+-{
+-   if (cmd->state.gfx.is_depth_stencil_dynamic &&
+-       cmd->state.gfx.depth_stencil_state)
+-      mtl_release(cmd->state.gfx.depth_stencil_state);
+-   cmd->state.gfx.depth_stencil_state = NULL;
+-}
+-
+ static VkResult
+ kk_cmd_buffer_alloc_bo(struct kk_cmd_buffer *cmd, struct kk_cmd_bo **bo_out)
+ {
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+index 5a571ce4525..4cb5f757bc6 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -181,7 +181,6 @@ struct kk_graphics_state {
+    mtl_depth_stencil_state *depth_stencil_state;
+    bool fs_stats_bound;
+    mtl_render_pass_descriptor *render_pass_descriptor;
+-   bool is_depth_stencil_dynamic;
+    bool is_cull_front_and_back;
+    bool need_to_start_render_pass;
+ 
+@@ -515,12 +514,10 @@ kk_cmd_buffer_dirty_all_gfx(struct kk_cmd_buffer *cmd)
+       cmd->uses_heap = false;
+ }
+ 
+-void kk_cmd_release_dynamic_ds_state(struct kk_cmd_buffer *cmd);
+-
+ mtl_depth_stencil_state *
+-kk_compile_depth_stencil_state(struct kk_device *device,
+-                               const struct vk_depth_stencil_state *ds,
+-                               bool has_depth, bool has_stencil);
++kk_get_depth_stencil_state(struct kk_device *device,
++                           const struct vk_depth_stencil_state *ds,
++                           bool has_depth, bool has_stencil);
+ 
+ void kk_meta_resolve_rendering(struct kk_cmd_buffer *cmd,
+                                const VkRenderingInfo *pRenderingInfo);
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index ed32a2baa0b..b34ffed592b 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -1108,20 +1108,24 @@ kk_flush_pipeline(struct kk_cmd_buffer *cmd)
+    struct kk_graphics_state *gfx = &cmd->state.gfx;
+    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+ 
+-   /* Depth/stencil state may be dynamic, handle it as part of the pipeline. */
+-   if (cmd->state.gfx.is_depth_stencil_dynamic &&
+-       (IS_DIRTY(DS_DEPTH_TEST_ENABLE) | IS_DIRTY(DS_DEPTH_WRITE_ENABLE) |
+-        IS_DIRTY(DS_DEPTH_COMPARE_OP) | IS_DIRTY(DS_STENCIL_TEST_ENABLE) |
+-        IS_DIRTY(DS_STENCIL_OP) | IS_DIRTY(DS_STENCIL_COMPARE_MASK) |
+-        IS_DIRTY(DS_STENCIL_WRITE_MASK))) {
+-      kk_cmd_release_dynamic_ds_state(cmd);
+-
++   /* Depth/stencil state is cached on kk_device independently of kk_shader. */
++   bool ds_bound = false;
++   if (gfx->depth_stencil_state == NULL || IS_DIRTY(RP_ATTACHMENTS) ||
++       IS_DIRTY(DS_DEPTH_TEST_ENABLE) || IS_DIRTY(DS_DEPTH_WRITE_ENABLE) ||
++       IS_DIRTY(DS_DEPTH_COMPARE_OP) || IS_DIRTY(DS_STENCIL_TEST_ENABLE) ||
++       IS_DIRTY(DS_STENCIL_OP) || IS_DIRTY(DS_STENCIL_COMPARE_MASK) ||
++       IS_DIRTY(DS_STENCIL_WRITE_MASK)) {
+       bool has_depth = dyn->rp.attachments & MESA_VK_RP_ATTACHMENT_DEPTH_BIT;
+       bool has_stencil =
+          dyn->rp.attachments & MESA_VK_RP_ATTACHMENT_STENCIL_BIT;
+-      gfx->depth_stencil_state = kk_compile_depth_stencil_state(
+-         device, &dyn->ds, has_depth, has_stencil);
+-      mtl_set_depth_stencil_state(enc, gfx->depth_stencil_state);
++      gfx->depth_stencil_state =
++         kk_get_depth_stencil_state(device, &dyn->ds, has_depth, has_stencil);
++      if (gfx->depth_stencil_state) {
++         mtl_set_depth_stencil_state(enc, gfx->depth_stencil_state);
++         ds_bound = true;
++      } else {
++         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
++      }
+    }
+ 
+    bool fs_stats = kk_stats_fs_counter(cmd) != 0u;
+@@ -1139,7 +1143,7 @@ kk_flush_pipeline(struct kk_cmd_buffer *cmd)
+       }
+       mtl_render_set_pipeline_state(enc, render);
+       gfx->fs_stats_bound = fs_stats;
+-      if (gfx->depth_stencil_state)
++      if (!ds_bound && gfx->depth_stencil_state)
+          mtl_set_depth_stencil_state(enc, gfx->depth_stencil_state);
+    }
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_meta.c b/src/kosmickrisp/vulkan/kk_cmd_meta.c
+index b20eb5393d3..c393b920465 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_meta.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_meta.c
+@@ -77,7 +77,6 @@ struct kk_meta_save {
+             mtl_render_pipeline_state *ps;
+             mtl_depth_stencil_state *ds;
+             enum mtl_visibility_result_mode occlusion;
+-            bool is_ds_dynamic;
+          } gfx;
+       };
+    } pipeline;
+@@ -108,10 +107,7 @@ kk_meta_begin(struct kk_cmd_buffer *cmd, struct kk_meta_save *save,
+ 
+       save->pipeline.gfx.ds = cmd->state.gfx.depth_stencil_state;
+       save->pipeline.gfx.occlusion = cmd->state.gfx.occlusion.mode;
+-      save->pipeline.gfx.is_ds_dynamic =
+-         cmd->state.gfx.is_depth_stencil_dynamic;
+ 
+-      cmd->state.gfx.is_depth_stencil_dynamic = false;
+       cmd->state.gfx.depth_stencil_state = NULL;
+       cmd->state.gfx.occlusion.mode = MTL_VISIBILITY_RESULT_MODE_DISABLED;
+       cmd->state.gfx.dirty |= KK_DIRTY_OCCLUSION;
+@@ -183,11 +179,7 @@ kk_meta_end(struct kk_cmd_buffer *cmd, struct kk_meta_save *save,
+       }
+       cmd->state.dirty_shaders |= BITFIELD_MASK(MESA_SHADER_COMPUTE);
+ 
+-      if (cmd->state.gfx.is_depth_stencil_dynamic)
+-         mtl_release(cmd->state.gfx.depth_stencil_state);
+       cmd->state.gfx.depth_stencil_state = save->pipeline.gfx.ds;
+-      cmd->state.gfx.is_depth_stencil_dynamic =
+-         save->pipeline.gfx.is_ds_dynamic;
+ 
+       cmd->state.gfx.vb.addr_range[0] = save->vb0;
+       cmd->state.gfx.dirty |= KK_DIRTY_VB;
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index e0f68e6187f..aa4f0cb9900 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -121,6 +121,46 @@ kk_release_compiler(struct kk_device *dev)
+    simple_mtx_unlock(&compilers_ht_lock);
+ }
+ 
++static uint32_t
++kk_ds_key_hash(const void *key)
++{
++   return _mesa_hash_data(key, sizeof(struct kk_ds_state_key));
++}
++
++static bool
++kk_ds_key_equal(const void *a, const void *b)
++{
++   return memcmp(a, b, sizeof(struct kk_ds_state_key)) == 0;
++}
++
++static VkResult
++kk_init_ds_cache(struct kk_device *dev)
++{
++   simple_mtx_init(&dev->ds_cache.lock, mtx_plain);
++   dev->ds_cache.ht =
++      _mesa_hash_table_create(NULL, kk_ds_key_hash, kk_ds_key_equal);
++   if (!dev->ds_cache.ht) {
++      simple_mtx_destroy(&dev->ds_cache.lock);
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   }
++   return VK_SUCCESS;
++}
++
++static void
++kk_destroy_ds_cache(struct kk_device *dev)
++{
++   if (!dev->ds_cache.ht)
++      return;
++
++   hash_table_foreach(dev->ds_cache.ht, entry) {
++      mtl_release((mtl_depth_stencil_state *)entry->data);
++      free((void *)entry->key);
++   }
++   _mesa_hash_table_destroy(dev->ds_cache.ht, NULL);
++   dev->ds_cache.ht = NULL;
++   simple_mtx_destroy(&dev->ds_cache.lock);
++}
++
+ DERIVE_HASH_TABLE(mtl_sampler_packed);
+ 
+ static VkResult
+@@ -575,6 +615,10 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+    if (result != VK_SUCCESS)
+       goto fail_query_table;
+ 
++   result = kk_init_ds_cache(dev);
++   if (result != VK_SUCCESS)
++      goto fail_sampler_heap;
++
+    if (dev->vk.enabled_features.sparseResidencyBuffer) {
+       uint64_t header_B = KK_SPARSE_RESIDENCY_HEADER_SIZE;
+       uint64_t size_B =
+@@ -653,6 +697,7 @@ fail_atomic64:
+ fail_sparse_residency:
+    kk_device_finish_sparse_residency(dev);
+ fail_sampler_heap:
++   kk_destroy_ds_cache(dev);
+    kk_destroy_sampler_heap(dev, &dev->samplers);
+ fail_query_table:
+    kk_query_table_finish(dev, &dev->occlusion_queries);
+@@ -707,6 +752,7 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+    kk_device_finish_meta(dev);
+    kk_device_finish_lib(dev);
+    kk_query_table_finish(dev, &dev->occlusion_queries);
++   kk_destroy_ds_cache(dev);
+    kk_destroy_sampler_heap(dev, &dev->samplers);
+    kk_device_finish_null_textures(dev);
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+index 1746901a050..600d292e272 100644
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -79,6 +79,29 @@ struct kk_sampler_heap {
+    struct hash_table *ht;
+ };
+ 
++struct kk_ds_stencil_key {
++   uint8_t depth_fail;
++   uint8_t fail;
++   uint8_t pass;
++   uint8_t compare;
++   uint8_t compare_mask;
++   uint8_t write_mask;
++};
++
++struct kk_ds_state_key {
++   uint8_t depth_compare_op;
++   uint8_t has_depth_write;
++   uint8_t has_stencil_test;
++   uint8_t pad;
++   struct kk_ds_stencil_key stencil_front;
++   struct kk_ds_stencil_key stencil_back;
++};
++
++struct kk_ds_cache {
++   simple_mtx_t lock;
++   struct hash_table *ht;
++};
++
+ struct kk_precompiled_cache {
+    struct kk_precompiled_shader shaders[LIBKK_NUM_PROGRAMS];
+ };
+@@ -94,6 +117,7 @@ struct kk_device {
+    struct vk_device_dispatch_table exposed_dispatch_table;
+ 
+    struct kk_sampler_heap samplers;
++   struct kk_ds_cache ds_cache;
+    struct kk_query_table occlusion_queries;
+ 
+    /* The Metal counter heaps that the timestamp queries of every pool of the
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index 1f9b353b014..7b10193f83f 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -167,7 +167,6 @@ kk_populate_vs_key(struct kk_vs_key *key,
+ struct kk_fs_key {
+    VkFormat color_formats[MESA_VK_MAX_COLOR_ATTACHMENTS];
+    struct vk_color_blend_state color_blend;
+-   struct vk_depth_stencil_state ds;
+    uint32_t rasterization_samples;
+    uint16_t static_sample_mask;
+    bool sample_shading_enable;
+@@ -179,7 +178,7 @@ struct kk_fs_key {
+    bool line_stipple;
+    /* Whether the state copied above was there: none isn't the same as zero */
+    bool has_cb;
+-   bool has_ds;
++   bool ds_writes_depth_or_stencil;
+    bool has_ms;
+    /* Depth clipping and clamping can both be on, the shader clamps then */
+    bool depth_clip_clamp;
+@@ -203,9 +202,6 @@ kk_populate_fs_key(struct kk_fs_key *key,
+    memcpy(key->color_formats, state->rp->color_attachment_formats,
+           sizeof(key->color_formats));
+ 
+-   if (has_static_depth_stencil_state(state))
+-      key->ds = *(state->ds);
+-
+    /* Blend state gets [de]serialized, so we need to hash it */
+    if (state->cb)
+       key->color_blend = *(state->cb);
+@@ -232,11 +228,31 @@ kk_populate_fs_key(struct kk_fs_key *key,
+    key->dynamic_input_attachment_map =
+       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_INPUT_ATTACHMENT_MAP);
+ 
++   /* Only this 1-bit DS condition affects NIR/AIR (kk_fs_needs_forced_depth_write);
++    * MTLDepthStencilState itself is cached on kk_device independently of kk_shader. */
++   const bool has_depth_ia =
++      key->has_depth && key->depth_input_att != MESA_VK_ATTACHMENT_NO_INDEX;
++   const bool has_stencil_ia =
++      key->has_stencil && key->stencil_input_att != MESA_VK_ATTACHMENT_NO_INDEX;
++   if (has_depth_ia || has_stencil_ia) {
++      if (has_static_depth_stencil_state(state)) {
++         const struct vk_depth_stencil_state *ds = state->ds;
++         const bool writes_depth =
++            has_depth_ia && ds->depth.test_enable && ds->depth.write_enable;
++         const bool writes_stencil =
++            has_stencil_ia && ds->stencil.test_enable &&
++            ds->stencil.write_enable &&
++            (ds->stencil.front.write_mask | ds->stencil.back.write_mask);
++         key->ds_writes_depth_or_stencil = writes_depth || writes_stencil;
++      } else {
++         key->ds_writes_depth_or_stencil = true;
++      }
++   }
++
+    /* Discards in the shader, see kk_nir_lower_line_stipple */
+    key->line_stipple = state->rs && state->rs->line.stipple.enable;
+ 
+    key->has_cb = state->cb != NULL;
+-   key->has_ds = has_static_depth_stencil_state(state);
+    key->has_ms = state->ms != NULL;
+    key->depth_clip_clamp = kk_is_possible_both_depth_clip_clamp(state, true);
+ 
+@@ -300,9 +316,9 @@ kk_hash_graphics_state(struct vk_physical_device *device,
+       _mesa_blake3_update(&blake3_ctx, &key, sizeof(key));
+    }
+ 
+-   /* Not only with a fragment shader: the vertex shader keeps the formats,
+-    * depth/stencil state and sample count of the pipeline, and a pipeline
+-    * without a fragment shader gets an empty one made from this state. */
++   /* Not only with a fragment shader: the vertex shader keeps the formats
++    * and sample count of the pipeline, and a pipeline without a fragment
++    * shader gets an empty one made from this state. */
+    if (stages & VK_SHADER_STAGE_ALL_GRAPHICS) {
+       struct kk_fs_key key;
+       kk_populate_fs_key(&key, state);
+@@ -1524,10 +1540,7 @@ kk_shader_destroy(struct vk_device *vk_dev, struct kk_shader *shader,
+       if (pipe->gfx.render_stats)
+          mtl_release(pipe->gfx.render_stats);
+       pipe->gfx.render_stats = NULL;
+-      if (pipe->gfx.ds_handle)
+-         mtl_release(pipe->gfx.ds_handle);
+       pipe->gfx.render = NULL;
+-      pipe->gfx.ds_handle = NULL;
+ 
+       if (pipe->gfx.gs_count)
+          mtl_release(pipe->gfx.gs_count);
+@@ -2626,46 +2639,47 @@ kk_shader_get_cs_pipeline(struct kk_device *dev, struct kk_shader *shader)
+    return shader->pipeline.cs;
+ }
+ static mtl_depth_stencil_state *
+-kk_compile_ds_state(struct kk_device *device, struct kk_shader_info *info)
++kk_compile_ds_state_from_key(struct kk_device *device,
++                             const struct kk_ds_state_key *key)
+ {
+    mtl_stencil_descriptor *front = NULL;
+    mtl_stencil_descriptor *back = NULL;
+    mtl_depth_stencil_descriptor *descriptor =
+       mtl_new_depth_stencil_descriptor();
+    mtl_depth_stencil_descriptor_set_depth_write_enabled(
+-      descriptor, info->vs.has_depth_write);
++      descriptor, key->has_depth_write);
+    mtl_depth_stencil_descriptor_set_depth_compare_function(
+-      descriptor, info->vs.depth_compare_op);
++      descriptor, key->depth_compare_op);
+ 
+-   if (info->vs.has_stencil_test) {
++   if (key->has_stencil_test) {
+       back = mtl_new_stencil_descriptor();
+       mtl_stencil_descriptor_set_depth_failure_operation(
+-         back, info->vs.stencil_back.depth_fail);
++         back, key->stencil_back.depth_fail);
+       mtl_stencil_descriptor_set_stencil_failure_operation(
+-         back, info->vs.stencil_back.fail);
++         back, key->stencil_back.fail);
+       mtl_stencil_descriptor_set_depth_stencil_pass_operation(
+-         back, info->vs.stencil_back.pass);
++         back, key->stencil_back.pass);
+       mtl_stencil_descriptor_set_stencil_compare_function(
+-         back, info->vs.stencil_back.compare);
++         back, key->stencil_back.compare);
+       mtl_stencil_descriptor_set_read_mask(back,
+-                                           info->vs.stencil_back.compare_mask);
++                                           key->stencil_back.compare_mask);
+       mtl_stencil_descriptor_set_write_mask(back,
+-                                            info->vs.stencil_back.write_mask);
++                                            key->stencil_back.write_mask);
+       mtl_depth_stencil_descriptor_set_back_face_stencil(descriptor, back);
+ 
+       front = mtl_new_stencil_descriptor();
+       mtl_stencil_descriptor_set_depth_failure_operation(
+-         front, info->vs.stencil_front.depth_fail);
++         front, key->stencil_front.depth_fail);
+       mtl_stencil_descriptor_set_stencil_failure_operation(
+-         front, info->vs.stencil_front.fail);
++         front, key->stencil_front.fail);
+       mtl_stencil_descriptor_set_depth_stencil_pass_operation(
+-         front, info->vs.stencil_front.pass);
++         front, key->stencil_front.pass);
+       mtl_stencil_descriptor_set_stencil_compare_function(
+-         front, info->vs.stencil_front.compare);
++         front, key->stencil_front.compare);
+       mtl_stencil_descriptor_set_read_mask(front,
+-                                           info->vs.stencil_front.compare_mask);
++                                           key->stencil_front.compare_mask);
+       mtl_stencil_descriptor_set_write_mask(front,
+-                                            info->vs.stencil_front.write_mask);
++                                            key->stencil_front.write_mask);
+       mtl_depth_stencil_descriptor_set_front_face_stencil(descriptor, front);
+    }
+ 
+@@ -2682,45 +2696,74 @@ kk_compile_ds_state(struct kk_device *device, struct kk_shader_info *info)
+ }
+ 
+ static void
+-kk_gather_ds_info(const struct vk_depth_stencil_state *ds, bool has_depth,
+-                  bool has_stencil, struct kk_shader_info *info)
++kk_populate_ds_state_key(const struct vk_depth_stencil_state *ds,
++                         bool has_depth, bool has_stencil,
++                         struct kk_ds_state_key *key)
+ {
++   memset(key, 0, sizeof(*key));
++
+    /* Depth */
+    if (has_depth && ds->depth.test_enable) {
+-      info->vs.has_depth_write = ds->depth.write_enable;
+-      info->vs.depth_compare_op = ds->depth.compare_op;
++      key->has_depth_write = ds->depth.write_enable;
++      key->depth_compare_op = ds->depth.compare_op;
+    } else {
+-      info->vs.has_depth_write = false;
+-      info->vs.depth_compare_op = VK_COMPARE_OP_ALWAYS;
++      key->has_depth_write = false;
++      key->depth_compare_op = VK_COMPARE_OP_ALWAYS;
+    }
+ 
+    /* Stencil */
+-   info->vs.has_stencil_test = has_stencil && ds->stencil.test_enable;
+-   if (info->vs.has_stencil_test) {
+-      info->vs.stencil_back.depth_fail = ds->stencil.back.op.depth_fail;
+-      info->vs.stencil_back.fail = ds->stencil.back.op.fail;
+-      info->vs.stencil_back.pass = ds->stencil.back.op.pass;
+-      info->vs.stencil_back.compare = ds->stencil.back.op.compare;
+-      info->vs.stencil_back.compare_mask = ds->stencil.back.compare_mask;
+-      info->vs.stencil_back.write_mask = ds->stencil.back.write_mask;
+-
+-      info->vs.stencil_front.depth_fail = ds->stencil.front.op.depth_fail;
+-      info->vs.stencil_front.fail = ds->stencil.front.op.fail;
+-      info->vs.stencil_front.pass = ds->stencil.front.op.pass;
+-      info->vs.stencil_front.compare = ds->stencil.front.op.compare;
+-      info->vs.stencil_front.compare_mask = ds->stencil.front.compare_mask;
+-      info->vs.stencil_front.write_mask = ds->stencil.front.write_mask;
++   key->has_stencil_test = has_stencil && ds->stencil.test_enable;
++   if (key->has_stencil_test) {
++      key->stencil_back.depth_fail = ds->stencil.back.op.depth_fail;
++      key->stencil_back.fail = ds->stencil.back.op.fail;
++      key->stencil_back.pass = ds->stencil.back.op.pass;
++      key->stencil_back.compare = ds->stencil.back.op.compare;
++      key->stencil_back.compare_mask = ds->stencil.back.compare_mask;
++      key->stencil_back.write_mask = ds->stencil.back.write_mask;
++
++      key->stencil_front.depth_fail = ds->stencil.front.op.depth_fail;
++      key->stencil_front.fail = ds->stencil.front.op.fail;
++      key->stencil_front.pass = ds->stencil.front.op.pass;
++      key->stencil_front.compare = ds->stencil.front.op.compare;
++      key->stencil_front.compare_mask = ds->stencil.front.compare_mask;
++      key->stencil_front.write_mask = ds->stencil.front.write_mask;
+    }
+ }
+ 
+ mtl_depth_stencil_state *
+-kk_compile_depth_stencil_state(struct kk_device *device,
+-                               const struct vk_depth_stencil_state *ds,
+-                               bool has_depth, bool has_stencil)
++kk_get_depth_stencil_state(struct kk_device *device,
++                           const struct vk_depth_stencil_state *ds,
++                           bool has_depth, bool has_stencil)
+ {
+-   struct kk_shader_info info = {};
+-   kk_gather_ds_info(ds, has_depth, has_stencil, &info);
+-   return kk_compile_ds_state(device, &info);
++   struct kk_ds_state_key key;
++   kk_populate_ds_state_key(ds, has_depth, has_stencil, &key);
++
++   simple_mtx_lock(&device->ds_cache.lock);
++   struct hash_entry *entry =
++      _mesa_hash_table_search(device->ds_cache.ht, &key);
++   if (entry) {
++      mtl_depth_stencil_state *state = (mtl_depth_stencil_state *)entry->data;
++      simple_mtx_unlock(&device->ds_cache.lock);
++      return state;
++   }
++
++   mtl_depth_stencil_state *state = kk_compile_ds_state_from_key(device, &key);
++   if (state) {
++      struct kk_ds_state_key *stored_key = malloc(sizeof(*stored_key));
++      if (!stored_key) {
++         mtl_release(state);
++         state = NULL;
++      } else {
++         *stored_key = key;
++         if (!_mesa_hash_table_insert(device->ds_cache.ht, stored_key, state)) {
++            free(stored_key);
++            mtl_release(state);
++            state = NULL;
++         }
++      }
++   }
++   simple_mtx_unlock(&device->ds_cache.lock);
++   return state;
+ }
+ 
+ /* Only the vertex shader of a pipeline compiles its stages again, for the
+@@ -2776,10 +2819,6 @@ gather_graphics_pipeline_create_info(
+       info->vs.view_mask = state->mv->view_mask;
+    }
+ 
+-   info->vs.has_ds = has_static_depth_stencil_state(state);
+-   if (info->vs.has_ds)
+-      kk_gather_ds_info(state->ds, has_depth, has_stencil, info);
+-
+    info->vs.has_ms = state->ms != NULL;
+    info->vs.sample_count = 1u;
+    if (info->vs.has_ms) {
+@@ -3108,10 +3147,6 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs,
+       }
+    }
+ 
+-   if (vs->info.vs.has_ds) {
+-      pipe->gfx.ds_handle = kk_compile_ds_state(device, &vs->info);
+-   }
+-
+    /* Only draws without a tessellation or geometry stage run from indirect
+     * command buffers */
+    pipe->gfx.render_icb = !(vs->info.vs.additional_stages_bits &
+@@ -4105,19 +4140,6 @@ kk_cmd_bind_graphics_shader(struct kk_cmd_buffer *cmd,
+    if (stage != MESA_SHADER_VERTEX)
+       return;
+ 
+-   bool requires_dynamic_depth_stencil = shader->pipeline.gfx.ds_handle == NULL;
+-   if (cmd->state.gfx.is_depth_stencil_dynamic) {
+-      /* If we are switching from dynamic to static, we need to clean up
+-       * temporary state. Otherwise, leave the existing dynamic state
+-       * untouched.
+-       */
+-      if (!requires_dynamic_depth_stencil) {
+-         mtl_release(cmd->state.gfx.depth_stencil_state);
+-         cmd->state.gfx.depth_stencil_state = shader->pipeline.gfx.ds_handle;
+-      }
+-   } else
+-      cmd->state.gfx.depth_stencil_state = shader->pipeline.gfx.ds_handle;
+-   cmd->state.gfx.is_depth_stencil_dynamic = requires_dynamic_depth_stencil;
+    cmd->state.gfx.dirty |= KK_DIRTY_VB;
+ 
+    cmd->state.gfx.pipeline_sample_count = shader->info.vs.sample_count;
+diff --git a/src/kosmickrisp/vulkan/kk_shader.h b/src/kosmickrisp/vulkan/kk_shader.h
+index 75aee61ce85..756f618021a 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.h
++++ b/src/kosmickrisp/vulkan/kk_shader.h
+@@ -82,15 +82,6 @@ struct kk_shader_info {
+          enum mtl_pixel_format d_format;
+          enum mtl_pixel_format s_format;
+          uint32_t view_mask;
+-         VkCompareOp depth_compare_op;
+-         struct {
+-            uint8_t depth_fail;
+-            uint8_t fail;
+-            uint8_t pass;
+-            uint8_t compare;
+-            uint8_t compare_mask;
+-            uint8_t write_mask;
+-         } stencil_front, stencil_back;
+          uint8_t color_attachment_count;
+          bool has_ms;
+          /* Metal does alpha to coverage, alpha to one and the blending of
+@@ -100,9 +91,6 @@ struct kk_shader_info {
+          struct mtl_color_attachment_blend rt0_blend;
+          /* Reads struct kk_raster_data */
+          bool raster_data;
+-         bool has_ds;
+-         bool has_depth_write;
+-         bool has_stencil_test;
+ 
+          struct poly_gs_info gs;
+          /* The GS is the driver's: the transform feedback passthrough or the
+@@ -147,7 +135,6 @@ struct kk_pipeline_handles {
+          mtl_compute_pipeline_state *pre_render[4];
+          mtl_compute_pipeline_state *gs_count;
+          mtl_compute_pipeline_state *gs_pre;
+-         mtl_depth_stencil_state *ds_handle;
+          uint32_t pre_render_count;
+          /* render supports indirect command buffers */
+          bool render_icb;
+-- 
+2.52.0
+

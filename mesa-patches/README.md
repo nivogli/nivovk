@@ -1,6 +1,6 @@
 # KosmicKrisp patches for NivoVK
 
-These 63 patches are the source of the KosmicKrisp Vulkan driver that ships in the NivoVK
+These 144 patches are the source of the KosmicKrisp Vulkan driver that ships in the NivoVK
 runtime (`share/nivovk/runtime/kk/lib/libvulkan_kosmickrisp.dylib`). They go on top of
 `athei/mesa` (`macos-patched`), which adds D3D12/`vkd3d-proton` support (sparse resources,
 64-bit atomics, custom border colors, device-generated commands, transform feedback) and
@@ -10,11 +10,11 @@ macOS 27 fixes on top of upstream Mesa:
 |---|---|
 | Mesa base commit | `9931d345cf3` (`athei/mesa@macos-patched`) |
 | Build recipe | `bin/build-mesa.sh` from [Mach9](https://github.com/allquixotic/mach9), tag `arm64-11.20-4` |
-| NivoVK runtime | 0.4.5 (`runtime/kk/BUILD-INFO.txt` names the commit and driver SHA-256) |
+| NivoVK runtime | 0.5.1 (`runtime/kk/BUILD-INFO.txt` names the commit and driver SHA-256) |
 
-`BUILD-INFO.txt` in runtime 0.4.5 names our local commit `026455047e5`. Applying these 63 patches
-to the base commit gives exactly that commit's code. (Patches 0001-0043 alone give runtime 0.4.0's
-commit `d13024c774d`.)
+`BUILD-INFO.txt` in runtime 0.5.1 names our local commit `4196463559f`. Applying these 144 patches
+to the base commit gives exactly that commit's code. Patches 0001-0043 alone give runtime 0.4.0's
+driver, 0001-0063 runtime 0.4.5's (`026455047e5`) and 0001-0064 runtime 0.5.0's.
 
 ## Apply
 
@@ -60,6 +60,25 @@ checkout.
   8 bytes a pixel. 0054 and 0058 are test switches (`MESA_KK_FG_PROBE`, `MESA_KK_FG_NO_HUD_STEP`).
 - **0063: pipeline-cache identity** of the 0.4.5 driver, so it doesn't reuse an older driver's
   cached pipelines.
+- **0064: live FPS cap** from the panel (`fps_cap`).
+- **0065-0068: shader cache fixes** for background compiles, and depth-stencil states kept per
+  device.
+- **0069-0084: ray tracing,** from Jarrett Johnson's Mesa merge request !43303 with our changes to fit
+  it into this driver: acceleration structures, ray queries and ray tracing pipelines.
+- **0085-0099, 0103, 0104, 0109-0111, 0113, 0114, 0123: ray tracing for DOOM: The Dark Ages.** What
+  idTech games ask of a driver, more than one queue, correct any-hit results, ray queries through AIR,
+  less memory and faster launches. `MESA_KK_RT=0` hides ray tracing from a game (0130).
+- **0105, 0107, 0108, 0137, 0138: order of work.** The copy to the screen waits for the rendering,
+  passes that share an image keep their order, and a lock for presents from another thread.
+- **0112, 0128, 0131-0133: command memory** is reused and given back to macOS.
+- **0115: memory lists.** Splits the list of the game's memory, which macOS handled very slowly in
+  games that use a lot of it.
+- **0116-0118, 0125, 0126: Apple compiler workarounds** and the black ground fix.
+- **0106, 0127: fewer empty draws** in games that let the GPU count its draws.
+- **0124, 0129: MAKO FG 1.34's half resolution.** **0134:** NivoFG keeps the edges of near objects.
+- **0100-0102, 0119-0122, 0135, 0136, 0139-0143: small fixes,** several from Mesa and from
+  Alexander Theißen's `athei/mesa`.
+- **0144: pipeline-cache identity** of the 0.5.1 driver.
 
 ## Licence
 

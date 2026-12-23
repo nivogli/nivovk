@@ -1,0 +1,799 @@
+From bc1d7df529055b21885609ea62d42f7a7e12f404 Mon Sep 17 00:00:00 2001
+From: Jarrett Johnson <jarrett.johnson@schrodinger.com>
+Date: Wed, 29 Jul 2026 08:57:13 -0700
+Subject: [PATCH 076/144] kosmickrisp: implement ray tracing pipelines and
+ shader groups
+
+(cherry picked from commit c1587267e576a5080c57e9d334e0365f553eeb52)
+---
+ .../vulkan/kk_ray_tracing_pipeline.c          | 765 ++++++++++++++++++
+ src/kosmickrisp/vulkan/meson.build            |   1 +
+ 2 files changed, 766 insertions(+)
+ create mode 100644 src/kosmickrisp/vulkan/kk_ray_tracing_pipeline.c
+
+diff --git a/src/kosmickrisp/vulkan/kk_ray_tracing_pipeline.c b/src/kosmickrisp/vulkan/kk_ray_tracing_pipeline.c
+new file mode 100644
+index 00000000000..3b0cf10e039
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_ray_tracing_pipeline.c
+@@ -0,0 +1,765 @@
++/*
++ * Copyright 2025 Schrödinger, Inc.
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "kk_cmd_buffer.h"
++#include "kk_device.h"
++#include "kk_entrypoints.h"
++#include "kk_physical_device.h"
++#include "kk_shader.h"
++#include "vk_alloc.h"
++#include "vk_pipeline.h"
++#include "vk_pipeline_layout.h"
++
++#include "kosmickrisp/bridge/mtl_bridge.h"
++#include "kosmickrisp/compiler/nir_to_msl.h"
++#include "util/log.h"
++#include "util/macros.h"
++#include "util/ralloc.h"
++
++/* Forward declarations */
++static void kk_rt_pipeline_destroy(struct vk_device *device,
++                                   struct vk_pipeline *pipeline,
++                                   const VkAllocationCallbacks *pAllocator);
++static void kk_rt_pipeline_cmd_bind(struct vk_command_buffer *cmd_buffer,
++                                    struct vk_pipeline *pipeline);
++
++/* TODO: Add get_executable_properties, get_executable_statistics, etc. */
++static const struct vk_pipeline_ops kk_rt_pipeline_ops = {
++   .destroy = kk_rt_pipeline_destroy,
++   .cmd_bind = kk_rt_pipeline_cmd_bind,
++};
++
++static bool
++kk_rt_pipeline_has_dynamic_stack_size(
++   const VkRayTracingPipelineCreateInfoKHR *create_info)
++{
++   if (!create_info->pDynamicState)
++      return false;
++
++   for (uint32_t i = 0; i < create_info->pDynamicState->dynamicStateCount;
++        i++) {
++      if (create_info->pDynamicState->pDynamicStates[i] ==
++          VK_DYNAMIC_STATE_RAY_TRACING_PIPELINE_STACK_SIZE_KHR)
++         return true;
++   }
++
++   return false;
++}
++
++static VkResult
++compile_spirv(struct kk_device *pdevice,
++              VkPipelineCreateFlags2KHR pipeline_flags,
++              const VkPipelineShaderStageCreateInfo *sinfo, nir_shader **nir)
++{
++   VkResult result;
++
++   const struct spirv_to_nir_options spirv_options = {
++      .environment = NIR_SPIRV_VULKAN,
++      .ssbo_addr_format = nir_address_format_64bit_bounded_global,
++      .phys_ssbo_addr_format = nir_address_format_64bit_global,
++      .ubo_addr_format = nir_address_format_64bit_bounded_global,
++      .shared_addr_format = nir_address_format_32bit_offset,
++      .min_ssbo_alignment = KK_MIN_SSBO_ALIGNMENT,
++      .min_ubo_alignment = KK_MIN_UBO_ALIGNMENT,
++   };
++
++   result = vk_pipeline_shader_stage_to_nir(&pdevice->vk, pipeline_flags, sinfo,
++                                            &spirv_options, &kk_nir_options,
++                                            NULL, nir);
++   return result;
++}
++
++static void
++kk_rt_group_add_stage(struct kk_rt_group *group,
++                      const struct vk_shader_compile_info *compile_infos,
++                      uint32_t shader_index)
++{
++   if (shader_index == VK_SHADER_UNUSED_KHR)
++      return;
++
++   /* shader is filled in after compilation. */
++   group->stages[group->stage_count].shader = NULL;
++   group->stages[group->stage_count].nir = compile_infos[shader_index].nir;
++   group->stages[group->stage_count].stage = compile_infos[shader_index].stage;
++   group->stage_count++;
++}
++
++/* Populates a group from its create info. compile_infos must be indexable by
++ * the shader indices the group references. */
++static void
++kk_rt_group_init(struct kk_rt_group *group,
++                 const VkRayTracingShaderGroupCreateInfoKHR *group_info,
++                 const struct vk_shader_compile_info *compile_infos)
++{
++   group->type = group_info->type;
++   group->stage_count = 0;
++
++   switch (group_info->type) {
++   case VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR:
++      kk_rt_group_add_stage(group, compile_infos, group_info->generalShader);
++      break;
++   case VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR:
++      kk_rt_group_add_stage(group, compile_infos, group_info->closestHitShader);
++      kk_rt_group_add_stage(group, compile_infos, group_info->anyHitShader);
++      break;
++   case VK_RAY_TRACING_SHADER_GROUP_TYPE_PROCEDURAL_HIT_GROUP_KHR:
++      kk_rt_group_add_stage(group, compile_infos,
++                            group_info->intersectionShader);
++      kk_rt_group_add_stage(group, compile_infos, group_info->closestHitShader);
++      kk_rt_group_add_stage(group, compile_infos, group_info->anyHitShader);
++      break;
++   default:
++      UNREACHABLE("Invalid shader group type");
++   }
++}
++
++static void
++remap_rt_group_nirs(struct kk_rt_group *dst, const struct kk_rt_group *src,
++                    const struct kk_rt_stage *src_stages,
++                    const struct kk_rt_stage *dst_stages, uint32_t stage_count)
++{
++   *dst = *src;
++
++   for (uint32_t group_stage = 0; group_stage < dst->stage_count;
++        group_stage++) {
++      for (uint32_t stage = 0; stage < stage_count; stage++) {
++         if (dst->stages[group_stage].nir == src_stages[stage].nir) {
++            dst->stages[group_stage].nir = dst_stages[stage].nir;
++            break;
++         }
++      }
++   }
++}
++
++/**
++ * Create a single ray tracing pipeline.
++ *
++ * Unlike the common path, we need full control to:
++ * 1. Collect all SPIR-V shaders and parse to NIR
++ * 2. Compile ALL NIR to MSL together (for Metal function table)
++ * 3. Build Metal library with all functions
++ * 4. Create shader groups for SBT
++ */
++static VkResult
++kk_rt_pipeline_create(struct kk_device *dev, struct vk_pipeline_cache *cache,
++                      const VkRayTracingPipelineCreateInfoKHR *pCreateInfo,
++                      const VkAllocationCallbacks *pAllocator,
++                      VkPipeline *pPipeline_out)
++{
++   VkPipelineCreateFlags2KHR flags = vk_rt_pipeline_create_flags(pCreateInfo);
++
++   VkResult result = VK_SUCCESS;
++   VK_FROM_HANDLE(vk_pipeline_layout, pipeline_layout, pCreateInfo->layout);
++
++   const struct vk_graphics_pipeline_state *state = NULL;
++   const struct vk_features *enabled_features = &dev->vk.enabled_features;
++
++   /* Count stages and groups from libraries (if linking) */
++   uint32_t total_lib_stages = 0;
++   uint32_t total_lib_groups = 0;
++   const VkPipelineLibraryCreateInfoKHR *libs_info = pCreateInfo->pLibraryInfo;
++   if (libs_info) {
++      for (uint32_t i = 0; i < libs_info->libraryCount; i++) {
++         VK_FROM_HANDLE(kk_rt_pipeline, lib, libs_info->pLibraries[i]);
++         total_lib_stages += lib->stage_count;
++         total_lib_groups += lib->group_count;
++      }
++   }
++
++   uint32_t total_stages = total_lib_stages + pCreateInfo->stageCount;
++   uint32_t total_groups = total_lib_groups + pCreateInfo->groupCount;
++
++   /* Allocate pipeline and all arrays in one shot */
++   VK_MULTIALLOC(ma);
++   VK_MULTIALLOC_DECL(&ma, struct kk_rt_pipeline, pipeline, 1);
++   VK_MULTIALLOC_DECL(&ma, struct kk_rt_stage, stages, total_stages);
++   VK_MULTIALLOC_DECL(&ma, struct kk_rt_group, groups, total_groups);
++
++   if (!vk_multialloc_zalloc2(&ma, &dev->vk.alloc, pAllocator,
++                              VK_SYSTEM_ALLOCATION_SCOPE_OBJECT))
++      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   /* Initialize base pipeline */
++   vk_object_base_init(&dev->vk, &pipeline->base.base, VK_OBJECT_TYPE_PIPELINE);
++   pipeline->base.bind_point = VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR;
++   pipeline->base.flags = flags;
++   pipeline->base.ops = &kk_rt_pipeline_ops;
++   pipeline->base.stages = 0; /* Will be set from stage info */
++
++   pipeline->stage_count = total_stages;
++   pipeline->group_count = total_groups;
++   pipeline->stages = stages;
++   pipeline->groups = groups;
++   pipeline->dynamic_stack_size =
++      kk_rt_pipeline_has_dynamic_stack_size(pCreateInfo);
++
++   uint32_t parsed_nir_count = 0;
++   bool parsed_nirs_owned_by_pipeline = false;
++   mtl_function_descriptor *function = NULL;
++
++   // mesa_logi("Creating RT pipeline with %u stages, %u groups\n",
++   //           pipeline->stage_count, pipeline->group_count);
++
++   static const struct vk_pipeline_robustness_state rs_none = {
++      .uniform_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
++      .storage_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
++      .images = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_ROBUST_IMAGE_ACCESS_2_EXT,
++   };
++
++   /* These are sized by application-controlled stage counts, so they have to
++    * live on the heap rather than the stack. */
++   const uint32_t new_stage_alloc = MAX2(pCreateInfo->stageCount, 1);
++   const uint32_t total_stage_alloc = MAX2(total_stages, 1);
++   nir_shader **nirs =
++      vk_zalloc(&dev->vk.alloc, new_stage_alloc * sizeof(*nirs), 8,
++                VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
++   struct vk_shader_compile_info *compile_infos =
++      vk_zalloc(&dev->vk.alloc, new_stage_alloc * sizeof(*compile_infos), 8,
++                VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
++   struct vk_shader_compile_info *all_compile_infos =
++      vk_zalloc(&dev->vk.alloc, total_stage_alloc * sizeof(*all_compile_infos),
++                8, VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
++   struct vk_shader **shaders_out =
++      vk_zalloc(&dev->vk.alloc, total_stage_alloc * sizeof(*shaders_out), 8,
++                VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
++
++   if (!nirs || !compile_infos || !all_compile_infos || !shaders_out) {
++      result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
++      goto fail;
++   }
++
++   for (uint32_t i = 0; i < pCreateInfo->stageCount; i++) {
++      const VkPipelineShaderStageCreateInfo *stage_info =
++         &pCreateInfo->pStages[i];
++
++      result = compile_spirv(dev, flags, stage_info, &nirs[i]);
++      if (result != VK_SUCCESS)
++         goto fail;
++      parsed_nir_count++;
++
++      struct kk_physical_device *pdev = kk_device_physical(dev);
++      kk_preprocess_nir(&pdev->vk, nirs[i], &rs_none);
++
++      /* Parse SPIR-V to NIR - reuse existing infrastructure */
++      compile_infos[i] = (struct vk_shader_compile_info){
++         .stage = vk_to_mesa_shader_stage(stage_info->stage),
++         .flags = 0,
++         .rt_flags = flags & MESA_VK_PIPELINE_RAY_TRACING_FLAGS,
++         .nir = nirs[i], /* Will be created from SPIR-V */
++         .robustness = &rs_none,
++         .set_layout_count = pipeline_layout->set_count,
++         .set_layouts = pipeline_layout->set_layouts,
++         .push_constant_range_count = 0, /* TODO */
++         .push_constant_ranges = NULL,
++      };
++      /* Don't populate pipeline->stages here - we'll do it after library
++       * linking */
++   }
++
++   /* Step 2: Set up shader groups with NIR and type info */
++   /* Note: This populates groups for pipeline libraries and non-final
++    * pipelines. For final pipelines with library linking, groups will be
++    * properly indexed later. */
++   for (uint32_t i = 0; i < pCreateInfo->groupCount; i++) {
++      const VkRayTracingShaderGroupCreateInfoKHR *group_info =
++         &pCreateInfo->pGroups[i];
++      /* Temporarily use index i - we'll move these after library groups later
++       * if needed */
++      struct kk_rt_group *group = &pipeline->groups[i];
++
++      kk_rt_group_init(group, group_info, compile_infos);
++   }
++
++   // mesa_logi("Set up %u shader groups\n", pCreateInfo->groupCount);
++
++   /* For pipeline libraries, just store the NIR - don't generate MSL yet */
++   if (flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) {
++      uint32_t stage_idx = 0;
++      uint32_t group_idx = pCreateInfo->groupCount;
++
++      /* Clone stages from linked libraries.  NIR is mutable and each pipeline
++       * must own its copy. */
++      if (libs_info) {
++         for (uint32_t lib_idx = 0; lib_idx < libs_info->libraryCount;
++              lib_idx++) {
++            VK_FROM_HANDLE(kk_rt_pipeline, lib, libs_info->pLibraries[lib_idx]);
++            struct kk_rt_stage *dst_stages = &pipeline->stages[stage_idx];
++
++            for (uint32_t i = 0; i < lib->stage_count; i++) {
++               pipeline->stages[stage_idx] = lib->stages[i];
++               pipeline->stages[stage_idx].shader = NULL;
++               pipeline->stages[stage_idx].nir =
++                  nir_shader_clone(NULL, lib->stages[i].nir);
++               if (!pipeline->stages[stage_idx].nir) {
++                  result = VK_ERROR_OUT_OF_HOST_MEMORY;
++                  goto fail;
++               }
++               stage_idx++;
++            }
++
++            for (uint32_t i = 0; i < lib->group_count; i++) {
++               remap_rt_group_nirs(&pipeline->groups[group_idx++],
++                                   &lib->groups[i], lib->stages, dst_stages,
++                                   lib->stage_count);
++            }
++         }
++      }
++
++      /* Then, store new NIR stages */
++      for (uint32_t i = 0; i < pCreateInfo->stageCount; i++) {
++         pipeline->stages[stage_idx].stage = compile_infos[i].stage;
++         pipeline->stages[stage_idx].nir =
++            compile_infos[i].nir;                   // Store NIR for linking
++         pipeline->stages[stage_idx].shader = NULL; // No compiled shader yet
++         stage_idx++;
++      }
++      parsed_nirs_owned_by_pipeline = true;
++
++      *pPipeline_out = kk_rt_pipeline_to_handle(pipeline);
++      result = VK_SUCCESS;
++      goto out;
++   }
++
++   uint32_t nir_idx = 0;
++   uint32_t pipeline_stage_idx = 0;
++   uint32_t pipeline_group_idx = 0;
++
++   /* Step 1: Add NEW stages first (so they can be referenced by new groups) */
++   for (uint32_t i = 0; i < pCreateInfo->stageCount; i++) {
++      all_compile_infos[nir_idx] = compile_infos[i];
++
++      /* Also copy to pipeline->stages[] */
++      pipeline->stages[pipeline_stage_idx].stage = compile_infos[i].stage;
++      pipeline->stages[pipeline_stage_idx].nir = nirs[i];
++      pipeline->stages[pipeline_stage_idx].shader =
++         NULL; /* Will be set after compilation */
++
++      nir_idx++;
++      pipeline_stage_idx++;
++   }
++   parsed_nirs_owned_by_pipeline = true;
++
++   /* Step 2: Add NEW groups (at indices 0..pCreateInfo->groupCount-1) */
++   /* This ensures group indices match what the application expects for SBT
++    * setup */
++   for (uint32_t i = 0; i < pCreateInfo->groupCount; i++) {
++      const VkRayTracingShaderGroupCreateInfoKHR *group_info =
++         &pCreateInfo->pGroups[i];
++      struct kk_rt_group *group = &pipeline->groups[pipeline_group_idx];
++
++      /* Shader indices in group_info refer to new stages (already in
++       * all_compile_infos[0..pCreateInfo->stageCount-1]) */
++      kk_rt_group_init(group, group_info, all_compile_infos);
++      pipeline_group_idx++;
++   }
++
++   /* Step 3: Add library stages and groups AFTER new groups */
++   if (libs_info) {
++      for (uint32_t lib_idx = 0; lib_idx < libs_info->libraryCount; lib_idx++) {
++         VK_FROM_HANDLE(kk_rt_pipeline, lib, libs_info->pLibraries[lib_idx]);
++         struct kk_rt_stage *dst_stages = &pipeline->stages[pipeline_stage_idx];
++
++         /* Copy stages from library */
++         for (uint32_t stage_idx = 0; stage_idx < lib->stage_count;
++              stage_idx++) {
++            nir_shader *lib_nir =
++               nir_shader_clone(NULL, lib->stages[stage_idx].nir);
++
++            if (lib_nir) {
++               all_compile_infos[nir_idx] = (struct vk_shader_compile_info){
++                  .stage = lib->stages[stage_idx].stage,
++                  .flags = 0,
++                  .rt_flags = flags & MESA_VK_PIPELINE_RAY_TRACING_FLAGS,
++                  .nir = lib_nir,
++                  .robustness = &rs_none,
++                  .set_layout_count = pipeline_layout->set_count,
++                  .set_layouts = pipeline_layout->set_layouts,
++                  .push_constant_range_count = 0,
++                  .push_constant_ranges = NULL,
++               };
++
++               /* Also copy to pipeline->stages[] */
++               pipeline->stages[pipeline_stage_idx].stage =
++                  lib->stages[stage_idx].stage;
++               pipeline->stages[pipeline_stage_idx].nir = lib_nir;
++               pipeline->stages[pipeline_stage_idx].shader =
++                  NULL; /* Will be set after compilation */
++
++               nir_idx++;
++               pipeline_stage_idx++;
++            } else {
++               result = VK_ERROR_OUT_OF_HOST_MEMORY;
++               goto fail;
++            }
++         }
++
++         /* Copy groups from library */
++         for (uint32_t group_idx = 0; group_idx < lib->group_count;
++              group_idx++) {
++            remap_rt_group_nirs(&pipeline->groups[pipeline_group_idx++],
++                                &lib->groups[group_idx], lib->stages,
++                                dst_stages, lib->stage_count);
++         }
++      }
++   }
++
++   /* Step 4: Compile all shaders together with group information */
++   /* Intersection shaders now run in compute context (trace_ray_recursive)
++    * where intersection_query is legal, so ray queries in pipelines with
++    * intersection shaders are supported. */
++
++   result = kk_compile_shaders(&dev->vk, total_stages, all_compile_infos, state,
++                               enabled_features, pAllocator, shaders_out);
++   if (result != VK_SUCCESS) {
++      /* kk_compile_shaders owns and frees every input NIR on failure. */
++      for (uint32_t i = 0; i < total_stages; i++)
++         pipeline->stages[i].nir = NULL;
++      goto fail;
++   }
++
++   /* Transfer shader ownership immediately so every later failure uses the
++    * normal pipeline destruction path. */
++   for (uint32_t i = 0; i < total_stages; i++)
++      pipeline->stages[i].shader = (struct kk_shader *)shaders_out[i];
++
++   uint32_t raygen_index = UINT32_MAX;
++   for (uint32_t i = 0; i < total_stages; i++) {
++      if (shaders_out[i]->stage == MESA_SHADER_RAYGEN) {
++         raygen_index = i;
++         break;
++      }
++   }
++
++   if (raygen_index == UINT32_MAX) {
++      /* Valid usage requires a raygen stage, and vkCreateRayTracingPipelines
++       * may only report the allocation and capture-address failure codes, so
++       * there is no conformant way to name this. */
++      mesa_loge("Ray tracing pipeline has no raygen stage\n");
++      result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++      goto fail;
++   }
++
++   result = kk_compile_ray_tracing_pipeline(
++      dev, total_stages, all_compile_infos, pipeline->groups, total_groups,
++      pCreateInfo->maxPipelineRayRecursionDepth, shaders_out,
++      &pipeline->scratch_buffer_size);
++   if (result != VK_SUCCESS)
++      goto fail;
++
++   /* Every stage was translated into a single MSL kernel that the raygen
++    * shader carries, so the whole pipeline builds from that one source. */
++   struct kk_shader *shader = (struct kk_shader *)shaders_out[raygen_index];
++
++   pipeline->library = mtl_new_library(dev->mtl_compiler_handle,
++                                       shader->msl_code, MTL_MATH_MODE_FAST,
++                                       MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
++
++   if (!pipeline->library) {
++      mesa_loge("Failed to create Metal library for RT pipeline\n");
++      result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++      goto fail;
++   }
++
++   function = mtl_new_library_function_descriptor(pipeline->library,
++                                                  shader->entrypoint_name);
++   if (!function) {
++      mesa_loge("Failed to find entry point '%s' in Metal library\n",
++                shader->entrypoint_name);
++      result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++      goto fail;
++   }
++
++   uint32_t local_size_threads = shader->info.rt.local_size.x *
++                                 shader->info.rt.local_size.y *
++                                 shader->info.rt.local_size.z;
++   /* Each recursive ray level alternates between the trace helper and a
++    * hit/miss shader.  Metal's default only permits one additional frame. */
++   uint32_t max_call_stack_depth =
++      2 * pCreateInfo->maxPipelineRayRecursionDepth + 2;
++
++   // Check if the shader library contains intersection_dispatcher
++   // If it does, we need to create IFT regardless of whether there are custom
++   // intersection shaders, because the MSL requires it
++   mtl_function *dispatcher =
++      mtl_new_function_with_name(pipeline->library, "intersection_dispatcher");
++
++   if (dispatcher) {
++      mtl_function_descriptor *dispatcher_desc =
++         mtl_new_library_function_descriptor(pipeline->library,
++                                             "intersection_dispatcher");
++      if (!dispatcher_desc) {
++         mesa_loge("Failed to create intersection dispatcher descriptor\n");
++         mtl_release(dispatcher);
++         result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++         goto fail;
++      }
++      shader->pipeline.rt = mtl_new_compute_pipeline_state_with_linked_function(
++         dev->mtl_compiler_handle, function, dispatcher_desc,
++         local_size_threads, max_call_stack_depth);
++      mtl_release(dispatcher_desc);
++
++      if (!shader->pipeline.rt) {
++         mesa_loge("Failed to create compute pipeline with linked functions\n");
++         mtl_release(dispatcher);
++         result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++         goto fail;
++      }
++
++      pipeline->intersection_table =
++         mtl_new_intersection_function_table(shader->pipeline.rt, 1);
++
++      if (!pipeline->intersection_table) {
++         mesa_loge("Failed to create intersection function table\n");
++         mtl_release(dispatcher);
++         result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++         goto fail;
++      }
++
++      kk_device_add_allocation_to_residency_set(dev,
++                                                pipeline->intersection_table);
++
++      mtl_function_handle *dispatcher_handle =
++         mtl_compute_state_function_handle_with_function(shader->pipeline.rt,
++                                                         dispatcher);
++
++      if (!dispatcher_handle) {
++         mesa_loge("Failed to create function handle for dispatcher\n");
++         mtl_release(dispatcher);
++         result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++         goto fail;
++      }
++
++      mtl_intersection_function_table_set_function(pipeline->intersection_table,
++                                                   dispatcher_handle, 0);
++      mtl_release(dispatcher_handle);
++
++      mtl_release(dispatcher);
++   } else {
++      shader->pipeline.rt = mtl_new_compute_pipeline_state(
++         dev->mtl_compiler_handle, function, local_size_threads,
++         max_call_stack_depth);
++      pipeline->intersection_table = NULL;
++      if (!shader->pipeline.rt) {
++         mesa_loge("Failed to create ray tracing compute pipeline\n");
++         result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++         goto fail;
++      }
++   }
++
++   mtl_release(function);
++   function = NULL;
++   // mtl_release(library);
++
++   /* Step 4: Fill in kk_shader pointers in groups (NIR and type already set
++    * before compilation) */
++   for (uint32_t i = 0; i < total_groups; i++) {
++      struct kk_rt_group *group = &pipeline->groups[i];
++
++      // Update the shader pointers now that shaders are compiled
++      for (uint32_t stage_idx = 0; stage_idx < group->stage_count;
++           stage_idx++) {
++         // Find the matching shader by comparing NIR pointers
++         for (uint32_t shader_idx = 0; shader_idx < total_stages;
++              shader_idx++) {
++            if (group->stages[stage_idx].nir ==
++                all_compile_infos[shader_idx].nir) {
++               group->stages[stage_idx].shader =
++                  (struct kk_shader *)shaders_out[shader_idx];
++               break;
++            }
++         }
++      }
++
++      // mesa_logi("  Group %u: type=%d, %u stages\n", i, group->type,
++      // group->stage_count);
++   }
++
++   *pPipeline_out = kk_rt_pipeline_to_handle(pipeline);
++   result = VK_SUCCESS;
++   goto out;
++
++fail:
++   mtl_release(function);
++   if (!parsed_nirs_owned_by_pipeline && nirs) {
++      for (uint32_t i = 0; i < parsed_nir_count; i++)
++         ralloc_free(nirs[i]);
++   }
++   kk_rt_pipeline_destroy(&dev->vk, &pipeline->base, pAllocator);
++
++out:
++   vk_free(&dev->vk.alloc, nirs);
++   vk_free(&dev->vk.alloc, compile_infos);
++   vk_free(&dev->vk.alloc, all_compile_infos);
++   vk_free(&dev->vk.alloc, shaders_out);
++   return result;
++}
++
++/**
++ * Main entry point - create multiple ray tracing pipelines.
++ */
++VKAPI_ATTR VkResult VKAPI_CALL
++kk_CreateRayTracingPipelinesKHR(
++   VkDevice device, VkDeferredOperationKHR deferredOperation,
++   VkPipelineCache pipelineCache, uint32_t createInfoCount,
++   const VkRayTracingPipelineCreateInfoKHR *pCreateInfos,
++   const VkAllocationCallbacks *pAllocator, VkPipeline *pPipelines)
++{
++   VK_FROM_HANDLE(kk_device, dev, device);
++   VK_FROM_HANDLE(vk_pipeline_cache, cache, pipelineCache);
++
++   VkResult final_result = VK_SUCCESS;
++
++   /* Initialize all outputs to NULL */
++   for (uint32_t i = 0; i < createInfoCount; i++)
++      pPipelines[i] = VK_NULL_HANDLE;
++
++   /* Create each pipeline */
++   for (uint32_t i = 0; i < createInfoCount; i++) {
++      VkResult result = kk_rt_pipeline_create(dev, cache, &pCreateInfos[i],
++                                              pAllocator, &pPipelines[i]);
++
++      if (result != VK_SUCCESS) {
++         final_result = result;
++
++         /* Check if we should stop on first error */
++         VkPipelineCreateFlags2KHR flags =
++            vk_rt_pipeline_create_flags(&pCreateInfos[i]);
++         if (flags & VK_PIPELINE_CREATE_2_EARLY_RETURN_ON_FAILURE_BIT_KHR)
++            break;
++      }
++   }
++
++   return final_result;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++kk_GetRayTracingShaderGroupHandlesKHR(VkDevice _device, VkPipeline _pipeline,
++                                      uint32_t firstGroup, uint32_t groupCount,
++                                      size_t dataSize, void *pData)
++{
++   uint8_t *data = pData;
++   memset(data, 0, dataSize);
++
++   // For KosmicKrisp, the shader group handle IS just the group index
++   // This allows runtime dispatch to miss_<idx>, closest_hit_<idx>, ray_int_<idx>
++   for (uint32_t i = 0; i < groupCount; i++) {
++      uint32_t group_index = firstGroup + i;
++
++      // Write the group index as the handle (first 4 bytes of the handle)
++      memcpy(data + i * KK_RAY_TRACING_GROUP_HANDLE_SIZE, &group_index,
++             sizeof(uint32_t));
++   }
++
++   return VK_SUCCESS;
++}
++
++VKAPI_ATTR VkDeviceSize VKAPI_CALL
++kk_GetRayTracingShaderGroupStackSizeKHR(VkDevice device, VkPipeline _pipeline,
++                                        uint32_t group,
++                                        VkShaderGroupShaderKHR groupShader)
++{
++   VK_FROM_HANDLE(kk_rt_pipeline, pipeline, _pipeline);
++   assert(group < pipeline->group_count);
++
++   mesa_shader_stage requested_stage;
++   switch (groupShader) {
++   case VK_SHADER_GROUP_SHADER_GENERAL_KHR:
++      requested_stage = MESA_SHADER_NONE;
++      break;
++   case VK_SHADER_GROUP_SHADER_CLOSEST_HIT_KHR:
++      requested_stage = MESA_SHADER_CLOSEST_HIT;
++      break;
++   case VK_SHADER_GROUP_SHADER_ANY_HIT_KHR:
++      requested_stage = MESA_SHADER_ANY_HIT;
++      break;
++   case VK_SHADER_GROUP_SHADER_INTERSECTION_KHR:
++      requested_stage = MESA_SHADER_INTERSECTION;
++      break;
++   default:
++      UNREACHABLE("Invalid ray tracing shader group shader");
++   }
++
++   const struct kk_rt_group *rt_group = &pipeline->groups[group];
++   for (uint32_t i = 0; i < rt_group->stage_count; i++) {
++      const struct kk_rt_stage *stage = &rt_group->stages[i];
++      bool matches = requested_stage == MESA_SHADER_NONE
++                        ? (stage->stage == MESA_SHADER_RAYGEN ||
++                           stage->stage == MESA_SHADER_MISS ||
++                           stage->stage == MESA_SHADER_CALLABLE)
++                        : stage->stage == requested_stage;
++      if (!matches)
++         continue;
++
++      if (stage->shader)
++         return stage->shader->vk.stack_size;
++      if (stage->nir)
++         return stage->nir->scratch_size;
++      return 0;
++   }
++
++   return 0;
++}
++
++/**
++ * Destroy a ray tracing pipeline.
++ */
++static void
++kk_rt_pipeline_destroy(struct vk_device *device, struct vk_pipeline *_pipeline,
++                       const VkAllocationCallbacks *pAllocator)
++{
++   struct kk_rt_pipeline *pipeline =
++      container_of(_pipeline, struct kk_rt_pipeline, base);
++
++   if (pipeline->library)
++      mtl_release(pipeline->library);
++
++   if (pipeline->intersection_table)
++      kk_device_remove_allocation_from_residency_set(
++         container_of(device, struct kk_device, vk),
++         pipeline->intersection_table);
++
++   if (pipeline->intersection_table)
++      mtl_release(pipeline->intersection_table);
++
++   /* Destroy all shader objects */
++   for (uint32_t i = 0; i < pipeline->stage_count; i++) {
++      if (pipeline->stages[i].shader)
++         vk_shader_destroy(device, &pipeline->stages[i].shader->vk, pAllocator);
++      else
++         ralloc_free(pipeline->stages[i].nir);
++   }
++
++   vk_object_base_finish(&pipeline->base.base);
++   vk_free2(&device->alloc, pAllocator, pipeline);
++}
++
++/**
++ * Bind a ray tracing pipeline to a command buffer.
++ */
++static void
++kk_rt_pipeline_cmd_bind(struct vk_command_buffer *cmd_buffer,
++                        struct vk_pipeline *_pipeline)
++{
++   struct kk_rt_pipeline *pipeline =
++      container_of(_pipeline, struct kk_rt_pipeline, base);
++
++   struct kk_cmd_buffer *cmd =
++      container_of(cmd_buffer, struct kk_cmd_buffer, vk);
++
++   int raygen_index = 0;
++   for (int i = 0; i < pipeline->stage_count; i++) {
++      if (pipeline->stages[i].shader->info.stage == MESA_SHADER_RAYGEN) {
++         raygen_index = i;
++         break;
++      }
++   }
++
++   struct kk_shader *shader = pipeline->stages[raygen_index].shader;
++
++   cmd->state.rt.pipeline = pipeline; /* Store reference to full pipeline */
++   cmd->state.rt.pipeline_state = shader->pipeline.rt;
++   cmd->state.rt.intersection_table = pipeline->intersection_table;
++   cmd->state.rt.local_size = shader->info.rt.local_size;
++}
+diff --git a/src/kosmickrisp/vulkan/meson.build b/src/kosmickrisp/vulkan/meson.build
+index e5dac8984a1..1a64608ad7c 100644
+--- a/src/kosmickrisp/vulkan/meson.build
++++ b/src/kosmickrisp/vulkan/meson.build
+@@ -128,6 +128,7 @@ kk_files = files(
+   'kk_query_table.c',
+   'kk_queue.h',
+   'kk_queue.c',
++  'kk_ray_tracing_pipeline.c',
+   'kk_sampler.h',
+   'kk_sampler.c',
+   'kk_shader.h',
+-- 
+2.52.0
+

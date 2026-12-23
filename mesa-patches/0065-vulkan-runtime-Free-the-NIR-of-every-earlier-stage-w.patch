@@ -1,0 +1,33 @@
+From 0824620ac2d77c9505428c028e342f3725ce7cdd Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Sat, 19 Dec 2026 12:38:49 -0600
+Subject: [PATCH 065/144] vulkan/runtime: Free the NIR of every earlier stage
+ when one fails to load
+
+When vk_pipeline_precomp_shader_get_nir failed for a stage of a
+graphics partition, the loop meant to free the NIR of the partition's
+earlier stages freed infos[i].nir instead, the not yet initialized
+entry of the failed stage, once per earlier stage, and leaked theirs.
+Free infos[j].nir.
+
+(cherry picked from commit 6558aa6cb9ace500a272dd427f04a6f95c11537e)
+---
+ src/vulkan/runtime/vk_pipeline.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/vulkan/runtime/vk_pipeline.c b/src/vulkan/runtime/vk_pipeline.c
+index 57fa8299cd0..28e7f75d835 100644
+--- a/src/vulkan/runtime/vk_pipeline.c
++++ b/src/vulkan/runtime/vk_pipeline.c
+@@ -1806,7 +1806,7 @@ vk_graphics_pipeline_compile_shaders(struct vk_device *device,
+             vk_pipeline_precomp_shader_get_nir(stage->precomp, nir_options);
+          if (nir == NULL) {
+             for (uint32_t j = compile_info->partition[p]; j < i; j++)
+-               ralloc_free(infos[i].nir);
++               ralloc_free(infos[j].nir);
+ 
+             return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+          }
+-- 
+2.52.0
+

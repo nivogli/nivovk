@@ -1,0 +1,1730 @@
+From 9ca2db79d7004a383f9fcbed52a3a704a09b52db Mon Sep 17 00:00:00 2001
+From: Jarrett Johnson <jarrett.johnson@schrodinger.com>
+Date: Wed, 29 Jul 2026 08:54:37 -0700
+Subject: [PATCH 071/144] kosmickrisp: add acceleration structure objects and
+ addressing
+
+(cherry picked from commit bedd64526c57a2f3876d96210372de9a391ed301)
+---
+ src/kosmickrisp/bridge/vk_to_mtl_map.c        |   8 +-
+ .../vulkan/kk_acceleration_structure.c        | 247 ++++++++++++++++++
+ .../vulkan/kk_acceleration_structure.h        | 110 ++++++++
+ src/kosmickrisp/vulkan/kk_bo.c                |   6 +-
+ src/kosmickrisp/vulkan/kk_buffer.c            |  51 +++-
+ src/kosmickrisp/vulkan/kk_buffer.h            |  21 +-
+ src/kosmickrisp/vulkan/kk_buffer_view.c       |   5 +
+ src/kosmickrisp/vulkan/kk_cmd_buffer.c        |  60 ++++-
+ src/kosmickrisp/vulkan/kk_cmd_buffer.h        |  66 +++++
+ src/kosmickrisp/vulkan/kk_cmd_draw.c          |   1 +
+ src/kosmickrisp/vulkan/kk_descriptor_set.c    |  53 +++-
+ .../vulkan/kk_descriptor_set_layout.c         |   6 +
+ src/kosmickrisp/vulkan/kk_descriptor_types.h  |   9 +
+ src/kosmickrisp/vulkan/kk_device.c            | 187 +++++++++++--
+ src/kosmickrisp/vulkan/kk_device.h            |  96 ++++++-
+ src/kosmickrisp/vulkan/kk_device_memory.c     |   4 +-
+ src/kosmickrisp/vulkan/kk_icb.c               |   4 +-
+ src/kosmickrisp/vulkan/kk_image.c             |   8 +-
+ .../vulkan/kk_nir_lower_descriptors.c         |  12 +-
+ src/kosmickrisp/vulkan/kk_queue.c             |  57 +++-
+ src/kosmickrisp/vulkan/kk_shader.h            |  49 ++++
+ src/kosmickrisp/vulkan/meson.build            |   2 +
+ 22 files changed, 1007 insertions(+), 55 deletions(-)
+ create mode 100644 src/kosmickrisp/vulkan/kk_acceleration_structure.c
+ create mode 100644 src/kosmickrisp/vulkan/kk_acceleration_structure.h
+
+diff --git a/src/kosmickrisp/bridge/vk_to_mtl_map.c b/src/kosmickrisp/bridge/vk_to_mtl_map.c
+index 198a10483ef..a1a989b549e 100644
+--- a/src/kosmickrisp/bridge/vk_to_mtl_map.c
++++ b/src/kosmickrisp/bridge/vk_to_mtl_map.c
+@@ -392,7 +392,13 @@ vk_pipeline_stages_to_mtl_stages(VkPipelineStageFlagBits2 stages, bool is_src,
+                     VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR ||
+                  stage ==
+                     VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_COPY_BIT_KHR) {
+-         result |= MTL_STAGE_ACCELERATION_STRUCTURE;
++         /* Builds and copies also run helper kernels and blits, for instance
++          * conversion, compacted sizes and serialization. */
++         result |= MTL_STAGE_ACCELERATION_STRUCTURE | MTL_STAGE_DISPATCH |
++                   MTL_STAGE_BLIT;
++      } else if (stage == VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR) {
++         /* Ray tracing pipelines are fused into a compute kernel. */
++         result |= MTL_STAGE_DISPATCH;
+       } else if (stage ==
+                     VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT ||
+                  stage == VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT ||
+diff --git a/src/kosmickrisp/vulkan/kk_acceleration_structure.c b/src/kosmickrisp/vulkan/kk_acceleration_structure.c
+new file mode 100644
+index 00000000000..701b248bc0d
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_acceleration_structure.c
+@@ -0,0 +1,247 @@
++/*
++ * Copyright 2025 Schrödinger, Inc.
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "kk_acceleration_structure.h"
++#include "kk_buffer.h"
++#include "kk_cmd_buffer.h"
++#include "kk_device.h"
++#include "kk_entrypoints.h"
++#include "kk_instance.h"
++
++#include "kosmickrisp/bridge/mtl_bridge.h"
++#include "kosmickrisp/bridge/mtl_buffer.h"
++#include "kosmickrisp/bridge/mtl_heap.h"
++
++#include "kosmickrisp/bridge/vk_to_mtl_map.h"
++#include "vulkan/vulkan_core.h"
++#include "vk_physical_device.h"
++
++void
++kk_acceleration_structure_track_metadata_buffer(
++   struct kk_acceleration_structure *accel, mtl_buffer *buffer)
++{
++   if (buffer)
++      util_dynarray_append(&accel->metadata_buffers, buffer);
++}
++
++void
++kk_acceleration_structure_retire_metadata_buffers(
++   struct kk_cmd_buffer *cmd, struct kk_acceleration_structure *accel)
++{
++   util_dynarray_foreach(&accel->metadata_buffers, mtl_buffer *, buffer) {
++      kk_cmd_buffer_retire_buffer(cmd, *buffer);
++   }
++   util_dynarray_clear(&accel->metadata_buffers);
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++kk_CreateAccelerationStructureKHR(
++   VkDevice device, const VkAccelerationStructureCreateInfoKHR *pCreateInfo,
++   const VkAllocationCallbacks *pAllocator,
++   VkAccelerationStructureKHR *pAccelerationStructure)
++{
++   VK_FROM_HANDLE(kk_device, dev, device);
++   VkResult result;
++
++   struct kk_acceleration_structure *acceleration_structure =
++      vk_object_zalloc(&dev->vk, pAllocator, sizeof(*acceleration_structure),
++                       VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR);
++
++   if (!acceleration_structure)
++      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   util_dynarray_init(&acceleration_structure->metadata_buffers, NULL);
++
++   VK_FROM_HANDLE(vk_buffer, buffer, pCreateInfo->buffer);
++   acceleration_structure->vk.buffer = buffer;
++   acceleration_structure->vk.offset = pCreateInfo->offset;
++   acceleration_structure->vk.size = pCreateInfo->size;
++
++   acceleration_structure->heap = mtl_new_heap(
++      dev->mtl_handle, pCreateInfo->size, MTL_RESOURCE_STORAGE_MODE_PRIVATE);
++   if (!acceleration_structure->heap) {
++      result = vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++      goto fail;
++   }
++
++   /* Add heap to residency set for GPU access */
++   kk_device_add_allocation_to_residency_set(dev, acceleration_structure->heap);
++
++   acceleration_structure->mtl_handle = mtl_new_acceleration_structure(
++      acceleration_structure->heap, pCreateInfo->size, 0u);
++   if (!acceleration_structure->mtl_handle) {
++      result = vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++      goto fail_heap;
++   }
++
++   acceleration_structure->gpu_resource_id =
++      mtl_acceleration_structure_get_gpu_resource_id(
++         acceleration_structure->mtl_handle);
++
++   /* IRRuntimeAccelerationStructureGPUHeader + bespoke data for Vulkan */
++   struct acceleration_structure_header header = {
++      .acceleration_structure_resource_id =
++         acceleration_structure->gpu_resource_id,
++      .address_of_instance_contributions = 0, // NULL for now
++      .pad0 = {0},
++      .dispatch_thread_groups_indirect_arguments = {0},
++      .padding_for_alignment = 0,
++      .sbt_offsets_buffer_address = 0,
++      .instance_count = 0,
++      .geometry_count = 0,
++      .geometry_flags_buffer_address = 0,
++      .instance_geom_flags_buffers_address = 0,
++      .instance_flags_address = 0,
++   };
++
++   acceleration_structure->header_buffer = mtl_new_buffer_with_length_on_device(
++      dev->mtl_handle, sizeof(header), MTL_RESOURCE_STORAGE_MODE_SHARED);
++   if (!acceleration_structure->header_buffer) {
++      result = vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++      goto fail_acceleration_structure;
++   }
++
++   /* Add header buffer to residency set for GPU access */
++   kk_device_add_allocation_to_residency_set(
++      dev, acceleration_structure->header_buffer);
++
++   void *header_data = mtl_get_contents(acceleration_structure->header_buffer);
++   if (!header_data) {
++      result = vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++      goto fail_header;
++   }
++   memcpy(header_data, &header, sizeof(header));
++
++   acceleration_structure->header_address =
++      mtl_buffer_get_gpu_address(acceleration_structure->header_buffer);
++
++   /* Only bottom-level structures are ever named by an instance descriptor,
++    * so keeping top-level ones out of the registry keeps the lookup table the
++    * instance-conversion shader searches as small as it can be. */
++   if (pCreateInfo->type != VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR)
++      kk_blas_registry_add(dev, acceleration_structure);
++
++   *pAccelerationStructure =
++      kk_acceleration_structure_to_handle(acceleration_structure);
++   return VK_SUCCESS;
++
++fail_header:
++   kk_device_remove_allocation_from_residency_set(
++      dev, acceleration_structure->header_buffer);
++   mtl_release(acceleration_structure->header_buffer);
++fail_acceleration_structure:
++   mtl_release(acceleration_structure->mtl_handle);
++fail_heap:
++   kk_device_remove_allocation_from_residency_set(dev,
++                                                  acceleration_structure->heap);
++   mtl_release(acceleration_structure->heap);
++fail:
++   util_dynarray_fini(&acceleration_structure->metadata_buffers);
++   vk_object_free(&dev->vk, pAllocator, acceleration_structure);
++   return result;
++}
++
++VKAPI_ATTR void VKAPI_CALL
++kk_DestroyAccelerationStructureKHR(
++   VkDevice device, VkAccelerationStructureKHR accelerationStructure,
++   const VkAllocationCallbacks *pAllocator)
++{
++   VK_FROM_HANDLE(kk_device, dev, device);
++   struct kk_acceleration_structure *accel =
++      kk_acceleration_structure_from_handle(accelerationStructure);
++   if (!accel)
++      return;
++
++   kk_blas_registry_remove(dev, accel);
++
++   /* Lock to prevent concurrent access during destruction */
++   simple_mtx_lock(&dev->as_serialization_lock);
++
++   /* Serialization registers this AS both under its header address and under
++    * the device address of every blob it was serialized into, so drop every
++    * entry that points at it rather than just the header key. Otherwise a
++    * later deserialize from one of those blobs dereferences freed memory. */
++   hash_table_u64_foreach(dev->as_serialization_map, entry) {
++      if (entry.data == accel)
++         _mesa_hash_table_u64_remove(dev->as_serialization_map, entry.key);
++   }
++
++   if (accel->header_buffer) {
++      kk_device_remove_allocation_from_residency_set(dev, accel->header_buffer);
++      mtl_release(accel->header_buffer);
++      accel->header_buffer = NULL;
++   }
++
++   util_dynarray_foreach(&accel->metadata_buffers, mtl_buffer *, buffer) {
++      kk_device_remove_allocation_from_residency_set(dev, *buffer);
++      mtl_release(*buffer);
++   }
++   util_dynarray_fini(&accel->metadata_buffers);
++
++   /* Release Metal acceleration structure */
++   if (accel->mtl_handle) {
++      mtl_release(accel->mtl_handle);
++      accel->mtl_handle = NULL;
++   }
++
++   /* Remove heap from residency set and release */
++   if (accel->heap) {
++      kk_device_remove_allocation_from_residency_set(dev, accel->heap);
++      mtl_release(accel->heap);
++      accel->heap = NULL;
++   }
++
++   simple_mtx_unlock(&dev->as_serialization_lock);
++
++   vk_object_free(&dev->vk, pAllocator, accel);
++}
++
++VKAPI_ATTR VkDeviceAddress VKAPI_CALL
++kk_GetAccelerationStructureDeviceAddressKHR(
++   VkDevice device, const VkAccelerationStructureDeviceAddressInfoKHR *pInfo)
++{
++   VK_FROM_HANDLE(kk_acceleration_structure, as, pInfo->accelerationStructure);
++
++   /* Header address rather than device address since this can be placed
++    * in a buffer for dynamic indexing.
++    */
++   return as->header_address;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++kk_BuildAccelerationStructuresKHR(
++   VkDevice _device, VkDeferredOperationKHR deferredOperation,
++   uint32_t infoCount,
++   const VkAccelerationStructureBuildGeometryInfoKHR *pInfos,
++   const VkAccelerationStructureBuildRangeInfoKHR *const *ppBuildRangeInfos)
++{
++   UNREACHABLE("Unimplemented");
++   return VK_ERROR_FEATURE_NOT_PRESENT;
++}
++
++VKAPI_ATTR void VKAPI_CALL
++kk_GetDeviceAccelerationStructureCompatibilityKHR(
++   VkDevice device, const VkAccelerationStructureVersionInfoKHR *pVersionInfo,
++   VkAccelerationStructureCompatibilityKHR *pCompatibility)
++{
++   VK_FROM_HANDLE(kk_device, dev, device);
++   struct kk_instance *instance =
++      (struct kk_instance *)dev->vk.physical->instance;
++   const struct {
++      uint64_t registry_id;
++      uint64_t pad;
++   } accel_struct_compat = {
++      .registry_id = mtl_device_get_registry_id(dev->mtl_handle),
++   };
++   STATIC_ASSERT(sizeof(accel_struct_compat) == VK_UUID_SIZE);
++
++   bool compat = memcmp(pVersionInfo->pVersionData, instance->driver_build_sha,
++                        VK_UUID_SIZE) == 0 &&
++                 memcmp(pVersionInfo->pVersionData + VK_UUID_SIZE,
++                        &accel_struct_compat, VK_UUID_SIZE) == 0;
++   *pCompatibility =
++      compat ? VK_ACCELERATION_STRUCTURE_COMPATIBILITY_COMPATIBLE_KHR
++             : VK_ACCELERATION_STRUCTURE_COMPATIBILITY_INCOMPATIBLE_KHR;
++}
+diff --git a/src/kosmickrisp/vulkan/kk_acceleration_structure.h b/src/kosmickrisp/vulkan/kk_acceleration_structure.h
+new file mode 100644
+index 00000000000..3179535bfca
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_acceleration_structure.h
+@@ -0,0 +1,110 @@
++/*
++ * Copyright 2025 Schrödinger, Inc.
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef KK_ACCELERATION_STRUCTURE
++#define KK_ACCELERATION_STRUCTURE 1
++
++#include "kosmickrisp/bridge/mtl_acceleration_structure.h"
++#include "kosmickrisp/bridge/mtl_format.h"
++#include "kosmickrisp/bridge/mtl_types.h"
++
++#include "kk_private.h"
++
++#include "util/u_dynarray.h"
++#include "vk_acceleration_structure.h"
++
++struct kk_cmd_buffer;
++
++struct acceleration_structure_header {
++   /* Metal runtime fields - do not modify */
++   uint64_t acceleration_structure_resource_id;
++   uint64_t address_of_instance_contributions;
++   uint64_t pad0[4]; /* Reserved by Metal */
++   uint32_t dispatch_thread_groups_indirect_arguments[3];
++
++   /* Extra data for Vulkan features not in Metal */
++   uint32_t padding_for_alignment; /* Just in case -- padding to next 64 bits */
++   uint64_t sbt_offsets_buffer_address; /* GPU address of SBT offsets buffer
++                                           (uint32_t array) - TLAS only */
++   uint32_t instance_count;             /* Number of instances in TLAS */
++   uint32_t geometry_count;             /* Number of geometries in BLAS */
++   uint64_t
++      geometry_flags_buffer_address; /* GPU address of geometry flags buffer
++                                        (uint8_t array) - BLAS only */
++   uint64_t
++      instance_geom_flags_buffers_address; /* GPU address of per-instance
++                                              geometry flags buffers (uint64_t
++                                              array) - TLAS only */
++   uint64_t instance_flags_address; /* GPU address of instance opacity flags
++                                       (uint8_t array: bit0=FORCE_OPAQUE,
++                                       bit1=FORCE_NON_OPAQUE) - TLAS only */
++};
++
++struct kk_acceleration_structure {
++   struct vk_acceleration_structure vk;
++
++   /* MTL handle for AS */
++   mtl_acceleration_structure *mtl_handle;
++
++   /* Heap where AS is backed */
++   mtl_heap *heap;
++
++   /* GPU Resource ID of the Acceleration Structure */
++   uint64_t gpu_resource_id;
++
++   /* Side-buffer for SBT offsets (indexed by instance_id) */
++   /* Content: maps instance_id -> sbt_offset (uint32_t) */
++   mtl_buffer *instance_sbt_offsets_buffer;
++
++   /* [TLAS] Content: maps instance_id -> geometry_flags_buffer_address
++    * (uint64_t) */
++   mtl_buffer *instance_geom_flags_buffers;
++
++   /* Content: maps instance_id -> opacity flags (uint8_t) */
++   /* bit0: FORCE_OPAQUE */
++   /* bit1: FORCE_NON_OPAQUE */
++   mtl_buffer *instance_flags;
++
++   uint32_t instance_count; /* Number of instances in TLAS */
++
++   /* Content: maps instance_id -> BLAS device address (uint64_t).  This is
++    * produced by the instance-conversion shader so GPU-written instance data
++    * is observed at execution time. */
++   mtl_buffer *instance_blas_handles_buffer;
++
++   /* Side-buffer for geometry flags (indexed by geometry_id) - BLAS only */
++   /* Content: maps geometry_id -> flags (uint8_t) */
++   /* bit0: VK_GEOEMTRY_OPAQUE_BIT_KHR */
++   mtl_buffer *geometry_flags_buffer;
++
++   /* Number of geometries in BLAS */
++   uint32_t geometry_count;
++
++   /* Header buffer for bindless access */
++   mtl_buffer *header_buffer;      /* Buffer containing encoded AS descriptor */
++   VkDeviceAddress header_address; /* GPU Address of the header buffer */
++
++   /* Metadata buffers may be replaced by rebuild, copy, or deserialize
++    * commands while earlier recorded work can still reference them. A
++    * superseded generation is handed to the command buffer that replaces it
++    * and released from that submission's Metal feedback callback. Whatever is
++    * still current is released when the acceleration structure is destroyed. */
++   struct util_dynarray metadata_buffers;
++};
++
++void kk_acceleration_structure_track_metadata_buffer(
++   struct kk_acceleration_structure *accel, mtl_buffer *buffer);
++
++/* Hands every metadata buffer generation currently owned by accel to cmd.
++ * Call before recording a command that replaces accel's side tables so the
++ * old generations stop accumulating on the acceleration structure. */
++void kk_acceleration_structure_retire_metadata_buffers(
++   struct kk_cmd_buffer *cmd, struct kk_acceleration_structure *accel);
++
++VK_DEFINE_NONDISP_HANDLE_CASTS(kk_acceleration_structure, vk.base,
++                               VkAccelerationStructureKHR,
++                               VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR)
++
++#endif /* KK_ACCELERATION_STRUCTURE */
+diff --git a/src/kosmickrisp/vulkan/kk_bo.c b/src/kosmickrisp/vulkan/kk_bo.c
+index e12ee6b01c3..fee03418332 100644
+--- a/src/kosmickrisp/vulkan/kk_bo.c
++++ b/src/kosmickrisp/vulkan/kk_bo.c
+@@ -79,7 +79,7 @@ kk_alloc_bo(struct kk_device *dev, struct vk_object_base *log_obj,
+    bo->gpu = mtl_buffer_get_gpu_address(map);
+    bo->cpu = mtl_get_contents(map);
+ 
+-   kk_device_add_heap_to_residency_set(dev, handle);
++   kk_device_add_allocation_to_residency_set(dev, handle);
+ 
+    *bo_out = bo;
+    return result;
+@@ -98,9 +98,9 @@ kk_destroy_bo(struct kk_device *dev, struct kk_bo *bo)
+    /* We may only have a mapped buffer, for example if the memory was imported
+     * from a host pointer */
+    if (bo->mtl_handle)
+-      kk_device_remove_heap_from_residency_set(dev, bo->mtl_handle);
++      kk_device_remove_allocation_from_residency_set(dev, bo->mtl_handle);
+    else
+-      kk_device_remove_buffer_from_residency_set(dev, bo->map);
++      kk_device_remove_allocation_from_residency_set(dev, bo->map);
+ 
+    mtl_release(bo->map);
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_buffer.c b/src/kosmickrisp/vulkan/kk_buffer.c
+index 2db80b654f1..d91334322c4 100644
+--- a/src/kosmickrisp/vulkan/kk_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_buffer.c
+@@ -60,7 +60,8 @@ kk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
+       buffer->metal.offset = 0u;
+       buffer->vk.device_address =
+          mtl_buffer_get_gpu_address(buffer->metal.handle);
+-      kk_device_add_buffer_to_residency_set(dev, buffer->metal.handle);
++      kk_buffer_add_to_addr_tree(dev, buffer);
++      kk_device_add_allocation_to_residency_set(dev, buffer->metal.handle);
+ 
+       if ((buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT) &&
+           dev->sparse_residency.bo) {
+@@ -109,9 +110,23 @@ kk_DestroyBuffer(VkDevice device, VkBuffer _buffer,
+    if (!buffer)
+       return;
+ 
++   /* Drop the address mapping before releasing the Metal buffer so a
++    * concurrent device-address lookup cannot hand out a released handle. */
++   if (buffer->vk.device_address) {
++      simple_mtx_lock(&dev->buffer_addr_lock);
++      u64interval_tree_remove(&dev->buffer_addr_tree, &buffer->interval_node);
++      simple_mtx_unlock(&dev->buffer_addr_lock);
++
++      if (buffer->holds_serialized_as) {
++         kk_as_serialization_purge_range(dev,
++                                         buffer->interval_node.interval.start,
++                                         buffer->interval_node.interval.end);
++      }
++   }
++
+    if (buffer->metal.handle &&
+        (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT))
+-      kk_device_remove_buffer_from_residency_set(dev, buffer->metal.handle);
++      kk_device_remove_allocation_from_residency_set(dev, buffer->metal.handle);
+ 
+    if (buffer->residency.pages) {
+       simple_mtx_lock(&dev->sparse_residency.lock);
+@@ -211,6 +226,35 @@ unsupported:
+       };
+ }
+ 
++void
++kk_buffer_add_to_addr_tree(struct kk_device *dev, struct kk_buffer *buffer)
++{
++   struct u64interval interval = {
++      .start = buffer->vk.device_address,
++      .end = buffer->vk.device_address + buffer->vk.size - 1,
++   };
++   buffer->interval_node.interval = interval;
++   simple_mtx_lock(&dev->buffer_addr_lock);
++   u64interval_tree_insert(&dev->buffer_addr_tree, &buffer->interval_node);
++   simple_mtx_unlock(&dev->buffer_addr_lock);
++}
++
++struct kk_buffer *
++kk_buffer_get_buffer_from_device_address_no_lock(struct kk_device *dev,
++                                                 VkDeviceAddress address)
++{
++   struct u64interval node = {
++      .start = address,
++      .end = address,
++   };
++   struct u64interval_node *found_node =
++      u64interval_tree_first(&dev->buffer_addr_tree, node);
++   if (!found_node) {
++      return NULL;
++   }
++   return rb_node_data(struct kk_buffer, found_node, interval_node);
++}
++
+ static VkResult
+ kk_bind_buffer_memory(struct kk_device *dev, const VkBindBufferMemoryInfo *info)
+ {
+@@ -235,6 +279,9 @@ kk_bind_buffer_memory(struct kk_device *dev, const VkBindBufferMemoryInfo *info)
+ 
+    buffer->vk.device_address =
+       mtl_buffer_get_gpu_address(buffer->metal.handle) + buffer->metal.offset;
++
++   kk_buffer_add_to_addr_tree(dev, buffer);
++
+    /* We need Metal to give us a CPU mapping so it correctly captures the
+     * data in the GPU debugger... */
+    mtl_get_contents(buffer->metal.handle);
+diff --git a/src/kosmickrisp/vulkan/kk_buffer.h b/src/kosmickrisp/vulkan/kk_buffer.h
+index 61db828e239..115afec0811 100644
+--- a/src/kosmickrisp/vulkan/kk_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_buffer.h
+@@ -13,6 +13,8 @@
+ 
+ #include "kosmickrisp/bridge/mtl_types.h"
+ 
++#include "util/rb_tree.h"
++
+ #include "vk_buffer.h"
+ 
+ struct kk_buffer {
+@@ -21,7 +23,9 @@ struct kk_buffer {
+    struct {
+       mtl_buffer *handle;
+       /* Offset within handle's base address. Don't use this directly, route all
+-       * offset calculations through kk_buffer_mtl_offset */
++       * offset calculations through kk_buffer_mtl_offset. It is also the offset
++       * of vk.device_address inside handle, non-zero for imported host memory
++       * and for pool sub-allocations (vk_meta bind-map buffers). */
+       uint64_t offset;
+    } metal;
+ 
+@@ -30,6 +34,14 @@ struct kk_buffer {
+       uint32_t pages;
+       uint32_t tag;
+    } residency;
++
++   struct u64interval_node interval_node; // BDA -> kk_buffer
++
++   /* Set once an acceleration structure has been serialized into this buffer.
++    * Those map entries are keyed on a device address this buffer owns, so
++    * they have to be dropped before the address can be handed to a different
++    * allocation. */
++   bool holds_serialized_as;
+ };
+ 
+ VK_DEFINE_NONDISP_HANDLE_CASTS(kk_buffer, vk.base, VkBuffer,
+@@ -74,4 +86,11 @@ kk_buffer_to_mtl_resource(const struct kk_buffer *buffer)
+ 
+ void kk_buffer_set_label(struct kk_buffer *buf, const char *label);
+ 
++struct kk_buffer *
++kk_buffer_get_buffer_from_device_address_no_lock(struct kk_device *dev,
++                                                 VkDeviceAddress address);
++
++void kk_buffer_add_to_addr_tree(struct kk_device *dev,
++                                struct kk_buffer *buffer);
++
+ #endif // KK_BUFFER_H
+diff --git a/src/kosmickrisp/vulkan/kk_buffer_view.c b/src/kosmickrisp/vulkan/kk_buffer_view.c
+index d6c5c707d86..717641259cc 100644
+--- a/src/kosmickrisp/vulkan/kk_buffer_view.c
++++ b/src/kosmickrisp/vulkan/kk_buffer_view.c
+@@ -17,6 +17,7 @@
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+ #include "kosmickrisp/bridge/mtl_format.h"
++#include "kosmickrisp/bridge/vk_to_mtl_map.h"
+ 
+ #include "vk_format.h"
+ 
+@@ -60,6 +61,10 @@ kk_get_buffer_format_features(struct kk_physical_device *pdev,
+    if (kk_vbo_supports_format(p_format))
+       features |= VK_FORMAT_FEATURE_2_VERTEX_BUFFER_BIT;
+ 
++   if (vk_acceleration_structure_vertex_format_supported(vk_format))
++      features |=
++         VK_FORMAT_FEATURE_2_ACCELERATION_STRUCTURE_VERTEX_BUFFER_BIT_KHR;
++
+    return features;
+ }
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index 16f633786b4..cedaa764f34 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -9,6 +9,7 @@
+ 
+ #include <stdlib.h>
+ 
++#include "kk_acceleration_structure.h"
+ #include "kk_buffer.h"
+ #include "kk_cmd_pool.h"
+ #include "kk_descriptor_set_layout.h"
+@@ -49,6 +50,7 @@ kk_cmd_release_resources(struct kk_device *dev, struct kk_cmd_buffer *cmd)
+    struct kk_cmd_pool *pool = kk_cmd_buffer_pool(cmd);
+ 
+    cmd->state.gfx.depth_stencil_state = NULL;
++   kk_descriptor_state_fini(cmd, &cmd->state.rt.descriptors);
+    kk_descriptor_state_fini(cmd, &cmd->state.gfx.descriptors);
+    kk_descriptor_state_fini(cmd, &cmd->state.cs.descriptors);
+ 
+@@ -68,6 +70,25 @@ kk_cmd_release_resources(struct kk_device *dev, struct kk_cmd_buffer *cmd)
+    cmd->ts_written = false;
+    kk_timestamp_entries_release(dev, &cmd->ts_entries);
+    kk_icbs_release(dev, &cmd->icbs);
++
++   /* A submitted command buffer may only be reset or freed after its work has
++    * completed, so any buffers left here are safe to release. An unsubmitted
++    * command buffer has no such ordering guarantee relative to earlier work:
++    * defer its retired buffers until a later queue completion instead. */
++   if (cmd->submitted)
++      kk_device_release_retired_buffers(dev, &cmd->retired_buffers);
++   else
++      kk_device_defer_retired_buffers(dev, &cmd->retired_buffers);
++
++   /* Release the ray tracing scratch buffer. It is only reused while the
++    * command buffer keeps recording; a reset clears the state that points at
++    * it, so holding on to it would leak the allocation and its residency set
++    * entry. */
++   if (cmd->state.rt.scratch_bo) {
++      kk_destroy_bo(dev, cmd->state.rt.scratch_bo);
++      cmd->state.rt.scratch_bo = NULL;
++      cmd->state.rt.scratch_bo_size = 0;
++   }
+ }
+ 
+ /* Ends Metal command buffer recording and returns allocator to pool for reuse */
+@@ -145,6 +166,7 @@ kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
+    util_dynarray_fini(&cmd->ts_stage_map);
+    util_dynarray_fini(&cmd->ts_entries);
+    util_dynarray_fini(&cmd->icbs);
++   util_dynarray_fini(&cmd->retired_buffers);
+ 
+    vk_free(&pool->vk.alloc, cmd);
+ }
+@@ -184,14 +206,16 @@ kk_create_cmd_buffer(struct vk_command_pool *vk_pool,
+ 
+    {
+       mtl_argument_table_descriptor *desc = mtl_new_argument_table_descriptor();
+-      /* Root at 0, samplers at 1 and per draw data at 2 */
+-      mtl_set_max_buffer_binding_count(desc, 3u);
++      /* Root at 0, samplers at 1, per-draw/IFT at 2. RT helper kernels use
++       * temporary bindings through index 8. */
++      mtl_set_max_buffer_binding_count(desc, 9u);
+       cmd->argument_table = mtl_new_argument_table(dev->mtl_handle, desc);
+       mtl_set_address(cmd->argument_table, dev->samplers.table.bo->gpu, 1u);
+       mtl_release(desc);
+    }
+ 
+    cmd->large_bos = UTIL_DYNARRAY_INIT;
++   cmd->retired_buffers = UTIL_DYNARRAY_INIT;
+ 
+    cmd->vk.dynamic_graphics_state.vi = &cmd->state.gfx._dynamic_vi;
+    cmd->vk.dynamic_graphics_state.ms.sample_locations =
+@@ -1006,6 +1030,17 @@ kk_bind_descriptor_sets(struct kk_descriptor_state *desc,
+    desc->root_dirty = true;
+ }
+ 
++static bool
++kk_is_ray_tracing_stage(VkShaderStageFlags stageFlags)
++{
++   const VkShaderStageFlags rt_stages =
++      VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_ANY_HIT_BIT_KHR |
++      VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | VK_SHADER_STAGE_MISS_BIT_KHR |
++      VK_SHADER_STAGE_INTERSECTION_BIT_KHR | VK_SHADER_STAGE_CALLABLE_BIT_KHR;
++
++   return !!(stageFlags & rt_stages);
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ kk_CmdBindDescriptorSets2KHR(
+    VkCommandBuffer commandBuffer,
+@@ -1022,6 +1057,11 @@ kk_CmdBindDescriptorSets2KHR(
+       kk_bind_descriptor_sets(&cmd->state.cs.descriptors,
+                               pBindDescriptorSetsInfo);
+    }
++
++   if (kk_is_ray_tracing_stage(pBindDescriptorSetsInfo->stageFlags)) {
++      kk_bind_descriptor_sets(&cmd->state.rt.descriptors,
++                              pBindDescriptorSetsInfo);
++   }
+ }
+ 
+ static struct kk_push_descriptor_set *
+@@ -1084,6 +1124,11 @@ kk_CmdPushDescriptorSet2KHR(
+       kk_push_descriptor_set(cmd, &cmd->state.cs.descriptors,
+                              pPushDescriptorSetInfo);
+    }
++
++   if (kk_is_ray_tracing_stage(pPushDescriptorSetInfo->stageFlags)) {
++      kk_push_descriptor_set(cmd, &cmd->state.rt.descriptors,
++                             pPushDescriptorSetInfo);
++   }
+ }
+ 
+ static void
+@@ -1106,6 +1151,10 @@ kk_CmdPushConstants2KHR(VkCommandBuffer commandBuffer,
+ 
+    if (pPushConstantsInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT)
+       kk_push_constants(cmd, &cmd->state.cs.descriptors, pPushConstantsInfo);
++
++   if (kk_is_ray_tracing_stage(pPushConstantsInfo->stageFlags)) {
++      kk_push_constants(cmd, &cmd->state.rt.descriptors, pPushConstantsInfo);
++   }
+ }
+ 
+ static VkResult
+@@ -1119,6 +1168,13 @@ kk_cmd_buffer_alloc_bo(struct kk_cmd_buffer *cmd, struct kk_cmd_bo **bo_out)
+    return VK_SUCCESS;
+ }
+ 
++void
++kk_cmd_buffer_retire_buffer(struct kk_cmd_buffer *cmd, mtl_buffer *buffer)
++{
++   if (buffer)
++      util_dynarray_append(&cmd->retired_buffers, buffer);
++}
++
+ struct kk_ptr
+ kk_pool_alloc(struct kk_cmd_buffer *cmd, uint32_t size_B, uint32_t alignment_B)
+ {
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+index 4cb5f757bc6..2e0f10a11cb 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -63,6 +63,29 @@ struct kk_root_descriptor_table {
+       struct {
+          uint32_t base_group[3];
+       } cs;
++      struct {
++         /* TODO: Can/should these be in the root buffer?
++          */
++         uint64_t sbt_raygen_addr;
++         uint64_t sbt_miss_addr;
++         uint64_t sbt_hit_addr;
++         uint64_t sbt_callable_addr;
++         uint32_t sbt_raygen_rec_stride;
++         uint32_t sbt_miss_rec_stride;
++         uint32_t sbt_hit_rec_stride;
++         uint32_t sbt_callable_rec_stride;
++         /* Direct traces split the launch into bounded Metal dispatches.
++          * Indirect traces leave count at zero and use the raygen grid-stride
++          * loop over the full launch. */
++         uint64_t ray_launch_base;
++         uint64_t ray_launch_count;
++         /* Bytes between the scratch frames of two ray tracing workers */
++         uint64_t scratch_buffer_stride;
++         /* Address of the four word buffer holding the ray launch size and
++          * the worker count */
++         uint64_t ray_launch_size_addr;
++         uint64_t scratch_buffer_addr; // Address of device scratch buffer
++      } rt;
+    };
+ 
+    /* Client push constants */
+@@ -282,6 +305,36 @@ struct kk_conditional_rendering_state {
+    bool enabled;
+ };
+ 
++struct kk_ray_tracing_state {
++   struct kk_descriptor_state descriptors;
++   mtl_compute_pipeline_state *pipeline_state;
++   mtl_intersection_function_table *intersection_table;
++   struct mtl_size local_size;
++   enum kk_dirty dirty;
++   struct kk_rt_pipeline
++      *pipeline; /* Reference to bound RT pipeline for scratch size */
++
++   /* vkCmdSetRayTracingPipelineStackSizeKHR state.  It persists across
++    * pipeline binds and is only consulted by pipelines that declared the
++    * dynamic state, so it must never hold a pipeline's compiled size. */
++   VkDeviceSize stack_size;
++   bool stack_size_set;
++
++   /* Persistent scratch buffer reused across dispatches.
++    * Metal retains it via useResource, so it's safe to reuse even if GPU is
++    * still using it from a previous submit. Freed when the command buffer is
++    * reset or destroyed. */
++   struct kk_bo *scratch_bo;
++   size_t scratch_bo_size;
++
++   /* Set once a recorded dispatch has written the current scratch buffer.
++    * The scratch is indexed by thread id alone, so it aliases between any two
++    * ray tracing dispatches. Metal 4 runs dispatches in one encoder
++    * concurrently, and the aliasing is invisible to the application's
++    * barriers, so the driver must order the reuse itself. */
++   bool scratch_hazard;
++};
++
+ struct kk_encoder;
+ 
+ struct kk_uploader {
+@@ -380,6 +433,7 @@ struct kk_cmd_buffer {
+       uint64_t root_addr;
+       /* Only tracks graphics shaders since compute is always bound for now. */
+       uint32_t dirty_shaders;
++      struct kk_ray_tracing_state rt;
+    } state;
+ 
+    struct kk_uploader uploader;
+@@ -387,6 +441,12 @@ struct kk_cmd_buffer {
+    /* Owned large BOs */
+    struct util_dynarray large_bos;
+ 
++   /* Metal buffers superseded during recording (mtl_buffer *). Submission
++    * transfers them to a Metal completion callback. Resetting an unsubmitted
++    * command buffer moves them to the device's deferred list so earlier
++    * submissions cannot lose residency or their final reference. */
++   struct util_dynarray retired_buffers;
++
+    /* Does the command buffer use the geometry heap? */
+    bool uses_heap;
+    bool keep_heap;
+@@ -410,6 +470,10 @@ struct kk_cmd_buffer {
+ VK_DEFINE_HANDLE_CASTS(kk_cmd_buffer, vk.base, VkCommandBuffer,
+                        VK_OBJECT_TYPE_COMMAND_BUFFER)
+ 
++/* Hands ownership of a device-allocated Metal buffer to the command buffer so
++ * that it outlives any work already encoded against it. */
++void kk_cmd_buffer_retire_buffer(struct kk_cmd_buffer *cmd, mtl_buffer *buffer);
++
+ extern const struct vk_command_buffer_ops kk_cmd_buffer_ops;
+ 
+ static inline struct kk_device *
+@@ -433,6 +497,8 @@ kk_get_descriptors_state(struct kk_cmd_buffer *cmd,
+       return &cmd->state.gfx.descriptors;
+    case VK_PIPELINE_BIND_POINT_COMPUTE:
+       return &cmd->state.cs.descriptors;
++   case VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR:
++      return &cmd->state.rt.descriptors;
+    default:
+       UNREACHABLE("Unhandled bind point");
+    }
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index b34ffed592b..2acaf2074c1 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -9,6 +9,7 @@
+ 
+ #include "kk_entrypoints.h"
+ 
++#include "kk_acceleration_structure.h"
+ #include "kk_buffer.h"
+ #include "kk_cmd_buffer.h"
+ #include "kk_cmd_dgc.h"
+diff --git a/src/kosmickrisp/vulkan/kk_descriptor_set.c b/src/kosmickrisp/vulkan/kk_descriptor_set.c
+index b604bd0b704..1930bc2fc7e 100644
+--- a/src/kosmickrisp/vulkan/kk_descriptor_set.c
++++ b/src/kosmickrisp/vulkan/kk_descriptor_set.c
+@@ -7,6 +7,7 @@
+ 
+ #include "kk_descriptor_set.h"
+ 
++#include "kk_acceleration_structure.h"
+ #include "kk_bo.h"
+ #include "kk_buffer.h"
+ #include "kk_buffer_view.h"
+@@ -295,6 +296,22 @@ write_inline_uniform_data(struct kk_descriptor_set *set,
+    write_desc(set, binding, offset, info->pData, info->dataSize);
+ }
+ 
++static void
++write_acceleration_structure_desc(struct kk_descriptor_set *set,
++                                  const VkAccelerationStructureKHR *const info,
++                                  uint32_t binding, uint32_t elem,
++                                  uint32_t descriptorCount)
++{
++   for (uint32_t i = 0; i < descriptorCount; i++) {
++      VK_FROM_HANDLE(kk_acceleration_structure, accel_struct, info[i]);
++      const struct kk_acceleration_structure_descriptor desc = {
++         .acceleration_structure_header_gpu_address =
++            accel_struct ? accel_struct->header_address : 0,
++      };
++      write_desc(set, binding, elem + i, &desc, sizeof(desc));
++   }
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ kk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
+                         const VkWriteDescriptorSet *pDescriptorWrites,
+@@ -361,6 +378,18 @@ kk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
+          break;
+       }
+ 
++      case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: {
++         const VkWriteDescriptorSetAccelerationStructureKHR *accel_write =
++            vk_find_struct_const(
++               write->pNext, WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR);
++         assert(accel_write->accelerationStructureCount ==
++                write->descriptorCount);
++         write_acceleration_structure_desc(
++            set, accel_write->pAccelerationStructures, write->dstBinding,
++            write->dstArrayElement, write->descriptorCount);
++         break;
++      }
++
+       default:
+          break;
+       }
+@@ -423,7 +452,7 @@ kk_push_descriptor_set_update(struct kk_push_descriptor_set *push_set,
+ 
+    for (uint32_t w = 0; w < write_count; w++) {
+       const VkWriteDescriptorSet *write = &writes[w];
+-      assert(write->dstSet == VK_NULL_HANDLE);
++      /* dstSet is ignored for push descriptor writes. */
+ 
+       switch (write->descriptorType) {
+       case VK_DESCRIPTOR_TYPE_SAMPLER:
+@@ -462,6 +491,18 @@ kk_push_descriptor_set_update(struct kk_push_descriptor_set *push_set,
+          }
+          break;
+ 
++      case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: {
++         const VkWriteDescriptorSetAccelerationStructureKHR *accel_write =
++            vk_find_struct_const(
++               write->pNext, WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR);
++         assert(accel_write->accelerationStructureCount ==
++                write->descriptorCount);
++         write_acceleration_structure_desc(
++            &set, accel_write->pAccelerationStructures, write->dstBinding,
++            write->dstArrayElement, write->descriptorCount);
++         break;
++      }
++
+       default:
+          break;
+       }
+@@ -848,6 +889,16 @@ kk_descriptor_set_write_template(
+                     data + entry->offset, entry->array_count);
+          break;
+ 
++      case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
++         for (uint32_t j = 0; j < entry->array_count; j++) {
++            const VkAccelerationStructureKHR *accel_struct =
++               data + entry->offset + j * entry->stride;
++
++            write_acceleration_structure_desc(set, accel_struct, entry->binding,
++                                              entry->array_element + j, 1);
++         }
++         break;
++
+       default:
+          break;
+       }
+diff --git a/src/kosmickrisp/vulkan/kk_descriptor_set_layout.c b/src/kosmickrisp/vulkan/kk_descriptor_set_layout.c
+index 74f9d5edfa4..8a2e82f3a29 100644
+--- a/src/kosmickrisp/vulkan/kk_descriptor_set_layout.c
++++ b/src/kosmickrisp/vulkan/kk_descriptor_set_layout.c
+@@ -81,6 +81,12 @@ kk_descriptor_stride_align_for_type(
+       *stride = align(*stride, *alignment);
+       break;
+ 
++   case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
++   case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_NV:
++      *stride = *alignment =
++         sizeof(struct kk_acceleration_structure_descriptor);
++      break;
++
+    default:
+       UNREACHABLE("Invalid descriptor type");
+    }
+diff --git a/src/kosmickrisp/vulkan/kk_descriptor_types.h b/src/kosmickrisp/vulkan/kk_descriptor_types.h
+index 81b065fc5b3..dfdafd75c87 100644
+--- a/src/kosmickrisp/vulkan/kk_descriptor_types.h
++++ b/src/kosmickrisp/vulkan/kk_descriptor_types.h
+@@ -63,4 +63,13 @@ struct kk_buffer_address {
+ static_assert(sizeof(struct kk_buffer_address) == 16,
+               "kk_buffer_address has no holes");
+ 
++/* IRDescriptorTableEntry for Acceleration Structure */
++struct kk_acceleration_structure_descriptor {
++   /* Buffer to IRRuntimeAccelerationStructureGPUHeaders */
++   uint64_t acceleration_structure_header_gpu_address;
++   uint64_t textureViewID; /* Always zero */
++   uint64_t metadata;      /* Always zero */
++   uint64_t pad_to_power_2;
++};
++
+ #endif /* KK_DESCRIPTOR_TYPES */
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index aa4f0cb9900..e2ca94a76fb 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -7,6 +7,7 @@
+ 
+ #include "kk_device.h"
+ 
++#include "kk_acceleration_structure.h"
+ #include "kk_buffer.h"
+ #include "kk_buffer_view.h"
+ #include "kk_cmd_buffer.h"
+@@ -583,11 +584,30 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+    if (dev->residency_set.handle == NULL)
+       goto fail_compiler;
+ 
++   simple_mtx_init(&dev->deferred_retired_buffers_lock, mtx_plain);
++   dev->deferred_retired_buffers = UTIL_DYNARRAY_INIT;
++
++   /* The buffer address map has to exist before anything can bind buffer
++    * memory, and the acceleration structure bookkeeping before anything can
++    * create one, so set them up alongside the residency set rather than after
++    * the helpers below have run. */
++   simple_mtx_init(&dev->buffer_addr_lock, mtx_plain);
++   rb_tree_init(&dev->buffer_addr_tree);
++   simple_mtx_init(&dev->blas_registry_lock, mtx_plain);
++   dev->blas_registry = UTIL_DYNARRAY_INIT;
++
++   simple_mtx_init(&dev->as_serialization_lock, mtx_plain);
++   dev->as_serialization_map = _mesa_hash_table_u64_create(NULL);
++   if (!dev->as_serialization_map) {
++      result = VK_ERROR_OUT_OF_HOST_MEMORY;
++      goto fail_ray_tracing;
++   }
++
+    if (pCreateInfo->queueCreateInfoCount > 0) {
+       result =
+          kk_queue_init(dev, &dev->queue, &pCreateInfo->pQueueCreateInfos[0], 0);
+       if (result != VK_SUCCESS)
+-         goto fail_vab_memory;
++         goto fail_as_map;
+       dev->has_queue = true;
+    }
+ 
+@@ -710,7 +730,17 @@ fail_queue:
+       kk_queue_finish(dev, &dev->queue);
+       dev->has_queue = false;
+    }
+-fail_vab_memory:
++fail_as_map:
++   _mesa_hash_table_u64_destroy(dev->as_serialization_map);
++   dev->as_serialization_map = NULL;
++fail_ray_tracing:
++   simple_mtx_destroy(&dev->as_serialization_lock);
++   util_dynarray_fini(&dev->blas_registry);
++   simple_mtx_destroy(&dev->blas_registry_lock);
++   simple_mtx_destroy(&dev->buffer_addr_lock);
++   kk_device_release_retired_buffers(dev, &dev->deferred_retired_buffers);
++   util_dynarray_fini(&dev->deferred_retired_buffers);
++   simple_mtx_destroy(&dev->deferred_retired_buffers_lock);
+    mtl_release(dev->residency_set.handle);
+    simple_mtx_destroy(&dev->residency_set.mutex);
+ fail_compiler:
+@@ -775,6 +805,19 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+    kk_device_finish_icbs(dev);
+    kk_device_metalfx_finish(dev);
+ 
++   kk_device_release_retired_buffers(dev, &dev->deferred_retired_buffers);
++   util_dynarray_fini(&dev->deferred_retired_buffers);
++   simple_mtx_destroy(&dev->deferred_retired_buffers_lock);
++
++   util_dynarray_fini(&dev->blas_registry);
++   simple_mtx_destroy(&dev->blas_registry_lock);
++
++   /* Cleanup AS serialization mapping */
++   _mesa_hash_table_u64_destroy(dev->as_serialization_map);
++   simple_mtx_destroy(&dev->as_serialization_lock);
++
++   simple_mtx_destroy(&dev->buffer_addr_lock);
++
+    /* Release the residency set last once all BOs are released. */
+    mtl_release(dev->residency_set.handle);
+    simple_mtx_destroy(&dev->residency_set.mutex);
+@@ -810,52 +853,156 @@ kk_GetDeviceProcAddr(VkDevice _device, const char *pName)
+ }
+ 
+ void
+-kk_device_add_heap_to_residency_set(struct kk_device *dev, mtl_heap *heap)
++kk_device_add_allocation_to_residency_set(struct kk_device *dev,
++                                          mtl_allocation *allocation)
+ {
+    simple_mtx_lock(&dev->residency_set.mutex);
+-   mtl_residency_set_add_allocation(dev->residency_set.handle, heap);
++   mtl_residency_set_add_allocation(dev->residency_set.handle, allocation);
+    simple_mtx_unlock(&dev->residency_set.mutex);
+ }
+ 
+ void
+-kk_device_remove_heap_from_residency_set(struct kk_device *dev, mtl_heap *heap)
++kk_device_remove_allocation_from_residency_set(struct kk_device *dev,
++                                               mtl_allocation *allocation)
+ {
+    simple_mtx_lock(&dev->residency_set.mutex);
+-   mtl_residency_set_remove_allocation(dev->residency_set.handle, heap);
++   mtl_residency_set_remove_allocation(dev->residency_set.handle, allocation);
+    simple_mtx_unlock(&dev->residency_set.mutex);
+ }
+ 
+ void
+-kk_device_add_buffer_to_residency_set(struct kk_device *dev, mtl_buffer *buffer)
++kk_device_make_resources_resident(struct kk_device *dev)
+ {
+    simple_mtx_lock(&dev->residency_set.mutex);
+-   mtl_residency_set_add_allocation(dev->residency_set.handle, buffer);
++   mtl_residency_set_commit(dev->residency_set.handle);
++   mtl_residency_set_request_residency(dev->residency_set.handle);
+    simple_mtx_unlock(&dev->residency_set.mutex);
+ }
+ 
+ void
+-kk_device_remove_buffer_from_residency_set(struct kk_device *dev,
+-                                           mtl_buffer *buffer)
++kk_device_defer_retired_buffers(struct kk_device *dev,
++                                struct util_dynarray *buffers)
+ {
+-   simple_mtx_lock(&dev->residency_set.mutex);
+-   mtl_residency_set_remove_allocation(dev->residency_set.handle, buffer);
+-   simple_mtx_unlock(&dev->residency_set.mutex);
++   simple_mtx_lock(&dev->deferred_retired_buffers_lock);
++   util_dynarray_foreach(buffers, mtl_buffer *, buffer) {
++      util_dynarray_append(&dev->deferred_retired_buffers, *buffer);
++   }
++   util_dynarray_clear(buffers);
++   simple_mtx_unlock(&dev->deferred_retired_buffers_lock);
+ }
+ 
+ void
+-kk_device_make_resources_resident(struct kk_device *dev)
++kk_device_take_deferred_retired_buffers(struct kk_device *dev,
++                                        struct util_dynarray *buffers)
+ {
+-   simple_mtx_lock(&dev->residency_set.mutex);
+-   mtl_residency_set_commit(dev->residency_set.handle);
+-   mtl_residency_set_request_residency(dev->residency_set.handle);
+-   simple_mtx_unlock(&dev->residency_set.mutex);
++   simple_mtx_lock(&dev->deferred_retired_buffers_lock);
++   *buffers = dev->deferred_retired_buffers;
++   dev->deferred_retired_buffers = UTIL_DYNARRAY_INIT;
++   simple_mtx_unlock(&dev->deferred_retired_buffers_lock);
++}
++
++void
++kk_device_release_retired_buffers(struct kk_device *dev,
++                                  struct util_dynarray *buffers)
++{
++   util_dynarray_foreach(buffers, mtl_buffer *, buffer) {
++      kk_device_remove_allocation_from_residency_set(dev, *buffer);
++      mtl_release(*buffer);
++   }
++   util_dynarray_clear(buffers);
++}
++
++void
++kk_blas_registry_add(struct kk_device *dev,
++                     struct kk_acceleration_structure *blas)
++{
++   simple_mtx_lock(&dev->blas_registry_lock);
++   util_dynarray_append_typed(&dev->blas_registry,
++                              struct kk_acceleration_structure *, blas);
++   simple_mtx_unlock(&dev->blas_registry_lock);
++}
++
++void
++kk_blas_registry_remove(struct kk_device *dev,
++                        struct kk_acceleration_structure *blas)
++{
++   simple_mtx_lock(&dev->blas_registry_lock);
++   util_dynarray_delete_unordered(&dev->blas_registry,
++                                  struct kk_acceleration_structure *, blas);
++   simple_mtx_unlock(&dev->blas_registry_lock);
++}
++
++uint32_t
++kk_blas_registry_count(struct kk_device *dev)
++{
++   simple_mtx_lock(&dev->blas_registry_lock);
++   uint32_t count = util_dynarray_num_elements(
++      &dev->blas_registry, struct kk_acceleration_structure *);
++   simple_mtx_unlock(&dev->blas_registry_lock);
++   return count;
++}
++
++void
++kk_as_serialization_purge_range(struct kk_device *dev, uint64_t start,
++                                uint64_t end)
++{
++   simple_mtx_lock(&dev->as_serialization_lock);
++   hash_table_u64_foreach(dev->as_serialization_map, entry) {
++      if (entry.key >= start && entry.key <= end)
++         _mesa_hash_table_u64_remove(dev->as_serialization_map, entry.key);
++   }
++   simple_mtx_unlock(&dev->as_serialization_lock);
++}
++
++static int
++kk_blas_lookup_entry_compare(const void *a, const void *b)
++{
++   uint64_t lhs = ((const struct kk_blas_lookup_entry *)a)->address;
++   uint64_t rhs = ((const struct kk_blas_lookup_entry *)b)->address;
++
++   return (lhs > rhs) - (lhs < rhs);
++}
++
++bool
++kk_blas_registry_snapshot(struct kk_device *dev,
++                          struct kk_blas_lookup_entry *entries,
++                          uint32_t entry_capacity, uint32_t *out_count)
++{
++   simple_mtx_lock(&dev->blas_registry_lock);
++   uint32_t count = util_dynarray_num_elements(
++      &dev->blas_registry, struct kk_acceleration_structure *);
++   *out_count = count;
++
++   if (count > entry_capacity) {
++      simple_mtx_unlock(&dev->blas_registry_lock);
++      return false;
++   }
++
++   uint32_t index = 0;
++   util_dynarray_foreach(&dev->blas_registry,
++                         struct kk_acceleration_structure *, ptr_ptr) {
++      entries[index++] = (struct kk_blas_lookup_entry){
++         .address = (*ptr_ptr)->header_address,
++         .resource_id = (*ptr_ptr)->gpu_resource_id,
++      };
++   }
++   simple_mtx_unlock(&dev->blas_registry_lock);
++
++   /* The instance-conversion shader binary searches this table, so it has to
++    * be ordered by address. Header addresses are unique per structure. */
++   qsort(entries, count, sizeof(*entries), kk_blas_lookup_entry_compare);
++   return true;
+ }
+ 
+ enum mtl_stages
+ kk_enabled_stages(struct kk_device *dev)
+ {
+-   /* Check whether ray tracing, mesh shaders or sparse are enabled when we support those. */
+-   return MTL_STAGE_VERTEX | MTL_STAGE_FRAGMENT | MTL_STAGE_DISPATCH | MTL_STAGE_BLIT;
++   /* Check whether mesh shaders or sparse are enabled when we support those. */
++   enum mtl_stages stages = MTL_STAGE_VERTEX | MTL_STAGE_FRAGMENT |
++                            MTL_STAGE_DISPATCH | MTL_STAGE_BLIT;
++   if (dev->vk.enabled_features.accelerationStructure)
++      stages |= MTL_STAGE_ACCELERATION_STRUCTURE;
++   return stages;
+ }
+ 
+ /* VK_EXT_debug_utils */
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+index 600d292e272..6365297e5f7 100644
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -20,6 +20,7 @@
+ #include "kosmickrisp/clc/kk_precompiled_shader.h"
+ #include "libkk_shaders.h"
+ 
++#include "util/rb_tree.h"
+ #include "util/u_dynarray.h"
+ #include "util/u_idalloc.h"
+ #include "util/u_queue.h"
+@@ -30,10 +31,25 @@
+ #include "vk_queue.h"
+ 
+ struct kk_bo;
++struct kk_acceleration_structure;
+ struct kk_physical_device;
+ struct mtl_metalfx_cache;
+ struct vk_pipeline_cache;
+ 
++enum kk_device_lib_pipeline {
++   KK_LIB_FILL_ACC_STR_INSTANCE_DESCRIPTORS = 0,
++   KK_LIB_EXPAND_AABBS,
++   KK_LIB_FLATTEN_INSTANCE_ARRAY_OF_POINTERS,
++   KK_LIB_CONVERT_TRACE_RAYS_INDIRECT,
++   KK_LIB_CONVERT_TRACE_RAYS_INDIRECT2,
++   KK_LIB_COUNT,
++};
++
++enum kk_shader_source_type {
++   KK_SHADER_SRC_NIR,
++   KK_SHADER_SRC_MSL,
++};
++
+ struct kk_residency_set {
+    simple_mtx_t mutex;
+    mtl_residency_set *handle;
+@@ -106,6 +122,11 @@ struct kk_precompiled_cache {
+    struct kk_precompiled_shader shaders[LIBKK_NUM_PROGRAMS];
+ };
+ 
++struct kk_blas_lookup_entry {
++   VkDeviceAddress address;
++   uint64_t resource_id;
++};
++
+ struct kk_device {
+    struct vk_device vk;
+ 
+@@ -150,6 +171,7 @@ struct kk_device {
+    struct kk_residency_set residency_set;
+ 
+    struct kk_precompiled_cache precompiled_cache;
++   mtl_compute_pipeline_state *lib_pipelines[KK_LIB_COUNT];
+ 
+    struct kk_device_interp interp;
+    struct kk_device_mfxfg mfxfg;
+@@ -230,6 +252,28 @@ struct kk_device {
+       uint32_t gen_w, gen_h;
+       int gen_users; /* command buffers not submitted yet */
+    } mfx;
++
++   struct rb_tree buffer_addr_tree; /* Tree<kk_buffer*> */
++   simple_mtx_t buffer_addr_lock;
++
++   /* Bottom-level structures only: nothing else can be named by an instance
++    * descriptor, so top-level ones are never registered. */
++   struct util_dynarray
++      blas_registry; /* dynaarray<kk_acceleration_structure*> */
++   simple_mtx_t blas_registry_lock;
++
++   /* Maps device addresses to the acceleration structure they resolve to for
++    * deserialize. An acceleration structure is keyed both on its own header
++    * address and on the address of every blob it has been serialized into. */
++   struct hash_table_u64 *as_serialization_map; /* hash_table_u64<uint64_t ->
++                                                   kk_acceleration_structure*> */
++   simple_mtx_t as_serialization_lock;
++
++   /* Metadata retired by command buffers that were reset without submission.
++    * The next real queue submission adopts these buffers and releases them
++    * from its Metal completion callback. */
++   struct util_dynarray deferred_retired_buffers; /* mtl_buffer * */
++   simple_mtx_t deferred_retired_buffers_lock;
+ };
+ 
+ void kk_device_lock_atomic64(struct kk_device *dev, uint32_t classes);
+@@ -242,6 +286,14 @@ kk_device_count_sparse_residency(struct kk_device *dev, int delta)
+    p_atomic_add((uint32_t *)dev->sparse_residency.bo->cpu, delta);
+ }
+ 
++static inline mtl_compute_pipeline_state *
++kk_device_lib_pipeline(const struct kk_device *dev,
++                       enum kk_device_lib_pipeline pipeline)
++{
++   assert(pipeline < KK_LIB_COUNT);
++   return dev->lib_pipelines[pipeline];
++}
++
+ static inline struct kk_physical_device *
+ kk_device_physical(const struct kk_device *dev)
+ {
+@@ -257,14 +309,17 @@ VkResult kk_device_init_lib(struct kk_device *dev);
+ void kk_device_finish_lib(struct kk_device *dev);
+ void kk_device_metalfx_init(struct kk_device *dev);
+ void kk_device_metalfx_finish(struct kk_device *dev);
+-void kk_device_add_heap_to_residency_set(struct kk_device *dev, mtl_heap *heap);
+-void kk_device_remove_heap_from_residency_set(struct kk_device *dev,
+-                                              mtl_heap *heap);
+-void kk_device_add_buffer_to_residency_set(struct kk_device *dev,
+-                                           mtl_buffer *buffer);
+-void kk_device_remove_buffer_from_residency_set(struct kk_device *dev,
+-                                                mtl_buffer *buffer);
++void kk_device_add_allocation_to_residency_set(struct kk_device *dev,
++                                               mtl_allocation *allocation);
++void kk_device_remove_allocation_from_residency_set(struct kk_device *dev,
++                                                    mtl_allocation *allocation);
+ void kk_device_make_resources_resident(struct kk_device *dev);
++void kk_device_defer_retired_buffers(struct kk_device *dev,
++                                     struct util_dynarray *buffers);
++void kk_device_take_deferred_retired_buffers(struct kk_device *dev,
++                                             struct util_dynarray *buffers);
++void kk_device_release_retired_buffers(struct kk_device *dev,
++                                       struct util_dynarray *buffers);
+ 
+ enum mtl_stages kk_enabled_stages(struct kk_device *dev);
+ 
+@@ -276,4 +331,31 @@ VkResult kk_sampler_heap_add(struct kk_device *dev,
+                              struct kk_rc_sampler **out);
+ void kk_sampler_heap_remove(struct kk_device *dev, struct kk_rc_sampler *rc);
+ 
++/* Registry of the bottom-level structures an instance descriptor can name.
++ * Top-level structures must not be added: they are never referenced this way
++ * and would only make the table the instance-conversion shader searches
++ * larger. */
++void kk_blas_registry_add(struct kk_device *dev,
++                          struct kk_acceleration_structure *blas);
++void kk_blas_registry_remove(struct kk_device *dev,
++                             struct kk_acceleration_structure *blas);
++uint32_t kk_blas_registry_count(struct kk_device *dev);
++/* Copies the whole registry into entries when it fits in entry_capacity and
++ * returns true; otherwise nothing is written and false is returned.  Either
++ * way *out_count reports the registry size observed under the lock, so a
++ * caller that came up short can resize and retry.  Sizing and copying happen
++ * in the same critical section, so the table is never silently truncated by a
++ * concurrent create or destroy.  Entries are written sorted by address, which
++ * is the order the instance-conversion shader binary searches. */
++bool kk_blas_registry_snapshot(struct kk_device *dev,
++                               struct kk_blas_lookup_entry *entries,
++                               uint32_t entry_capacity, uint32_t *out_count);
++
++/* Drops every serialized-blob entry keyed on a device address in
++ * [start, end].  Called when the buffer owning that range goes away, so the
++ * map neither grows without bound nor resolves a recycled address to the
++ * acceleration structure some earlier allocation was serialized from. */
++void kk_as_serialization_purge_range(struct kk_device *dev, uint64_t start,
++                                     uint64_t end);
++
+ #endif // KK_DEVICE_H
+diff --git a/src/kosmickrisp/vulkan/kk_device_memory.c b/src/kosmickrisp/vulkan/kk_device_memory.c
+index 797175ef4b9..5b602708928 100644
+--- a/src/kosmickrisp/vulkan/kk_device_memory.c
++++ b/src/kosmickrisp/vulkan/kk_device_memory.c
+@@ -129,14 +129,14 @@ kk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
+          mem->bo->map =
+             mtl_new_buffer_with_length(mem->bo->mtl_handle, mem->vk.size, 0u);
+          mem->bo->size_B = mtl_heap_get_size(mem->bo->mtl_handle);
+-         kk_device_add_heap_to_residency_set(dev, mem->bo->mtl_handle);
++         kk_device_add_allocation_to_residency_set(dev, mem->bo->mtl_handle);
+       } else if (import_host) {
+          /* We can't create a heap from a host pointer. The imported memory will
+           * only be usable for buffers */
+          mem->bo->map = mtl_new_buffer_with_bytes_no_copy(
+             dev->mtl_handle, host_info->pHostPointer, mem->vk.size);
+          mem->bo->size_B = mtl_buffer_get_length(mem->bo->map);
+-         kk_device_add_buffer_to_residency_set(dev, mem->bo->map);
++         kk_device_add_allocation_to_residency_set(dev, mem->bo->map);
+       }
+ 
+       mem->bo->gpu = mtl_buffer_get_gpu_address(mem->bo->map);
+diff --git a/src/kosmickrisp/vulkan/kk_icb.c b/src/kosmickrisp/vulkan/kk_icb.c
+index 905aa7c8a5c..44c80ccb55a 100644
+--- a/src/kosmickrisp/vulkan/kk_icb.c
++++ b/src/kosmickrisp/vulkan/kk_icb.c
+@@ -177,7 +177,7 @@ kk_device_init_icbs(struct kk_device *dev)
+ static void
+ kk_icb_destroy(struct kk_device *dev, struct kk_icb *icb)
+ {
+-   kk_device_remove_buffer_from_residency_set(dev, icb->handle);
++   kk_device_remove_allocation_from_residency_set(dev, icb->handle);
+    mtl_release(icb->handle);
+    free(icb);
+ }
+@@ -208,7 +208,7 @@ kk_icb_create(struct kk_device *dev, uint32_t capacity)
+    }
+    icb->resource_id = mtl_indirect_command_buffer_get_resource_id(icb->handle);
+    icb->capacity = capacity;
+-   kk_device_add_buffer_to_residency_set(dev, icb->handle);
++   kk_device_add_allocation_to_residency_set(dev, icb->handle);
+    return icb;
+ }
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_image.c b/src/kosmickrisp/vulkan/kk_image.c
+index b133b301ae7..4f48d688b03 100644
+--- a/src/kosmickrisp/vulkan/kk_image.c
++++ b/src/kosmickrisp/vulkan/kk_image.c
+@@ -860,9 +860,9 @@ kk_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
+    if (image->sparse) {
+       if (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_ALIASED_BIT)
+          p_atomic_set(&dev->sparse_aliased, 1u);
+-      kk_device_add_buffer_to_residency_set(dev, image->planes[0].mtl_handle);
++      kk_device_add_allocation_to_residency_set(dev, image->planes[0].mtl_handle);
+       if (image->planes[0].mtl_handle_residency)
+-         kk_device_add_buffer_to_residency_set(
++         kk_device_add_allocation_to_residency_set(
+             dev, image->planes[0].mtl_handle_residency);
+       if (image->vk.base.object_name)
+          mtl_resource_set_label(image->planes[0].mtl_handle,
+@@ -885,10 +885,10 @@ kk_DestroyImage(VkDevice device, VkImage _image,
+       return;
+ 
+    if (image->sparse && image->planes[0].mtl_handle)
+-      kk_device_remove_buffer_from_residency_set(dev,
++      kk_device_remove_allocation_from_residency_set(dev,
+                                                  image->planes[0].mtl_handle);
+    if (image->sparse && image->planes[0].mtl_handle_residency)
+-      kk_device_remove_buffer_from_residency_set(
++      kk_device_remove_allocation_from_residency_set(
+          dev, image->planes[0].mtl_handle_residency);
+ 
+    if (image->wsi_interp_chain)
+diff --git a/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c b/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
+index 8823faa8e70..b84e4b0fd5c 100644
+--- a/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
++++ b/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
+@@ -212,6 +212,7 @@ is_idx_intrin(nir_intrinsic_instr *intrin)
+ 
+ static nir_def *
+ load_descriptor_for_idx_intrin(nir_builder *b, nir_intrinsic_instr *intrin,
++                               nir_descriptor_type desc_type,
+                                const struct lower_descriptors_ctx *ctx)
+ {
+    nir_def *index = nir_imm_int(b, 0);
+@@ -226,7 +227,13 @@ load_descriptor_for_idx_intrin(nir_builder *b, nir_intrinsic_instr *intrin,
+    uint32_t binding = nir_intrinsic_binding(intrin);
+    index = nir_iadd(b, index, intrin->src[0].ssa);
+ 
+-   return load_descriptor(b, 4, 32, set, binding, index, 0, ctx);
++   bool is_acceleration_structure =
++      desc_type == nir_descriptor_type_acceleration_structure;
++   uint32_t num_components = is_acceleration_structure ? 1 : 4;
++   uint32_t bit_size = is_acceleration_structure ? 64 : 32;
++
++   return load_descriptor(b, num_components, bit_size, set, binding, index, 0,
++                          ctx);
+ }
+ 
+ static bool
+@@ -243,7 +250,8 @@ try_lower_load_vulkan_descriptor(nir_builder *b, nir_intrinsic_instr *intrin,
+       return false;
+    }
+ 
+-   nir_def *desc = load_descriptor_for_idx_intrin(b, idx_intrin, ctx);
++   nir_def *desc =
++      load_descriptor_for_idx_intrin(b, idx_intrin, desc_type, ctx);
+ 
+    nir_def_rewrite_uses(&intrin->def, desc);
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_queue.c b/src/kosmickrisp/vulkan/kk_queue.c
+index ab8bd94180f..542c2063886 100644
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -27,6 +27,13 @@ struct kk_commit_data {
+    struct kk_cmd_buffer *cmd;
+ };
+ 
++/* Per-commit state of a command buffer that the application owns. */
++struct kk_commit_feedback {
++   struct kk_queue *queue;
++   struct util_dynarray command_retired_buffers;
++   struct util_dynarray deferred_retired_buffers;
++};
++
+ void
+ kk_queue_wait_for_idle(struct kk_queue *queue)
+ {
+@@ -91,12 +98,22 @@ check_device_lost(struct kk_device *dev, struct mtl_feedback_data *data)
+ static void
+ commit_callback(struct mtl_feedback_data *data)
+ {
+-   struct kk_device *dev = (struct kk_device *)data->user_data;
++   struct kk_commit_feedback *feedback = data->user_data;
++   struct kk_queue *queue = feedback->queue;
++   struct kk_device *dev = kk_queue_device(queue);
++
+    check_device_lost(dev, data);
+ 
+-   mtx_lock(&dev->queue.mutex);
+-   kk_queue_work_done_locked(&dev->queue);
+-   mtx_unlock(&dev->queue.mutex);
++   kk_device_release_retired_buffers(dev, &feedback->command_retired_buffers);
++   kk_device_release_retired_buffers(dev, &feedback->deferred_retired_buffers);
++   util_dynarray_fini(&feedback->command_retired_buffers);
++   util_dynarray_fini(&feedback->deferred_retired_buffers);
++   free(feedback);
++
++   /* Last: device teardown waits for this. */
++   mtx_lock(&queue->mutex);
++   kk_queue_work_done_locked(queue);
++   mtx_unlock(&queue->mutex);
+ }
+ 
+ static void
+@@ -146,6 +163,29 @@ kk_queue_commit(struct kk_queue *queue, struct kk_cmd_buffer *cmd,
+    mtl_release(options);
+ }
+ 
++static VkResult
++kk_queue_commit_app_cmd_buffer(struct kk_queue *queue,
++                               struct kk_cmd_buffer *cmd)
++{
++   struct kk_device *dev = kk_queue_device(queue);
++   struct kk_commit_feedback *feedback = calloc(1, sizeof(*feedback));
++   if (feedback == NULL)
++      return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   feedback->queue = queue;
++   feedback->command_retired_buffers = cmd->retired_buffers;
++   cmd->retired_buffers = UTIL_DYNARRAY_INIT;
++   kk_device_take_deferred_retired_buffers(dev,
++                                           &feedback->deferred_retired_buffers);
++
++   mtx_lock(&queue->mutex);
++   queue->work_in_flight++;
++   mtx_unlock(&queue->mutex);
++   kk_queue_commit(queue, cmd, commit_callback, feedback);
++
++   return VK_SUCCESS;
++}
++
+ static VkResult
+ rerecord_and_commit_cmd_buffer(struct kk_queue *queue,
+                                struct kk_cmd_buffer *cmd)
+@@ -209,6 +249,8 @@ rerecord_and_commit_cmd_buffer(struct kk_queue *queue,
+ 
+    queue->commits_in_flight++;
+    queue->work_in_flight++;
++   /* Reset only after completion, so it can release the retired buffers. */
++   rerecord->submitted = true;
+    kk_queue_commit(queue, rerecord, rerecord_commit_callback, commit);
+ 
+    mtx_unlock(&queue->mutex);
+@@ -536,10 +578,9 @@ kk_queue_submit_locked(struct kk_queue *queue, struct vk_queue_submit *submit)
+          if (result != VK_SUCCESS)
+             return result;
+       } else if (kk_cmd_buffer_has_work(cmd_buffer)) {
+-         mtx_lock(&queue->mutex);
+-         queue->work_in_flight++;
+-         mtx_unlock(&queue->mutex);
+-         kk_queue_commit(queue, cmd_buffer, commit_callback, dev);
++         VkResult result = kk_queue_commit_app_cmd_buffer(queue, cmd_buffer);
++         if (result != VK_SUCCESS)
++            return result;
+       }
+ 
+       if (unlikely(dev->interp.enabled))
+diff --git a/src/kosmickrisp/vulkan/kk_shader.h b/src/kosmickrisp/vulkan/kk_shader.h
+index 756f618021a..87d06c357ab 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.h
++++ b/src/kosmickrisp/vulkan/kk_shader.h
+@@ -20,6 +20,7 @@
+ 
+ #include "vk_pipeline_cache.h"
+ 
++#include "vk_pipeline.h"
+ #include "vk_shader.h"
+ 
+ struct kk_cmd_buffer;
+@@ -117,6 +118,9 @@ struct kk_shader_info {
+          struct mtl_size local_size;
+          uint32_t set_layout_count;
+       } cs;
++      struct {
++         struct mtl_size local_size;
++      } rt;
+    };
+ };
+ 
+@@ -140,6 +144,7 @@ struct kk_pipeline_handles {
+          bool render_icb;
+       } gfx;
+       mtl_compute_pipeline_state *cs;
++      mtl_compute_pipeline_state *rt;
+    };
+ };
+ 
+@@ -191,6 +196,13 @@ struct kk_shader {
+    bool disk_cache_pending; /* Protected by compile_mutex */
+    bool serialized_unready; /* Protected by compile_mutex */
+    struct kk_deferred_compile_job compile_job;
++
++   /* For ray tracing: NIR is stored here until all shaders in the pipeline
++    * are collected and compiled together to MSL */
++   nir_shader *nir;
++
++   const char *entrypoint_name;
++   const char *msl_code;
+ };
+ 
+ mtl_compute_pipeline_state *
+@@ -304,4 +316,41 @@ VkResult kk_compile_nir_shader(struct kk_device *dev, nir_shader *nir,
+ void kk_cmd_bind_compute_shader(struct kk_cmd_buffer *cmd,
+                                 struct kk_shader *shader);
+ 
++/* kk_rt_stage and kk_rt_group are defined in
++ * kosmickrisp/kk_ray_tracing_common.h */
++
++struct kk_rt_pipeline {
++   struct vk_pipeline base;
++
++   /* Shader stages */
++   uint32_t stage_count;
++   struct kk_rt_stage *stages;
++
++   /* Shader groups (for SBT) */
++   uint32_t group_count;
++   struct kk_rt_group *groups;
++
++   /* Metal resources - compiled together */
++   mtl_library *library; /* Single Metal library with all functions */
++   mtl_intersection_function_table
++      *intersection_table; /* Intersection function table for AABB primitives */
++
++   /* Set when the pipeline declared
++    * VK_DYNAMIC_STATE_RAY_TRACING_PIPELINE_STACK_SIZE_KHR.  Only such
++    * pipelines let vkCmdSetRayTracingPipelineStackSizeKHR shrink the
++    * per-worker scratch stride below the compiled layout. */
++   bool dynamic_stack_size;
++   size_t scratch_buffer_size; /* Per-worker scratch frame size the generated
++                                  MSL was compiled against */
++};
++
++VK_DEFINE_NONDISP_HANDLE_CASTS(kk_rt_pipeline, base.base, VkPipeline,
++                               VK_OBJECT_TYPE_PIPELINE)
++
++VkResult kk_compile_ray_tracing_pipeline(
++   struct kk_device *device, uint32_t shader_count,
++   struct vk_shader_compile_info *infos, struct kk_rt_group *groups,
++   uint32_t group_count, uint32_t max_recursion_depth,
++   struct vk_shader **shaders_out, size_t *scratch_buffer_size_out);
++
+ #endif /* KK_SHADER_H */
+diff --git a/src/kosmickrisp/vulkan/meson.build b/src/kosmickrisp/vulkan/meson.build
+index fdcfb6a0f61..b8c6de47652 100644
+--- a/src/kosmickrisp/vulkan/meson.build
++++ b/src/kosmickrisp/vulkan/meson.build
+@@ -50,6 +50,8 @@ idep_kk_device_dispatch_table = declare_dependency(
+ )
+ 
+ kk_files = files(
++  'kk_acceleration_structure.h',
++  'kk_acceleration_structure.c',
+   'kk_bo.h',
+   'kk_bo.c',
+   'kk_buffer_view.h',
+-- 
+2.52.0
+

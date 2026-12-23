@@ -1,0 +1,149 @@
+From bcfe37d192ab8d0f8f981a29c064e04cdcc3ed16 Mon Sep 17 00:00:00 2001
+From: nivogli <224451320+nivogli@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 18:42:04 +0300
+Subject: [PATCH 132/144] kosmickrisp: Keep command allocators that need their
+ size
+
+The replacement of an allocator that grows back to its old size frees
+nothing. In Enshrouded one of 51 MB took an extra 20 ms every 512 frames.
+Keep such an allocator, and look at it less often.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/kosmickrisp/bridge/mtl_command_buffer.h   |  1 +
+ src/kosmickrisp/bridge/mtl_command_buffer.m   |  8 +++++++
+ .../bridge/stubs/mtl_command_buffer.c         |  6 +++++
+ src/kosmickrisp/vulkan/kk_cmd_pool.c          | 23 +++++++++++++++----
+ src/kosmickrisp/vulkan/kk_cmd_pool.h          | 16 ++++++++++---
+ 5 files changed, 46 insertions(+), 8 deletions(-)
+
+diff --git a/src/kosmickrisp/bridge/mtl_command_buffer.h b/src/kosmickrisp/bridge/mtl_command_buffer.h
+index 20f4517e312..275985450ab 100644
+--- a/src/kosmickrisp/bridge/mtl_command_buffer.h
++++ b/src/kosmickrisp/bridge/mtl_command_buffer.h
+@@ -12,6 +12,7 @@
+ #include <stdint.h>
+ 
+ void mtl_command_allocator_reset(mtl_command_allocator *allocator);
++uint64_t mtl_command_allocator_size(mtl_command_allocator *allocator);
+ 
+ void mtl_begin_command_buffer(mtl_command_buffer *command_buffer,
+                               mtl_command_allocator *allocator);
+diff --git a/src/kosmickrisp/bridge/mtl_command_buffer.m b/src/kosmickrisp/bridge/mtl_command_buffer.m
+index b47dfcca865..392bdbd05bf 100644
+--- a/src/kosmickrisp/bridge/mtl_command_buffer.m
++++ b/src/kosmickrisp/bridge/mtl_command_buffer.m
+@@ -20,6 +20,14 @@ mtl_command_allocator_reset(mtl_command_allocator *allocator)
+    }
+ }
+ 
++uint64_t
++mtl_command_allocator_size(mtl_command_allocator *allocator)
++{
++   @autoreleasepool {
++      return [(id<MTL4CommandAllocator>)allocator allocatedSize];
++   }
++}
++
+ void
+ mtl_begin_command_buffer(mtl_command_buffer *command_buffer,
+                          mtl_command_allocator *allocator)
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_command_buffer.c b/src/kosmickrisp/bridge/stubs/mtl_command_buffer.c
+index 56f01e73ef9..c09b6ff9c94 100644
+--- a/src/kosmickrisp/bridge/stubs/mtl_command_buffer.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_command_buffer.c
+@@ -11,6 +11,12 @@ mtl_command_allocator_reset(mtl_command_allocator *allocator)
+ {
+ }
+ 
++uint64_t
++mtl_command_allocator_size(mtl_command_allocator *allocator)
++{
++   return 0u;
++}
++
+ void
+ mtl_begin_command_buffer(mtl_command_buffer *command_buffer,
+                          mtl_command_allocator *allocator)
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_pool.c b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+index 7f8303ae8a2..ee37b7c2ae6 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_pool.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+@@ -110,13 +110,25 @@ kk_cmd_pool_get_allocator(struct kk_cmd_pool *pool)
+       *found = util_dynarray_pop(free_allocators, struct kk_cmd_allocator *);
+       if (allocator->users == 0u && allocator->recordings > 0u) {
+          mtl_command_allocator *replacement = NULL;
+-         if (++allocator->resets >= KK_CMD_ALLOCATOR_MAX_RESETS) {
+-            struct kk_device *dev = kk_cmd_pool_device(pool);
+-            replacement = mtl_new_command_allocator(dev->mtl_handle);
++         uint64_t size_B = 0u;
++         if (++allocator->resets >= allocator->max_resets) {
++            size_B = mtl_command_allocator_size(allocator->handle);
++            if (allocator->replaced_size_B &&
++                size_B >= allocator->replaced_size_B / 2u) {
++               allocator->max_resets =
++                  MIN2(allocator->max_resets * KK_CMD_ALLOCATOR_KEEP_FACTOR,
++                       KK_CMD_ALLOCATOR_KEEP_MAX_RESETS);
++               allocator->replaced_size_B = 0u;
++               allocator->resets = 0u;
++            } else {
++               struct kk_device *dev = kk_cmd_pool_device(pool);
++               replacement = mtl_new_command_allocator(dev->mtl_handle);
++            }
+          }
+          if (replacement) {
+             mtl_release(allocator->handle);
+             allocator->handle = replacement;
++            allocator->replaced_size_B = size_B;
+             allocator->resets = 0u;
+          } else {
+             mtl_command_allocator_reset(allocator->handle);
+@@ -136,8 +148,9 @@ kk_cmd_pool_get_allocator(struct kk_cmd_pool *pool)
+       }
+ 
+       /* A game that begins all its command buffers every frame would have all
+-       * of its allocators replaced in the same frame, which takes tens of
+-       * milliseconds. Start them at different ages. */
++       * of its allocators replaced in the same frame. Start them at different
++       * ages. */
++      allocator->max_resets = KK_CMD_ALLOCATOR_MAX_RESETS;
+       allocator->resets = p_atomic_fetch_add(&dev->num_cmd_allocators, 1u) *
+                           KK_CMD_ALLOCATOR_AGE_STEP %
+                           KK_CMD_ALLOCATOR_MAX_RESETS;
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_pool.h b/src/kosmickrisp/vulkan/kk_cmd_pool.h
+index 095aa9c99a1..aa3b53e17da 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_pool.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_pool.h
+@@ -37,16 +37,26 @@ struct kk_cmd_allocator {
+    /** Those that have not been reset or freed, so may still be pending */
+    uint32_t users;
+ 
+-   /** Resets since it was created */
++   /** Resets since it was created, replaced or kept */
+    uint32_t resets;
++
++   /** Resets after which it is replaced or kept */
++   uint32_t max_resets;
++
++   /** Size of the one it replaced, 0 if it was kept since */
++   uint64_t replaced_size_B;
+ };
+ 
+ /* Recordings after which an allocator is left alone until it can be reset */
+ #define KK_CMD_ALLOCATOR_MAX_RECORDINGS 16
+ 
+ /* A reset keeps the memory, so an allocator stays as large as the largest
+- * commands it ever recorded. After this many resets a new one replaces it. */
+-#define KK_CMD_ALLOCATOR_MAX_RESETS 256
++ * commands it ever recorded. After this many resets a new one replaces it. One
++ * that grew back to its old size needs the memory: growing a large one takes
++ * tens of milliseconds, so it is kept, and for longer each time. */
++#define KK_CMD_ALLOCATOR_MAX_RESETS 256u
++#define KK_CMD_ALLOCATOR_KEEP_FACTOR 16u
++#define KK_CMD_ALLOCATOR_KEEP_MAX_RESETS 65536u
+ 
+ /* Difference in age between allocators created one after the other. It has no
+  * factor in common with the number above, so every age is used. */
+-- 
+2.52.0
+

@@ -1,0 +1,48 @@
+From bc43eb52f929d651e9d6f2ff93734ca0525716df Mon Sep 17 00:00:00 2001
+From: nivogli <224451320+nivogli@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 22:53:16 +0300
+Subject: [PATCH 085/144] kosmickrisp: Default vendorID to AMD (0x1002) for
+ idTech engine
+
+idTech engines (e.g. DOOM: The Dark Ages idTechLauncher and game exe)
+validate VkPhysicalDeviceProperties against a PC vendor allowlist and
+reject Apple (0x106b) before querying RT extensions, while launchers
+such as Battle.net/Agent.exe strip custom environment variables like
+force_vk_vendor. Default vendorID to 0x1002 when engine_name is
+"idTech" and force_vk_vendor is unset.
+---
+ src/kosmickrisp/vulkan/kk_physical_device.c | 15 ++++++++++++---
+ 1 file changed, 12 insertions(+), 3 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index e12ffe259af..6313ed8cbfb 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -609,12 +609,21 @@ kk_get_device_properties(
+                               ? MSL_MAX_SAMPLERS
+                               : 4000;
+ 
++   uint32_t vendor_id = 0x106b;
++   if (instance->drirc.debug.force_vk_vendor != 0) {
++      vendor_id = instance->drirc.debug.force_vk_vendor;
++   } else if (instance->vk.app_info.engine_name != NULL &&
++              strcmp(instance->vk.app_info.engine_name, "idTech") == 0) {
++      /* idTech engines (e.g. DOOM: The Dark Ages) check VkPhysicalDeviceProperties
++       * against a PC vendor allowlist and reject Apple (0x106b) before querying
++       * RT extensions; default to AMD (0x1002) when force_vk_vendor is unset. */
++      vendor_id = 0x1002;
++   }
++
+    *properties = (struct vk_properties){
+       .apiVersion = kk_get_vk_version(),
+       .driverVersion = vk_get_driver_version(),
+-      .vendorID = instance->drirc.debug.force_vk_vendor != 0
+-                     ? instance->drirc.debug.force_vk_vendor
+-                     : 0x106b,
++      .vendorID = vendor_id,
+       .deviceID = 100,
+       .deviceType = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU,
+ 
+-- 
+2.52.0
+

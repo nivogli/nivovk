@@ -1,0 +1,66 @@
+From 9c4a6a98f81e3b33b9fa1a2eed50dca4cdcda2cb Mon Sep 17 00:00:00 2001
+From: nivogli <224451320+nivogli@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 04:12:40 +0300
+Subject: [PATCH 102/144] kosmickrisp: Zero-initialize scratch in the AIR
+ emitter on every system
+
+The same fix as for MSL in "kk: Zero-initialize scratch on every system".
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/kosmickrisp/compiler/air_emit.c   | 25 ++++++++++++-------------
+ src/kosmickrisp/compiler/nir_to_air.h |  2 +-
+ 2 files changed, 13 insertions(+), 14 deletions(-)
+
+diff --git a/src/kosmickrisp/compiler/air_emit.c b/src/kosmickrisp/compiler/air_emit.c
+index 6860ebd14a8..8e4a2f2be4e 100644
+--- a/src/kosmickrisp/compiler/air_emit.c
++++ b/src/kosmickrisp/compiler/air_emit.c
+@@ -5576,19 +5576,18 @@ emit_module(struct ectx *e, const char *entry)
+    if (e->nir->scratch_size) {
+       e->scratch_type = air_t_array(m, e->nir->scratch_size, air_t_int(m, 8));
+       e->scratch = air_alloca(m, e->scratch_type, 16);
+-      if (WA_ACTIVE(e->dwa, 1)) {
+-         /* KK_WORKAROUND_1: zero-initialise scratch array */
+-         const air_value p8 =
+-            air_cast(m, AIR_BITCAST, e->scratch,
+-                     air_t_ptr(m, air_t_int(m, 8), 0));
+-         const air_value args[4] = {
+-            p8,
+-            air_c_int(m, air_t_int(m, 8), 0),
+-            air_c_int(m, i64, e->nir->scratch_size),
+-            air_c_int(m, air_t_int(m, 1), 0),
+-         };
+-         call(e, "llvm.memset.p0i8.i64", 4, args, 0, 1);
+-      }
++      /* On every system, like nir_to_msl: reading an array nothing wrote is
++       * undefined behavior, and Metal can drop the exits of loops that compare
++       * against such a value. */
++      const air_value p8 = air_cast(m, AIR_BITCAST, e->scratch,
++                                    air_t_ptr(m, air_t_int(m, 8), 0));
++      const air_value args[4] = {
++         p8,
++         air_c_int(m, air_t_int(m, 8), 0),
++         air_c_int(m, i64, e->nir->scratch_size),
++         air_c_int(m, air_t_int(m, 1), 0),
++      };
++      call(e, "llvm.memset.p0i8.i64", 4, args, 0, 1);
+    }
+    if (need_cas)
+       e->cas_slot = air_alloca(m, air_t_int(m, 32), 4);
+diff --git a/src/kosmickrisp/compiler/nir_to_air.h b/src/kosmickrisp/compiler/nir_to_air.h
+index 34e70a0ea45..da8b199d179 100644
+--- a/src/kosmickrisp/compiler/nir_to_air.h
++++ b/src/kosmickrisp/compiler/nir_to_air.h
+@@ -18,7 +18,7 @@ struct kk_air_binary {
+ /* Bump whenever the emitter's output for the same NIR changes: it is part of
+  * the pipeline cache key (kk_physical_device_init_pipeline_cache), so cached
+  * AIR blobs from an older emitter are not used. */
+-#define KK_AIR_EMITTER_VERSION 17
++#define KK_AIR_EMITTER_VERSION 18
+ 
+ /* Size of the fallback reason buffers below. */
+ #define KK_AIR_WHY_SIZE 128
+-- 
+2.52.0
+

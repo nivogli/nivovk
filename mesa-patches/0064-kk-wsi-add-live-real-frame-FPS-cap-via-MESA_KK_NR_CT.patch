@@ -1,0 +1,267 @@
+From ed1560567ed5c194a9ac87d3e20ae467875fd246 Mon Sep 17 00:00:00 2001
+From: nivogli <224451320+nivogli@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 21:22:28 +0300
+Subject: [PATCH 064/144] kk/wsi: add live real-frame FPS cap via
+ MESA_KK_NR_CTRL (fps_cap)
+
+# Conflicts:
+#	src/vulkan/wsi/wsi_common_metal.c
+---
+ src/vulkan/wsi/wsi_common_metal.c | 191 +++++++++++++++++++++++++++++-
+ 1 file changed, 185 insertions(+), 6 deletions(-)
+
+diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
+index 1d69ed522ee..bc7690a0ebf 100644
+--- a/src/vulkan/wsi/wsi_common_metal.c
++++ b/src/vulkan/wsi/wsi_common_metal.c
+@@ -19,8 +19,11 @@
+ #include "wsi_common_private.h"
+ #include "wsi_common_metal_layer.h"
+ #include "kk_perf_variant.h"
++#include <mach/kern_return.h>
++#include <mach/mach_time.h>
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <sys/stat.h>
+ #include <time.h>
+ #include <unistd.h>
+ #include "c11/threads.h"
+@@ -569,6 +572,17 @@ struct wsi_metal_swapchain {
+    bool mako_enabled;
+    void *mako;
+ 
++   /* Live real-frame FPS cap from MESA_KK_NR_CTRL (fps_cap=<N>, 0 = off).
++    * Strictly env-gated: NULL when MESA_KK_NR_CTRL is unset (0 overhead). */
++   const char *fps_cap_ctrl_path;
++   uint64_t fps_cap_deadline_ticks;
++   uint64_t fps_cap_poll_ticks;
++   int fps_cap_last_hz;
++   int fps_cap_cached;
++   ino_t fps_cap_ino;
++   time_t fps_cap_mtime_sec;
++   long fps_cap_mtime_nsec;
++
+    struct wsi_metal_image images[0];
+ };
+ VK_DEFINE_NONDISP_HANDLE_CASTS(wsi_metal_swapchain, base.base, VkSwapchainKHR,
+@@ -1077,6 +1091,97 @@ done:
+    return result;
+ }
+ 
++static mach_timebase_info_data_t wsi_metal_tb;
++static once_flag wsi_metal_tb_once = ONCE_FLAG_INIT;
++
++static void
++wsi_metal_tb_init(void)
++{
++   mach_timebase_info(&wsi_metal_tb);
++}
++
++static inline mach_timebase_info_data_t
++wsi_metal_get_tb(void)
++{
++   call_once(&wsi_metal_tb_once, wsi_metal_tb_init);
++   return wsi_metal_tb;
++}
++
++static inline uint64_t
++wsi_metal_ns_to_ticks(uint64_t ns, mach_timebase_info_data_t tb)
++{
++   if (tb.numer == 0 || tb.denom == 0)
++      return 0;
++   __uint128_t t = ((__uint128_t)ns * tb.denom) / tb.numer;
++   return t > UINT64_MAX ? UINT64_MAX : (uint64_t)t;
++}
++
++static inline uint64_t
++wsi_metal_ticks_to_ns(uint64_t ticks, mach_timebase_info_data_t tb)
++{
++   if (tb.numer == 0 || tb.denom == 0)
++      return 0;
++   __uint128_t ns = ((__uint128_t)ticks * tb.numer) / tb.denom;
++   return ns > UINT64_MAX ? UINT64_MAX : (uint64_t)ns;
++}
++
++static void
++wsi_metal_wait_until_ticks(uint64_t target)
++{
++   while (mach_wait_until(target) == KERN_ABORTED &&
++          mach_absolute_time() < target) {
++   }
++}
++
++static int
++wsi_metal_fps_cap_poll(struct wsi_metal_swapchain *chain, uint64_t now_ticks,
++                       mach_timebase_info_data_t tb)
++{
++   if (!chain->fps_cap_ctrl_path)
++      return 0;
++   uint64_t poll_interval = wsi_metal_ns_to_ticks(500000000ull, tb);
++   if (chain->fps_cap_poll_ticks != 0 &&
++       now_ticks - chain->fps_cap_poll_ticks < poll_interval)
++      return chain->fps_cap_cached;
++   chain->fps_cap_poll_ticks = now_ticks;
++
++   struct stat st;
++   if (stat(chain->fps_cap_ctrl_path, &st) != 0) {
++      chain->fps_cap_cached = 0;
++      chain->fps_cap_ino = 0;
++      chain->fps_cap_mtime_sec = 0;
++      chain->fps_cap_mtime_nsec = 0;
++      return 0;
++   }
++   if (st.st_ino == chain->fps_cap_ino &&
++       st.st_mtimespec.tv_sec == chain->fps_cap_mtime_sec &&
++       st.st_mtimespec.tv_nsec == chain->fps_cap_mtime_nsec)
++      return chain->fps_cap_cached;
++
++   FILE *fp = fopen(chain->fps_cap_ctrl_path, "r");
++   if (!fp) {
++      chain->fps_cap_cached = 0;
++      chain->fps_cap_ino = 0;
++      chain->fps_cap_mtime_sec = 0;
++      chain->fps_cap_mtime_nsec = 0;
++      return 0;
++   }
++   int cap = 0;
++   char line[256];
++   while (fgets(line, sizeof(line), fp)) {
++      if (strncmp(line, "fps_cap=", 8) == 0) {
++         int v = atoi(line + 8);
++         cap = (v > 0) ? (v > 1000 ? 1000 : v) : 0;
++      }
++   }
++   fclose(fp);
++   chain->fps_cap_cached = cap;
++   chain->fps_cap_ino = st.st_ino;
++   chain->fps_cap_mtime_sec = st.st_mtimespec.tv_sec;
++   chain->fps_cap_mtime_nsec = st.st_mtimespec.tv_nsec;
++   return cap;
++}
++
+ static VkResult
+ wsi_metal_prepare_present(struct wsi_swapchain *wsi_chain, uint32_t image_index)
+ {
+@@ -1203,17 +1308,17 @@ wsi_metal_finish_present_blit(struct wsi_swapchain *wsi_chain, uint32_t image_in
+ }
+ 
+ static VkResult
+-wsi_metal_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
+-                                       const VkAcquireNextImageInfoKHR *info,
+-                                       uint32_t *image_index)
++wsi_metal_swapchain_acquire_next_image_impl(struct wsi_swapchain *wsi_chain,
++                                            uint64_t timeout,
++                                            uint32_t *image_index)
+ {
+    struct wsi_metal_swapchain *chain =
+       (struct wsi_metal_swapchain *)wsi_chain;
+    if (chain->late_drawable)
+-      return wsi_metal_acquire_late_image(chain, info->timeout, image_index);
++      return wsi_metal_acquire_late_image(chain, timeout, image_index);
+ 
+    struct wsi_metal_present_info *present_info = chain->present_info;
+-   const uint64_t abs_timeout = os_time_get_absolute_timeout(info->timeout);
++   const uint64_t abs_timeout = os_time_get_absolute_timeout(timeout);
+    const uint64_t start = os_time_get_nano();
+    const uint64_t period = wsi_metal_swapchain_frame_period_ns(chain);
+    VkResult result = VK_SUCCESS;
+@@ -1249,7 +1354,7 @@ wsi_metal_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
+    while (!present_info->fetch_done) {
+       const uint64_t now = os_time_get_nano();
+       if (now >= abs_timeout) {
+-         result = info->timeout ? VK_TIMEOUT : VK_NOT_READY;
++         result = timeout ? VK_TIMEOUT : VK_NOT_READY;
+          break;
+       }
+       if (now - start >= WSI_METAL_FETCH_WAIT_FRAMES * period) {
+@@ -1303,6 +1408,78 @@ wsi_metal_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
+    return VK_SUCCESS;
+ }
+ 
++static VkResult
++wsi_metal_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
++                                       const VkAcquireNextImageInfoKHR *info,
++                                       uint32_t *image_index)
++{
++   struct wsi_metal_swapchain *chain =
++      (struct wsi_metal_swapchain *)wsi_chain;
++
++   uint64_t timeout = info->timeout;
++   bool pace_active = false;
++   int pace_cap = 0;
++   uint64_t pace_target = 0;
++   uint64_t pace_period = 0;
++
++   if (chain->fps_cap_ctrl_path && timeout > 0 &&
++       !(chain->late_drawable && chain->late_error != VK_SUCCESS)) {
++      mach_timebase_info_data_t tb = wsi_metal_get_tb();
++      uint64_t now = mach_absolute_time();
++      pace_cap = wsi_metal_fps_cap_poll(chain, now, tb);
++      if (pace_cap <= 0) {
++         chain->fps_cap_deadline_ticks = 0;
++         chain->fps_cap_last_hz = 0;
++      } else if (tb.numer > 0 && tb.denom > 0) {
++         pace_period = (uint64_t)(((__uint128_t)1000000000ull * tb.denom) /
++                                  ((__uint128_t)(uint32_t)pace_cap * tb.numer));
++         if (pace_period > 0) {
++            if (pace_cap == chain->fps_cap_last_hz &&
++                chain->fps_cap_deadline_ticks != 0) {
++               pace_target = chain->fps_cap_deadline_ticks;
++               if (now < pace_target) {
++                  uint64_t wait_ticks = pace_target - now;
++                  if (timeout < UINT64_MAX) {
++                     uint64_t timeout_ticks = wsi_metal_ns_to_ticks(timeout, tb);
++                     if (wait_ticks >= timeout_ticks) {
++                        wsi_metal_wait_until_ticks(now + timeout_ticks);
++                        return VK_TIMEOUT;
++                     }
++                     wsi_metal_wait_until_ticks(pace_target);
++                     uint64_t elapsed_ns =
++                        wsi_metal_ticks_to_ns(mach_absolute_time() - now, tb);
++                     timeout = (elapsed_ns >= timeout) ? 0 : (timeout - elapsed_ns);
++                  } else {
++                     wsi_metal_wait_until_ticks(pace_target);
++                  }
++               }
++            }
++            pace_active = true;
++         }
++      }
++   }
++
++   VkResult result = wsi_metal_swapchain_acquire_next_image_impl(wsi_chain, timeout, image_index);
++
++   if (info->timeout > 0 && result == VK_NOT_READY)
++      result = VK_TIMEOUT;
++
++   if (pace_active && (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR)) {
++      uint64_t now_after = mach_absolute_time();
++      if (chain->fps_cap_last_hz != pace_cap ||
++          chain->fps_cap_deadline_ticks == 0) {
++         chain->fps_cap_last_hz = pace_cap;
++         chain->fps_cap_deadline_ticks = now_after + pace_period;
++      } else if (now_after <= pace_target + pace_period / 4) {
++         chain->fps_cap_deadline_ticks = pace_target + pace_period;
++      } else {
++         chain->fps_cap_deadline_ticks = now_after + pace_period;
++      }
++   }
++
++   return result;
++}
++
+ static VkResult
+ wsi_metal_swapchain_release_images(struct wsi_swapchain *wsi_chain,
+                                    uint32_t count, const uint32_t *indices)
+@@ -2060,6 +2237,8 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+       chain->base.finish_present_blit = wsi_metal_finish_present_blit;
+       chain->base.extra_present_blit = wsi_metal_extra_present_blit;
+    }
++   const char *nr_ctrl = getenv("MESA_KK_NR_CTRL");
++   chain->fps_cap_ctrl_path = (nr_ctrl && nr_ctrl[0]) ? nr_ctrl : NULL;
+ 
+    /* The swapchain this one replaces on the same layer may still have
+     * drawables of the layer held by the compositor; both count them in one
+-- 
+2.52.0
+

@@ -1,0 +1,157 @@
+From 7c8d55704346b42ab1d62e123a1cd835fcdd64e1 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 03:32:08 +0300
+Subject: [PATCH 125/144] kosmickrisp: Subtract sums from constants as a whole
+
+Shaders rebuild the z of a unit vector with sqrt(1 - x * x - y * y). With
+x = 1 and y = 1/65535, the smallest value a 16-bit UNORM can hold after the
+usual * 2 - 1, subtracting the squares one by one gives -2.3e-10 and the
+square root of that is a NAN. 1 - (x * x + y * y) gives 0.
+
+Metal's own frontend regroups the MSL, so only the AIR path was affected:
+flat wet ground was black in DOOM: The Dark Ages.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/kosmickrisp/compiler/meson.build          |  5 +-
+ src/kosmickrisp/compiler/msl_nir_algebraic.py |  9 +++
+ src/kosmickrisp/compiler/nir_to_air.h         |  2 +-
+ .../compiler/tests/test_algebraic_late.cpp    | 70 +++++++++++++++++++
+ 4 files changed, 84 insertions(+), 2 deletions(-)
+ create mode 100644 src/kosmickrisp/compiler/tests/test_algebraic_late.cpp
+
+diff --git a/src/kosmickrisp/compiler/meson.build b/src/kosmickrisp/compiler/meson.build
+index faa86d85af6..4a4cc704aed 100644
+--- a/src/kosmickrisp/compiler/meson.build
++++ b/src/kosmickrisp/compiler/meson.build
+@@ -47,7 +47,10 @@ if with_tests
+     'msl_compiler_tests',
+     executable(
+       'msl_compiler_tests',
+-      files('tests/test_widen_u2u64_shifts.cpp'),
++      files(
++        'tests/test_algebraic_late.cpp',
++        'tests/test_widen_u2u64_shifts.cpp',
++      ),
+       cpp_args : [cpp_msvc_compat_args],
+       gnu_symbol_visibility : 'hidden',
+       include_directories : [inc_include, inc_src],
+diff --git a/src/kosmickrisp/compiler/msl_nir_algebraic.py b/src/kosmickrisp/compiler/msl_nir_algebraic.py
+index cf0c0965971..1ab7218867f 100644
+--- a/src/kosmickrisp/compiler/msl_nir_algebraic.py
++++ b/src/kosmickrisp/compiler/msl_nir_algebraic.py
+@@ -11,6 +11,7 @@ import math
+ 
+ a = 'a'
+ b = 'b'
++c = 'c'
+ 
+ lower = [
+   # Based on the VIR lowering
+@@ -22,6 +23,14 @@ lower = [
+   (('imod', a, b),
+    ('bcsel', ('ior', ('ieq', ('irem', a, b), 0), ('ieq', ('isign', a), ('isign', b))),
+     ('irem', a, b), ('iadd', ('irem', a, b), b))),
++
++  # Subtract a sum from a constant instead of its terms one by one. Metal's
++  # own frontend does this to MSL, AIR has to bring it along. Shaders rebuild
++  # the z of a unit vector with sqrt(1 - x * x - y * y): with x = 1 and the
++  # smallest y a 16-bit UNORM can hold, only the grouped form gives 0. The
++  # other one is a little below 0 and its square root a NAN.
++  (('~fadd', ('~fadd', '#a', ('fneg', b)), ('fneg', c)),
++   ('fadd', a, ('fneg', ('fadd', b, c)))),
+ ]
+ 
+ 
+diff --git a/src/kosmickrisp/compiler/nir_to_air.h b/src/kosmickrisp/compiler/nir_to_air.h
+index 05eb0987046..0ab797cdbda 100644
+--- a/src/kosmickrisp/compiler/nir_to_air.h
++++ b/src/kosmickrisp/compiler/nir_to_air.h
+@@ -18,7 +18,7 @@ struct kk_air_binary {
+ /* Bump whenever the emitter's output for the same NIR changes: it is part of
+  * the pipeline cache key (kk_physical_device_init_pipeline_cache), so cached
+  * AIR blobs from an older emitter are not used. */
+-#define KK_AIR_EMITTER_VERSION 19
++#define KK_AIR_EMITTER_VERSION 22
+ 
+ /* Size of the fallback reason buffers below. */
+ #define KK_AIR_WHY_SIZE 128
+diff --git a/src/kosmickrisp/compiler/tests/test_algebraic_late.cpp b/src/kosmickrisp/compiler/tests/test_algebraic_late.cpp
+new file mode 100644
+index 00000000000..0b61da3f4ee
+--- /dev/null
++++ b/src/kosmickrisp/compiler/tests/test_algebraic_late.cpp
+@@ -0,0 +1,70 @@
++/*
++ * Copyright 2026 Sercan Firat, Nivogli
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "tests/nir_test.h"
++
++extern "C" {
++#include "msl_private.h"
++}
++
++class msl_lower_algebraic_late_test : public nir_test {
++protected:
++   msl_lower_algebraic_late_test()
++      : nir_test("msl_lower_algebraic_late_test")
++   {
++   }
++
++   float eval(nir_def *def, nir_def *xx, float vx, nir_def *yy, float vy)
++   {
++      if (def == xx)
++         return vx;
++      if (def == yy)
++         return vy;
++      if (nir_def_is_const(def))
++         return nir_def_as_load_const(def)->value[0].f32;
++
++      nir_alu_instr *alu = nir_def_as_alu(def);
++      const float a = eval(alu->src[0].src.ssa, xx, vx, yy, vy);
++      if (alu->op == nir_op_fneg)
++         return -a;
++      EXPECT_EQ(alu->op, nir_op_fadd);
++      volatile float sum = a + eval(alu->src[1].src.ssa, xx, vx, yy, vy);
++      return sum;
++   }
++
++   /* What 1 - x * x - y * y gives after the pass */
++   float z_squared(float x, float y, unsigned fp_math_ctrl, bool *progress)
++   {
++      nir_def *xx = nir_load_global(b, 1, 32, nir_imm_int64(b, 0));
++      nir_def *yy = nir_load_global(b, 1, 32, nir_imm_int64(b, 4));
++      b->fp_math_ctrl = fp_math_ctrl;
++      /* nir_opt_algebraic has already lowered fsub here. */
++      nir_def *zz = nir_fadd(b, nir_imm_float(b, 1.0f), nir_fneg(b, xx));
++      zz = nir_fadd(b, zz, nir_fneg(b, yy));
++      nir_intrinsic_instr *store =
++         nir_store_global(b, zz, nir_imm_int64(b, 8));
++
++      *progress = msl_nir_lower_algebraic_late(b->shader);
++      nir_validate_shader(b->shader, NULL);
++      return eval(store->src[0].ssa, xx, x * x, yy, y * y);
++   }
++};
++
++/* The two 16-bit UNORM values next to 0.5 decode to +-1/65535. */
++#define TINY (1.0f / 65535.0f)
++
++TEST_F(msl_lower_algebraic_late_test, unit_vector_z_is_not_negative)
++{
++   bool progress;
++   EXPECT_EQ(z_squared(1.0f, TINY, nir_fp_fast_math, &progress), 0.0f);
++   EXPECT_TRUE(progress);
++}
++
++TEST_F(msl_lower_algebraic_late_test, exact_order_is_kept)
++{
++   bool progress;
++   EXPECT_LT(z_squared(1.0f, TINY, nir_fp_exact, &progress), 0.0f);
++   EXPECT_FALSE(progress);
++}
+-- 
+2.52.0
+

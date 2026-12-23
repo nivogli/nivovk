@@ -1,0 +1,78 @@
+From 3f6fbafbfa1631246507dbb656bda8c3e4c0afb1 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 11:43:33 +0300
+Subject: [PATCH 129/144] kk: Review clean-ups, retry half resolution MAKO
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/kosmickrisp/bridge/mtl_mako_fg.m | 10 +++++-----
+ src/kosmickrisp/vulkan/kk_cmd_draw.c |  2 +-
+ src/kosmickrisp/vulkan/kk_device.c   |  1 -
+ src/vulkan/wsi/kk_perf_variant.h     |  2 +-
+ 4 files changed, 7 insertions(+), 8 deletions(-)
+
+diff --git a/src/kosmickrisp/bridge/mtl_mako_fg.m b/src/kosmickrisp/bridge/mtl_mako_fg.m
+index e9fe691dab4..e41f55b36ba 100644
+--- a/src/kosmickrisp/bridge/mtl_mako_fg.m
++++ b/src/kosmickrisp/bridge/mtl_mako_fg.m
+@@ -663,11 +663,11 @@ mako_stream_ready_or_start_open(struct mtl_mako_session *s)
+             s->last_fail_ns = mako_now_ns();
+             s->reconnect_attempts++;
+             /* A helper before 1.34 does not know the option: open the next
+-             * stream without it. */
+-            if (req_half_res) {
+-               s->half_res_failed = true;
+-               fprintf(stderr, "[kk-mako-fg] going on at full resolution\n");
+-            }
++             * stream without it. If that fails too, the option was not the
++             * reason, so ask for it again. */
++            s->half_res_failed = req_half_res;
++            if (req_half_res)
++               fprintf(stderr, "[kk-mako-fg] trying at full resolution\n");
+          }
+       }
+       pthread_mutex_unlock(&s->conn_mu);
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index c0e71f816cb..c7905af3000 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -1930,7 +1930,6 @@ kk_convert_to_indirect_draw(struct kk_cmd_buffer *cmd,
+    return true;
+ }
+ 
+-/* Returns true if the call succeeds. */
+ /* Adds the draw to the kernel before the render pass. Returns false if there
+  * is none or the draw does not fit. */
+ static bool
+@@ -1982,6 +1981,7 @@ kk_count_draws_add(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+    return true;
+ }
+ 
++/* Returns true if the call succeeds. */
+ static bool
+ kk_predicate_draws(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+ {
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index 9d8aa595edb..a32704647f7 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -803,7 +803,6 @@ fail_mem_cache:
+    vk_pipeline_cache_destroy(dev->vk.mem_cache, NULL);
+ fail_queue:
+    kk_device_finish_queues(dev);
+-fail_as_map:
+    _mesa_hash_table_u64_destroy(dev->as_serialization_map);
+    dev->as_serialization_map = NULL;
+ fail_ray_tracing:
+diff --git a/src/vulkan/wsi/kk_perf_variant.h b/src/vulkan/wsi/kk_perf_variant.h
+index 74cf1f5508c..e82b4ab5a13 100644
+--- a/src/vulkan/wsi/kk_perf_variant.h
++++ b/src/vulkan/wsi/kk_perf_variant.h
+@@ -1,3 +1,3 @@
+ /* Names an Enshrouded perf-test build of KosmicKrisp (enshrouded-kk tools/kk_logger_patch_upstream.py). */
+ #pragma once
+-#define KK_PERF_VARIANT_NAME "KKdoom48"
++#define KK_PERF_VARIANT_NAME "KKreview1"
+-- 
+2.52.0
+

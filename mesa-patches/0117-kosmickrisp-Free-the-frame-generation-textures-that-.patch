@@ -1,0 +1,88 @@
+From dafbba55150ec1023e9921a0ff72a91c6adb6316 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 01:45:33 +0300
+Subject: [PATCH 117/144] kosmickrisp: Free the frame generation textures that
+ a size change replaced
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/kosmickrisp/vulkan/kk_cmd_mfxfg.c | 43 ++++++++++++++++++++++-----
+ 1 file changed, 35 insertions(+), 8 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_mfxfg.c b/src/kosmickrisp/vulkan/kk_cmd_mfxfg.c
+index 73ab5084ba5..6283c3c5665 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_mfxfg.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_mfxfg.c
+@@ -158,16 +158,45 @@ kk_device_mfxfg_init(struct kk_device *dev)
+    }
+ }
+ 
+-/* A frame in flight may use the texture, so it waits for device destroy. Size
+- * changes are rare. */
++/* How long a texture that a size change replaced is kept. A frame in flight
++ * may use it; Metal ends one that takes this long. */
++#define KK_MFXFG_RETIRE_NS 10000000000ll
++
++struct mfxfg_retired {
++   mtl_texture *texture;
++   int64_t ns;
++};
++
+ static void
+ mfxfg_retire(struct kk_device_mfxfg *fg, mtl_texture **texture)
+ {
+-   if (*texture)
+-      util_dynarray_append(&fg->retired, *texture);
++   if (*texture) {
++      const struct mfxfg_retired r = {*texture, os_time_get_nano()};
++      util_dynarray_append(&fg->retired, r);
++   }
+    *texture = NULL;
+ }
+ 
++/* Frees what was retired before a time. */
++static void
++mfxfg_free_retired(struct kk_device *dev, int64_t before)
++{
++   struct util_dynarray *retired = &dev->mfxfg.retired;
++   struct mfxfg_retired *r = util_dynarray_begin(retired);
++   const uint32_t count =
++      util_dynarray_num_elements(retired, struct mfxfg_retired);
++   uint32_t kept = 0u;
++   for (uint32_t i = 0u; i < count; i++) {
++      if (r[i].ns >= before) {
++         r[kept++] = r[i];
++         continue;
++      }
++      kk_device_remove_allocation_from_residency_set(dev, r[i].texture);
++      mtl_release(r[i].texture);
++   }
++   retired->size = kept * sizeof(*r);
++}
++
+ static void
+ mfxfg_retire_slot(struct kk_device_mfxfg *fg, struct kk_mfxfg_slot *slot)
+ {
+@@ -195,10 +224,7 @@ kk_device_mfxfg_finish(struct kk_device *dev)
+       mfxfg_retire_slot(fg, &fg->slots[i]);
+    for (unsigned i = 0; i < KK_MFXFG_SCALES; i++)
+       mfxfg_retire_scale(fg, &fg->scales[i]);
+-   util_dynarray_foreach(&fg->retired, mtl_texture *, texture) {
+-      kk_device_remove_allocation_from_residency_set(dev, *texture);
+-      mtl_release(*texture);
+-   }
++   mfxfg_free_retired(dev, INT64_MAX);
+    util_dynarray_fini(&fg->retired);
+    kk_mfxfg_diag_finish(dev, &fg->diag);
+    kk_fgcap_finish(dev, &fg->cap);
+@@ -609,6 +635,7 @@ mfxfg_submit_scale(struct kk_device *dev, struct kk_mfxfg_scale *scale)
+       fg->dt_ema = fg->dt_ema > 0.0 ? fg->dt_ema * 0.9 + fg->dt * 0.1 : fg->dt;
+    fg->frames++;
+    mfxfg_log(fg, now);
++   mfxfg_free_retired(dev, now - KK_MFXFG_RETIRE_NS);
+    if (kk_mfxfg_diag_poll(&fg->diag, now))
+       fg->reset_pending = true;
+    kk_fgcap_poll(dev, &fg->cap, now);
+-- 
+2.52.0
+

@@ -1,0 +1,533 @@
+From a460428b04bae852d1ca7b41fde2dced722cdc36 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 01:44:21 +0300
+Subject: [PATCH 115/144] kosmickrisp: Spread the allocations over many
+ residency sets
+
+When GPU memory is short, macOS 27 evicts and wires a residency set as a
+whole. With everything in one set, each submit then wires gigabytes again.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/kosmickrisp/bridge/mtl_metalfx.h          |   3 +-
+ src/kosmickrisp/bridge/mtl_metalfx.m          |  12 +-
+ src/kosmickrisp/bridge/mtl_residency_set.h    |   3 +
+ src/kosmickrisp/bridge/mtl_residency_set.m    |   8 ++
+ src/kosmickrisp/bridge/stubs/mtl_metalfx.c    |   3 +-
+ .../bridge/stubs/mtl_residency_set.c          |   6 +
+ src/kosmickrisp/vulkan/kk_cmd_interp.c        |   8 +-
+ src/kosmickrisp/vulkan/kk_cmd_mfxfg.c         |  22 +--
+ src/kosmickrisp/vulkan/kk_device.c            | 133 ++++++++++++++----
+ src/kosmickrisp/vulkan/kk_device.h            |  21 ++-
+ src/kosmickrisp/vulkan/kk_queue.c             |  10 +-
+ 11 files changed, 167 insertions(+), 62 deletions(-)
+
+diff --git a/src/kosmickrisp/bridge/mtl_metalfx.h b/src/kosmickrisp/bridge/mtl_metalfx.h
+index 735b0b8a8b3..65f0980c2b6 100644
+--- a/src/kosmickrisp/bridge/mtl_metalfx.h
++++ b/src/kosmickrisp/bridge/mtl_metalfx.h
+@@ -112,7 +112,8 @@ mtl_texture *mtl_mfxfg_unorm_view(mtl_texture *texture);
+ struct mtl_mfxfg_queue;
+ struct mtl_mfxfg_queue *mtl_mfxfg_queue_create(mtl_device *device,
+                                                mtl_compiler *compiler,
+-                                               mtl_residency_set *residency);
++                                               mtl_residency_set *const *game_sets,
++                                               uint32_t game_set_count);
+ /* Interpolates once wait_event reaches wait_value. Returns the value the done
+  * event gets when it has finished, or 0 if nothing was committed. A serial that
+  * doesn't follow the last one resets MetalFX's history. */
+diff --git a/src/kosmickrisp/bridge/mtl_metalfx.m b/src/kosmickrisp/bridge/mtl_metalfx.m
+index 8f3fa9d9c31..636c72adeec 100644
+--- a/src/kosmickrisp/bridge/mtl_metalfx.m
++++ b/src/kosmickrisp/bridge/mtl_metalfx.m
+@@ -1132,7 +1132,7 @@ mtl_mfxfg_unorm_view(mtl_texture *texture)
+ struct mtl_mfxfg_queue {
+    id<MTLDevice> dev;
+    id<MTL4Compiler> compiler;
+-   id<MTLResidencySet> game_set, own_set;
++   id<MTLResidencySet> own_set;
+    id<MTL4CommandQueue> queue;
+    id<MTLSharedEvent> done;
+    id<MTLFence> fence;
+@@ -1168,7 +1168,8 @@ struct mtl_mfxfg_queue {
+ 
+ struct mtl_mfxfg_queue *
+ mtl_mfxfg_queue_create(mtl_device *device, mtl_compiler *compiler,
+-                       mtl_residency_set *residency)
++                       mtl_residency_set *const *game_sets,
++                       uint32_t game_set_count)
+ {
+    @autoreleasepool {
+       struct mtl_mfxfg_queue *q = calloc(1, sizeof(*q));
+@@ -1178,7 +1179,6 @@ mtl_mfxfg_queue_create(mtl_device *device, mtl_compiler *compiler,
+       q->feedback = dispatch_group_create();
+       q->dev = [(id<MTLDevice>)device retain];
+       q->compiler = [(id<MTL4Compiler>)compiler retain];
+-      q->game_set = [(id<MTLResidencySet>)residency retain];
+       q->done = [q->dev newSharedEvent];
+       q->fence = [q->dev newFence];
+       q->scratch = [q->dev newBufferWithLength:16
+@@ -1201,7 +1201,9 @@ mtl_mfxfg_queue_create(mtl_device *device, mtl_compiler *compiler,
+       [q->own_set commit];
+       [q->own_set requestResidency];
+       [q->queue addResidencySet:q->own_set];
+-      [q->queue addResidencySet:q->game_set];
++      /* The queue keeps them until it is released */
++      for (uint32_t i = 0; i < game_set_count; i++)
++         [q->queue addResidencySet:(id<MTLResidencySet>)game_sets[i]];
+       return q;
+    }
+ }
+@@ -1435,7 +1437,6 @@ mtl_mfxfg_queue_destroy(struct mtl_mfxfg_queue *q)
+       mtl_fgwarp_destroy(q->warp, (mtl_residency_set *)q->own_set);
+       if (q->own_set)
+          [q->queue removeResidencySet:q->own_set];
+-      [q->queue removeResidencySet:q->game_set];
+       for (unsigned i = 0; i < MFXFG_RUNS; i++) {
+          [q->runs[i].cmd release];
+          [q->runs[i].alloc release];
+@@ -1443,7 +1444,6 @@ mtl_mfxfg_queue_destroy(struct mtl_mfxfg_queue *q)
+       [q->ui[0] release];
+       [q->ui[1] release];
+       [q->own_set release];
+-      [q->game_set release];
+       [q->queue release];
+       [q->scratch release];
+       [q->fence release];
+diff --git a/src/kosmickrisp/bridge/mtl_residency_set.h b/src/kosmickrisp/bridge/mtl_residency_set.h
+index 8591b3c74a9..24a8c4f0fe1 100644
+--- a/src/kosmickrisp/bridge/mtl_residency_set.h
++++ b/src/kosmickrisp/bridge/mtl_residency_set.h
+@@ -9,11 +9,14 @@
+ 
+ #include "mtl_types.h"
+ 
++#include <stdint.h>
++
+ mtl_residency_set *mtl_new_residency_set(mtl_device *device);
+ void mtl_residency_set_add_allocation(mtl_residency_set *residency_set,
+                                       mtl_allocation *allocation);
+ void mtl_residency_set_remove_allocation(mtl_residency_set *residency_set,
+                                          mtl_allocation *allocation);
++uint64_t mtl_allocation_get_allocated_size(mtl_allocation *allocation);
+ void mtl_residency_set_commit(mtl_residency_set *residency_set);
+ void mtl_residency_set_request_residency(mtl_residency_set *residency_set);
+ void mtl_residency_set_end_residency(mtl_residency_set *residency_set);
+diff --git a/src/kosmickrisp/bridge/mtl_residency_set.m b/src/kosmickrisp/bridge/mtl_residency_set.m
+index eeca7511391..4ee962df4c7 100644
+--- a/src/kosmickrisp/bridge/mtl_residency_set.m
++++ b/src/kosmickrisp/bridge/mtl_residency_set.m
+@@ -50,6 +50,14 @@ mtl_residency_set_remove_allocation(mtl_residency_set *residency_set,
+    }
+ }
+ 
++uint64_t
++mtl_allocation_get_allocated_size(mtl_allocation *allocation)
++{
++   @autoreleasepool {
++      return ((id<MTLAllocation>)allocation).allocatedSize;
++   }
++}
++
+ void
+ mtl_residency_set_commit(mtl_residency_set *residency_set)
+ {
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_metalfx.c b/src/kosmickrisp/bridge/stubs/mtl_metalfx.c
+index 3d46edb8f2e..6ca57eb595d 100644
+--- a/src/kosmickrisp/bridge/stubs/mtl_metalfx.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_metalfx.c
+@@ -70,7 +70,8 @@ mtl_mfxfg_unorm_view(mtl_texture *texture)
+ 
+ struct mtl_mfxfg_queue *
+ mtl_mfxfg_queue_create(mtl_device *device, mtl_compiler *compiler,
+-                       mtl_residency_set *residency)
++                       mtl_residency_set *const *game_sets,
++                       uint32_t game_set_count)
+ {
+    return NULL;
+ }
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_residency_set.c b/src/kosmickrisp/bridge/stubs/mtl_residency_set.c
+index f86072702a1..4b3a6edf053 100644
+--- a/src/kosmickrisp/bridge/stubs/mtl_residency_set.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_residency_set.c
+@@ -24,6 +24,12 @@ mtl_residency_set_remove_allocation(mtl_residency_set *residency_set,
+ {
+ }
+ 
++uint64_t
++mtl_allocation_get_allocated_size(mtl_allocation *allocation)
++{
++   return 0;
++}
++
+ void
+ mtl_residency_set_commit(mtl_residency_set *residency_set)
+ {
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_interp.c b/src/kosmickrisp/vulkan/kk_cmd_interp.c
+index 5ea13527a0f..fbb96040612 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_interp.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_interp.c
+@@ -122,9 +122,7 @@ kk_device_interp_init(struct kk_device *dev)
+ static void
+ kk_interp_drop_texture(struct kk_device *dev, mtl_texture *texture)
+ {
+-   simple_mtx_lock(&dev->residency_set.mutex);
+-   mtl_residency_set_remove_allocation(dev->residency_set.handle, texture);
+-   simple_mtx_unlock(&dev->residency_set.mutex);
++   kk_device_remove_allocation_from_residency_set(dev, texture);
+    mtl_release(texture);
+ }
+ 
+@@ -168,9 +166,7 @@ kk_interp_ensure(struct kk_device *dev, mtl_texture **texture, mtl_texture *like
+    *texture = mtl_metalfx_new_texture_like(dev->mtl_handle, like, usage);
+    if (!*texture)
+       return false;
+-   simple_mtx_lock(&dev->residency_set.mutex);
+-   mtl_residency_set_add_allocation(dev->residency_set.handle, *texture);
+-   simple_mtx_unlock(&dev->residency_set.mutex);
++   kk_device_add_allocation_to_residency_set(dev, *texture);
+    *rebuilt = true;
+    return true;
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_mfxfg.c b/src/kosmickrisp/vulkan/kk_cmd_mfxfg.c
+index 8f2aee2d3c0..73ab5084ba5 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_mfxfg.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_mfxfg.c
+@@ -158,17 +158,6 @@ kk_device_mfxfg_init(struct kk_device *dev)
+    }
+ }
+ 
+-static void
+-mfxfg_residency(struct kk_device *dev, mtl_texture *texture, bool add)
+-{
+-   simple_mtx_lock(&dev->residency_set.mutex);
+-   if (add)
+-      mtl_residency_set_add_allocation(dev->residency_set.handle, texture);
+-   else
+-      mtl_residency_set_remove_allocation(dev->residency_set.handle, texture);
+-   simple_mtx_unlock(&dev->residency_set.mutex);
+-}
+-
+ /* A frame in flight may use the texture, so it waits for device destroy. Size
+  * changes are rare. */
+ static void
+@@ -207,7 +196,7 @@ kk_device_mfxfg_finish(struct kk_device *dev)
+    for (unsigned i = 0; i < KK_MFXFG_SCALES; i++)
+       mfxfg_retire_scale(fg, &fg->scales[i]);
+    util_dynarray_foreach(&fg->retired, mtl_texture *, texture) {
+-      mfxfg_residency(dev, *texture, false);
++      kk_device_remove_allocation_from_residency_set(dev, *texture);
+       mtl_release(*texture);
+    }
+    util_dynarray_fini(&fg->retired);
+@@ -229,7 +218,7 @@ mfxfg_ensure_copy(struct kk_device *dev, mtl_texture **texture,
+                                            KK_MFXFG_COPY_USAGE);
+    if (!*texture)
+       return false;
+-   mfxfg_residency(dev, *texture, true);
++   kk_device_add_allocation_to_residency_set(dev, *texture);
+    return true;
+ }
+ 
+@@ -244,11 +233,11 @@ mfxfg_ensure_slot(struct kk_device *dev, struct kk_mfxfg_slot *slot,
+    slot->hudless = mtl_mfxfg_new_texture(dev->mtl_handle, like, false);
+    slot->gen = mtl_mfxfg_new_texture(dev->mtl_handle, like, true);
+    if (slot->hudless) {
+-      mfxfg_residency(dev, slot->hudless, true);
++      kk_device_add_allocation_to_residency_set(dev, slot->hudless);
+       slot->hudless_view = mtl_mfxfg_unorm_view(slot->hudless);
+    }
+    if (slot->gen)
+-      mfxfg_residency(dev, slot->gen, true);
++      kk_device_add_allocation_to_residency_set(dev, slot->gen);
+    return slot->hudless && slot->hudless_view && slot->gen;
+ }
+ 
+@@ -355,7 +344,8 @@ kk_cmd_mfxfg_after_scale(struct kk_cmd_buffer *cmd, struct kk_image *depth,
+    if (!fg->queue)
+       fg->queue = mtl_mfxfg_queue_create(dev->mtl_handle,
+                                          dev->mtl_compiler_handle,
+-                                         dev->residency_set.handle);
++                                         dev->residency_sets.handles,
++                                         KK_RESIDENCY_SET_COUNT);
+    if (!fg->queue || mtl_mfxfg_queue_failed(fg->queue)) {
+       mfxfg_fail(fg, "can't interpolate");
+       goto out;
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index b7afa4861a9..9d8aa595edb 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -7,6 +7,8 @@
+ 
+ #include "kk_device.h"
+ 
++#include "util/hash_table.h"
++
+ #include "kk_acceleration_structure.h"
+ #include "kk_buffer.h"
+ #include "kk_buffer_view.h"
+@@ -430,18 +432,14 @@ static_assert(KK_NULL_TEX_COUNT * sizeof(uint64_t) <= KK_NULL_TEXEL_BUF_OFFSET,
+ static void
+ kk_device_add_texture_to_residency_set(struct kk_device *dev, mtl_texture *tex)
+ {
+-   simple_mtx_lock(&dev->residency_set.mutex);
+-   mtl_residency_set_add_allocation(dev->residency_set.handle, tex);
+-   simple_mtx_unlock(&dev->residency_set.mutex);
++   kk_device_add_allocation_to_residency_set(dev, tex);
+ }
+ 
+ static void
+ kk_device_remove_texture_from_residency_set(struct kk_device *dev,
+                                             mtl_texture *tex)
+ {
+-   simple_mtx_lock(&dev->residency_set.mutex);
+-   mtl_residency_set_remove_allocation(dev->residency_set.handle, tex);
+-   simple_mtx_unlock(&dev->residency_set.mutex);
++   kk_device_remove_allocation_from_residency_set(dev, tex);
+ }
+ 
+ static void
+@@ -575,6 +573,41 @@ kk_device_init_null_textures(struct kk_device *dev)
+    return VK_SUCCESS;
+ }
+ 
++static void
++kk_device_finish_residency_sets(struct kk_device *dev)
++{
++   struct kk_residency_sets *sets = &dev->residency_sets;
++
++   for (uint32_t i = 0u; i < KK_RESIDENCY_SET_COUNT; i++) {
++      if (sets->handles[i] != NULL)
++         mtl_release(sets->handles[i]);
++   }
++   _mesa_hash_table_destroy(sets->entries, NULL);
++   simple_mtx_destroy(&sets->mutex);
++}
++
++static bool
++kk_device_init_residency_sets(struct kk_device *dev)
++{
++   struct kk_residency_sets *sets = &dev->residency_sets;
++
++   simple_mtx_init(&sets->mutex, mtx_plain);
++   sets->entries = _mesa_pointer_hash_table_create(NULL);
++   bool ok = sets->entries != NULL;
++   for (uint32_t i = 0u; i < KK_RESIDENCY_SET_COUNT; i++) {
++      sets->handles[i] = mtl_new_residency_set(dev->mtl_handle);
++      ok = ok && sets->handles[i] != NULL;
++   }
++   /* Together they hold what Metal recommends to use at most */
++   sets->target_size =
++      mtl_device_recommended_max_working_set_size(dev->mtl_handle) /
++      KK_RESIDENCY_SET_COUNT;
++
++   if (!ok)
++      kk_device_finish_residency_sets(dev);
++   return ok;
++}
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+                 const VkDeviceCreateInfo *pCreateInfo,
+@@ -626,10 +659,8 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+    if (dev->mtl_compiler_handle == NULL)
+       goto fail_init;
+ 
+-   /* We need to initialize the device residency set before any bo is created. */
+-   simple_mtx_init(&dev->residency_set.mutex, mtx_plain);
+-   dev->residency_set.handle = mtl_new_residency_set(dev->mtl_handle);
+-   if (dev->residency_set.handle == NULL)
++   /* We need to initialize the residency sets before any bo is created. */
++   if (!kk_device_init_residency_sets(dev))
+       goto fail_compiler;
+ 
+    simple_mtx_init(&dev->deferred_retired_buffers_lock, mtx_plain);
+@@ -784,8 +815,7 @@ fail_ray_tracing:
+    kk_device_release_retired_buffers(dev, &dev->deferred_retired_buffers);
+    util_dynarray_fini(&dev->deferred_retired_buffers);
+    simple_mtx_destroy(&dev->deferred_retired_buffers_lock);
+-   mtl_release(dev->residency_set.handle);
+-   simple_mtx_destroy(&dev->residency_set.mutex);
++   kk_device_finish_residency_sets(dev);
+ fail_compiler:
+    kk_release_compiler(dev);
+ fail_init:
+@@ -858,9 +888,8 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+ 
+    simple_mtx_destroy(&dev->buffer_addr_lock);
+ 
+-   /* Release the residency set last once all BOs are released. */
+-   mtl_release(dev->residency_set.handle);
+-   simple_mtx_destroy(&dev->residency_set.mutex);
++   /* Release the residency sets last once all BOs are released. */
++   kk_device_finish_residency_sets(dev);
+ 
+    vk_pipeline_cache_destroy(dev->vk.mem_cache, NULL);
+ 
+@@ -892,31 +921,85 @@ kk_GetDeviceProcAddr(VkDevice _device, const char *pName)
+    return kk_device_get_proc_addr(device, pName);
+ }
+ 
++/* The size of an allocation and the index of its set, in the data pointer of
++ * the hash table */
++static void *
++kk_residency_entry(uint64_t size, uint32_t set)
++{
++   static_assert(KK_RESIDENCY_SET_COUNT <= 32, "the index takes 5 bits");
++   return (void *)(uintptr_t)(size << 5 | set);
++}
++
++/* The first set with room, else the one with the fewest bytes */
++static uint32_t
++kk_residency_sets_pick(const struct kk_residency_sets *sets, uint64_t size)
++{
++   uint32_t smallest = 0u;
++   for (uint32_t i = 0u; i < KK_RESIDENCY_SET_COUNT; i++) {
++      if (sets->sizes[i] == 0u || sets->sizes[i] + size <= sets->target_size)
++         return i;
++      if (sets->sizes[i] < sets->sizes[smallest])
++         smallest = i;
++   }
++   return smallest;
++}
++
+ void
+ kk_device_add_allocation_to_residency_set(struct kk_device *dev,
+                                           mtl_allocation *allocation)
+ {
+-   simple_mtx_lock(&dev->residency_set.mutex);
+-   mtl_residency_set_add_allocation(dev->residency_set.handle, allocation);
+-   simple_mtx_unlock(&dev->residency_set.mutex);
++   struct kk_residency_sets *sets = &dev->residency_sets;
++   const uint64_t size = mtl_allocation_get_allocated_size(allocation);
++
++   simple_mtx_lock(&sets->mutex);
++   if (_mesa_hash_table_search(sets->entries, allocation) == NULL) {
++      uint32_t set = kk_residency_sets_pick(sets, size);
++      /* Without memory for the entry, the first set takes the allocation, where
++       * the removal looks for one it does not know. */
++      if (_mesa_hash_table_insert(sets->entries, allocation,
++                                  kk_residency_entry(size, set)) != NULL)
++         sets->sizes[set] += size;
++      else
++         set = 0u;
++      mtl_residency_set_add_allocation(sets->handles[set], allocation);
++      sets->dirty |= BITFIELD_BIT(set);
++   }
++   simple_mtx_unlock(&sets->mutex);
+ }
+ 
+ void
+ kk_device_remove_allocation_from_residency_set(struct kk_device *dev,
+                                                mtl_allocation *allocation)
+ {
+-   simple_mtx_lock(&dev->residency_set.mutex);
+-   mtl_residency_set_remove_allocation(dev->residency_set.handle, allocation);
+-   simple_mtx_unlock(&dev->residency_set.mutex);
++   struct kk_residency_sets *sets = &dev->residency_sets;
++
++   simple_mtx_lock(&sets->mutex);
++   uint32_t set = 0u;
++   struct hash_entry *entry =
++      _mesa_hash_table_search(sets->entries, allocation);
++   if (entry != NULL) {
++      const uint64_t data = (uintptr_t)entry->data;
++      set = data & 31u;
++      sets->sizes[set] -= data >> 5;
++      _mesa_hash_table_remove(sets->entries, entry);
++   }
++   mtl_residency_set_remove_allocation(sets->handles[set], allocation);
++   sets->dirty |= BITFIELD_BIT(set);
++   simple_mtx_unlock(&sets->mutex);
+ }
+ 
+ void
+ kk_device_make_resources_resident(struct kk_device *dev)
+ {
+-   simple_mtx_lock(&dev->residency_set.mutex);
+-   mtl_residency_set_commit(dev->residency_set.handle);
+-   mtl_residency_set_request_residency(dev->residency_set.handle);
+-   simple_mtx_unlock(&dev->residency_set.mutex);
++   struct kk_residency_sets *sets = &dev->residency_sets;
++
++   simple_mtx_lock(&sets->mutex);
++   u_foreach_bit(i, sets->dirty) {
++      mtl_residency_set_commit(sets->handles[i]);
++      mtl_residency_set_request_residency(sets->handles[i]);
++   }
++   sets->dirty = 0u;
++   simple_mtx_unlock(&sets->mutex);
+ }
+ 
+ void
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+index 15d4e143173..6ce2c03fb68 100644
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -51,9 +51,24 @@ enum kk_shader_source_type {
+    KK_SHADER_SRC_MSL,
+ };
+ 
+-struct kk_residency_set {
++/* Metal allows 32 residency sets per queue. This leaves room for the set of a
++ * CAMetalLayer and the own set of the frame generation queue. */
++#define KK_RESIDENCY_SET_COUNT 30
++
++/* When GPU memory is short, macOS 27 evicts and wires a residency set as a
++ * whole, so with everything in one set each submit can wire gigabytes again.
++ * The allocations are spread over many sets by size instead. */
++struct kk_residency_sets {
+    simple_mtx_t mutex;
+-   mtl_residency_set *handle;
++   mtl_residency_set *handles[KK_RESIDENCY_SET_COUNT];
++   /* Bytes in each set */
++   uint64_t sizes[KK_RESIDENCY_SET_COUNT];
++   /* Bytes up to which a set takes more allocations */
++   uint64_t target_size;
++   /* The sets that changed since the last commit */
++   uint32_t dirty;
++   /* mtl_allocation * -> size and set, see kk_residency_entry */
++   struct hash_table *entries;
+ };
+ 
+ struct mtl_sampler_packed {
+@@ -169,7 +184,7 @@ struct kk_device {
+ 
+    /* Track all heaps the user allocated so we can set them all as resident when
+     * recording as required by Metal. */
+-   struct kk_residency_set residency_set;
++   struct kk_residency_sets residency_sets;
+ 
+    struct kk_precompiled_cache precompiled_cache;
+    mtl_compute_pipeline_state *lib_pipelines[KK_LIB_COUNT];
+diff --git a/src/kosmickrisp/vulkan/kk_queue.c b/src/kosmickrisp/vulkan/kk_queue.c
+index 75010c77898..917039ea254 100644
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -730,8 +730,9 @@ kk_queue_init(struct kk_device *dev, struct kk_queue *queue,
+       vk_queue_finish(&queue->vk);
+       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+    }
+-   mtl_command_queue_add_residency_set(queue->mtl_handle,
+-                                       dev->residency_set.handle);
++   for (uint32_t i = 0u; i < KK_RESIDENCY_SET_COUNT; i++)
++      mtl_command_queue_add_residency_set(queue->mtl_handle,
++                                          dev->residency_sets.handles[i]);
+ 
+    queue->vk.driver_submit = kk_queue_submit;
+ 
+@@ -744,8 +745,9 @@ kk_queue_finish(struct kk_device *dev, struct kk_queue *queue)
+    /* There may be in-flight command buffers, wait for them to finish. */
+    kk_queue_wait_for_idle(queue);
+ 
+-   mtl_command_queue_remove_residency_set(queue->mtl_handle,
+-                                          dev->residency_set.handle);
++   for (uint32_t i = 0u; i < KK_RESIDENCY_SET_COUNT; i++)
++      mtl_command_queue_remove_residency_set(queue->mtl_handle,
++                                             dev->residency_sets.handles[i]);
+    mtl_release(queue->mtl_handle);
+ 
+    kk_DestroyCommandPool(kk_device_to_handle(dev),
+-- 
+2.52.0
+

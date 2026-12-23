@@ -1,0 +1,45 @@
+From 352011b3e32b3c4e21c66a2b417a2b42a6380647 Mon Sep 17 00:00:00 2001
+From: nivogli <224451320+nivogli@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 19:44:16 +0300
+Subject: [PATCH 133/144] kosmickrisp: Keep only large command allocators
+
+Keeping small ones too took DOOM: The Dark Ages about 350 MB, and they
+are quick to grow again.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/kosmickrisp/vulkan/kk_cmd_pool.c | 1 +
+ src/kosmickrisp/vulkan/kk_cmd_pool.h | 4 +++-
+ 2 files changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_pool.c b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+index ee37b7c2ae6..31d0a8254e8 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_pool.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+@@ -114,6 +114,7 @@ kk_cmd_pool_get_allocator(struct kk_cmd_pool *pool)
+          if (++allocator->resets >= allocator->max_resets) {
+             size_B = mtl_command_allocator_size(allocator->handle);
+             if (allocator->replaced_size_B &&
++                size_B >= KK_CMD_ALLOCATOR_KEEP_MIN_SIZE_B &&
+                 size_B >= allocator->replaced_size_B / 2u) {
+                allocator->max_resets =
+                   MIN2(allocator->max_resets * KK_CMD_ALLOCATOR_KEEP_FACTOR,
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_pool.h b/src/kosmickrisp/vulkan/kk_cmd_pool.h
+index aa3b53e17da..f05b92dfac0 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_pool.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_pool.h
+@@ -53,8 +53,10 @@ struct kk_cmd_allocator {
+ /* A reset keeps the memory, so an allocator stays as large as the largest
+  * commands it ever recorded. After this many resets a new one replaces it. One
+  * that grew back to its old size needs the memory: growing a large one takes
+- * tens of milliseconds, so it is kept, and for longer each time. */
++ * tens of milliseconds, so it is kept, and for longer each time. Small ones
++ * grow quickly and are always replaced. */
+ #define KK_CMD_ALLOCATOR_MAX_RESETS 256u
++#define KK_CMD_ALLOCATOR_KEEP_MIN_SIZE_B (16ull << 20)
+ #define KK_CMD_ALLOCATOR_KEEP_FACTOR 16u
+ #define KK_CMD_ALLOCATOR_KEEP_MAX_RESETS 65536u
+ 
+-- 
+2.52.0
+

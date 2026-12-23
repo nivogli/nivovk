@@ -1,0 +1,61 @@
+From 803ea5182c8974b03fbe8969efc142513a00ad79 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 01:45:34 +0300
+Subject: [PATCH 123/144] kosmickrisp: Write compacted sizes before their
+ queries turn available
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../vulkan/kk_cmd_acceleration_structure.c    | 29 +++++++++++++------
+ 1 file changed, 20 insertions(+), 9 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_acceleration_structure.c b/src/kosmickrisp/vulkan/kk_cmd_acceleration_structure.c
+index 16d3bc87e99..e8259067853 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_acceleration_structure.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_acceleration_structure.c
+@@ -1839,6 +1839,26 @@ kk_CmdWriteAccelerationStructuresPropertiesKHR(
+    struct kk_device *device = kk_cmd_buffer_device(cmd);
+    mtl_buffer *query_buffer = pool->bo->map;
+ 
++   if (queryType == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR) {
++      mtl_acceleration_structure_encoder *encoder =
++         kk_acceleration_structure_encoder(cmd);
++
++      /* Write the compacted sizes to the query result locations */
++      for (uint32_t i = 0; i < accelerationStructureCount; i++) {
++         VK_FROM_HANDLE(kk_acceleration_structure, accel,
++                        pAccelerationStructures[i]);
++         uint64_t query_offset =
++            kk_query_report_addr(device, pool, firstQuery + i) - pool->bo->gpu;
++         mtl_acceleration_structure_write_compacted_size(
++            encoder, accel->mtl_handle, query_buffer, query_offset);
++      }
++
++      /* A query must not turn available before its size is there. */
++      mtl_barrier_after_encoder_stages(
++         encoder, MTL_STAGE_ACCELERATION_STRUCTURE, MTL_STAGE_DISPATCH,
++         MTL_VISIBILITY_OPTION_DEVICE);
++   }
++
+    for (uint32_t i = 0; i < accelerationStructureCount; i++) {
+       VK_FROM_HANDLE(kk_acceleration_structure, accel,
+                      pAccelerationStructures[i]);
+@@ -1846,15 +1866,6 @@ kk_CmdWriteAccelerationStructuresPropertiesKHR(
+ 
+       switch (queryType) {
+       case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR: {
+-         mtl_acceleration_structure_encoder *encoder =
+-            kk_acceleration_structure_encoder(cmd);
+-
+-         /* Write compacted size to the query result location */
+-         uint64_t query_offset =
+-            kk_query_report_addr(device, pool, query) - pool->bo->gpu;
+-         mtl_acceleration_structure_write_compacted_size(
+-            encoder, accel->mtl_handle, query_buffer, query_offset);
+-
+          /* Mark query as available */
+          uint64_t available_addr = kk_query_available_addr(pool, query);
+          kk_cmd_write_u32(cmd, available_addr, 1);
+-- 
+2.52.0
+

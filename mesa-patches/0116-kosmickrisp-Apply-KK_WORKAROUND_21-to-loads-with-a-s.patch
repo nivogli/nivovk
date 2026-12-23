@@ -1,0 +1,127 @@
+From 8f74ba04e66f9cc863a6bf92bfbe7d252f9f4a70 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 01:45:33 +0300
+Subject: [PATCH 116/144] kosmickrisp: Apply KK_WORKAROUND_21 to loads with a
+ separate 32-bit offset
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../compiler/msl_nir_lower_common.c           | 32 +++++++++++++++++--
+ src/kosmickrisp/compiler/nir_to_air.h         |  2 +-
+ .../tests/test_widen_u2u64_shifts.cpp         | 30 +++++++++++++++++
+ 3 files changed, 61 insertions(+), 3 deletions(-)
+
+diff --git a/src/kosmickrisp/compiler/msl_nir_lower_common.c b/src/kosmickrisp/compiler/msl_nir_lower_common.c
+index 4059a216df7..fa5fc633b06 100644
+--- a/src/kosmickrisp/compiler/msl_nir_lower_common.c
++++ b/src/kosmickrisp/compiler/msl_nir_lower_common.c
+@@ -1063,7 +1063,9 @@ msl_nir_lower_multisample_alpha(nir_shader *s, bool alpha_to_coverage,
+  * source with constant iadds peeled off, so struct fields (x + 4, x + 12...)
+  * and bounds checks built from the same x share one ixor. Bases are
+  * collected first and rewritten afterwards: an ixor already in the tree would
+- * hide its shift from widen_has_shift.
++ * hide its shift from widen_has_shift. This form also covers loads that take
++ * the 32-bit offset as a source of its own (see widen_offset_site); the
++ * 64-bit form cannot, their offset has to stay 32 bits wide.
+  */
+ #define WIDEN_MAX_DEPTH 4
+ 
+@@ -1155,6 +1157,32 @@ widen_u2u64_shift(nir_builder *b, nir_instr *instr, void *data)
+    return true;
+ }
+ 
++/* The intrinsics below take a 32-bit byte offset that both back ends
++ * zero-extend and add to a 64-bit base when they emit the load, so there is no
++ * u2u64 for widen_site to find. Returns true, with the offset in *src, if it
++ * needs the workaround.
++ */
++static bool
++widen_offset_site(nir_instr *instr, nir_scalar *src)
++{
++   if (instr->type != nir_instr_type_intrinsic)
++      return false;
++   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++   switch (intr->intrinsic) {
++   case nir_intrinsic_load_global_bounded:
++   case nir_intrinsic_load_global_constant_bounded:
++   case nir_intrinsic_load_global_constant_offset:
++      break;
++   default:
++      return false;
++   }
++   if (nir_src_bit_size(intr->src[1]) != 32)
++      return false;
++
++   *src = nir_scalar_resolved(intr->src[1].ssa, 0);
++   return widen_has_shift(*src, WIDEN_MAX_DEPTH);
++}
++
+ /* Peels iadd(x, const) down to x. Only iadd: (x ^ z) | c would lose the
+  * known-zero low bits of x that let the back end fold c into the address.
+  */
+@@ -1186,7 +1214,7 @@ widen_opaque_zero_impl(nir_function_impl *impl, int32_t root_offset)
+    nir_foreach_block(block, impl) {
+       nir_foreach_instr(instr, block) {
+          nir_scalar src;
+-         if (!widen_site(instr, &src))
++         if (!widen_site(instr, &src) && !widen_offset_site(instr, &src))
+             continue;
+          /* widen_has_shift held, and peeling only drops constants, so the
+           * base is a scalar 32-bit ALU op (widen_is_op).
+diff --git a/src/kosmickrisp/compiler/nir_to_air.h b/src/kosmickrisp/compiler/nir_to_air.h
+index da8b199d179..05eb0987046 100644
+--- a/src/kosmickrisp/compiler/nir_to_air.h
++++ b/src/kosmickrisp/compiler/nir_to_air.h
+@@ -18,7 +18,7 @@ struct kk_air_binary {
+ /* Bump whenever the emitter's output for the same NIR changes: it is part of
+  * the pipeline cache key (kk_physical_device_init_pipeline_cache), so cached
+  * AIR blobs from an older emitter are not used. */
+-#define KK_AIR_EMITTER_VERSION 18
++#define KK_AIR_EMITTER_VERSION 19
+ 
+ /* Size of the fallback reason buffers below. */
+ #define KK_AIR_WHY_SIZE 128
+diff --git a/src/kosmickrisp/compiler/tests/test_widen_u2u64_shifts.cpp b/src/kosmickrisp/compiler/tests/test_widen_u2u64_shifts.cpp
+index 050ee2f5953..1ea4f67dbfd 100644
+--- a/src/kosmickrisp/compiler/tests/test_widen_u2u64_shifts.cpp
++++ b/src/kosmickrisp/compiler/tests/test_widen_u2u64_shifts.cpp
+@@ -260,6 +260,36 @@ TEST_F(msl_widen_u2u64_shifts_test, opaque_zero_shared_base)
+              nir_op_ixor);
+ }
+ 
++/* Loads that take their 32-bit offset as a source of its own have no u2u64;
++ * the offset (and the bound check done on it) has to read the ixor as well.
++ */
++TEST_F(msl_widen_u2u64_shifts_test, opaque_zero_load_offsets)
++{
++   nir_def *i = nir_load_local_invocation_index(b);
++   nir_def *base = nir_load_buffer_ptr_kk(b, 1, 64, .binding = 1);
++   nir_def *x = nir_ishl_imm(b, i, 4);
++   nir_def *bounded = nir_load_global_bounded(b, 1, 32, base, x,
++                                              nir_imm_int(b, 64), .align_mul = 4);
++   nir_def *offset = nir_load_global_constant_offset(
++      b, 1, 32, base, nir_iadd_imm(b, x, 4), .align_mul = 4);
++   nir_def *plain = nir_load_global_constant_offset(b, 1, 32, base, i,
++                                                    .align_mul = 4);
++   store(nir_u2u64(b, nir_iadd(b, nir_iadd(b, bounded, offset), plain)));
++
++   ASSERT_TRUE(msl_nir_widen_u2u64_shifts(b->shader, ZERO_OFFSET));
++   nir_validate_shader(b->shader, "after msl_nir_widen_u2u64_shifts");
++
++   ASSERT_NE(find_zero(), nullptr);
++   EXPECT_EQ(count_alu(nir_op_ixor), 1);
++   EXPECT_TRUE(list_is_singular(&x->uses));
++   nir_scalar off = nir_get_scalar(
++      nir_def_as_intrinsic(bounded)->src[1].ssa, 0);
++   ASSERT_TRUE(nir_scalar_is_alu(off));
++   EXPECT_EQ(nir_scalar_alu_op(off), nir_op_ixor);
++   /* No shift in the offset: left alone. */
++   EXPECT_EQ(nir_def_as_intrinsic(plain)->src[1].ssa, i);
++}
++
+ /* y = x + v (runtime v) is a base of its own: x ^ z feeds y, and y ^ z feeds
+  * the address. Collecting first gives the same result for either site order.
+  */
+-- 
+2.52.0
+

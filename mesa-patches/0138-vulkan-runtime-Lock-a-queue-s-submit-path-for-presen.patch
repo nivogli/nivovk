@@ -1,0 +1,115 @@
+From a60b52c5159ed1c0f09572c232463a030bccf569 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 00:03:41 +0300
+Subject: [PATCH 138/144] vulkan/runtime: Lock a queue's submit path for
+ presents from another queue
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/vulkan/runtime/vk_queue.c | 29 ++++++++++++++++++++++-------
+ src/vulkan/runtime/vk_queue.h |  7 +++++++
+ 2 files changed, 29 insertions(+), 7 deletions(-)
+
+diff --git a/src/vulkan/runtime/vk_queue.c b/src/vulkan/runtime/vk_queue.c
+index 62489f0133c..1de17287c4f 100644
+--- a/src/vulkan/runtime/vk_queue.c
++++ b/src/vulkan/runtime/vk_queue.c
+@@ -58,6 +58,7 @@ vk_queue_init(struct vk_queue *queue, struct vk_device *device,
+    vk_object_base_init(device, &queue->base, VK_OBJECT_TYPE_QUEUE);
+ 
+    simple_mtx_init(&queue->lock, mtx_plain);
++   simple_mtx_init(&queue->client_lock, mtx_plain);
+ 
+    list_addtail(&queue->link, &device->queues);
+ 
+@@ -1086,8 +1087,8 @@ vk_queue_submit_move_binary_waits_to_temps(struct vk_device *device,
+ }
+ 
+ static VkResult
+-vk_queue_submit(struct vk_queue *queue,
+-                struct vk_queue_submit *submit)
++vk_queue_submit_locked(struct vk_queue *queue,
++                       struct vk_queue_submit *submit)
+ {
+    struct vk_device *device = queue->base.device;
+    VkResult result;
+@@ -1202,6 +1203,16 @@ fail:
+    return result;
+ }
+ 
++static VkResult
++vk_queue_submit(struct vk_queue *queue,
++                struct vk_queue_submit *submit)
++{
++   simple_mtx_lock(&queue->client_lock);
++   VkResult result = vk_queue_submit_locked(queue, submit);
++   simple_mtx_unlock(&queue->client_lock);
++   return result;
++}
++
+ static VkResult
+ vk_queue_merge_submit(struct vk_queue *queue,
+                       struct vk_queue_submit **last_submit,
+@@ -1244,25 +1255,28 @@ vk_queue_signal_sync(struct vk_queue *queue,
+ 
+    vk_queue_submit_add_sync_signal(queue, submit, sync, signal_value);
+ 
+-   VkResult result;
++   VkResult result = VK_SUCCESS;
++   simple_mtx_lock(&queue->client_lock);
+    switch (queue->submit.mode) {
+    case VK_QUEUE_SUBMIT_MODE_IMMEDIATE:
+       result = vk_queue_submit_final(queue, submit);
+       vk_queue_submit_destroy(queue, submit);
+-      return result;
++      break;
+ 
+    case VK_QUEUE_SUBMIT_MODE_DEFERRED:
+       vk_queue_push_submit(queue, submit);
+-      return vk_device_flush(queue->base.device);
++      result = vk_device_flush(queue->base.device);
++      break;
+ 
+    case VK_QUEUE_SUBMIT_MODE_THREADED:
+       vk_queue_push_submit(queue, submit);
+-      return VK_SUCCESS;
++      break;
+ 
+    case VK_QUEUE_SUBMIT_MODE_THREADED_ON_DEMAND:
+       UNREACHABLE("Invalid vk_queue::submit.mode");
+    }
+-   UNREACHABLE("Invalid timeline mode");
++   simple_mtx_unlock(&queue->client_lock);
++   return result;
+ }
+ 
+ void
+@@ -1299,6 +1313,7 @@ vk_queue_finish(struct vk_queue *queue)
+    util_dynarray_fini(&queue->labels);
+    list_del(&queue->link);
+ 
++   simple_mtx_destroy(&queue->client_lock);
+    simple_mtx_destroy(&queue->lock);
+    vk_object_base_finish(&queue->base);
+ }
+diff --git a/src/vulkan/runtime/vk_queue.h b/src/vulkan/runtime/vk_queue.h
+index ff880aa95e4..44aa069d61b 100644
+--- a/src/vulkan/runtime/vk_queue.h
++++ b/src/vulkan/runtime/vk_queue.h
+@@ -164,6 +164,13 @@ struct vk_queue {
+    VkSemaphore anb_semaphore;
+ #endif
+ 
++   /* Held while a submit picks the submit mode, starts the submit thread and
++    * hands the work on.  The client only synchronizes the queue it names, but
++    * a present copies on wsi_swapchain::blit.queue, which another client
++    * thread may be submitting to.  The submit thread never takes it.
++    */
++   simple_mtx_t client_lock;
++
+    /* VK_KHR_internally_synchronized_queues */
+    simple_mtx_t lock;
+    bool internally_synchronized;
+-- 
+2.52.0
+

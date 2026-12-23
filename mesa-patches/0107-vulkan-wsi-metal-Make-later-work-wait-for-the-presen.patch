@@ -1,0 +1,50 @@
+From 9f0f0d9ddb65d4e6f301185819ce3287111592bd Mon Sep 17 00:00:00 2001
+From: nivogli <224451320+nivogli@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 08:57:38 +0300
+Subject: [PATCH 107/144] vulkan/wsi/metal: Make later work wait for the
+ present copy
+
+The last barrier of the blit command buffer had BOTTOM_OF_PIPE as its
+destination, which makes no Metal barrier, so the next frame could render to
+the image while the copy still read it.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/vulkan/wsi/wsi_common_metal.c | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
+index db7f0f53eed..cda42a56d1f 100644
+--- a/src/vulkan/wsi/wsi_common_metal.c
++++ b/src/vulkan/wsi/wsi_common_metal.c
+@@ -819,7 +819,7 @@ wsi_cmd_blit_image_to_image(const struct wsi_swapchain *chain,
+             nr_barrier.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+             wsi->CmdPipelineBarrier(image->blit.cmd_buffers[i],
+                                     VK_PIPELINE_STAGE_TRANSFER_BIT,
+-                                    VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
++                                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                     0, 0, NULL, 0, NULL, 1, &nr_barrier);
+          }
+          result = wsi->EndCommandBuffer(image->blit.cmd_buffers[i]);
+@@ -926,6 +926,9 @@ wsi_cmd_blit_image_to_image(const struct wsi_swapchain *chain,
+                                 metal_chain->opaque_composition,
+                                 metal_chain->pq_scale);
+ 
++      /* The next frame that renders to the image may start as soon as this
++       * command buffer is submitted, with an acquire semaphore that is
++       * already signaled. It has to wait until the blit has read the image. */
+       img_mem_barriers[0].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+       img_mem_barriers[0].dstAccessMask = 0;
+       img_mem_barriers[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+@@ -936,7 +939,7 @@ wsi_cmd_blit_image_to_image(const struct wsi_swapchain *chain,
+       img_mem_barriers[1].newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+       wsi->CmdPipelineBarrier(image->blit.cmd_buffers[i],
+                               VK_PIPELINE_STAGE_TRANSFER_BIT,
+-                              VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
++                              VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                               0,
+                               0, NULL,
+                               0, NULL,
+-- 
+2.52.0
+

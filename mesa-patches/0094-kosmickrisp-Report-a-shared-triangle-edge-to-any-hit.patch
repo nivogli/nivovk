@@ -1,0 +1,55 @@
+From 49afa7ba447683985f3c9ee1cd9cd9542e43ec26 Mon Sep 17 00:00:00 2001
+From: nivogli <224451320+nivogli@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 02:00:21 +0300
+Subject: [PATCH 094/144] kosmickrisp: Report a shared triangle edge to any-hit
+ once
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/kosmickrisp/compiler/nir_to_msl_rt.c | 19 ++++++++++++++++++-
+ 1 file changed, 18 insertions(+), 1 deletion(-)
+
+diff --git a/src/kosmickrisp/compiler/nir_to_msl_rt.c b/src/kosmickrisp/compiler/nir_to_msl_rt.c
+index 2b5bef9f918..1e8a77bbb17 100644
+--- a/src/kosmickrisp/compiler/nir_to_msl_rt.c
++++ b/src/kosmickrisp/compiler/nir_to_msl_rt.c
+@@ -563,9 +563,22 @@ emit_triangle_traversal(struct nir_to_msl_ctx *ctx)
+    P_IND(ctx,
+          "   params.set_opacity_cull_mode(opacity_cull_mode::non_opaque);\n");
+    P_IND(ctx, "q.reset(_kk_ray, _kk_as, _kk_mask, params);\n");
++   if (has_any_hit) {
++      P_IND(ctx, "float rejected_distance = -1.0f;\n");
++      P_IND(ctx, "uint2 rejected_geometry = uint2(~0u);\n");
++   }
+    P_IND(ctx, "while (q.next()) {\n");
+    ctx->indentlevel++;
+    if (has_any_hit) {
++      /* A ray through an edge that two triangles share must see one of them,
++       * but Metal reports the second one too if the first is rejected. */
++      P_IND(ctx, "uint2 candidate_geometry = "
++                 "uint2(q.get_candidate_instance_id(), "
++                 "q.get_candidate_geometry_id());\n");
++      P_IND(ctx, "if (q.get_candidate_triangle_distance() == "
++                 "rejected_distance && "
++                 "all(candidate_geometry == rejected_geometry))\n");
++      P_IND(ctx, "   continue;\n");
+       P_IND(ctx, "rt_ctx.hit_distance = q.get_candidate_triangle_distance();\n");
+       P_IND(ctx, "rt_ctx.ray_obj.max_distance = rt_ctx.hit_distance;\n");
+       P_IND(ctx, "rt_ctx.primitive_id = q.get_candidate_primitive_id();\n");
+@@ -589,8 +602,12 @@ emit_triangle_traversal(struct nir_to_msl_ctx *ctx)
+       P_IND(ctx, "rt_ctx.intersection_ignored = false;\n");
+       P_IND(ctx, "rt_ctx.ray_terminated = false;\n");
+       P_IND(ctx, "run_any_hit(buf0, sampler_table, rt_ctx);\n");
+-      P_IND(ctx, "if (rt_ctx.ray_terminated || !rt_ctx.intersection_ignored)\n");
++      P_IND(ctx, "if (rt_ctx.ray_terminated || !rt_ctx.intersection_ignored) {\n");
+       P_IND(ctx, "   q.commit_triangle_intersection();\n");
++      P_IND(ctx, "} else {\n");
++      P_IND(ctx, "   rejected_distance = rt_ctx.hit_distance;\n");
++      P_IND(ctx, "   rejected_geometry = candidate_geometry;\n");
++      P_IND(ctx, "}\n");
+       P_IND(ctx, "if (rt_ctx.ray_terminated)\n");
+       P_IND(ctx, "   q.abort();\n");
+    } else {
+-- 
+2.52.0
+

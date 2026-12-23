@@ -1,0 +1,37 @@
+From 12a32f69d0b81b47f0c0009d5ec4b34032fa40dd Mon Sep 17 00:00:00 2001
+From: Georg Lehmann <dadschoorse@gmail.com>
+Date: Thu, 10 Dec 2026 14:29:08 +0100
+Subject: [PATCH 142/144] nir/opt_large_constants: check offset for all
+ component
+
+With arrays in structs, it's possible that the first component still
+writes within the allocated constant data, but not the later ones.
+
+Cc: mesa-stable
+Closes: https://gitlab.freedesktop.org/mesa/mesa/-/work_items/17117
+Reviewed-by: Rhys Perry <pendingchaos02@gmail.com>
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/47083>
+(cherry picked from commit d361fa5fb1b8ce80b48683fa1686f3eb09541ae6)
+---
+ src/compiler/nir/nir_opt_large_constants.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/src/compiler/nir/nir_opt_large_constants.c b/src/compiler/nir/nir_opt_large_constants.c
+index 98e7d860de8..781cee1f986 100644
+--- a/src/compiler/nir/nir_opt_large_constants.c
++++ b/src/compiler/nir/nir_opt_large_constants.c
+@@ -229,8 +229,10 @@ handle_constant_store(void *mem_ctx, struct var_info *info,
+       info->constant_data = rzalloc_size(mem_ctx, var_size);
+    }
+ 
++   /* Booleans are special cased to be 32bit. */
++   const unsigned comp_size = bit_size == 1 ? 4 : (bit_size / 8);
+    const unsigned offset = nir_deref_instr_get_const_offset(deref, size_align);
+-   if (offset >= info->constant_data_size)
++   if (((uint64_t)offset + num_components * comp_size) > info->constant_data_size)
+       return;
+ 
+    write_mask &= nir_component_mask(num_components);
+-- 
+2.52.0
+

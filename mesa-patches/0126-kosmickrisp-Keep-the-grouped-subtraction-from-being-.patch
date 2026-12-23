@@ -1,0 +1,72 @@
+From 2913ec8c1790a8dc1d36f8c6b678ee381b94e2fb Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 03:37:50 +0300
+Subject: [PATCH 126/144] kosmickrisp: Keep the grouped subtraction from being
+ split
+
+With fast math, Metal's backend turns 1 - (x * x + y * y) back into
+1 - x * x - y * y, which is a little below 0 for a unit vector with x = 1.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/kosmickrisp/compiler/msl_nir_algebraic.py        | 12 ++++++------
+ src/kosmickrisp/compiler/nir_to_air.h                |  2 +-
+ .../compiler/tests/test_algebraic_late.cpp           |  5 ++++-
+ 3 files changed, 11 insertions(+), 8 deletions(-)
+
+diff --git a/src/kosmickrisp/compiler/msl_nir_algebraic.py b/src/kosmickrisp/compiler/msl_nir_algebraic.py
+index 1ab7218867f..264fe811e8c 100644
+--- a/src/kosmickrisp/compiler/msl_nir_algebraic.py
++++ b/src/kosmickrisp/compiler/msl_nir_algebraic.py
+@@ -24,13 +24,13 @@ lower = [
+    ('bcsel', ('ior', ('ieq', ('irem', a, b), 0), ('ieq', ('isign', a), ('isign', b))),
+     ('irem', a, b), ('iadd', ('irem', a, b), b))),
+ 
+-  # Subtract a sum from a constant instead of its terms one by one. Metal's
+-  # own frontend does this to MSL, AIR has to bring it along. Shaders rebuild
+-  # the z of a unit vector with sqrt(1 - x * x - y * y): with x = 1 and the
+-  # smallest y a 16-bit UNORM can hold, only the grouped form gives 0. The
+-  # other one is a little below 0 and its square root a NAN.
++  # Subtract a sum from a constant instead of its terms one by one. Shaders
++  # rebuild the z of a unit vector with sqrt(1 - x * x - y * y): with x = 1
++  # and the smallest y a 16-bit UNORM can hold, only the grouped form gives 0.
++  # The other one is a little below 0 and its square root a NAN. The
++  # subtraction is exact, or Metal's backend splits the sum again.
+   (('~fadd', ('~fadd', '#a', ('fneg', b)), ('fneg', c)),
+-   ('fadd', a, ('fneg', ('fadd', b, c)))),
++   ('!fadd', a, ('!fneg', ('fadd', b, c)))),
+ ]
+ 
+ 
+diff --git a/src/kosmickrisp/compiler/nir_to_air.h b/src/kosmickrisp/compiler/nir_to_air.h
+index 0ab797cdbda..2a21aeec337 100644
+--- a/src/kosmickrisp/compiler/nir_to_air.h
++++ b/src/kosmickrisp/compiler/nir_to_air.h
+@@ -18,7 +18,7 @@ struct kk_air_binary {
+ /* Bump whenever the emitter's output for the same NIR changes: it is part of
+  * the pipeline cache key (kk_physical_device_init_pipeline_cache), so cached
+  * AIR blobs from an older emitter are not used. */
+-#define KK_AIR_EMITTER_VERSION 22
++#define KK_AIR_EMITTER_VERSION 23
+ 
+ /* Size of the fallback reason buffers below. */
+ #define KK_AIR_WHY_SIZE 128
+diff --git a/src/kosmickrisp/compiler/tests/test_algebraic_late.cpp b/src/kosmickrisp/compiler/tests/test_algebraic_late.cpp
+index 0b61da3f4ee..561aa9571ed 100644
+--- a/src/kosmickrisp/compiler/tests/test_algebraic_late.cpp
++++ b/src/kosmickrisp/compiler/tests/test_algebraic_late.cpp
+@@ -48,7 +48,10 @@ protected:
+ 
+       *progress = msl_nir_lower_algebraic_late(b->shader);
+       nir_validate_shader(b->shader, NULL);
+-      return eval(store->src[0].ssa, xx, x * x, yy, y * y);
++      /* Metal's backend must not split the sum again. */
++      nir_alu_instr *sub = nir_def_as_alu(store->src[0].ssa);
++      EXPECT_TRUE(nir_alu_instr_is_exact(sub));
++      return eval(&sub->def, xx, x * x, yy, y * y);
+    }
+ };
+ 
+-- 
+2.52.0
+

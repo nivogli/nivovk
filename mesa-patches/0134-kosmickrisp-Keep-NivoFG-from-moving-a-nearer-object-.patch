@@ -1,0 +1,62 @@
+From 4733ca8482b0058e4bd24ea3f78f51fe7cbc64c7 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 23:49:24 +0300
+Subject: [PATCH 134/144] kosmickrisp: Keep NivoFG from moving a nearer
+ object's edge with the background
+
+Next to a nearer object the colour still holds some of it where the depth
+already shows the background. The warp moved that strip with the background,
+which showed as a copy of the object's outline while the camera turned.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/kosmickrisp/bridge/mtl_fgwarp_msl.h | 16 ++++++++++++++++
+ src/vulkan/wsi/kk_perf_variant.h        |  2 +-
+ 2 files changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/src/kosmickrisp/bridge/mtl_fgwarp_msl.h b/src/kosmickrisp/bridge/mtl_fgwarp_msl.h
+index 98e63e2c065..037f014d7de 100644
+--- a/src/kosmickrisp/bridge/mtl_fgwarp_msl.h
++++ b/src/kosmickrisp/bridge/mtl_fgwarp_msl.h
+@@ -66,6 +66,15 @@ static const char mtl_fgwarp_msl[] =
+ "// dil and ip hold 8 bytes a pixel: motion as half2 (bits in x), nearness in y.\n"
+ "inline float2 packv(float2 mo, float n) { return float2(as_type<float>(half2(mo)), n); }\n"
+ "inline float2 mov(float2 v) { return float2(as_type<half2>(v.x)); }\n"
++"// Is a surface nearer than lim 2 render pixels away, diagonally?\n"
++"inline bool nearer_by(DTEX t, float2 c, float2 lo, float lim, uint rev) {\n"
++"  float n = 0.0f;\n"
++"  for (int i = 0; i < 4; i++) {\n"
++"    float2 o = float2(i & 1 ? 2.0f : -2.0f, i & 2 ? 2.0f : -2.0f);\n"
++"    n = max(n, near_of(DREAD(t, uint2(clamp(floor(c) + o, 0.0f, lo))), rev));\n"
++"  }\n"
++"  return n > lim;\n"
++"}\n"
+ "// Still pixels (WP.st): the same colour in both frames, most likely the HUD.\n"
+ "inline bool still(texture2d<float> P, texture2d<float> C, uint2 c, float t) {\n"
+ "  return all(abs(P.read(c).rgb - C.read(c).rgb) <= t);\n"
+@@ -205,6 +214,13 @@ static const char mtl_fgwarp_msl[] =
+ "  float nP = near_of(DREAD(dP, uint2(clamp(floor(pp * r), 0.0f, lo))), p.rev);\n"
+ "  float lim = iv.z * (1.0f + p.tol);\n"
+ "  bool vC = inC && nC <= lim, vP = inP && nP <= lim;\n"
++"  if (vC && vP) {\n"
++"    // Colour edges are softer than depth edges: up to 2 render pixels outside a\n"
++"    // nearer object the colour still holds some of it. If only one side is that\n"
++"    // close to a nearer surface, use the other one.\n"
++"    bool eC = nearer_by(dC, pc * r, lo, lim, p.rev), eP = nearer_by(dP, pp * r, lo, lim, p.rev);\n"
++"    if (eC != eP) { vC = !eC; vP = !eP; }\n"
++"  }\n"
+ "  float wc = vC == vP ? 0.5f : (vC ? 1.0f : 0.0f);\n"
+ "  bool bothhud = false;\n"
+ "  if (p.st > 0.0f && live) {\n"
+diff --git a/src/vulkan/wsi/kk_perf_variant.h b/src/vulkan/wsi/kk_perf_variant.h
+index e82b4ab5a13..d885cc6ba52 100644
+--- a/src/vulkan/wsi/kk_perf_variant.h
++++ b/src/vulkan/wsi/kk_perf_variant.h
+@@ -1,3 +1,3 @@
+ /* Names an Enshrouded perf-test build of KosmicKrisp (enshrouded-kk tools/kk_logger_patch_upstream.py). */
+ #pragma once
+-#define KK_PERF_VARIANT_NAME "KKreview1"
++#define KK_PERF_VARIANT_NAME "KKfgedge1"
+-- 
+2.52.0
+

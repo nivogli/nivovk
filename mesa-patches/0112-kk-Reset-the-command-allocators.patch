@@ -1,0 +1,214 @@
+From 8ac054640abf881a98d4cf5dd6b01ad91e96e8e1 Mon Sep 17 00:00:00 2001
+From: nivogli <224451320+nivogli@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 14:55:12 +0300
+Subject: [PATCH 112/144] kk: Reset the command allocators
+
+Nothing ever reset them, so the memory of every command recorded through a
+pool stayed allocated until the pool was destroyed. The temporary buffers of
+acceleration structure refits made it grow by several MB per second.
+
+Count the command buffers that may still be pending per allocator, and reset
+an allocator before its next use when there are none.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/kosmickrisp/vulkan/kk_cmd_buffer.c | 10 ++++-
+ src/kosmickrisp/vulkan/kk_cmd_buffer.h |  6 ++-
+ src/kosmickrisp/vulkan/kk_cmd_pool.c   | 56 +++++++++++++++++++++-----
+ src/kosmickrisp/vulkan/kk_cmd_pool.h   | 31 +++++++++++++-
+ 4 files changed, 88 insertions(+), 15 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index cedaa764f34..75816605252 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -71,6 +71,11 @@ kk_cmd_release_resources(struct kk_device *dev, struct kk_cmd_buffer *cmd)
+    kk_timestamp_entries_release(dev, &cmd->ts_entries);
+    kk_icbs_release(dev, &cmd->icbs);
+ 
++   if (cmd->metal.used_allocator) {
++      kk_cmd_allocator_unuse(cmd->metal.used_allocator);
++      cmd->metal.used_allocator = NULL;
++   }
++
+    /* A submitted command buffer may only be reset or freed after its work has
+     * completed, so any buffers left here are safe to release. An unsubmitted
+     * command buffer has no such ordering guarantee relative to earlier work:
+@@ -307,8 +312,11 @@ kk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
+ 
+       if (cmd->metal.allocator == NULL)
+          goto fail_allocator;
++
++      assert(cmd->metal.used_allocator == NULL);
++      cmd->metal.used_allocator = cmd->metal.allocator;
+    }
+-   mtl_begin_command_buffer(cmd->metal.cmd_buf, cmd->metal.allocator);
++   mtl_begin_command_buffer(cmd->metal.cmd_buf, cmd->metal.allocator->handle);
+ 
+    return VK_SUCCESS;
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+index 4302cfa6cd0..2fb6a731387 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -387,7 +387,11 @@ struct kk_cmd_buffer {
+    struct vk_command_buffer vk;
+ 
+    struct {
+-      mtl_command_allocator *allocator;
++      /** Set while recording */
++      struct kk_cmd_allocator *allocator;
++      /** The allocator of the last recording, until its work cannot be
++       * pending any more */
++      struct kk_cmd_allocator *used_allocator;
+       mtl_command_buffer *cmd_buf;
+       mtl_render_encoder *render;
+       mtl_compute_encoder *compute;
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_pool.c b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+index e2c2fc81d2f..0aca6b5b833 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_pool.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+@@ -13,6 +13,7 @@
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+ 
++#include "util/u_memory.h"
+ #include "vk_common_entrypoints.h"
+ 
+ static VkResult
+@@ -85,21 +86,51 @@ kk_cmd_pool_free_bo_list(struct kk_cmd_pool *pool, struct list_head *bos)
+    }
+ }
+ 
+-mtl_command_allocator *
++struct kk_cmd_allocator *
+ kk_cmd_pool_get_allocator(struct kk_cmd_pool *pool)
+ {
+-   if (util_dynarray_num_elements(&pool->metal.free_allocators,
+-                                  mtl_command_allocator *) > 0u)
+-      return util_dynarray_pop(&pool->metal.free_allocators,
+-                               mtl_command_allocator *);
++   struct util_dynarray *free_allocators = &pool->metal.free_allocators;
++   struct kk_cmd_allocator **found = NULL;
++
++   /* Prefer one that can be reset, then one with room left. */
++   util_dynarray_foreach(free_allocators, struct kk_cmd_allocator *, it) {
++      if ((*it)->users == 0u) {
++         found = it;
++         break;
++      }
++      if (!found && (*it)->recordings < KK_CMD_ALLOCATOR_MAX_RECORDINGS)
++         found = it;
++   }
+ 
+-   struct kk_device *dev = kk_cmd_pool_device(pool);
+-   return mtl_new_command_allocator(dev->mtl_handle);
++   struct kk_cmd_allocator *allocator;
++   if (found) {
++      allocator = *found;
++      *found = util_dynarray_pop(free_allocators, struct kk_cmd_allocator *);
++      if (allocator->users == 0u && allocator->recordings > 0u) {
++         mtl_command_allocator_reset(allocator->handle);
++         allocator->recordings = 0u;
++      }
++   } else {
++      struct kk_device *dev = kk_cmd_pool_device(pool);
++
++      allocator = CALLOC_STRUCT(kk_cmd_allocator);
++      if (allocator == NULL)
++         return NULL;
++      allocator->handle = mtl_new_command_allocator(dev->mtl_handle);
++      if (allocator->handle == NULL) {
++         FREE(allocator);
++         return NULL;
++      }
++   }
++
++   allocator->recordings++;
++   allocator->users++;
++   return allocator;
+ }
+ 
+ void
+ kk_cmd_pool_return_allocator(struct kk_cmd_pool *pool,
+-                             mtl_command_allocator *allocator)
++                             struct kk_cmd_allocator *allocator)
+ {
+    util_dynarray_append(&pool->metal.free_allocators, allocator);
+ }
+@@ -157,9 +188,12 @@ kk_CreateCommandPool(VkDevice _device,
+ static void
+ kk_cmd_pool_release_mtl_objects(struct kk_cmd_pool *pool)
+ {
+-   util_dynarray_foreach(&pool->metal.free_allocators, mtl_command_allocator *,
+-                         allocator) {
+-      mtl_release(*allocator);
++   util_dynarray_foreach(&pool->metal.free_allocators,
++                         struct kk_cmd_allocator *, allocator) {
++      /* All command buffers of the pool have been reset or freed. */
++      assert((*allocator)->users == 0u);
++      mtl_release((*allocator)->handle);
++      FREE(*allocator);
+    }
+    util_dynarray_clear(&pool->metal.free_allocators);
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_pool.h b/src/kosmickrisp/vulkan/kk_cmd_pool.h
+index 479e70e0a7c..b9d4251ed3d 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_pool.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_pool.h
+@@ -25,6 +25,22 @@ struct kk_cmd_bo {
+    struct list_head link;
+ };
+ 
++/* Metal only frees or reuses the memory of an allocator (encoded commands, and
++ * the temporary memory of acceleration structure builds) when it is reset,
++ * which must wait for all command buffers recorded with it. */
++struct kk_cmd_allocator {
++   mtl_command_allocator *handle;
++
++   /** Command buffers recorded since the last reset */
++   uint32_t recordings;
++
++   /** Those that have not been reset or freed, so may still be pending */
++   uint32_t users;
++};
++
++/* Recordings after which an allocator is left alone until it can be reset */
++#define KK_CMD_ALLOCATOR_MAX_RECORDINGS 16
++
+ struct kk_cmd_pool {
+    struct vk_command_pool vk;
+ 
+@@ -33,6 +49,7 @@ struct kk_cmd_pool {
+    uint32_t num_free_bos;
+ 
+    struct {
++      /** struct kk_cmd_allocator *, those no command buffer is recording with */
+       struct util_dynarray free_allocators;
+       struct util_dynarray free_cmd_bufs;
+    } metal;
+@@ -52,9 +69,19 @@ VkResult kk_cmd_pool_alloc_bo(struct kk_cmd_pool *pool,
+ 
+ void kk_cmd_pool_free_bo_list(struct kk_cmd_pool *pool, struct list_head *bos);
+ 
+-mtl_command_allocator *kk_cmd_pool_get_allocator(struct kk_cmd_pool *pool);
++/* The caller becomes a user of the allocator, and drops that with
++ * kk_cmd_allocator_unuse when its work can no longer be pending. */
++struct kk_cmd_allocator *kk_cmd_pool_get_allocator(struct kk_cmd_pool *pool);
+ void kk_cmd_pool_return_allocator(struct kk_cmd_pool *pool,
+-                                  mtl_command_allocator *allocator);
++                                  struct kk_cmd_allocator *allocator);
++
++static inline void
++kk_cmd_allocator_unuse(struct kk_cmd_allocator *allocator)
++{
++   assert(allocator->users > 0u);
++   allocator->users--;
++}
++
+ mtl_command_buffer *kk_cmd_pool_get_cmd_buf(struct kk_cmd_pool *pool);
+ void kk_cmd_pool_return_cmd_buf(struct kk_cmd_pool *pool,
+                                 mtl_command_buffer *cmd_buf);
+-- 
+2.52.0
+
