@@ -226,7 +226,8 @@
 
   NivoPhone *phone;
   NSButton *btnPhone;
-  NSStackView *rowPhone;
+  NSPopover *popPhone;
+  NSButton *btnPhoneOff;
   NSImageView *ivPhone;
   NSTextField *lbPhone;
   BOOL phoneSawWine;
@@ -688,29 +689,43 @@ static BOOL nivoWineRuns(void) {
   return NO;
 }
 
+// The button shows the code in a bubble, which closes when a phone has connected. While it is on, the button is coloured
+// and shows the code again.
 - (void)onPhone:(id)sender {
   (void)sender;
-  if (!rowPhone.hidden) { [phone stop]; [self showPhone:nil]; return; }
+  if (popPhone.shown) { [popPhone close]; return; }
+  if (phone.address) { [self showPhone]; return; }
   if (!phone) {
     phone = [[NivoPhone alloc] init];
     __weak NivoPanelController *me = self;
     phone.state = ^NSDictionary *{ return [me phoneState] ?: @{}; };
     phone.set = ^BOOL(NSString *k, double v, NSString *t) { return [me phoneSet:k value:v title:t]; };
-    phone.changed = ^{ NivoPanelController *o = me; if (o) [o showPhone:o->phone.address ? @"" : nil]; };
+    phone.changed = ^{ [me phoneChanged]; };
+    phone.connected = ^{ NivoPanelController *o = me; if (o) [o->popPhone close]; };
   }
   phoneSawWine = nivoWineRuns();
-  if (![phone startOn:nil]) [self showPhone:@"Connect this Mac to your home network, then try again."];
+  if (![phone startOn:nil]) [self showPhone];
 }
 
-// "" shows the code, nil hides the row, anything else is a message in its place.
-- (void)showPhone:(NSString *)message {
-  rowPhone.hidden = !message;
-  ivPhone.hidden = message.length > 0;
-  ivPhone.image = message && !message.length ? nivoQrImage(phone.address, 150) : nil;
-  lbPhone.stringValue = message.length ? message : @"Scan with your phone's camera. It must be on the same Wi-Fi network.";
-  btnPhone.contentTintColor = message ? NSColor.controlAccentColor : NSColor.secondaryLabelColor;
-  btnPhone.accessibilityValue = message ? @"On" : @"Off";
-  [self fitWindow];
+- (void)onPhoneOff:(id)sender { (void)sender; [phone stop]; }
+
+- (void)phoneChanged {
+  BOOL on = phone.address != nil;
+  btnPhone.contentTintColor = on ? NSColor.controlAccentColor : NSColor.secondaryLabelColor;
+  btnPhone.accessibilityValue = on ? @"On" : @"Off";
+  if (on) [self showPhone]; else [popPhone close];
+}
+
+- (void)showPhone {
+  BOOL on = phone.address != nil;
+  ivPhone.hidden = btnPhoneOff.hidden = !on;
+  ivPhone.image = on ? nivoQrImage(phone.address, 150) : nil;
+  lbPhone.stringValue = on ? @"Scan with your phone's camera. It must be on the same Wi-Fi network."
+                           : @"Connect this Mac to your home network, then try again.";
+  NSView *v = popPhone.contentViewController.view;
+  [v layoutSubtreeIfNeeded];
+  popPhone.contentSize = v.fittingSize;
+  [popPhone showRelativeToRect:btnPhone.bounds ofView:btnPhone preferredEdge:NSRectEdgeMinY];
 }
 
 // Off again when the game and Steam have ended, or in another network
@@ -833,9 +848,17 @@ static BOOL nivoWineRuns(void) {
   ivPhone.accessibilityLabel = @"QR code for your phone";
   lbPhone = nuiCaption(@"");
   lbPhone.alignment = NSTextAlignmentCenter;
-  rowPhone = nuiStack(NSUserInterfaceLayoutOrientationVertical, 6, @[ivPhone, lbPhone]);
-  rowPhone.alignment = NSLayoutAttributeCenterX;
-  rowPhone.hidden = YES;
+  [lbPhone.widthAnchor constraintEqualToConstant:190].active = YES;
+  btnPhoneOff = [NSButton buttonWithTitle:@"Turn Off" target:self action:@selector(onPhoneOff:)];
+  btnPhoneOff.controlSize = NSControlSizeSmall;
+  NSStackView *box = nuiStack(NSUserInterfaceLayoutOrientationVertical, 8, @[ivPhone, lbPhone, btnPhoneOff]);
+  box.alignment = NSLayoutAttributeCenterX;
+  box.edgeInsets = NSEdgeInsetsMake(14, 14, 14, 14);
+  popPhone = [[NSPopover alloc] init];
+  popPhone.behavior = NSPopoverBehaviorSemitransient;
+  popPhone.appearance = win.appearance;
+  popPhone.contentViewController = [[NSViewController alloc] init];
+  popPhone.contentViewController.view = box;
   lbStatus = nuiCaption(@"");
   lbStatus.textColor = NSColor.systemOrangeColor;
   lbFgWhy = nuiCaption(@"");
@@ -904,7 +927,7 @@ static BOOL nivoWineRuns(void) {
 
   NSView *l1 = [self line], *l2 = [self line];
   stack = nuiStack(NSUserInterfaceLayoutOrientationVertical, 8, @[
-    head, rowPhone, lbStatus,
+    head, lbStatus,
     [self row:@"Upscaler" control:segUpscaler], rowFsrModel, [self row:@"Frame gen" control:popFg], rowFgWhy, rowsMako, rowFpsCap, l1,
     [self header:@"NivoANE" accessories:@[btnResetAne, swAne]], rowAneWhy, rowsAne, l2,
     [self header:@"Picture" accessories:@[btnReset]],

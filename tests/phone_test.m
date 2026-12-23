@@ -27,13 +27,19 @@ static BOOL code(NSString *r, int c) { return [r hasSuffix:[NSString stringWithF
   return nil;
 }
 - (void)test:(NSString *)out {
-  OK(!phone && rowPhone.hidden);
-  [self onPhone:nil]; [phone stop]; [self showPhone:nil];   // sets it up; the test then uses the loopback address
+  CGFloat tall = win.frame.size.height;
+  OK(!phone && !popPhone.shown);
+  [self onPhone:nil]; [phone stop]; spinFor(0.5);   // sets it up; the test then uses the loopback address
   OK([phone startOn:@"127.0.0.1"]);
   for (int i = 0; i < 100 && !phone.address; i++) spinFor(0.02);
   NSArray *a = [phone.address componentsSeparatedByString:@"/#"];
-  OK(a.count == 2 && [a[1] length] == 32 && !rowPhone.hidden && ivPhone.image);
+  OK(a.count == 2 && [a[1] length] == 32 && popPhone.shown && ivPhone.image && win.frame.size.height == tall);
   if (a.count != 2) return;
+  if (out) {
+    spinFor(0.6); 
+    [[NSTask launchedTaskWithLaunchPath:@"/usr/sbin/screencapture" arguments:@[@"-x", @"-o", @"-l", @(popPhone.contentViewController.view.window.windowNumber).stringValue,
+      [out stringByAppendingPathComponent:@"phone-code.png"]]] waitUntilExit];
+  }
   NSString *base = a[0], *key = [@"X-Nivo-Key: " stringByAppendingString:a[1]], *state = [base stringByAppendingString:@"/state"], *set = [base stringByAppendingString:@"/set"];
   NSString *(^post)(NSString *) = ^(NSString *b) { return curl(@[@"-H", key, @"--data-raw", b, set]); };
   // Who may ask
@@ -42,6 +48,13 @@ static BOOL code(NSString *r, int c) { return [r hasSuffix:[NSString stringWithF
   OK(code(curl(@[state]), 403) && code(curl(@[@"-H", @"X-Nivo-Key: 00", state]), 403) && code(curl(@[@"-H", key, @"-H", @"Host: evil.example", state]), 403));
   OK(code(curl(@[@"--data-raw", @"{\"k\":\"sat\",\"v\":1.2}", set]), 403) && [[self get:@"sat"] doubleValue] != 1.2);
   OK(code(curl(@[@"-H", key, [base stringByAppendingString:@"/../etc/passwd"]]), 404));
+  // The code goes away once a phone is there, stays away, and comes back with the button
+  for (int i = 0; i < 30 && popPhone.shown; i++) spinFor(0.1);
+  OK(!popPhone.shown && phone.address);
+  [self onPhone:nil]; spinFor(0.4); OK(popPhone.shown);
+  curl(@[@"-H", key, state]); spinFor(0.4); OK(popPhone.shown);
+  [self onPhone:nil]; for (int i = 0; i < 30 && popPhone.shown; i++) spinFor(0.1);
+  OK(!popPhone.shown && phone.address);
   // Reading
   NSString *s = curl(@[@"-H", key, state]);
   NSDictionary *d = [NSJSONSerialization JSONObjectWithData:[[s substringToIndex:s.length - 4] dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
@@ -90,8 +103,8 @@ static BOOL code(NSString *r, int c) { return [r hasSuffix:[NSString stringWithF
   NSArray *f = [[CIDetector detectorOfType:CIDetectorTypeQRCode context:nil options:nil] featuresInImage:q];
   OK(f.count == 1 && [[(CIQRCodeFeature *)f[0] messageString] isEqual:phone.address]);
   // Off: nobody answers, and the old key doesn't come back
-  [phone stop]; spinFor(0.2);
-  OK(!phone.address && rowPhone.hidden && code(curl(@[@"-H", key, state]), 0));
+  [self onPhone:nil]; spinFor(0.4); [self onPhoneOff:nil]; for (int i = 0; i < 30 && popPhone.shown; i++) spinFor(0.1);
+  OK(!phone.address && !popPhone.shown && code(curl(@[@"-H", key, state]), 0));
   OK([phone startOn:@"127.0.0.1"]); for (int i = 0; i < 100 && !phone.address; i++) spinFor(0.02);
   OK(phone.address && ![phone.address hasSuffix:a[1]]);
   [phone stop];

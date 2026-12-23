@@ -39,6 +39,7 @@ static NSString *const kPhonePage =
 @property (copy) NSDictionary *(^state)(void);
 @property (copy) BOOL (^set)(NSString *key, double value, NSString *title);
 @property (copy) void (^changed)(void);             // address is there, or it stopped
+@property (copy) void (^connected)(void);           // the first phone since the start
 @property (readonly) NSString *address;             // what the QR code holds; nil while off
 - (BOOL)startOn:(NSString *)ip;                     // nil: the home network
 - (void)stop;
@@ -87,7 +88,7 @@ static NSImage *nivoQrImage(NSString *text, CGFloat side) {
   NSMutableSet *open;
   NSString *key, *host, *ip;
   in_addr_t mask;
-  BOOL home;
+  BOOL home, seen;
 }
 
 - (NSString *)address { return host ? [NSString stringWithFormat:@"http://%@/#%@", host, key] : nil; }
@@ -103,6 +104,7 @@ static NSImage *nivoQrImage(NSString *text, CGFloat side) {
   NSMutableString *k = [NSMutableString string];
   for (size_t i = 0; i < sizeof r; i++) [k appendFormat:@"%02x", r[i]];
   key = k;
+  seen = NO;
   open = [NSMutableSet set];
   nw_parameters_t p = nw_parameters_create_secure_tcp(NW_PARAMETERS_DISABLE_PROTOCOL, NW_PARAMETERS_DEFAULT_CONFIGURATION);
   nw_parameters_set_local_endpoint(p, nw_endpoint_create_host(ip.UTF8String, "0"));   // this address only, any free port
@@ -193,6 +195,7 @@ static NSImage *nivoQrImage(NSString *text, CGFloat side) {
   }
   const char *a = [h[@"x-nivo-key"] UTF8String] ?: "", *b = key.UTF8String;
   if (strlen(a) != strlen(b) || timingsafe_bcmp(a, b, strlen(b)) != 0) { [self reply:403 type:nil body:nil to:c]; return; }
+  if (!seen) { seen = YES; if (self.connected) self.connected(); }
   if ([line hasPrefix:@"POST /set "]) {
     NSDictionary *o = [NSJSONSerialization JSONObjectWithData:body options:0 error:nil];
     BOOL ok = [o isKindOfClass:NSDictionary.class] && [o[@"k"] isKindOfClass:NSString.class] && [o[@"v"] isKindOfClass:NSNumber.class] &&
