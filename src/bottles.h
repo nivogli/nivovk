@@ -5,7 +5,7 @@
 // The first bottle is <support>/prefix and has the id "main". The others are <support>/bottles/<id>. The one in use is
 // the id in <support>/active_bottle. Every bottle keeps its name in .nivovk-bottle.plist.
 
-#include <sys/clonefile.h>
+#include <copyfile.h>
 
 static NSString *const kMainBottle = @"main";
 
@@ -135,7 +135,15 @@ static NSString *nivoCreateBottle(NSString *name, NSString *__autoreleasing *out
 }
 
 // Everything in it, as an APFS clone: done in seconds, and the copy takes space only for what changes later.
-// clonefile() keeps links as links, so the Mac's own folders behind them are not copied. It never falls back to a real copy.
+// Links stay links, so the Mac's own folders behind them are not copied. COPYFILE_CLONE would make a real copy of tens of
+// gigabytes where a disk can't clone, so that is checked first.
+static BOOL nivoCanClone(NSString *from, NSString *to) {
+  id can = nil, a = nil, b = nil;
+  NSURL *f = [NSURL fileURLWithPath:from], *t = [NSURL fileURLWithPath:to];
+  return [f getResourceValue:&can forKey:NSURLVolumeSupportsFileCloningKey error:nil] && [can boolValue] &&
+         [f getResourceValue:&a forKey:NSURLVolumeIdentifierKey error:nil] && [t getResourceValue:&b forKey:NSURLVolumeIdentifierKey error:nil] && [a isEqual:b];
+}
+
 static NSString *nivoDuplicateBottle(NSString *bottle, NSString *name, NSString *__autoreleasing *outMsg) {
   NSString *src = nivoBottleDir(bottle), *n = nivoNewBottleName(name, nil, outMsg);
   if (!n) return nil;
@@ -144,9 +152,13 @@ static NSString *nivoDuplicateBottle(NSString *bottle, NSString *name, NSString 
   if (!nivoMakeBottlesDir(outMsg)) return nil;
   nivoEndBottleServer(src);
   NSString *b = nivoFreeBottleId(), *part = [nivoBottlesDir() stringByAppendingPathComponent:[@".copy-" stringByAppendingString:b]];
-  if (clonefile(src.fileSystemRepresentation, part.fileSystemRepresentation, CLONE_NOFOLLOW) != 0) {
-    nivoBottleFail(outMsg, errno == EXDEV || errno == ENOTSUP ? @"The disk can't make instant copies. NivoVK needs an APFS disk for this."
-                                                              : [NSString stringWithFormat:@"The copy failed: %s.", strerror(errno)]);
+  if (!nivoCanClone(src, nivoBottlesDir())) {
+    nivoBottleFail(outMsg, @"The disk can't make instant copies. NivoVK needs an APFS disk for this.");
+    return nil;
+  }
+  if (copyfile(src.fileSystemRepresentation, part.fileSystemRepresentation, NULL, COPYFILE_CLONE | COPYFILE_ACL | COPYFILE_RECURSIVE) != 0) {
+    nivoBottleFail(outMsg, [NSString stringWithFormat:@"The copy failed: %s.", strerror(errno)]);
+    [NSFileManager.defaultManager removeItemAtPath:part error:nil];   // our own unfinished copy
     return nil;
   }
   NSError *err = nil;
