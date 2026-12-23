@@ -4,7 +4,7 @@
  *
  * Reports an NVIDIA GPU identity to the application and logs what it asks for:
  *  - vkGetPhysicalDeviceProperties(2): vendorID 0x10DE, deviceID 0x2704 (GeForce RTX 4080) and a driver
- *    version in NVIDIA's encoding (581.57: major << 22 | minor << 14), nothing else changed;
+ *    version in NVIDIA's encoding (596.50: major << 22 | minor << 14), nothing else changed;
  *  - vkCreateInstance / vkCreateDevice: the layers, extensions and feature structs requested, with the
  *    VkPhysicalDeviceFeatures bits that are on, plus vkEnumerateDeviceExtensionProperties calls.
  * Log: $NVLAYER_LOG (default /tmp/nvlayer.log). NVLAYER_SPOOF=0 logs without changing the identity.
@@ -27,7 +27,7 @@
 #define EXPORT __attribute__((visibility("default")))
 #define NV_VENDOR 0x10DE
 #define NV_DEVICE 0x2704
-#define NV_DRIVER ((581u << 22) | (57u << 14))
+#define NV_DRIVER ((596u << 22) | (50u << 14))
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static FILE *logf;
@@ -64,6 +64,8 @@ struct entry {
    PFN_vkGetInstanceProcAddr gipa;
    PFN_vkGetDeviceProcAddr gdpa;
    PFN_vkSignalSemaphore signal_sem;
+   int is_idtech_launcher;
+   int is_idtech;
    VkInstance instance;
 };
 static struct entry table[64];
@@ -139,6 +141,11 @@ nv_CreateInstance(const VkInstanceCreateInfo *ci, const VkAllocationCallbacks *a
       if (e) {
          e->gipa = gipa;
          e->instance = *inst;
+         e->is_idtech_launcher =
+            spoof() && ci->pApplicationInfo && ci->pApplicationInfo->pApplicationName &&
+            !strcmp(ci->pApplicationInfo->pApplicationName, "idTechLauncher");
+         e->is_idtech = spoof() && ci->pApplicationInfo && ci->pApplicationInfo->pEngineName &&
+                        !strncmp(ci->pApplicationInfo->pEngineName, "idTech", 6);
       }
       pthread_mutex_unlock(&lock);
    }
@@ -197,13 +204,28 @@ nv_GetPhysicalDeviceProperties2(VkPhysicalDevice pd, VkPhysicalDeviceProperties2
 {
    ((PFN_vkGetPhysicalDeviceProperties2)inst_next(KEY(pd), "vkGetPhysicalDeviceProperties2"))(pd, p);
    patch_props(&p->properties);
+   struct entry *e = find(KEY(pd));
+   const int idtech = e && e->is_idtech;
+   if (idtech)
+      snprintf(p->properties.deviceName, sizeof(p->properties.deviceName), "NVIDIA GeForce RTX 4080");
    for (VkBaseOutStructure *s = p->pNext; s; s = s->pNext)
       if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES) {
          VkPhysicalDeviceDriverProperties *d = (VkPhysicalDeviceDriverProperties *)s;
          logm("  driver properties: id %d name '%s' info '%s'\n", d->driverID, d->driverName, d->driverInfo);
+         /* idTech picks the vendor from the driver, not from vendorID, and offers DLSS on NVIDIA only. */
+         if (idtech) {
+            d->driverID = VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+            snprintf(d->driverName, sizeof(d->driverName), "NVIDIA");
+            snprintf(d->driverInfo, sizeof(d->driverInfo), "596.50");
+         }
       } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES) {
          VkPhysicalDeviceIDProperties *d = (VkPhysicalDeviceIDProperties *)s;
          patch_luid(d->deviceLUID, &d->deviceLUIDValid, "ID properties");
+      } else if (idtech && s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES) {
+         VkPhysicalDeviceVulkan12Properties *d = (VkPhysicalDeviceVulkan12Properties *)s;
+         d->driverID = VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+         snprintf(d->driverName, sizeof(d->driverName), "NVIDIA");
+         snprintf(d->driverInfo, sizeof(d->driverInfo), "596.50");
       } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES) {
          VkPhysicalDeviceVulkan11Properties *d = (VkPhysicalDeviceVulkan11Properties *)s;
          patch_luid(d->deviceLUID, &d->deviceLUIDValid, "Vulkan 1.1 properties");
@@ -256,18 +278,26 @@ nv_EnumerateDeviceExtensionProperties(VkPhysicalDevice pd, const char *layer, ui
       return copy_exts(nvx_exts, fake_nvx() ? NVX_COUNT : 0, n, p);
    PFN_vkEnumerateDeviceExtensionProperties next =
       (PFN_vkEnumerateDeviceExtensionProperties)inst_next(KEY(pd), "vkEnumerateDeviceExtensionProperties");
-   if (layer || !fake_nvx()) {
+   pthread_mutex_lock(&lock);
+   struct entry *e = find(KEY(pd));
+   int add_mesh = (e && (e->is_idtech_launcher || e->is_idtech));
+   pthread_mutex_unlock(&lock);
+   int add_nvx = fake_nvx();
+   if (layer || (!add_nvx && !add_mesh)) {
       VkResult r = next(pd, layer, n, p);
       if (p)
          logm("vkEnumerateDeviceExtensionProperties: %u extensions (layer %s) -> %d\n", *n, layer ? layer : "-", r);
       return r;
    }
-   /* The driver's list with the two NVX extensions appended (MoltenVK and KK have neither). */
+   /* Append requested NVX stand-in extensions and, for idTech, VK_NV_mesh_shader. idTechLauncher and the game
+    * take it as the sign of a Turing or newer GPU; without it, the game turns ray tracing off on NVIDIA and then
+    * calls a null vkGetAccelerationStructureBuildSizesKHR. The game has no mesh shader draw calls. */
+   static const VkExtensionProperties nv_mesh_ext = { "VK_NV_mesh_shader", 1 };
    uint32_t dn = 0;
    VkResult r = next(pd, NULL, &dn, NULL);
    if (r != VK_SUCCESS)
       return r;
-   VkExtensionProperties *all = calloc(dn + NVX_COUNT, sizeof(*all));
+   VkExtensionProperties *all = calloc(dn + NVX_COUNT + 1, sizeof(*all));
    if (!all)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    r = next(pd, NULL, &dn, all);
@@ -276,17 +306,27 @@ nv_EnumerateDeviceExtensionProperties(VkPhysicalDevice pd, const char *layer, ui
       return r;
    }
    uint32_t total = dn;
-   for (unsigned i = 0; i < NVX_COUNT; i++) {
+   if (add_nvx) {
+      for (unsigned i = 0; i < NVX_COUNT; i++) {
+         int have = 0;
+         for (uint32_t j = 0; j < dn; j++)
+            have |= !strcmp(all[j].extensionName, nvx_exts[i].extensionName);
+         if (!have)
+            all[total++] = nvx_exts[i];
+      }
+   }
+   if (add_mesh) {
       int have = 0;
-      for (uint32_t j = 0; j < dn; j++)
-         have |= !strcmp(all[j].extensionName, nvx_exts[i].extensionName);
+      for (uint32_t j = 0; j < total; j++)
+         have |= !strcmp(all[j].extensionName, nv_mesh_ext.extensionName);
       if (!have)
-         all[total++] = nvx_exts[i];
+         all[total++] = nv_mesh_ext;
    }
    r = copy_exts(all, total, n, p);
    free(all);
    if (p)
-      logm("vkEnumerateDeviceExtensionProperties: %u extensions incl. %u fake NVX -> %d\n", *n, total - dn, r);
+      logm("vkEnumerateDeviceExtensionProperties: %u extensions incl. %u fake NV%s -> %d\n", *n, total - dn,
+           add_mesh ? " (+idTech mesh)" : "X", r);
    return r;
 }
 
@@ -493,7 +533,8 @@ nv_CreateDevice(VkPhysicalDevice pd, const VkDeviceCreateInfo *ci, const VkAlloc
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    dci.enabledExtensionCount = 0;
    for (uint32_t i = 0; i < ci->enabledExtensionCount; i++) {
-      if (fake_nvx() && is_nvx(ci->ppEnabledExtensionNames[i]))
+      if ((fake_nvx() && is_nvx(ci->ppEnabledExtensionNames[i])) ||
+          (ie && ie->is_idtech && !strcmp(ci->ppEnabledExtensionNames[i], "VK_NV_mesh_shader")))
          logm("  (fake, not passed to the driver) %s\n", ci->ppEnabledExtensionNames[i]);
       else
          names[dci.enabledExtensionCount++] = ci->ppEnabledExtensionNames[i];
