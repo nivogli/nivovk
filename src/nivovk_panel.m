@@ -204,7 +204,7 @@
   BOOL hasMako;  // MAKO FG by Eugenio Segala (optional macOS runtime in Application Support/NivoVK/mako-fg)
 
   NSButton *btnPin;
-  NSSegmentedControl *segUpscaler, *segMakoFactor, *segMakoFlow;
+  NSSegmentedControl *segUpscaler, *segMakoFactor, *segMakoFlow, *segMakoRes;
   NSPopUpButton *popFsrModel, *popFg, *popMakoPeriod, *popFpsCap;
   NSSwitch *swAne;
   NSSlider *slStr, *slTone, *slGi, *slSpec;
@@ -359,7 +359,7 @@ static const int kFpsCaps[7] = {0, 30, 40, 45, 60, 90, 120};
   // Only Mach9 Stock KK swaps out NivoVK's KosmicKrisp; D3DMetal 4 / WineD3D only override DirectX,
   // so Vulkan games (and dual-API games running Vulkan) still use NivoVK KosmicKrisp live controls.
   BOOL kkActive = ![activeBackend isEqualToString:@"mach9_kk"];
-  for (NSControl *c in @[segUpscaler, popFsrModel, popFg, segMakoFactor, segMakoFlow, popMakoPeriod, popFpsCap, swAne, popLut, slStr, slTone, slGi,
+  for (NSControl *c in @[segUpscaler, popFsrModel, popFg, segMakoFactor, segMakoFlow, segMakoRes, popMakoPeriod, popFpsCap, swAne, popLut, slStr, slTone, slGi,
                          slSpec, slSat, slCon, slDet, slLutStr, btnReset, btnResetAne]) c.enabled = kkActive;
   [segUpscaler setEnabled:kkActive && hasFsr4 forSegment:1];
 
@@ -483,6 +483,7 @@ static const int kFpsCaps[7] = {0, 30, 40, 45, 60, 90, 120};
       double fv = val.doubleValue;
       segMakoFlow.selectedSegment = (fv < 0.65) ? 0 : ((fv < 0.90) ? 1 : 2);
     }
+    else if ([k isEqualToString:@"mako_res"]) segMakoRes.selectedSegment = [val isEqualToString:@"half"] ? 1 : 0;
     else if ([k isEqualToString:@"mako_period"]) [popMakoPeriod selectItemAtIndex:MIN(3, MAX(0, val.intValue - 1))];
     else if ([k isEqualToString:@"fps_cap"]) {
       int fv = val.intValue;
@@ -541,6 +542,7 @@ static const int kFpsCaps[7] = {0, 30, 40, 45, 60, 90, 120};
   [out appendFormat:@"mako_factor=%d\n", mfactor];
   [out appendFormat:@"mako_flow=%.2f\n", mflow];
   [out appendFormat:@"mako_period=%d\n", mperiod];
+  [out appendFormat:@"mako_res=%@\n", segMakoRes.selectedSegment == 1 ? @"half" : @"full"];
   [out appendFormat:@"fps_cap=%d\n", fpsCap];
   [out appendString:@"fg_slow=100\n"];
   [out appendString:@"placement=post\n"];
@@ -735,9 +737,11 @@ static const int kFpsCaps[7] = {0, 30, 40, 45, 60, 90, 120};
   segMakoFlow = [self segments:@[@"50%", @"80%", @"100%"]];
   segMakoFlow.selectedSegment = 2;
   segMakoFlow.toolTip = @"Resolution at which motion is measured. Higher is cleaner, lower is faster.";
+  segMakoRes = [self segments:@[@"Full", @"Half"]];
+  segMakoRes.toolTip = @"Half makes the in-between frames at half width and height and restores the detail afterwards. It is faster; fast motion and fine edges can look worse.";
   popMakoPeriod = [self popup:@[@"Quality", @"Balanced", @"Performance", @"Extra Performance"]];
   rowsMako = nuiStack(NSUserInterfaceLayoutOrientationVertical, 8, @[
-    [self row:@"Frames" control:segMakoFactor], [self row:@"Motion detail" control:segMakoFlow], [self row:@"Mode" control:popMakoPeriod]]);
+    [self row:@"Frames" control:segMakoFactor], [self row:@"Resolution" control:segMakoRes], [self row:@"Motion detail" control:segMakoFlow], [self row:@"Mode" control:popMakoPeriod]]);
   popFpsCap = [self popup:@[@"Off", @"30 FPS", @"40 FPS", @"45 FPS", @"60 FPS", @"90 FPS", @"120 FPS"]];
   popFpsCap.toolTip = @"Caps real rendered frames per second before frame generation. With 2× frame gen, 60 gives a steady 120 FPS.";
   rowFpsCap = [self row:@"Real FPS cap" control:popFpsCap];

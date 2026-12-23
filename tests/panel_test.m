@@ -33,6 +33,7 @@ static void spinFor(double s) { [NSRunLoop.currentRunLoop runUntilDate:[NSDate d
   for (NSInteger i = 0; i < 2; i++) { segMakoFactor.selectedSegment = i; [self onChanged:segMakoFactor]; OK([self get:@"mako_factor"].intValue == (i ? 4 : 2)); }
   NSArray *flow = @[@"0.50", @"0.80", @"1.00"];
   for (NSInteger i = 0; i < 3; i++) { segMakoFlow.selectedSegment = i; [self onChanged:segMakoFlow]; OK([[self get:@"mako_flow"] isEqual:flow[(NSUInteger)i]]); }
+  for (NSInteger i = 1; i >= 0; i--) { segMakoRes.selectedSegment = i; [self onChanged:segMakoRes]; OK([[self get:@"mako_res"] isEqual:i ? @"half" : @"full"]); }
   for (NSInteger i = 3; i >= 0; i--) { [popMakoPeriod selectItemAtIndex:i]; [self onChanged:popMakoPeriod]; OK([self get:@"mako_period"].intValue == i + 1); }
   // Real FPS cap: all presets write fps_cap=<N>, tooltip explains real frames, hidden for store apps
   OK([popFpsCap.toolTip containsString:@"real"] && [popFpsCap.toolTip containsString:@"120"]);

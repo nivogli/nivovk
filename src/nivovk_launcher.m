@@ -63,16 +63,16 @@ static NSString *const kFsr4ReleaseDir = @"fsr4-mac-v5.1.3";
 static NSString *const kFsr4PrebuiltReleaseDir = @"fsr4-mac-v4.8.3";
 static NSString *const kFsr4LegacyReleaseDir = @"fsr4-mac-v4.2-crossover";
 
-// Optional MAKO FG by Eugenio Segala (macOS Apple Silicon runtime, V1.30). Downloaded on the
+// Optional MAKO FG by Eugenio Segala (macOS Apple Silicon runtime, V1.34). Downloaded on the
 // user's click directly from Eugenio's pinned Hugging Face commit under the MAKO FG
 // non-commercial terms (not covered by Apache-2.0), never bundled by NivoVK, and accepted
 // only if both the archive SHA-256 and host binary SHA-256 match these pins.
-static NSString *const kMakoReleaseCommit = @"54e08490e19b3dab3eb3391f7d28617a0b01d300";
+static NSString *const kMakoReleaseCommit = @"6de4b10a2d43ed7fd05b57137fb0456187038fc3";
 static NSString *const kMakoReleaseUrl =
-  @"https://huggingface.co/eugeniosegala/MAKO-FG/resolve/54e08490e19b3dab3eb3391f7d28617a0b01d300/runtime/macos-arm64/MAKO-FG-macos-arm64.zip";
-static NSString *const kMakoReleaseSha = @"c6eafb466badf1b88a58bd0409460853175972bb5ac2e40f9f8f6092f883db5e";
-static NSString *const kMakoHostBinSha = @"394b03da9383c7d4143d6cbb33b90e3ac0271a0ee90778fb6d3746e92652389c";
-static NSString *const kMakoVersion = @"1.30";
+  @"https://huggingface.co/eugeniosegala/MAKO-FG/resolve/6de4b10a2d43ed7fd05b57137fb0456187038fc3/runtime/macos-arm64/MAKO-FG-macos-arm64.zip";
+static NSString *const kMakoReleaseSha = @"000ca4eba08624b3a2c6635ca7aefded9e2769367e9b4118d113891610ffb021";
+static NSString *const kMakoHostBinSha = @"b25e2ba2b6194b81ae4c4470500b3c89f023609aa76952efcc615237bd82881b";
+static NSString *const kMakoVersion = @"1.34";
 static NSString *const kMakoServiceName = @"io.nivovk.mako-fg";
 
 static NSString *nivoMakoDir(void) {

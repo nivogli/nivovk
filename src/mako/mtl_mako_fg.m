@@ -60,6 +60,18 @@ typedef NS_ENUM(uint32_t, MAKOFGEncoding) {
                flow:(float)flow
         halfStorage:(BOOL)half
               reply:(void (^)(int pid, NSString *error))reply;
+/* Since MAKO FG 1.34 */
+- (void)openVersion:(uint32_t)version
+             device:(uint64_t)registryID
+           encoding:(MAKOFGEncoding)encoding
+           surfaces:(NSArray<IOSurface *> *)surfaces
+              input:(MTLSharedEventHandle *)input
+             output:(MTLSharedEventHandle *)output
+               flow:(float)flow
+        halfStorage:(BOOL)half
+     halfResolution:(BOOL)reduced
+             preHUD:(BOOL)preHUD
+              reply:(void (^)(int pid, NSString *error))reply;
 - (void)submit:(uint64_t)sequence
          times:(NSArray<NSNumber *> *)times
       interval:(double)seconds
@@ -73,6 +85,10 @@ mako_xpc_interface(void)
    NSXPCInterface *iface = [NSXPCInterface interfaceWithProtocol:@protocol(MAKOFGHost)];
    [iface setClasses:[NSSet setWithObjects:NSArray.class, IOSurface.class, nil]
          forSelector:@selector(openVersion:device:encoding:surfaces:input:output:flow:halfStorage:reply:)
+       argumentIndex:3
+             ofReply:NO];
+   [iface setClasses:[NSSet setWithObjects:NSArray.class, IOSurface.class, nil]
+         forSelector:@selector(openVersion:device:encoding:surfaces:input:output:flow:halfStorage:halfResolution:preHUD:reply:)
        argumentIndex:3
              ofReply:NO];
    [iface setClasses:[NSSet setWithObjects:NSArray.class, NSNumber.class, nil]
@@ -245,6 +261,8 @@ struct mtl_mako_session {
    int period;
    float flow;
    BOOL half_storage;
+   bool half_res;        /* generate at half width and height */
+   bool half_res_failed; /* the helper is too old for it */
    char service_name[128];
    bool log_enabled;
    bool logged_fifo;
@@ -564,6 +582,7 @@ mako_stream_ready_or_start_open(struct mtl_mako_session *s)
    int req_period = s->period;
    float req_flow = s->flow;
    BOOL req_half = s->half_storage;
+   const bool req_half_res = s->half_res && !s->half_res_failed;
    pthread_mutex_unlock(&s->conn_mu);
 
    void (^finish_open)(int, NSString *) = ^(int pid, NSString *err) {
@@ -575,9 +594,10 @@ mako_stream_ready_or_start_open(struct mtl_mako_session *s)
          if (!err && pid > 0 && !s->stopping) {
             s->stream_open = true;
             s->reconnect_attempts = 0;
-            fprintf(stderr, "[kk-mako-fg] connected host=%d service=%s %ux%u enc=%u factor=%d flow=%.2f period=%d half=%d\n",
+            fprintf(stderr, "[kk-mako-fg] connected host=%d service=%s %ux%u enc=%u factor=%d flow=%.2f period=%d half=%d half_res=%d\n",
                     pid, s->service_name, s->width, s->height, (unsigned)s->encoding,
-                    req_factor, req_flow, req_period, (int)req_half);
+                    req_factor, req_flow, req_period, (int)req_half,
+                    (int)req_half_res);
          } else {
             fprintf(stderr, "[kk-mako-fg] open failed (service=%s): %s\n",
                     s->service_name, err ? err.UTF8String : "invalid pid");
@@ -587,6 +607,12 @@ mako_stream_ready_or_start_open(struct mtl_mako_session *s)
             drop_out = s->output_done; s->output_done = nil;
             s->last_fail_ns = mako_now_ns();
             s->reconnect_attempts++;
+            /* A helper before 1.34 does not know the option: open the next
+             * stream without it. */
+            if (req_half_res) {
+               s->half_res_failed = true;
+               fprintf(stderr, "[kk-mako-fg] going on at full resolution\n");
+            }
          }
       }
       pthread_mutex_unlock(&s->conn_mu);
@@ -601,17 +627,34 @@ mako_stream_ready_or_start_open(struct mtl_mako_session *s)
    id<MAKOFGHost> proxy = [conn remoteObjectProxyWithErrorHandler:^(NSError *error) {
       finish_open(0, error.localizedDescription ?: @"XPC connection error");
    }];
-   [proxy openVersion:1
-               device:s->dev.registryID
-             encoding:s->encoding
-             surfaces:arr
-                input:in_handle
-               output:out_handle
-                 flow:req_flow
-          halfStorage:req_half
-                reply:^(int pid, NSString *error) {
+   void (^opened)(int, NSString *) = ^(int pid, NSString *error) {
       finish_open(pid, error);
-   }];
+   };
+   if (req_half_res) {
+      /* The presented images have the HUD in them, so preHUD is off. */
+      [proxy openVersion:1
+                  device:s->dev.registryID
+                encoding:s->encoding
+                surfaces:arr
+                   input:in_handle
+                  output:out_handle
+                    flow:req_flow
+             halfStorage:req_half
+          halfResolution:YES
+                  preHUD:NO
+                   reply:opened];
+   } else {
+      [proxy openVersion:1
+                  device:s->dev.registryID
+                encoding:s->encoding
+                surfaces:arr
+                   input:in_handle
+                  output:out_handle
+                    flow:req_flow
+             halfStorage:req_half
+                   reply:opened];
+   }
+
 
    [in_handle release];
    [out_handle release];
@@ -758,6 +801,7 @@ mako_poll_ctrl(struct mtl_mako_session *s)
    int new_factor = s->factor;
    int new_period = s->period;
    float new_flow = s->flow;
+   bool new_half_res = s->half_res;
 
    char line[256];
    while (fgets(line, sizeof(line), fp)) {
@@ -793,15 +837,20 @@ mako_poll_ctrl(struct mtl_mako_session *s)
          float fl = (float)atof(v);
          if (isfinite(fl) && fl >= 0.25f && fl <= 1.0f)
             new_flow = fl;
+      } else if (strcmp(k, "mako_res") == 0) {
+         new_half_res = strcmp(v, "half") == 0;
       }
    }
    fclose(fp);
 
    bool want_active = fg_on && eng_mako;
-   bool need_reopen = (new_factor != s->factor) || (fabsf(new_flow - s->flow) > 0.005f);
+   bool need_reopen = (new_factor != s->factor) ||
+                      (fabsf(new_flow - s->flow) > 0.005f) ||
+                      new_half_res != s->half_res;
    if (want_active != s->ctrl_active || need_reopen || new_period != s->period) {
-      fprintf(stderr, "[kk-mako-fg] ctrl.txt: active=%d factor=%d flow=%.2f period=%d\n",
-              (int)want_active, new_factor, new_flow, new_period);
+      fprintf(stderr, "[kk-mako-fg] ctrl.txt: active=%d factor=%d flow=%.2f period=%d res=%s\n",
+              (int)want_active, new_factor, new_flow, new_period,
+              new_half_res ? "half" : "full");
    }
    s->ctrl_active = want_active;
    if ((fg_on && eng_warp) != s->warp_active)
@@ -810,11 +859,13 @@ mako_poll_ctrl(struct mtl_mako_session *s)
    s->factor = new_factor;
    s->period = new_period;
    s->flow = new_flow;
+   s->half_res = new_half_res;
    if (need_reopen) {
       mako_close_stream(s);
       pthread_mutex_lock(&s->conn_mu);
       s->reconnect_attempts = 0;
       s->last_fail_ns = 0;
+      s->half_res_failed = false;
       pthread_mutex_unlock(&s->conn_mu);
    }
 }
