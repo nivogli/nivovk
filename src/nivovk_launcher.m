@@ -3220,6 +3220,9 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
     env[@"MTL_HUD_ENABLED"] = @"1";
   }
   if ([profile[@"hdr_linear"] boolValue]) env[@"MESA_KK_HDR_LINEAR"] = @"1";
+  // HDR brightness on Vulkan: the nits shown as normal white. The driver's 200 is right for Enshrouded; Path of
+  // Exile 2 then looks about half as bright as on DirectX 12. Setting MESA_KK_EDR_WHITE yourself still wins.
+  if (!getenv("MESA_KK_EDR_WHITE") && [appid isEqualToString:@"2694490"]) env[@"MESA_KK_EDR_WHITE"] = @"100";
   // KosmicKrisp's background compute pipeline compiler: Enshrouded only. In Path of Exile 2 it causes
   // 0.5-1 s freezes, and other games are untested. Setting MESA_KK_DEFERRED_CS yourself still wins.
   if (!getenv("MESA_KK_DEFERRED_CS") && [appid isEqualToString:@"1203620"])

@@ -389,7 +389,7 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
   shot(offerSheet, @"addons-updates");
   offerHide.state = NSControlStateValueOn; [self onCloseOffer:nil]; spinFor(0.5);
   OK([nivoLoadConfig()[@"addons_hidden"] count] == 6 && ![self addonsToOffer].count);
-  cfg[@"addons_hidden"] = @[@"fsr4", @"mako", @"gptk", @"fsr4 crossover-v4.2", @"mako 1.30", @"gptk 4.0b3"];
+  cfg[@"addons_hidden"] = @[@"fsr4", @"mako", @"gptk", @"fsr4 crossover-v4.2", @"mako 1.34", @"gptk 4.0b3"];
   OK([[self addonsToOffer] isEqual:(@[@"fsr4", @"gptk"])]);   // turned down for an earlier version only
   [self onSettings:nil]; shot(settingsWin, @"settings-updates"); [settingsWin close];
   [@{@"CFBundleShortVersionString": kGptk4Version} writeToFile:kitPlist atomically:YES];
