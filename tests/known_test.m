@@ -43,7 +43,7 @@ static void testList(void) {
 static void testCard(void) {
   NSDictionary *k = load(entry())[0];
   NSDictionary *steam = @{@"appid": @"1", @"name": @"x"}, *bnet = @{@"appid": @"bnet-x", @"bnet": @"x"};
-  NSMutableDictionary *p = [@{@"gfx_backend": @"d3dmetal", @"extra_args": @"-skip \"two words\""} mutableCopy];
+  NSMutableDictionary *p = [@{@"gfx_backend": @"d3dmetal", @"ray_tracing": @YES, @"extra_args": @"-skip \"two words\""} mutableCopy];
   NSDictionary *t = tip(k, steam, p);
   OK([t[@"id"] isEqual:@"known:testquest:1"] && [t[@"action"] isEqual:@"known"]);
   OK([t[@"text"] isEqual:@"Tested settings for this game: Ray tracing: off, Graphics: Vulkan / DX 11 & 12, launch argument -vulkan (takes effect next launch)."]);
@@ -53,7 +53,7 @@ static void testCard(void) {
   nivoKnownApply(p, k[@"set"], NO);
   OK([p[@"extra_args"] isEqual:@"-skip \"two words\" -vulkan"]);   // once is enough
   // Nothing saved counts as the default
-  OK(!tip(load(setTo(@{@"gfx_backend": @"auto", @"cpu_emu": @"crossarch", @"shader_compiler": @"air", @"retina": @YES, @"ray_tracing": @YES}))[0], steam, @{}));
+  OK(!tip(load(setTo(@{@"gfx_backend": @"auto", @"cpu_emu": @"crossarch", @"shader_compiler": @"air", @"retina": @YES, @"ray_tracing": @NO}))[0], steam, @{}));
   // Epic and Battle.net: their arguments are only named, and never written
   NSMutableDictionary *q = [@{@"ray_tracing": @YES} mutableCopy];
   OK([tip(k, bnet, q)[@"action"] isEqual:@"known"] && [tip(k, bnet, q)[@"text"] containsString:@"Set the launch argument -vulkan in Battle.net."]);
@@ -76,10 +76,21 @@ static void testCard(void) {
   NSDictionary *r = load(setTo(@{@"retina": @YES, @"dlss_hook": @NO, @"mako_fg": @NO}))[0];
   OK(nivoKnownOverrides(r, @{@"id": @"low_fps_retina", @"action": @"retina_off"}) && nivoKnownOverrides(r, @{@"id": @"pre_dlss", @"action": @"dlss_on"}));
   OK(nivoKnownOverrides(r, @{@"id": @"upscale_no", @"action": @"mako_on"}) && !nivoKnownOverrides(r, @{@"id": @"upscale_yes", @"action": @"panel"}));
-  // Ratings say when ray tracing was off
-  OK([nivoCompatSettings(@{@"ray_tracing": @NO}, nil) containsString:@"Ray tracing off"] && ![nivoCompatSettings(@{}, nil) containsString:@"Ray"]);
+  // Ratings say when ray tracing was on
+  OK([nivoCompatSettings(@{@"ray_tracing": @YES}, nil) containsString:@"Ray tracing on"] && ![nivoCompatSettings(@{@"ray_tracing": @NO}, nil) containsString:@"Ray"] && ![nivoCompatSettings(@{}, nil) containsString:@"Ray"]);
   OK(nivoIsManagedEnvKey(@"MESA_KK_RT")
-     && ![nivoCompatSettings(@{@"ray_tracing": @NO, @"gfx_backend": @"d3dmetal"}, nil) containsString:@"Ray"]);   // changing it restarts a running Steam
+     && ![nivoCompatSettings(@{@"ray_tracing": @YES, @"gfx_backend": @"d3dmetal"}, nil) containsString:@"Ray"]);   // changing it restarts a running Steam
+}
+
+// Off unless the game needs it. A choice that was made stays, also in settings from before 0.5.1.
+static void testRayTracing(void) {
+  NSMutableDictionary *c = [@{@"games": [@{@"old": [@{@"hud": @"off"} mutableCopy], @"bnet-aris": [@{@"hud": @"off"} mutableCopy],
+                                         @"on": [@{@"ray_tracing": @YES} mutableCopy]} mutableCopy]} mutableCopy];
+  OK([nivoGameProfile(c, @"new")[@"ray_tracing"] isEqual:@NO] && [nivoGameProfile(c, @"3017860")[@"ray_tracing"] isEqual:@YES]);
+  OK([nivoGameProfile(c, @"old")[@"ray_tracing"] isEqual:@NO] && [nivoGameProfile(c, @"bnet-aris")[@"ray_tracing"] isEqual:@YES]);
+  OK([nivoGameProfile(c, @"on")[@"ray_tracing"] isEqual:@YES] && [nivoGameProfile(c, @"old")[@"hud"] isEqual:@"off"]);
+  nivoGameProfile(c, @"bnet-aris")[@"ray_tracing"] = @NO;
+  OK([nivoGameProfile(c, @"bnet-aris")[@"ray_tracing"] isEqual:@NO]);
 }
 
 static void spinFor(double s) { [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:s]]; }
@@ -164,6 +175,7 @@ int main(int argc, const char *argv[]) {
     testList();
   testShaderCache();
     testCard();
+  testRayTracing();
     if (argc < 2) {
       [NSFileManager.defaultManager removeItemAtPath:@(home) error:nil];
       fprintf(stderr, "known_test: %d failed\n", fails);

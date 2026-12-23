@@ -473,7 +473,7 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   swHdr.state = [p[@"hdr_linear"] boolValue];
   swDlss.state = [p[@"dlss_hook"] boolValue];
   swMako.state = [p[@"mako_fg"] boolValue] && hasMako;
-  swRt.state = !p[@"ray_tracing"] || [p[@"ray_tracing"] boolValue];
+  swRt.state = [p[@"ray_tracing"] boolValue];
   NSString *gfx = p[@"gfx_backend"] ?: @"auto";
   NSInteger gi = 0;
   if ([gfx isEqualToString:@"d3dmetal"] && nivoHasGptk4D3DMetal()) gi = 1;
@@ -520,7 +520,7 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
     : @"CrossArch needs the Game Porting Toolkit add-on. Using FEX.";
   capRt.stringValue = (gi != 0)
     ? @"Only works for Vulkan / DX 11 & 12 (KosmicKrisp)."
-    : @"Turn it off for more speed. Games that require ray tracing won't start without it.";
+    : @"Slows most games down. Games that require ray tracing won't start without it.";
   capCompiler.stringValue = (gi != 0)
     ? @"Only works for Vulkan / DX 11 & 12 (KosmicKrisp)."
     : (popCompiler.indexOfSelectedItem == 1

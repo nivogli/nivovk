@@ -149,7 +149,7 @@ Native macOS app that follows your light or dark appearance, plus a CLI (`nivovk
 - **Performance (per game):**
   - **DLSS upscaling** *(on by default)*: answers the game's DLSS with MetalFX or FSR 4, through the GPU ID spoof and clean-room NGX/NVAPI stand-in, or Apple's `D3DM_ENABLE_METALFX=1` under D3DMetal 4. Turn it **off** in games with kernel or online anti-cheat.
   - **MAKO frame generation** *(on by default when the add-on is installed)*: out-of-process MAKO FG for SDR and HDR10 games.
-  - **Ray tracing** *(on by default; `Vulkan / DX 11 & 12` only)*: turn it off to hide ray tracing from the game. Games that require it won't start without it.
+  - **Ray tracing** *(off by default, on for DOOM: The Dark Ages; `Vulkan / DX 11 & 12` only)*: lets the game use ray tracing. Games that require it won't start without it.
 - **Compatibility (per game):**
   - **Graphics:** `Vulkan / DX 11 & 12` (default: NivoVK KosmicKrisp + vkd3d-proton + DXMT) | `D3DMetal 4 (DX12)` *(with Game Porting Toolkit 4)* | `Legacy (WineD3D)` | `Fallback (Stock Vulkan)`
   - **Shader compiler:** `Fast (AIR)` (default) | `Standard (MSL)` *(fallback; only applies to `Vulkan / DX 11 & 12` — disabled for D3DMetal, Legacy, and Fallback)*

@@ -71,7 +71,7 @@ static NSArray<NSArray *> *nivoKnownOptions(void) {
     @[@"retina", @"Full Retina resolution", sw, @YES],
     @[@"dlss_hook", @"DLSS upscaling", sw, @NO],
     @[@"mako_fg", @"MAKO frame generation", sw, @NO],
-    @[@"ray_tracing", @"Ray tracing", sw, @YES],
+    @[@"ray_tracing", @"Ray tracing", sw, @NO],
     @[@"gfx_backend", @"Graphics", @{@"auto": @"Vulkan / DX 11 & 12", @"d3dmetal": @"D3DMetal 4 (DX12)", @"wined3d": @"Legacy (WineD3D)", @"mach9_kk": @"Fallback (Stock Vulkan)"}, @"auto"],
     @[@"shader_compiler", @"Shader compiler", @{@"air": @"Fast (AIR)", @"msl": @"Standard (MSL)"}, @"air"],
     @[@"cpu_emu", @"Processor translation", @{@"crossarch": @"CrossArch", @"fex": @"FEX"}, @"crossarch"],
@@ -216,7 +216,7 @@ static NSString *nivoCompatSettings(NSDictionary *p, NSString *ctrl) {
     if (eq.location != NSNotFound) c[[l substringToIndex:eq.location]] = [l substringFromIndex:eq.location + 1];
   }
   BOOL on = ![c[@"mode"] isEqual:@"off"];
-  if ([p[@"gfx_backend"] ?: @"auto" isEqual:@"auto"] && p[@"ray_tracing"] && ![p[@"ray_tracing"] boolValue]) [a addObject:@"Ray tracing off"];
+  if ([p[@"gfx_backend"] ?: @"auto" isEqual:@"auto"] && [p[@"ray_tracing"] boolValue]) [a addObject:@"Ray tracing on"];
   if ([p[@"dlss_hook"] boolValue]) [a addObject:@"DLSS on"];
   if ([p[@"mako_fg"] boolValue]) [a addObject:@"MAKO frame generation"];
   else if (on && c[@"fg"] && ![c[@"fg"] isEqual:@"off"]) [a addObject:@"Frame generation"];

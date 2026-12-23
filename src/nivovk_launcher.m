@@ -729,6 +729,10 @@ static void nivoSaveConfig(NSDictionary *cfg) {
 static NSDictionary *nivoLocalGame(NSString *appid);
 static BOOL nivoIsStoreApp(NSDictionary *game);
 
+// Ray tracing is slow on most Macs, and games may turn it on by themselves, so only DOOM: The Dark Ages gets it unasked:
+// it does not start without. bnet-aris is its Battle.net id, 3017860 its Steam id.
+static BOOL nivoNeedsRayTracing(NSString *appid) { return [@[@"bnet-aris", @"3017860"] containsObject:appid ?: @""]; }
+
 static NSMutableDictionary *nivoGameProfile(NSMutableDictionary *cfg, NSString *appid) {
   NSMutableDictionary *games = cfg[@"games"];
   if (![games isKindOfClass:[NSMutableDictionary class]]) {
@@ -744,7 +748,7 @@ static NSMutableDictionary *nivoGameProfile(NSMutableDictionary *cfg, NSString *
       @"hdr_linear": @YES,
       @"dlss_hook": @(!isStore), // NVIDIA spoof + NGX stand-in (turn off on anti-cheat games)
       @"mako_fg": @(!isStore),   // active automatically when MAKO FG add-on is installed
-      @"ray_tracing": @YES,    // NO hides it from the game (gfx_backend auto only)
+      @"ray_tracing": @(nivoNeedsRayTracing(appid)),   // NO hides it from the game (gfx_backend auto only)
       @"gfx_backend": @"auto", // auto | d3dmetal | mach9_kk | wined3d
       @"shader_compiler": @"air", // air | msl
       @"cpu_emu": @"crossarch",   // crossarch | fex (falls back to fex if GPTK 4 not installed)
@@ -752,6 +756,7 @@ static NSMutableDictionary *nivoGameProfile(NSMutableDictionary *cfg, NSString *
     } mutableCopy];
     games[appid] = p;
   }
+  if (!p[@"ray_tracing"]) p[@"ray_tracing"] = @(nivoNeedsRayTracing(appid));   // saved before 0.5.1
   return p;
 }
 
@@ -3268,7 +3273,7 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
     env[@"MTL_HUD_ENABLED"] = @"1";
   }
   // Hides ray tracing from the game. Only NivoVK's own Vulkan driver has this switch.
-  if ([gfx isEqualToString:@"auto"] && profile[@"ray_tracing"] && ![profile[@"ray_tracing"] boolValue]) env[@"MESA_KK_RT"] = @"0";
+  if ([gfx isEqualToString:@"auto"] && ![profile[@"ray_tracing"] boolValue]) env[@"MESA_KK_RT"] = @"0";
   if ([profile[@"hdr_linear"] boolValue]) env[@"MESA_KK_HDR_LINEAR"] = @"1";
   // HDR brightness on Vulkan: the nits shown as normal white. The driver's 200 is right for Enshrouded; Path of
   // Exile 2 then looks about half as bright as on DirectX 12. Setting MESA_KK_EDR_WHITE yourself still wins.
