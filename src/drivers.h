@@ -1,0 +1,67 @@
+// Vulkan drivers of earlier NivoVK versions, for a game that an update made worse. Only the driver changes:
+// the panel, frame generation and the add-ons stay the installed ones.
+// Copyright 2026 Sercan Firat, Nivogli · SPDX-License-Identifier: Apache-2.0
+
+// Newest first: version and SHA-256 of its nivovk-runtime-<version>.tar.gz on GitHub. Add the outgoing version at each
+// release whose driver differs. Not older than 0.5.0: before that, driver and launcher used other settings.
+static NSArray<NSArray<NSString *> *> *nivoOlderDrivers(void) {
+  return @[@[@"0.5.0", @"a93e682d574ee9928537f5da07bad5d5f5a8691cf1b2a703097b2b98ba8728e6"]];
+}
+
+static NSString *nivoDriversDir(void) { return [nivoSupportDir() stringByAppendingPathComponent:@"drivers"]; }
+
+// The driver's description file for Vulkan, nil if that version is unknown or not (completely) installed
+static NSString *nivoOlderDriverIcd(NSString *version) {
+  for (NSArray *d in nivoOlderDrivers()) {
+    if (![d[0] isEqual:version]) continue;
+    NSString *kk = [nivoDriversDir() stringByAppendingPathComponent:version];
+    NSString *icd = [kk stringByAppendingPathComponent:@"share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json"];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    return [fm isReadableFileAtPath:icd] && [fm isReadableFileAtPath:[kk stringByAppendingPathComponent:@"lib/libvulkan_kosmickrisp.dylib"]] ? icd : nil;
+  }
+  return nil;
+}
+
+// The older driver a game is set to, nil for the installed one. Only NivoVK's own Vulkan driver has versions.
+static NSString *nivoChosenDriver(NSDictionary *profile) {
+  NSString *v = profile[@"driver"];
+  return [profile[@"gfx_backend"] ?: @"auto" isEqual:@"auto"] && [v isKindOfClass:NSString.class] && v.length ? v : nil;
+}
+
+// Unpacks the driver from a runtime archive whose checksum has been compared.
+static BOOL nivoUnpackDriver(NSString *archive, NSString *version, NSString * __autoreleasing *outMsg) {
+  NSFileManager *fm = NSFileManager.defaultManager;
+  NSString *stage = [nivoDriversDir() stringByAppendingPathComponent:@"staging"], *dest = [nivoDriversDir() stringByAppendingPathComponent:version];
+  [fm removeItemAtPath:stage error:nil];
+  BOOL ok = [fm createDirectoryAtPath:stage withIntermediateDirectories:YES attributes:nil error:nil] &&
+            nivoRunTask(@"/usr/bin/tar", @[@"-xzf", archive, @"-C", stage, @"--strip-components", @"2", @"nivovk-runtime/kk"], nil, nil) == 0;
+  NSDirectoryEnumerator *en = [fm enumeratorAtPath:stage];
+  while (ok && [en nextObject])
+    if ([en.fileAttributes[NSFileType] isEqual:NSFileTypeSymbolicLink]) ok = NO;
+  if (ok) {
+    [fm removeItemAtPath:dest error:nil];
+    ok = [fm moveItemAtPath:stage toPath:dest error:nil] && nivoOlderDriverIcd(version);
+    if (!ok) [fm removeItemAtPath:dest error:nil];
+  }
+  [fm removeItemAtPath:stage error:nil];
+  if (!ok && outMsg) *outMsg = @"The download could not be unpacked. Nothing was changed.";
+  return ok;
+}
+
+static BOOL nivoDownloadDriver(NSString *version, NSString * __autoreleasing *outMsg) {
+  NSString *want = nil;
+  for (NSArray *d in nivoOlderDrivers()) if ([d[0] isEqual:version]) want = d[1];
+  if (!want) { if (outMsg) *outMsg = @"NivoVK doesn't know this driver version."; return NO; }
+  NSFileManager *fm = NSFileManager.defaultManager;
+  [fm createDirectoryAtPath:nivoDriversDir() withIntermediateDirectories:YES attributes:nil error:nil];
+  NSString *part = [nivoDriversDir() stringByAppendingPathComponent:@"download.part"];
+  NSString *url = [NSString stringWithFormat:@"https://github.com/nivogli/nivovk/releases/download/v%@/nivovk-runtime-%@.tar.gz", version, version];
+  [fm removeItemAtPath:part error:nil];
+  int rc = nivoRunTask(@"/usr/bin/curl", @[@"-fsSL", @"--proto", @"=https", @"--proto-redir", @"=https", @"--retry", @"2", @"-o", part, url], nil, nil);
+  BOOL ok = NO;
+  if (rc != 0) { if (outMsg) *outMsg = [NSString stringWithFormat:@"Download failed (curl %d). Check the internet connection.", rc]; }
+  else if (![nivoSha256File(part) isEqual:want]) { if (outMsg) *outMsg = @"The downloaded file is not the expected one. Nothing was changed."; }
+  else ok = nivoUnpackDriver(part, version, outMsg);
+  [fm removeItemAtPath:part error:nil];
+  return ok;
+}

@@ -173,6 +173,7 @@ Native macOS app that follows your light or dark appearance, plus a CLI (`nivovk
   - **Graphics:** `Vulkan / DX 11 & 12` (default: NivoVK KosmicKrisp + vkd3d-proton + DXMT) | `D3DMetal 4 (DX12)` *(with Game Porting Toolkit 4)* | `Legacy (WineD3D)` | `Fallback (Stock Vulkan)`
   - **Shader compiler:** `Fast (AIR)` (default) | `Standard (MSL)` *(fallback; only applies to `Vulkan / DX 11 & 12` — disabled for D3DMetal, Legacy, and Fallback)*
   - **Processor translation:** `CrossArch` *(default when Game Porting Toolkit 4 is installed)* | `FEX` *(automatic fallback)*
+  - **Driver version:** `Newest` (default) | `0.5.0`. If a game got worse after an update, it can use the Vulkan driver of an older NivoVK, downloaded when you choose it (3 MB). *(only applies to `Vulkan / DX 11 & 12`)*
   - **Launch arguments** *(or `Set in Epic` / `Set in Battle.net` for store-launched games)*
 - **Settings (`⌘,`):** the FSR 4, MAKO FG and Game Porting Toolkit 4 add-ons, the daily update check, and **Steam → Reinstall…** for a Steam that stays black or won't start. While an add-on is missing or older than the version this NivoVK uses, the Launcher offers it when it opens; **Don't show this again** turns that off until a newer version of an add-on you have comes out.
 
