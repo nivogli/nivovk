@@ -215,10 +215,10 @@
   NSSlider *slSat, *slCon, *slDet;
   NSPopUpButton *popLut;
   NSMutableArray<NSString *> *lutNames;
-  NSSlider *slLutStr;
+  NSSlider *slLutStr, *slSplit;
 
   NSTextField *lbStr, *lbTone, *lbGi, *lbSpec;
-  NSTextField *lbSat, *lbCon, *lbDet, *lbLutStr, *lbStatus, *lbFgWhy, *lbAneWhy;
+  NSTextField *lbSat, *lbCon, *lbDet, *lbLutStr, *lbSplit, *lbStatus, *lbFgWhy, *lbAneWhy;
 
   NSTimer *syncTimer;
   ino_t lastIno;
@@ -370,12 +370,13 @@ static const int kFpsCaps[7] = {0, 30, 40, 45, 60, 90, 120};
   lbCon.stringValue    = [NSString stringWithFormat:@"%.2f", slCon.doubleValue];
   lbDet.stringValue    = [NSString stringWithFormat:@"%.2f", slDet.doubleValue];
   lbLutStr.stringValue = [NSString stringWithFormat:@"%.2f", slLutStr.doubleValue];
+  lbSplit.stringValue = slSplit.doubleValue > 0.0 ? [NSString stringWithFormat:@"%.0f%%", slSplit.doubleValue * 100] : @"Off";
 
   // Only Mach9 Stock KK swaps out NivoVK's KosmicKrisp; D3DMetal 4 / WineD3D only override DirectX,
   // so Vulkan games (and dual-API games running Vulkan) still use NivoVK KosmicKrisp live controls.
   BOOL kkActive = ![activeBackend isEqualToString:@"mach9_kk"];
   for (NSControl *c in @[segUpscaler, popFsrModel, popFg, segWarpFactor, segMakoFactor, segMakoFlow, segMakoRes, popMakoPeriod, popFpsCap, swAne, popLut, slStr, slTone, slGi,
-                         slSpec, slSat, slCon, slDet, slLutStr, btnReset, btnResetAne]) c.enabled = kkActive;
+                         slSpec, slSat, slCon, slDet, slLutStr, slSplit, btnReset, btnResetAne]) c.enabled = kkActive;
   [segUpscaler setEnabled:kkActive && hasFsr4 forSegment:1];
 
   rowFsrModel.hidden = !(hasFsrModels && segUpscaler.selectedSegment == 1);
@@ -535,7 +536,7 @@ static const int kFpsCaps[7] = {0, 30, 40, 45, 60, 90, 120};
       [popLut selectItemAtIndex:(idx == NSNotFound ? 0 : (NSInteger)idx)];
     } else if ([k isEqualToString:@"lut_str"]) {
       slLutStr.doubleValue = MIN(1.0, MAX(0.0, val.doubleValue));
-    }
+    } else if ([k isEqualToString:@"split"]) slSplit.doubleValue = MIN(1.0, MAX(0.0, val.doubleValue));
   }
   segWarpFactor.selectedSegment = warpFactor - 2;
   if (!fgOn) [popFg selectItemAtIndex:0];
@@ -591,6 +592,7 @@ static const int kFpsCaps[7] = {0, 30, 40, 45, 60, 90, 120};
   [out appendFormat:@"detail=%.2f\n", slDet.doubleValue];
   [out appendFormat:@"lut=%@\n", lval];
   [out appendFormat:@"lut_str=%.2f\n", (li > 0) ? slLutStr.doubleValue : 0.0];
+  [out appendFormat:@"split=%.3f\n", slSplit.doubleValue];
 
   NSString *tmp = [ctrlPath stringByAppendingString:@".tmp"];
   if ([out writeToFile:tmp atomically:NO encoding:NSUTF8StringEncoding error:nil]) {
@@ -996,7 +998,8 @@ static BOOL nivoLauncherRuns(void) {
     [self sliderRow:@"Saturation" min:0.5 max:1.5 val:1.0 help:@"Colour intensity." slider:&slSat label:&lbSat],
     [self sliderRow:@"Contrast" min:0.5 max:1.5 val:1.0 help:@"Difference between light and dark." slider:&slCon label:&lbCon],
     [self sliderRow:@"Detail" min:0.0 max:1.5 val:1.0 help:@"Sharpness of fine detail." slider:&slDet label:&lbDet],
-    lutRow, rowLutStr]);
+    lutRow, rowLutStr,
+    [self sliderRow:@"Before / after" min:0.0 max:1.0 val:0.0 help:@"Draws a line across the game: left without NivoANE and these picture settings, right with them. All the way left is off." slider:&slSplit label:&lbSplit]]);
   stack.edgeInsets = NSEdgeInsetsMake(26, 14, 14, 14);
   [stack setCustomSpacing:12 afterView:head];
   [glass addSubview:stack];

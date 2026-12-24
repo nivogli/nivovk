@@ -62,6 +62,8 @@ static void spinFor(double s) { [NSRunLoop.currentRunLoop runUntilDate:[NSDate d
     [popLut selectItemAtIndex:0]; [self onChanged:popLut];
     OK([[self get:@"lut"] isEqual:@"off"] && [[self get:@"lut_str"] isEqual:@"0.00"] && rowLutStr.hidden);
   } else fprintf(stderr, "no LUTs\n");
+  slSplit.doubleValue = 0.5; [self onChanged:slSplit]; OK([[self get:@"split"] isEqual:@"0.500"] && [lbSplit.stringValue isEqual:@"50%"]);
+  slSplit.doubleValue = 0.0; [self onChanged:slSplit]; OK([[self get:@"split"] isEqual:@"0.000"] && [lbSplit.stringValue isEqual:@"Off"]);
   [self onResetColor:nil];   // must leave NivoANE alone
   OK([[self get:@"sat"] isEqual:@"1.00"] && [[self get:@"detail"] isEqual:@"1.00"] && [[self get:@"vx_tone"] isEqual:@"0.73"] && btnReset.hidden);
   [self onResetAne:nil]; OK([[self get:@"vx_tone"] isEqual:@"1.00"] && [[self get:@"strength"] isEqual:@"1.00"] && btnResetAne.hidden);
