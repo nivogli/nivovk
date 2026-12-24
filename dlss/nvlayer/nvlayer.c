@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include <time.h>
 #include <vulkan/vulkan.h>
 #include <vulkan/vk_layer.h>
 
@@ -64,6 +65,9 @@ struct entry {
    PFN_vkGetInstanceProcAddr gipa;
    PFN_vkGetDeviceProcAddr gdpa;
    PFN_vkSignalSemaphore signal_sem;
+   PFN_vkAntiLagUpdateAMD anti_lag; /* set when the driver can pace frames for Reflex */
+   int reflex_on;
+   uint32_t reflex_max_fps;
    int is_idtech_launcher;
    int is_idtech;
    VkInstance instance;
@@ -461,7 +465,21 @@ nv_GetDeviceCombinedImageSamplerIndexNVX(VkDevice dev, uint64_t view, uint64_t s
 static VKAPI_ATTR VkResult VKAPI_CALL
 nv_SetLatencySleepModeNV(VkDevice dev, VkSwapchainKHR sc, const VkLatencySleepModeInfoNV *info)
 {
-   (void)dev; (void)sc; (void)info;
+   (void)sc;
+   struct entry *e = find(KEY(dev));
+   if (!e || !e->anti_lag)
+      return VK_SUCCESS;
+   /* No info turns it off. */
+   const int on = info && info->lowLatencyMode;
+   const uint32_t fps = info && info->minimumIntervalUs ? 1000000u / info->minimumIntervalUs : 0;
+   if (on != e->reflex_on || fps != e->reflex_max_fps)
+      logm("Reflex %s, limit %u FPS\n", on ? "on" : "off", fps);
+   e->reflex_max_fps = fps;
+   if (e->reflex_on && !on) {
+      const VkAntiLagDataAMD off = {.sType = VK_STRUCTURE_TYPE_ANTI_LAG_DATA_AMD, .mode = VK_ANTI_LAG_MODE_OFF_AMD};
+      e->anti_lag(dev, &off);
+   }
+   e->reflex_on = on;
    return VK_SUCCESS;
 }
 
@@ -469,8 +487,19 @@ static VKAPI_ATTR VkResult VKAPI_CALL
 nv_LatencySleepNV(VkDevice dev, VkSwapchainKHR sc, const VkLatencySleepInfoNV *info)
 {
    (void)sc;
+   struct entry *e = find(KEY(dev));
+   /* The game reads its input after this: the driver waits here so that the
+    * frame doesn't queue behind earlier ones. The game waits for the semaphore
+    * anyway, so waiting before signalling it is the same to the game. */
+   static int calls;
+   if (calls++ < 3)
+      logm("vkLatencySleepNV: pacing %d, Reflex %s\n", e && e->anti_lag, e && e->reflex_on ? "on" : "off");
+   if (e && e->anti_lag && e->reflex_on) {
+      const VkAntiLagDataAMD on = {.sType = VK_STRUCTURE_TYPE_ANTI_LAG_DATA_AMD,
+                                   .mode = VK_ANTI_LAG_MODE_ON_AMD, .maxFPS = e->reflex_max_fps};
+      e->anti_lag(dev, &on);
+   }
    if (info && info->signalSemaphore != VK_NULL_HANDLE) {
-      struct entry *e = find(KEY(dev));
       if (e && e->signal_sem) {
          VkSemaphoreSignalInfo si = {
             .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
@@ -487,7 +516,32 @@ nv_LatencySleepNV(VkDevice dev, VkSwapchainKHR sc, const VkLatencySleepInfoNV *i
 static VKAPI_ATTR void VKAPI_CALL
 nv_SetLatencyMarkerNV(VkDevice dev, VkSwapchainKHR sc, const VkSetLatencyMarkerInfoNV *info)
 {
-   (void)dev; (void)sc; (void)info;
+   (void)dev; (void)sc;
+   /* NVLAYER_LATENCY_LOG=1: the time from the start of a frame's simulation to
+    * its present, averaged over 100 frames. */
+   static int on = -1;
+   static uint64_t start[64], ids[64], sum, first;
+   static unsigned n;
+   if (on < 0)
+      on = getenv("NVLAYER_LATENCY_LOG") != NULL;
+   if (!on || !info)
+      return;
+   const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+   pthread_mutex_lock(&lock);
+   const unsigned i = info->presentID % 64;
+   if (info->marker == VK_LATENCY_MARKER_SIMULATION_START_NV) {
+      start[i] = now;
+      ids[i] = info->presentID;
+   } else if (info->marker == VK_LATENCY_MARKER_PRESENT_START_NV && ids[i] == info->presentID && start[i]) {
+      sum += now - start[i];
+      if (!n++)
+         first = now;
+      if (n == 100) {
+         fprintf(stderr, "[nv-lag] frame start to present %.2f ms, %.1f FPS\n", sum / 1e8, 99e9 / (now - first));
+         sum = n = 0;
+      }
+   }
+   pthread_mutex_unlock(&lock);
 }
 
 static VKAPI_ATTR void VKAPI_CALL
@@ -501,6 +555,34 @@ static VKAPI_ATTR void VKAPI_CALL
 nv_QueueNotifyOutOfBandNV(VkQueue q, const VkOutOfBandQueueTypeInfoNV *info)
 {
    (void)q; (void)info;
+}
+
+/* NVLAYER_REFLEX=0 answers Reflex calls without pacing, as before. */
+static int
+reflex_enabled(void)
+{
+   const char *v = getenv("NVLAYER_REFLEX");
+   return !v || strcmp(v, "0");
+}
+
+static int
+driver_has_ext(PFN_vkGetInstanceProcAddr gipa, VkInstance inst, VkPhysicalDevice pd, const char *name)
+{
+   PFN_vkEnumerateDeviceExtensionProperties en =
+      (PFN_vkEnumerateDeviceExtensionProperties)gipa(inst, "vkEnumerateDeviceExtensionProperties");
+   uint32_t n = 0;
+   if (!en || en(pd, NULL, &n, NULL) != VK_SUCCESS || !n)
+      return 0;
+   VkExtensionProperties *x = calloc(n, sizeof(*x));
+   if (!x)
+      return 0;
+   int found = 0;
+   const VkResult r = en(pd, NULL, &n, x);
+   if (r == VK_SUCCESS || r == VK_INCOMPLETE)
+      for (uint32_t i = 0; i < n && !found; i++)
+         found = !strcmp(x[i].extensionName, name);
+   free(x);
+   return found;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL
@@ -530,16 +612,32 @@ nv_CreateDevice(VkPhysicalDevice pd, const VkDeviceCreateInfo *ci, const VkAlloc
    }
    /* The driver never sees the fake NVX extensions. */
    VkDeviceCreateInfo dci = *ci;
-   const char **names = calloc(ci->enabledExtensionCount + 1, sizeof(*names));
+   const char **names = calloc(ci->enabledExtensionCount + 2, sizeof(*names));
    if (!names)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    dci.enabledExtensionCount = 0;
+   int wants_reflex = 0, has_anti_lag = 0;
    for (uint32_t i = 0; i < ci->enabledExtensionCount; i++) {
+      wants_reflex |= !strcmp(ci->ppEnabledExtensionNames[i], VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
+      has_anti_lag |= !strcmp(ci->ppEnabledExtensionNames[i], VK_AMD_ANTI_LAG_EXTENSION_NAME);
       if ((fake_nvx() && is_nvx(ci->ppEnabledExtensionNames[i])) ||
           (ie && ie->is_idtech && !strcmp(ci->ppEnabledExtensionNames[i], "VK_NV_mesh_shader")))
          logm("  (fake, not passed to the driver) %s\n", ci->ppEnabledExtensionNames[i]);
       else
          names[dci.enabledExtensionCount++] = ci->ppEnabledExtensionNames[i];
+   }
+   /* Reflex is answered with the driver's VK_AMD_anti_lag, where it has it. */
+   VkPhysicalDeviceAntiLagFeaturesAMD al = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ANTI_LAG_FEATURES_AMD,
+      .pNext = (void *)ci->pNext,
+      .antiLag = VK_TRUE,
+   };
+   const int reflex = fake_nvx() && wants_reflex && !has_anti_lag && reflex_enabled() &&
+                      driver_has_ext(gipa, ie ? ie->instance : NULL, pd, VK_AMD_ANTI_LAG_EXTENSION_NAME);
+   if (reflex) {
+      names[dci.enabledExtensionCount++] = VK_AMD_ANTI_LAG_EXTENSION_NAME;
+      dci.pNext = &al;
+      logm("  Reflex: using the driver's VK_AMD_anti_lag\n");
    }
    dci.ppEnabledExtensionNames = names;
    VkResult r = next(pd, &dci, a, dev);
@@ -553,6 +651,8 @@ nv_CreateDevice(VkPhysicalDevice pd, const VkDeviceCreateInfo *ci, const VkAlloc
          e->signal_sem = (PFN_vkSignalSemaphore)gdpa(*dev, "vkSignalSemaphore");
          if (!e->signal_sem)
             e->signal_sem = (PFN_vkSignalSemaphore)gdpa(*dev, "vkSignalSemaphoreKHR");
+         if (reflex)
+            e->anti_lag = (PFN_vkAntiLagUpdateAMD)gdpa(*dev, "vkAntiLagUpdateAMD");
       }
       pthread_mutex_unlock(&lock);
    }
