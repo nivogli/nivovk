@@ -20,7 +20,9 @@ static NSString *curl(NSArray *args) {
 }
 static BOOL code(NSString *r, int c) { return [r hasSuffix:[NSString stringWithFormat:@"\n%03d", c]]; }
 
+static int ends;
 @implementation NivoPanelController (Test)
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)a { (void)a; ends++; return NSTerminateCancel; }
 - (NSString *)get:(NSString *)k {
   for (NSString *l in [[NSString stringWithContentsOfFile:ctrlPath encoding:NSUTF8StringEncoding error:nil] componentsSeparatedByString:@"\n"])
     if ([l hasPrefix:[k stringByAppendingString:@"="]]) return [l substringFromIndex:k.length + 1];
@@ -114,12 +116,21 @@ static BOOL code(NSString *r, int c) { return [r hasSuffix:[NSString stringWithF
   CIImage *q = [CIImage imageWithData:ivPhone.image.TIFFRepresentation];
   NSArray *f = [[CIDetector detectorOfType:CIDetectorTypeQRCode context:nil options:nil] featuresInImage:q];
   OK(f.count == 1 && [[(CIQRCodeFeature *)f[0] messageString] isEqual:phone.address]);
+  // The panel's window closed: the phone goes on, and the launcher's button brings the window back
+  [win performClose:nil]; spinFor(0.4);
+  OK(!win.visible && closed && phone.address && code(post(@"{\"k\":\"sat\",\"v\":1.11}"), 200) && [[self get:@"sat"] isEqual:@"1.11"]);
+  [NSDistributedNotificationCenter.defaultCenter postNotificationName:@"NivoVKPanelShow" object:nil userInfo:nil deliverImmediately:YES];
+  for (int i = 0; i < 30 && !win.visible; i++) spinFor(0.1);
+  OK(win.visible && !closed && phone.address);
   // Off: nobody answers, and the old key doesn't come back
   [self onPhone:nil]; spinFor(0.4); [self onPhoneOff:nil]; for (int i = 0; i < 30 && popPhone.shown; i++) spinFor(0.1);
   OK(!phone.address && !popPhone.shown && code(curl(@[@"-H", key, state]), 0));
   OK([phone startOn:@"127.0.0.1"]); for (int i = 0; i < 100 && !phone.address; i++) spinFor(0.02);
   OK(phone.address && ![phone.address hasSuffix:a[1]]);
-  [phone stop];
+  // Closed, then off: nothing needs the panel any more
+  ends = 0; [win performClose:nil]; spinFor(0.4); OK(!win.visible && !ends);
+  [phone stop]; spinFor(0.4); OK(ends == 1);
+  [self showWindow]; [win performClose:nil]; spinFor(0.4); OK(ends == 2);
   NSString *home = nivoHomeAddress(NULL);
   if (home) OK([home hasPrefix:@"192.168."] || [home hasPrefix:@"10."] || [home hasPrefix:@"172."]);
 }

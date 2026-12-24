@@ -2605,16 +2605,28 @@ static BOOL nivoImportGameFromCrossOver(NSDictionary *g, NSString * __autoreleas
 
 // --- Launch Steam / Game / Panel ---
 
-static BOOL nivoLaunchPanel(void) {
-  // Single-instance check: don't spawn duplicate panels
-  NSTask *chk = [[NSTask alloc] init];
-  chk.executableURL = [NSURL fileURLWithPath:@"/usr/bin/pgrep"];
-  chk.arguments = @[@"-x", @"nivovk-panel"];
-  chk.standardOutput = [NSPipe pipe];
-  chk.standardError = [NSPipe pipe];
-  if ([chk launchAndReturnError:nil]) {
-    [chk waitUntilExit];
-    if (chk.terminationStatus == 0) return YES;
+// This user's running panel, 0 without one. After macOS's window server has restarted, an old panel still runs but can't
+// show a window any more: such a panel is ended here and doesn't count.
+static pid_t nivoRunningPanel(void) {
+  static pid_t pids[8192];
+  int n = proc_listallpids(pids, sizeof pids);
+  BOOL desktop = [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.apple.dock"].count > 0;
+  pid_t found = 0;
+  for (int i = 0; i < n; i++) {
+    struct proc_bsdinfo b;
+    if (proc_pidinfo(pids[i], PROC_PIDTBSDINFO, 0, &b, sizeof b) != sizeof b || b.pbi_uid != getuid() || strcmp(b.pbi_name, "nivovk-panel")) continue;
+    BOOL starting = time(NULL) - (time_t)b.pbi_start_tvsec < 10;
+    if (!desktop || starting || [NSRunningApplication runningApplicationWithProcessIdentifier:pids[i]]) found = pids[i];
+    else kill(pids[i], SIGTERM);
+  }
+  return found;
+}
+
+// One panel at a time. show: bring the window of a running one back; a game that starts leaves it as it is.
+static BOOL nivoLaunchPanel(BOOL show) {
+  if (nivoRunningPanel()) {
+    if (show) [NSDistributedNotificationCenter.defaultCenter postNotificationName:@"NivoVKPanelShow" object:nil userInfo:nil deliverImmediately:YES];
+    return YES;
   }
   NSString *panelBin = nivoFindTool(@"nivovk-panel");
   if (!panelBin) return NO;
@@ -3409,7 +3421,7 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
     nivoSwitchGamePreset(appid);
     [gfx writeToFile:[nivoSupportDir() stringByAppendingPathComponent:@"active_backend"]
           atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    nivoLaunchPanel();
+    nivoLaunchPanel(NO);
     nivoStartWineServer(wine);
     NSTask *g = [[NSTask alloc] init];
     g.executableURL = [NSURL fileURLWithPath:wine];
@@ -3479,7 +3491,7 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
     nivoSwitchGamePreset(appid);
     NSString *bePath = [nivoSupportDir() stringByAppendingPathComponent:@"active_backend"];
     [gfx writeToFile:bePath atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    nivoLaunchPanel();
+    nivoLaunchPanel(NO);
   }
 
   nivoStartWineServer(wine);
@@ -4196,7 +4208,7 @@ int main(int argc, const char *argv[]) {
         printf("%s\n", msg ? msg.UTF8String : (ok ? "OK" : "FAILED"));
         return ok ? 0 : 1;
       } else if ([cmd isEqualToString:@"panel"]) {
-        return nivoLaunchPanel() ? 0 : 1;
+        return nivoLaunchPanel(YES) ? 0 : 1;
       } else if ([cmd isEqualToString:@"dlss"] && argc >= 3 &&
                  (!strcmp(argv[2], "on") || !strcmp(argv[2], "off"))) {
         BOOL on = !strcmp(argv[2], "on");

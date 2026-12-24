@@ -233,6 +233,7 @@
   NSImageView *ivPhone;
   NSTextField *lbPhone;
   BOOL phoneSawWine;
+  BOOL closed;             // the window is closed, but a phone still uses the panel
 }
 @end
 
@@ -736,13 +737,14 @@ static BOOL nivoWineRuns(void) {
   btnPhone.contentTintColor = on ? NSColor.controlAccentColor : NSColor.secondaryLabelColor;
   btnPhone.accessibilityValue = on ? @"On" : @"Off";
   if (on) [self showPhone]; else [popPhone close];
+  if (!on && closed) [NSApp terminate:nil];   // only the phone still needed this process
 }
 
 - (void)showPhone {
   BOOL on = phone.address != nil;
   ivPhone.hidden = btnPhoneOff.hidden = !on;
   ivPhone.image = on ? nivoQrImage(phone.address, 150) : nil;
-  lbPhone.stringValue = on ? @"Scan with your phone's camera. It must be on the same Wi-Fi network."
+  lbPhone.stringValue = on ? @"Scan with your phone's camera. It must be on the same Wi-Fi network. It keeps working when you close this panel."
                            : @"Connect this Mac to your home network, then try again.";
   NSView *v = popPhone.contentViewController.view;
   [v layoutSubtreeIfNeeded];
@@ -839,6 +841,7 @@ static BOOL nivoWineRuns(void) {
                                            styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskUtilityWindow | NSWindowStyleMaskNonactivatingPanel | NSWindowStyleMaskFullSizeContentView)
                                              backing:NSBackingStoreBuffered defer:NO];
   win.title = @"NivoVK Panel";
+  win.releasedWhenClosed = NO;   // it can come back while a phone uses the panel
   win.titleVisibility = NSWindowTitleHidden;
   win.titlebarAppearsTransparent = YES;
   win.movableByWindowBackground = YES;
@@ -998,12 +1001,25 @@ static BOOL nivoWineRuns(void) {
     [self checkPhone];
   }];
 
+  // The launcher's Control Panel button, when this panel is already running
+  [NSDistributedNotificationCenter.defaultCenter addObserver:self selector:@selector(showWindow) name:@"NivoVKPanelShow" object:nil
+                                          suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
+
   [win makeKeyAndOrderFront:nil];
   [NSApp activateIgnoringOtherApps:YES];
 }
 
 - (void)windowWillClose:(NSNotification *)n {
-  if (n.object == win) [NSApp terminate:nil];
+  if (n.object != win) return;
+  if (!phone.address) { [NSApp terminate:nil]; return; }
+  [popPhone close];
+  closed = YES;
+}
+
+- (void)showWindow {
+  closed = NO;
+  if (win.miniaturized) [win deminiaturize:nil];
+  [win makeKeyAndOrderFront:nil];
 }
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app {
@@ -1014,8 +1030,7 @@ static BOOL nivoWineRuns(void) {
 // Cmd-Tab / Dock click: bring the panel back even after it was closed or minimised.
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)app hasVisibleWindows:(BOOL)flag {
   (void)app; (void)flag;
-  if (win.miniaturized) [win deminiaturize:nil];
-  [win makeKeyAndOrderFront:nil];
+  [self showWindow];
   return YES;
 }
 

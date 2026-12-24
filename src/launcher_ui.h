@@ -1297,7 +1297,7 @@ static int nivoSavedFpsCapFor(NSString *appid) {
 
 - (void)onOpenPanel:(id)sender {
   (void)sender;
-  if (!nivoLaunchPanel()) [self showError:@"Reinstall NivoVK with Homebrew to get it back." title:@"The control panel is missing" in:win];
+  if (!nivoLaunchPanel(YES)) [self showError:@"Reinstall NivoVK with Homebrew to get it back." title:@"The control panel is missing" in:win];
 }
 
 - (void)stopWine {
