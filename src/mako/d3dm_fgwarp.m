@@ -33,7 +33,7 @@
 #include "d3dm_fgwarp.h"
 #include "../fgwarp/mtl_fgwarp.h"
 
-#define FGW_RING 6
+#define FGW_RING 8
 #define FGW_FIFO 8
 #define FGW_RUNS (3 * D3DM_FGW_MAX_GEN)
 
@@ -63,6 +63,8 @@ static struct {
    struct fgw_entry e[FGW_RING];
    int fifo[FGW_FIFO];
    unsigned fh, fn, two_streak;
+   unsigned early;  /* presents in a row whose upscale was not committed */
+   bool skip_take;  /* they are a frame ahead: the next present takes none */
 
    /* The worker's only. */
    bool wk_failed;
@@ -297,14 +299,26 @@ void d3dm_fgw_commit(id queue, id const *cbs, NSUInteger n)
 int d3dm_fgw_take(void)
 {
    pthread_mutex_lock(&G.mu);
-   /* The upscale may come one frame early; more than that waiting, or two
-    * waiting at 30 presents in a row, means a present had no upscale: start
-    * over from the newest. */
-   G.two_streak = G.fn >= 2 ? G.two_streak + 1 : 0;
-   if (G.fn > 2 || G.two_streak >= 30) {
+   if (G.skip_take) {
+      G.skip_take = false;
+      G.n_resync++;
+      pthread_mutex_unlock(&G.mu);
+      return -1;
+   }
+   /* The game records ahead: with an FPS cap or 4x, the next one or two frames'
+    * upscales wait here too, not committed yet. Of the committed ones, the next
+    * frame's may be there early. More than that, or two of them at 30 presents
+    * in a row, means a present had no upscale: go on from the newest. */
+   unsigned done = 0;
+   for (unsigned i = 0; i < G.fn; i++) {
+      const int w = G.fifo[(G.fh + i) % FGW_FIFO];
+      done += w < 0 || G.e[w].committed;
+   }
+   G.two_streak = done >= 2 ? G.two_streak + 1 : 0;
+   if (done > 2 || G.two_streak >= 30) {
       G.n_resync++;
       G.two_streak = 0;
-      while (G.fn > 1) {
+      for (; done > 1; done--) {
          int old = G.fifo[G.fh];
          G.fh = (G.fh + 1) % FGW_FIFO;
          G.fn--;
@@ -434,6 +448,13 @@ bool d3dm_fgw_frame(int e, id<MTLTexture> src, id<MTLSharedEvent> kk_ev, uint64_
    pthread_mutex_lock(&G.mu);
    bool ok = committed && fgw_worker_init();
    G.n_uncommit += !committed;
+   /* A present comes after its own upscale's commit. Three that do not: the
+    * presents take the next frame's. */
+   G.early = committed ? 0 : G.early + 1;
+   if (G.early >= 3) {
+      G.early = 0;
+      G.skip_take = true;
+   }
    if (ok && (!G.real[0] || G.W != W || G.H != H || G.fmt != src.pixelFormat)) {
       /* Nothing of ours in flight may still use the old images. */
       fgw_wait(G.wdone, G.wdone_val, 1000);

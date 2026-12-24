@@ -95,6 +95,37 @@ int main(void) {
         OK([img waitUntilSignaledValue:f timeoutMS:3000] && [gone waitUntilSignaledValue:f timeoutMS:3000], "image given back");
       }
     }
+    // An FPS cap or 4x: the next one or two frames' upscales are recorded, but not committed, when this frame is presented. After
+    // frame 100 one present has no upscale at all, and the pairs must find each other again.
+    s.reset = NO; memset(bm.contents, 0, N * N * 4); fill(s.motionTexture, bm);
+    for (unsigned ahead = 0; ahead <= 2; ahead++) {
+      id<MTL4CommandBuffer> cbs[4] = {nil}; unsigned n = 0, made = 0, late = 0;
+      for (int i = 0; i < 160; i++) {
+        @autoreleasepool {
+          for (; n <= ahead; n++) {
+            cbs[n] = [dev newCommandBuffer]; [cbs[n] beginCommandBufferWithAllocator:[dev newCommandAllocator]];
+            d3dm_fgw_upscale(s, cbs[n]); [cbs[n] endCommandBuffer];
+          }
+          [q4 commit:&cbs[0] count:1]; d3dm_fgw_commit(q4, &cbs[0], 1);
+          for (int p = 0; p < (i == 100 ? 2 : 1); p++) {
+            f++; ready.signaledValue = f;
+            struct d3dm_fgw_out o;
+            if (d3dm_fgw_frame(d3dm_fgw_take(), s.colorTexture, ready, f, img, f, 2, &o)) {
+              if (o.gens) { [o.gen_ev waitUntilSignaledValue:o.gen_val[o.gens - 1] timeoutMS:3000]; o.gen_free.signaledValue = o.gen_free_val[o.gens - 1]; }
+              [o.real_ev waitUntilSignaledValue:o.real_val timeoutMS:3000]; o.real_free.signaledValue = o.real_free_val;
+            } else img.signaledValue = f;
+            if (i > 5 && i < 100) made += o.gens == 2;
+            if (i >= 120) late += o.gens == 2;
+          }
+          [q4 signalEvent:gone value:f]; [gone waitUntilSignaledValue:f timeoutMS:3000];
+          [cbs[0] release]; for (unsigned k = 1; k < n; k++) cbs[k - 1] = cbs[k]; n--;
+        }
+      }
+      for (unsigned k = 0; k < n; k++) { [q4 commit:&cbs[k] count:1]; d3dm_fgw_commit(q4, &cbs[k], 1); }
+      fprintf(stderr, "game %u ahead: %u of 94 frames, after a present without an upscale %u of 40\n", ahead, made, late);
+      OK(made == 94 && late == 40, "pairs lost");
+      d3dm_fgw_set_active(false); d3dm_fgw_set_active(true);
+    }
     fprintf(stderr, "fgwarp_test: %d failed\n", fails);
     return fails != 0;
   }
