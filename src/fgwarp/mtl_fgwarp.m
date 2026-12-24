@@ -338,6 +338,8 @@ mtl_fgwarp_encode(struct mtl_fgwarp *warp, void *cmd_buf, unsigned run,
          .st = p->hud_in_color ? MTL_FGWARP_ST : 0.0f,
          .t2 = p->hud_in_color ? MTL_FGWARP_T2 : 0.0f,
          .hreset = !warp->hist_ok,
+         .t = p->time,
+         .same = p->same_pair,
       };
       /* The history only follows pairs with the HUD in the colour. */
       warp->hist_ok = p->hud_in_color;
@@ -362,6 +364,7 @@ mtl_fgwarp_encode(struct mtl_fgwarp *warp, void *cmd_buf, unsigned run,
       [enc setComputePipelineState:warp->pso[K_CLEAR]];
       [enc dispatchThreads:lo threadsPerThreadgroup:g16];
 
+      /* dil is the same for every frame of a pair. */
       fgwarp_buf(warp, warp->dil, 0);
       fgwarp_buf(warp, warp->key, 2);
       fgwarp_buf(warp, warp->ip, 4);
@@ -369,7 +372,8 @@ mtl_fgwarp_encode(struct mtl_fgwarp *warp, void *cmd_buf, unsigned run,
       fgwarp_tex(warp, p->depth, 1);
       [enc setComputePipelineState:cd ? warp->pso_cd[K_DILATE]
                                       : warp->pso[K_DILATE]];
-      [enc dispatchThreads:lo threadsPerThreadgroup:g16];
+      if (!p->same_pair)
+         [enc dispatchThreads:lo threadsPerThreadgroup:g16];
 
       for (unsigned k = K_SPLAT; k <= K_FILL; k++) {
          fgwarp_barrier(enc);
@@ -403,7 +407,7 @@ mtl_fgwarp_encode(struct mtl_fgwarp *warp, void *cmd_buf, unsigned run,
       fgwarp_tex(warp, p->output, 4);
       [enc setComputePipelineState:warp->pso[K_FXMIX]];
       [enc dispatchThreads:hi threadsPerThreadgroup:g16];
-      if (wp.t2 > 0.0f) {
+      if (wp.t2 > 0.0f && !p->same_pair) {
          /* The next pair's mask, after wfxmix has read this one's. */
          fgwarp_barrier(enc);
          [warp->table setTexture:warp->bc.gpuResourceID atIndex:0];

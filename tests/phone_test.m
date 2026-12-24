@@ -75,7 +75,7 @@ static BOOL code(NSString *r, int c) { return [r hasSuffix:[NSString stringWithF
   segWarpFactor.selectedSegment = 1; [popFpsCap selectItemAtIndex:2]; [self onChanged:popFpsCap]; [self loadWhy]; OK(rowFgWhy.hidden);
   [popFpsCap selectItemAtIndex:0]; [self onChanged:popFpsCap];
   [@"shown=3 real=39 hz=120\n" writeToFile:fgt atomically:YES encoding:NSUTF8StringEncoding error:nil]; [self loadWhy]; OK(rowFgWhy.hidden);
-  [@"fg=ok\napi=dx12\n" writeToFile:stt atomically:YES encoding:NSUTF8StringEncoding error:nil]; [self loadWhy]; OK([lbFgWhy.stringValue containsString:@"DX12"]);
+  [@"fg=noupscale\napi=dx12\n" writeToFile:stt atomically:YES encoding:NSUTF8StringEncoding error:nil]; [self loadWhy]; OK([lbFgWhy.stringValue containsString:@"DLSS"]);
   [NSFileManager.defaultManager removeItemAtPath:stt error:nil];
   [@"shown=2 real=63 hz=120\n" writeToFile:fgt atomically:YES encoding:NSUTF8StringEncoding error:nil]; [self loadWhy];
   post(@"{\"k\":\"fg\",\"v\":2,\"t\":\"MAKO (not installed)\"}"); OK([[self get:@"fg_engine"] isEqual:@"warp"]);

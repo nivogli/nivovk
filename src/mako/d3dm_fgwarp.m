@@ -1,5 +1,5 @@
 /*
- * NivoFG 2x on D3DMetal (panel fg_engine=warp)
+ * NivoFG 2x, 3x and 4x on D3DMetal (panel fg_engine=warp)
  * Copyright 2026 Sercan Firat, Nivogli · SPDX-License-Identifier: Apache-2.0
  *
  * At the game's Metal 4 MetalFX upscale, depth and motion are copied into a
@@ -11,9 +11,13 @@
  * KosmicKrisp) runs on our own Metal 4 queue between the last two real frames,
  * with the HUD kept by the still-pixel test (D3DMetal gives no HUD-free image).
  *
- * Events, all monotonic in our own frame number (one per frame that goes
- * through here): copy_ev (real[] filled), wdone (warp done), pfree_real and
- * pfree_out (the presenter has read real[] / out).
+ * For 3x and 4x the warp runs again for other moments of the same pair, each
+ * run into an image of its own and after the one before: they share its work
+ * memory.
+ *
+ * Events: copy_ev (real[] filled) and pfree_real (the presenter has read it)
+ * count our own frames, one per frame that goes through here; wdone (warp done)
+ * and pfree_out (the presenter has read its image) count warp runs.
  */
 
 #import <Metal/Metal.h>
@@ -31,7 +35,7 @@
 
 #define FGW_RING 6
 #define FGW_FIFO 8
-#define FGW_RUNS 3
+#define FGW_RUNS (3 * D3DM_FGW_MAX_GEN)
 
 enum { E_FREE, E_WRITTEN, E_TAKEN, E_HELD };
 
@@ -69,10 +73,11 @@ static struct {
    id<MTL4CommandAllocator> al[FGW_RUNS];
    id<MTL4CommandBuffer> cmd[FGW_RUNS];
    uint64_t run_val[FGW_RUNS];
-   id<MTLTexture> real[2], out;
+   id<MTLTexture> real[2], out[D3DM_FGW_MAX_GEN];
+   uint64_t out_val[D3DM_FGW_MAX_GEN]; /* the last run that wrote it */
    uint32_t W, H;
    MTLPixelFormat fmt;
-   uint64_t frame, wdone_val, last_gen;
+   uint64_t frame, wdone_val; /* wdone_val: the last run */
    int prev_e;
    bool have_prev;
    bool logged_size;
@@ -390,12 +395,13 @@ static bool fgw_worker_init(void)
       return false;
    }
    [G.q4 addResidencySet:G.rs];
-   fprintf(stderr, "[nivovk-fgwarp] NivoFG 2x ready (Metal 4 upscale depth and motion, HUD by still pixels)\n");
+   fprintf(stderr, "[nivovk-fgwarp] NivoFG ready (Metal 4 upscale depth and motion, HUD by still pixels)\n");
    return true;
 }
 
 bool d3dm_fgw_frame(int e, id<MTLTexture> src, id<MTLSharedEvent> kk_ev, uint64_t kk_val,
-                    id<MTLSharedEvent> img_ev, uint64_t img_val, struct d3dm_fgw_out *o)
+                    id<MTLSharedEvent> img_ev, uint64_t img_val, unsigned want_gens,
+                    struct d3dm_fgw_out *o)
 {
    memset(o, 0, sizeof(*o));
    pthread_mutex_lock(&G.mu);
@@ -432,11 +438,19 @@ bool d3dm_fgw_frame(int e, id<MTLTexture> src, id<MTLSharedEvent> kk_ev, uint64_
       /* Nothing of ours in flight may still use the old images. */
       fgw_wait(G.wdone, G.wdone_val, 1000);
       fgw_wait(G.pfree_real, G.frame, 1000);
-      fgw_wait(G.pfree_out, G.last_gen, 1000);
+      fgw_wait(G.pfree_out, G.wdone_val, 1000);
       const MTLTextureUsage u = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
       ok = fgw_texture_locked(&G.real[0], src.pixelFormat, W, H, u) &&
            fgw_texture_locked(&G.real[1], src.pixelFormat, W, H, u) &&
-           fgw_texture_locked(&G.out, src.pixelFormat, W, H, u);
+           fgw_texture_locked(&G.out[0], src.pixelFormat, W, H, u);
+      /* The others only when they are wanted: 3x and 4x. */
+      for (unsigned g = 1; g < D3DM_FGW_MAX_GEN; g++) {
+         if (G.out[g]) {
+            [G.rs removeAllocation:G.out[g]];
+            [G.out[g] release];
+            G.out[g] = nil;
+         }
+      }
       if (!ok)
          fprintf(stderr, "[nivovk-fgwarp] out of memory for %ux%u images\n", W, H);
       G.W = ok ? W : 0;
@@ -451,6 +465,11 @@ bool d3dm_fgw_frame(int e, id<MTLTexture> src, id<MTLSharedEvent> kk_ev, uint64_
       pthread_mutex_unlock(&G.mu);
       return false;
    }
+   unsigned gens = 1;
+   while (gens < want_gens && gens < D3DM_FGW_MAX_GEN &&
+          fgw_texture_locked(&G.out[gens], src.pixelFormat, W, H,
+                             MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget))
+      gens++;
    pthread_mutex_unlock(&G.mu);
 
    struct fgw_entry *f = &G.e[e];
@@ -498,7 +517,7 @@ bool d3dm_fgw_frame(int e, id<MTLTexture> src, id<MTLSharedEvent> kk_ev, uint64_
          .depth = (__bridge mtl_texture *)f->dep,
          .prev_depth = (__bridge mtl_texture *)pf->dep,
          .motion = (__bridge mtl_texture *)f->mot,
-         .output = (__bridge mtl_texture *)G.out,
+         .output = (__bridge mtl_texture *)G.out[0],
          .content_width = f->rw,
          .content_height = f->rh,
          .motion_scale_x = f->mvx,
@@ -506,6 +525,7 @@ bool d3dm_fgw_frame(int e, id<MTLTexture> src, id<MTLSharedEvent> kk_ev, uint64_
          .depth_reversed = f->rev,
          .engine = MTL_FG_ENGINE_WARP,
          .hud_in_color = true,
+         .time = 1.0f / (gens + 1),
       };
       enum mtl_fgwarp_check chk = mtl_fgwarp_check(G.warp, &p);
       if (chk == MTL_FGWARP_REALLOC) {
@@ -517,47 +537,57 @@ bool d3dm_fgw_frame(int e, id<MTLTexture> src, id<MTLSharedEvent> kk_ev, uint64_
             pthread_mutex_unlock(&G.mu);
          }
       }
-      const unsigned r = (unsigned)(frame % FGW_RUNS);
-      if (chk == MTL_FGWARP_READY && fgw_wait(G.wdone, G.run_val[r], 1000)) {
-         [G.al[r] reset];
-         [G.cmd[r] beginCommandBufferWithAllocator:G.al[r]];
-         mtl_fgwarp_encode(G.warp, (__bridge void *)G.cmd[r], r, &p);
-         [G.cmd[r] endCommandBuffer];
-         [G.q4 waitForEvent:G.copy_ev value:frame];
-         [G.q4 waitForEvent:G.dm_ready value:f->serial];
-         if (G.last_gen)
-            [G.q4 waitForEvent:G.pfree_out value:G.last_gen];
-         MTL4CommitOptions *opt = [[MTL4CommitOptions alloc] init];
-         [opt addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
-            if (fb.error) {
-               fprintf(stderr, "[nivovk-fgwarp] warp failed: %s\n", fb.error.localizedDescription.UTF8String);
-               return;
+      if (chk == MTL_FGWARP_READY) {
+         for (unsigned g = 0; g < gens; g++) {
+            const uint64_t val = G.wdone_val + 1;
+            const unsigned r = (unsigned)(val % FGW_RUNS);
+            if (!fgw_wait(G.wdone, G.run_val[r], 1000))
+               break;
+            p.output = (__bridge mtl_texture *)G.out[g];
+            p.time = (float)(g + 1) / (gens + 1);
+            p.same_pair = g > 0;
+            [G.al[r] reset];
+            [G.cmd[r] beginCommandBufferWithAllocator:G.al[r]];
+            mtl_fgwarp_encode(G.warp, (__bridge void *)G.cmd[r], r, &p);
+            [G.cmd[r] endCommandBuffer];
+            if (g == 0) {
+               [G.q4 waitForEvent:G.copy_ev value:frame];
+               [G.q4 waitForEvent:G.dm_ready value:f->serial];
+            } else {
+               [G.q4 waitForEvent:G.wdone value:G.wdone_val];
             }
-            atomic_fetch_add(&G.gpu_ns, (uint64_t)((fb.GPUEndTime - fb.GPUStartTime) * 1e9));
-            atomic_fetch_add(&G.gpu_n, 1);
-         }];
-         id<MTL4CommandBuffer> cbs[1] = { G.cmd[r] };
-         [G.q4 commit:cbs count:1 options:opt];
-         [opt release];
-         [G.q4 signalEvent:G.wdone value:frame];
-         G.wdone_val = frame;
-         G.run_val[r] = frame;
-         G.last_gen = frame;
-         o->gen = G.out;
+            if (G.out_val[g])
+               [G.q4 waitForEvent:G.pfree_out value:G.out_val[g]];
+            MTL4CommitOptions *opt = [[MTL4CommitOptions alloc] init];
+            [opt addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+               if (fb.error) {
+                  fprintf(stderr, "[nivovk-fgwarp] warp failed: %s\n", fb.error.localizedDescription.UTF8String);
+                  return;
+               }
+               atomic_fetch_add(&G.gpu_ns, (uint64_t)((fb.GPUEndTime - fb.GPUStartTime) * 1e9));
+               atomic_fetch_add(&G.gpu_n, 1);
+            }];
+            id<MTL4CommandBuffer> cbs[1] = { G.cmd[r] };
+            [G.q4 commit:cbs count:1 options:opt];
+            [opt release];
+            [G.q4 signalEvent:G.wdone value:val];
+            G.wdone_val = G.run_val[r] = G.out_val[g] = val;
+            o->gen[g] = G.out[g];
+            o->gen_val[g] = o->gen_free_val[g] = val;
+            o->gens = g + 1;
+         }
          o->gen_ev = G.wdone;
-         o->gen_val = frame;
          o->gen_free = G.pfree_out;
-         o->gen_free_val = frame;
-      } else {
-         why = R_SKIP;
       }
+      if (!o->gens)
+         why = R_SKIP;
    }
 
    pthread_mutex_lock(&G.mu);
    if (why == R_GEN) {
-      G.e[G.prev_e].free_after = frame;
-      f->free_after = frame;
-      G.n_gen++;
+      G.e[G.prev_e].free_after = G.wdone_val;
+      f->free_after = G.wdone_val;
+      G.n_gen += o->gens;
    }
    G.n_first += why == R_FIRST;
    G.n_reset += why == R_RESET;

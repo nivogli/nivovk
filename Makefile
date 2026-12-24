@@ -9,7 +9,7 @@ PHONE_LIBS = -framework Network -framework Security -framework CoreImage
 
 BUILD_DIR = build
 
-.PHONY: all clean install ui-test known-test home-test drivers-test phone-test
+.PHONY: all clean install fgwarp-test ui-test known-test home-test drivers-test phone-test
 
 all: $(BUILD_DIR)/nivovk $(BUILD_DIR)/nivovk-panel $(BUILD_DIR)/libnivovk_d3dm_mako.dylib $(BUILD_DIR)/libnivovk_winemac.dylib $(BUILD_DIR)/libnivovk_winemetal.dylib $(BUILD_DIR)/libnivovk_loopback.dylib $(BUILD_DIR)/libnivovk_fsr4.dylib
 
@@ -88,6 +88,12 @@ known-test: | $(BUILD_DIR)
 drivers-test: | $(BUILD_DIR)
 	$(CC) -fobjc-arc -O1 -Wno-unused-function -mmacosx-version-min=15.0 $(LDFLAGS) -o $(BUILD_DIR)/drivers_test tests/drivers_test.m
 	$(BUILD_DIR)/drivers_test $(GET)
+
+# NivoFG 2x to 4x for D3DMetal games on a moving square, without a game: make fgwarp-test
+fgwarp-test: | $(BUILD_DIR)
+	$(CC) -fno-objc-arc -O2 -Wall -Werror -mmacosx-version-min=26.0 -Isrc/mako -framework Foundation -framework Metal -framework MetalFX \
+		-o $(BUILD_DIR)/fgwarp_test tests/fgwarp_test.m src/mako/d3dm_fgwarp.m src/fgwarp/mtl_fgwarp.m
+	$(BUILD_DIR)/fgwarp_test
 
 # The panel on a phone, in a folder of its own and on the loopback address: make phone-test [OUT=<folder for pictures>]
 phone-test: | $(BUILD_DIR)

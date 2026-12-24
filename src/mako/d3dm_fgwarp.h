@@ -20,19 +20,23 @@ void d3dm_fgw_commit(id queue, id const *cbs, NSUInteger n); /* after a Metal 4 
 int d3dm_fgw_take(void);                        /* at a present: its upscale, or -1 */
 
 /* The presenter's worker. */
+#define D3DM_FGW_MAX_GEN 3
 struct d3dm_fgw_out {
-   id<MTLTexture> gen;  /* nil: present the real frame only */
+   unsigned gens;       /* frames to show before the real one, 0: only that */
+   id<MTLTexture> gen[D3DM_FGW_MAX_GEN];
    id<MTLTexture> real;
    id<MTLSharedEvent> gen_ev, real_ev;   /* wait for gen_val, real_val */
-   uint64_t gen_val, real_val;
+   uint64_t gen_val[D3DM_FGW_MAX_GEN], real_val;
    id<MTLSharedEvent> gen_free, real_free; /* signal once read */
-   uint64_t gen_free_val, real_free_val;
+   uint64_t gen_free_val[D3DM_FGW_MAX_GEN], real_free_val;
 };
 /* For entry (d3dm_fgw_take's result) and the presented image src, ready at
  * kk_ev >= kk_val: copies src, signals img_ev = img_val once src was read, and
- * says what to present. false: nothing was done, present src as usual. */
+ * says what to present: want_gens generated frames if there is memory for
+ * them. false: nothing was done, present src as usual. */
 bool d3dm_fgw_frame(int entry, id<MTLTexture> src, id<MTLSharedEvent> kk_ev, uint64_t kk_val,
-                    id<MTLSharedEvent> img_ev, uint64_t img_val, struct d3dm_fgw_out *o);
+                    id<MTLSharedEvent> img_ev, uint64_t img_val, unsigned want_gens,
+                    struct d3dm_fgw_out *o);
 void d3dm_fgw_drop(int entry);
 
 #endif

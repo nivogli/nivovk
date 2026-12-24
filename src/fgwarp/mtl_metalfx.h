@@ -66,6 +66,12 @@ struct mtl_metalfx_interp_params {
    /* The colour has the HUD on it (no HUD pass): the warp keeps still pixels
     * where they are. */
    bool hud_in_color;
+   /* The moment the warp draws: 0 prev_color, 1 color. The presenter sets it. */
+   float time;
+   /* Another frame of the pair the last run made one of (the warp only): the
+    * depth and motion it prepared are used again and the HUD history, which
+    * follows pairs, stays as it is. */
+   bool same_pair;
    /* MetalFX keeps the HUD still itself, from ui: color with the HUD on it. The
     * presenter sets ui, which is NULL otherwise. */
    bool ui_composited;

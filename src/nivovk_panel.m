@@ -445,7 +445,7 @@ static const int kFpsCaps[7] = {0, 30, 40, 45, 60, 90, 120};
   if (stat(path.fileSystemRepresentation, &st) == 0 && time(NULL) - st.st_mtimespec.tv_sec <= 6)
     txt = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
   NSArray *lines = [txt componentsSeparatedByString:@"\n"];
-  // fg.txt is the Vulkan driver's: how many frames NivoFG shows for each real one, and why (mtl_mako_fg.m)
+  // fg.txt: how many frames NivoFG shows for each real one, and why (warp_report in the driver's and our mtl_mako_fg.m)
   NSInteger factor = segWarpFactor.selectedSegment + 2;
   int shown = 0, real = 0, hz = 0;
   NSString *fgPath = [ctrlPath.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"fg.txt"];
@@ -454,7 +454,6 @@ static const int kFpsCaps[7] = {0, 30, 40, 45, 60, 90, 120};
   NSString *fg = @"", *ane = @"";
   if (popFg.indexOfSelectedItem == 3) {
     if ([lines containsObject:@"fg=noupscale"]) fg = [@"Not running: " stringByAppendingString:nuiFgWhyText(@"noupscale")];
-    else if (factor > 2 && [lines containsObject:@"fg=ok"]) fg = @"Running at 2×: DX11 and DX12 games don't have 3× and 4× yet.";
     else if (shown >= 2 && shown < factor && hz > 0) {
       // The highest cap that leaves room on the screen for this many frames
       int cap = 0;
@@ -917,7 +916,7 @@ static BOOL nivoWineRuns(void) {
                           : makoOld ? @"Update MAKO FG in the NivoVK Launcher: Settings, Add-ons."
                                     : @"Download MAKO FG in the NivoVK Launcher: Settings, Add-ons.";
   segWarpFactor = [self segments:@[@"2×", @"3×", @"4×"]];
-  segWarpFactor.toolTip = @"Frames shown for each real one. On a 120 Hz screen 3× needs 40 real FPS or less and 4× needs 30 or less; above that it runs 2×. DX11 and DX12 games run 2×.";
+  segWarpFactor.toolTip = @"Frames shown for each real one. On a 120 Hz screen 3× needs 40 real FPS or less and 4× needs 30 or less; above that it runs 2×.";
   rowWarp = [self row:@"Frames" control:segWarpFactor];
   segMakoFactor = [self segments:@[@"2×", @"4×"]];
   segMakoFlow = [self segments:@[@"50%", @"80%", @"100%"]];

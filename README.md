@@ -14,7 +14,7 @@
 | **DirectX 12** | Apple's D3DMetal 4, or vkd3d-proton on KosmicKrisp | `D3DMetal 4 (DX12)` or `Vulkan / DX 11 & 12` |
 | **DirectX 11** | DXMT, or Apple's D3DMetal 4 | `Vulkan / DX 11 & 12` or `D3DMetal 4 (DX12)` |
 
-On top of these come upscaling (**MetalFX** or **FSR 4**), frame generation (**NivoFG 2×**, **MetalFX 2×** or **MAKO FG**), **Open NivoANE v1.0** and a cap on real FPS. The [compatibility matrix](#feature-compatibility-matrix) shows what works with which. Windows itself comes from **Mach9 Wine**, with **FEX** or Apple's **CrossArchitecture** for the processor. D3DMetal 4 and CrossArchitecture (both from Apple's **Game Porting Toolkit 4**), FSR 4 and MAKO FG are optional 1-click downloads.
+On top of these come upscaling (**MetalFX** or **FSR 4**), frame generation (**NivoFG 2×/3×/4×**, **MetalFX 2×** or **MAKO FG**), **Open NivoANE v1.0** and a cap on real FPS. The [compatibility matrix](#feature-compatibility-matrix) shows what works with which. Windows itself comes from **Mach9 Wine**, with **FEX** or Apple's **CrossArchitecture** for the processor. D3DMetal 4 and CrossArchitecture (both from Apple's **Game Porting Toolkit 4**), FSR 4 and MAKO FG are optional 1-click downloads.
 
 > **Status: `v0.5.1`**
 > **What’s new in `v0.5.1`:**
@@ -182,7 +182,7 @@ Native macOS app that follows your light or dark appearance, plus a CLI (`nivovk
 
 Small floating window that stays above the game, shows which game it controls, and hides options that don't apply. Double-click a slider to reset it.
 - **Upscaler:** `MetalFX` | `FSR 4`, with a choice of four FSR 4 models
-- **Frame gen:** `Off` | `MetalFX 2×` | **`MAKO`** | **`NivoFG`** with `Frames` `2×`/`3×`/`4×` *(3× and 4× for Vulkan games: on a 120 Hz screen 3× needs 40 real FPS or less and 4× needs 30 or less, otherwise it runs 2×)* *(NivoVK's own; Vulkan games, and DX12 games on D3DMetal 4 with DLSS on)* *(MAKO with `Frames` `2×`/`4×`, `Resolution` `Full`/`Half`, `Motion detail` `50%`/`80%`/`100%` and `Mode` `Quality`/`Balanced`/`Performance`/`Extra Performance`; default `2× · 100% · Quality`)*
+- **Frame gen:** `Off` | `MetalFX 2×` | **`MAKO`** | **`NivoFG`** with `Frames` `2×`/`3×`/`4×` *(on a 120 Hz screen 3× needs 40 real FPS or less and 4× needs 30 or less, otherwise it runs 2×)* *(NivoVK's own; Vulkan games, and DX12 games on D3DMetal 4 with DLSS on)* *(MAKO with `Frames` `2×`/`4×`, `Resolution` `Full`/`Half`, `Motion detail` `50%`/`80%`/`100%` and `Mode` `Quality`/`Balanced`/`Performance`/`Extra Performance`; default `2× · 100% · Quality`)*
 - **Real FPS cap:** `Off` | `30` | `40` | `45` | `60` | `90` | `120` — caps *real* rendered frames per second before frame generation (so `60` with 2× frame gen locks cleanly to 120 displayed FPS on a 120 Hz ProMotion screen)
 - **Open NivoANE v1.0:** on/off + `Strength`, `Tone`, `Shading` (GI and AO), `Highlights` (specular). It runs **100% on the idle Apple Neural Engine** at near-zero GPU cost ([read how it works & how to build on it →](docs/OPEN_NIVOANE_ARCHITECTURE.md))
 - **Picture:** `Saturation`, `Contrast`, `Detail`
@@ -201,7 +201,7 @@ Small floating window that stays above the game, shows which game it controls, a
 | **MetalFX Upscaling** | Yes | Yes | Yes | No | No | **DLSS upscaling ON + in-game DLSS ON** | Built-in |
 | **FSR 4 (5.1.3, 4 models)** | Yes | Yes | Yes | No | No | **DLSS upscaling ON + in-game DLSS ON** | FSR 4 |
 | **MetalFX 2× (Frame Interp)** | Yes | Yes | No *(use NivoFG or MAKO)* | No | No | **DLSS upscaling ON + in-game DLSS ON** | Built-in |
-| **NivoFG 2×** | Yes | Yes | Yes *(needs Launcher MAKO toggle ON)* | No | No | **DLSS upscaling ON + in-game DLSS ON** | Built-in *(GPTK 4 for D3DMetal)* |
+| **NivoFG (2× / 3× / 4×)** | Yes | Yes | Yes *(needs Launcher MAKO toggle ON)* | No | No | **DLSS upscaling ON + in-game DLSS ON** | Built-in *(GPTK 4 for D3DMetal)* |
 
 - **No DLSS in the game?** **Open NivoANE**, **MAKO FG**, and **Real FPS Cap** still work.
 - **`Legacy (WineD3D)`** or **`Fallback (Stock Vulkan)`** disables NivoVK's live panel controls.

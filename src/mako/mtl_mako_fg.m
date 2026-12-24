@@ -277,6 +277,12 @@ struct mtl_mako_session {
    long ctrl_mtime_nsec;
    uint64_t ctrl_last_poll_ns;
    double dt_ema_s;
+   /* NivoFG's frames for each real one: at most warp_factor (the panel's 2x to
+    * 4x), as many as fit on the screen (warp_n). */
+   int warp_factor, warp_n, warp_want, warp_agree;
+   uint64_t warp_report_ns;
+   uint64_t show_seq;
+   unsigned show_index, show_n;
 
    /* Stream & async open state (guarded by conn_mu). */
    pthread_mutex_t conn_mu;
@@ -661,6 +667,71 @@ mako_stream_ready_or_start_open(struct mtl_mako_session *s)
    return false;
 }
 
+/* Frames to show for this real one. More than the screen can show would only
+ * hold the game back, so 3x and 4x fall back as its frame rate rises. Changes
+ * after WARP_AGREE frames that agree. */
+#define WARP_AGREE 10
+static int
+warp_frames(struct mtl_mako_session *s, double hz_dt_s)
+{
+   if (s->warp_factor <= 2 || hz_dt_s <= 0.0 || s->dt_ema_s <= 0.0)
+      return s->warp_n = 2;
+   const int fit = (int)(s->dt_ema_s / hz_dt_s * 1.03);
+   const int want = fit < 2 ? 2 : fit > s->warp_factor ? s->warp_factor : fit;
+   s->warp_agree = want == s->warp_want ? s->warp_agree + 1 : 0;
+   s->warp_want = want;
+   if (s->warp_n < 2 || s->warp_n > s->warp_factor)
+      s->warp_n = 2;
+   if (want != s->warp_n && s->warp_agree >= WARP_AGREE) {
+      fprintf(stderr, "[nivovk-fgwarp] %dx at %.1f real FPS\n", want,
+              1.0 / s->dt_ema_s);
+      s->warp_n = want;
+   }
+   return s->warp_n;
+}
+
+/* Tells NivoVK's panel how many frames are shown for each real one: fg.txt next
+ * to the control file, every 2 s. */
+static void
+warp_report(struct mtl_mako_session *s, int shown, double hz_dt_s)
+{
+   const uint64_t now = mako_now_ns();
+   const char *slash = strrchr(s->ctrl_path, '/');
+   if (!slash || hz_dt_s <= 0.0 || s->dt_ema_s <= 0.0 ||
+       now - s->warp_report_ns < 2000000000ull)
+      return;
+   s->warp_report_ns = now;
+
+   char path[600], tmp[640];
+   snprintf(path, sizeof(path), "%.*s/fg.txt", (int)(slash - s->ctrl_path),
+            s->ctrl_path);
+   snprintf(tmp, sizeof(tmp), "%s.%d", path, (int)getpid());
+   FILE *fp = fopen(tmp, "w");
+   if (!fp)
+      return;
+   const bool ok = fprintf(fp, "shown=%d real=%.0f hz=%.0f\n", shown,
+                           1.0 / s->dt_ema_s, 1.0 / hz_dt_s) > 0;
+   if (fclose(fp) != 0 || !ok || rename(tmp, path) != 0)
+      unlink(tmp);
+}
+
+/* MESA_KK_FG_PACE_LOG: when each frame was shown, 0 if never. */
+static void
+fg_pace_record(uint64_t seq, unsigned index, unsigned n, double shown_s)
+{
+   static FILE *log;
+   static dispatch_once_t once;
+   dispatch_once(&once, ^{
+      const char *path = getenv("MESA_KK_FG_PACE_LOG");
+      log = path ? fopen(path, "w") : NULL;
+      if (log)
+         fprintf(log, "seq,index,n,shown_s\n");
+   });
+   if (log)
+      fprintf(log, "%llu,%u,%u,%.6f\n", (unsigned long long)seq, index, n,
+              shown_s);
+}
+
 /* Major 2: always present via fullscreen-triangle render pass (safe for
  * framebufferOnly=YES drawables, handles drawable scaling, forces opaque alpha). */
 static void
@@ -734,6 +805,17 @@ mako_present_one(struct mtl_mako_session *s,
    if (cb)
       cb(cb_ctx, (__bridge void *)drawable);
 
+   static int pace_log = -1;
+   if (pace_log < 0)
+      pace_log = getenv("MESA_KK_FG_PACE_LOG") != NULL;
+   if (pace_log) {
+      const uint64_t seq = s->show_seq;
+      const unsigned index = s->show_index, n = s->show_n;
+      [drawable addPresentedHandler:^(id<MTLDrawable> d) {
+         fg_pace_record(seq, index, n, d.presentedTime);
+      }];
+   }
+
    if (min_dur_s > 0.0)
       [cmd presentDrawable:drawable afterMinimumDuration:min_dur_s];
    else
@@ -798,6 +880,7 @@ mako_poll_ctrl(struct mtl_mako_session *s)
    bool fg_on = true;
    bool eng_mako = true;
    bool eng_warp = false;
+   int new_warp_factor = 2;
    int new_factor = s->factor;
    int new_period = s->period;
    float new_flow = s->flow;
@@ -829,6 +912,10 @@ mako_poll_ctrl(struct mtl_mako_session *s)
          int f = atoi(v);
          if (f == 2 || f == 4)
             new_factor = f;
+      } else if (strcmp(k, "warp_factor") == 0) {
+         int f = atoi(v);
+         if (f >= 2 && f <= 4)
+            new_warp_factor = f;
       } else if (strcmp(k, "mako_period") == 0) {
          int p = atoi(v);
          if (p >= 1 && p <= 4)
@@ -856,6 +943,7 @@ mako_poll_ctrl(struct mtl_mako_session *s)
    if ((fg_on && eng_warp) != s->warp_active)
       fprintf(stderr, "[kk-mako-fg] ctrl.txt: NivoFG %s\n", (fg_on && eng_warp) ? "on" : "off");
    s->warp_active = fg_on && eng_warp;
+   s->warp_factor = new_warp_factor;
    s->factor = new_factor;
    s->period = new_period;
    s->flow = new_flow;
@@ -892,14 +980,17 @@ mako_process_job(struct mtl_mako_session *s, struct mako_job *j)
 
       if (j->allow_fg && s->warp_active && !j->keep_drawable) {
          struct d3dm_fgw_out o;
+         const int n = warp_frames(s, j->hz_dt_s);
          if (d3dm_fgw_frame(j->fgw_slot - 1, j->src_tex, s->kk_done_event, j->copy_ready_val,
-                            s->img_done_event, img_sig_val, &o)) {
+                            s->img_done_event, img_sig_val, (unsigned)(n - 1), &o)) {
             pthread_mutex_lock(&s->mu);
             if (s->img_pending[img] > 0)
                s->img_pending[img]--;
             pthread_mutex_unlock(&s->mu);
             double hold = j->real_min_dur_s;
-            if (o.gen) {
+            s->show_seq++;
+            s->show_n = o.gens + 1;
+            if (o.gens) {
                const double hz_dt = (j->hz_dt_s > 0.002) ? j->hz_dt_s : (1.0 / 60.0);
                hold = hz_dt * 0.80;
                if (s->dt_ema_s > 0.0) {
@@ -907,10 +998,21 @@ mako_process_job(struct mtl_mako_session *s, struct mako_job *j)
                   if (hold < 0.003) hold = 0.003;
                   if (hold > 0.04) hold = 0.04;
                }
-               s->stat_gen++;
-               mako_present_one(s, j->layer, o.gen, o.gen_ev, o.gen_val,
-                                o.gen_free, o.gen_free_val, 0.0, j->on_gen_drawable, j->cb_ctx);
+               /* From 3x on nearly every refresh shows a new frame: less than one
+                * refresh between two of them would put both into the same one. */
+               if (o.gens > 1)
+                  hold = hz_dt * 0.95;
+               if (s->warp_factor > 2)
+                  warp_report(s, (int)o.gens + 1, j->hz_dt_s);
+               for (unsigned g = 0; g < o.gens; g++) {
+                  s->stat_gen++;
+                  s->show_index = g + 1;
+                  mako_present_one(s, j->layer, o.gen[g], o.gen_ev, o.gen_val[g],
+                                   o.gen_free, o.gen_free_val[g], o.gens > 1 ? hold : 0.0,
+                                   j->on_gen_drawable, j->cb_ctx);
+               }
             }
+            s->show_index = s->show_n;
             s->stat_real++;
             mako_present_one(s, j->layer, o.real, o.real_ev, o.real_val,
                              o.real_free, o.real_free_val, hold, j->on_real_drawable, j->cb_ctx);
