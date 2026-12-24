@@ -29,8 +29,9 @@ static void spinFor(double s) { [NSRunLoop.currentRunLoop runUntilDate:[NSDate d
     [popFg selectItemAtIndex:i]; [self onChanged:popFg];
     OK([[self get:@"fg"] isEqual:i ? @"on" : @"off"]);
     if (i) OK([[self get:@"fg_engine"] isEqual:eng[(NSUInteger)i]]);
-    OK(rowsMako.hidden == (i != 2));
+    OK(rowsMako.hidden == (i != 2) && rowWarp.hidden == (i != 3));
   }
+  for (NSInteger i = 2; i >= 0; i--) { segWarpFactor.selectedSegment = i; [self onChanged:segWarpFactor]; OK([self get:@"warp_factor"].intValue == i + 2); }
   for (NSInteger i = 0; i < 2; i++) { segMakoFactor.selectedSegment = i; [self onChanged:segMakoFactor]; OK([self get:@"mako_factor"].intValue == (i ? 4 : 2)); }
   NSArray *flow = @[@"0.50", @"0.80", @"1.00"];
   for (NSInteger i = 0; i < 3; i++) { segMakoFlow.selectedSegment = i; [self onChanged:segMakoFlow]; OK([[self get:@"mako_flow"] isEqual:flow[(NSUInteger)i]]); }

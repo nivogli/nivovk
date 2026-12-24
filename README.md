@@ -182,7 +182,7 @@ Native macOS app that follows your light or dark appearance, plus a CLI (`nivovk
 
 Small floating window that stays above the game, shows which game it controls, and hides options that don't apply. Double-click a slider to reset it.
 - **Upscaler:** `MetalFX` | `FSR 4`, with a choice of four FSR 4 models
-- **Frame gen:** `Off` | `MetalFX 2×` | **`MAKO`** | **`NivoFG 2×`** *(NivoVK's own; Vulkan games, and DX12 games on D3DMetal 4 with DLSS on)* *(MAKO with `Frames` `2×`/`4×`, `Resolution` `Full`/`Half`, `Motion detail` `50%`/`80%`/`100%` and `Mode` `Quality`/`Balanced`/`Performance`/`Extra Performance`; default `2× · 100% · Quality`)*
+- **Frame gen:** `Off` | `MetalFX 2×` | **`MAKO`** | **`NivoFG`** with `Frames` `2×`/`3×`/`4×` *(3× and 4× for Vulkan games: on a 120 Hz screen 3× needs 40 real FPS or less and 4× needs 30 or less, otherwise it runs 2×)* *(NivoVK's own; Vulkan games, and DX12 games on D3DMetal 4 with DLSS on)* *(MAKO with `Frames` `2×`/`4×`, `Resolution` `Full`/`Half`, `Motion detail` `50%`/`80%`/`100%` and `Mode` `Quality`/`Balanced`/`Performance`/`Extra Performance`; default `2× · 100% · Quality`)*
 - **Real FPS cap:** `Off` | `30` | `40` | `45` | `60` | `90` | `120` — caps *real* rendered frames per second before frame generation (so `60` with 2× frame gen locks cleanly to 120 displayed FPS on a 120 Hz ProMotion screen)
 - **Open NivoANE v1.0:** on/off + `Strength`, `Tone`, `Shading` (GI and AO), `Highlights` (specular). It runs **100% on the idle Apple Neural Engine** at near-zero GPU cost ([read how it works & how to build on it →](docs/OPEN_NIVOANE_ARCHITECTURE.md))
 - **Picture:** `Saturation`, `Contrast`, `Detail`

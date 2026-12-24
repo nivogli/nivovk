@@ -5,7 +5,7 @@
 // grows and shrinks with them. Controls:
 //   - Upscaler:         MetalFX | FSR 4 with a choice of model (unlocked after Get FSR 4… in the Launcher)
 //   - Frame Gen:        Off | MFX 2× | MAKO FG (MAKO FG by Eugenio Segala, optional download)
-//                       | NivoFG 2×, 3×, 4× (NivoVK's own, fg_engine=warp, warp_factor; drivers without it run MetalFX)
+//                       | NivoFG (NivoVK's own, fg_engine=warp, warp_factor=2, 3 or 4; drivers without it run MetalFX)
 //   - Open NivoANE v1.0: Off | On + Strength, Tone, GI/AO, Specular
 //   - Color & Clarity:  Saturation, Contrast, Detail (+ Reset)
 //   - LUT (.cube):      Picker + Open Folder + Strength
@@ -191,7 +191,7 @@
 
 @interface NivoPanelController : NSObject <NSApplicationDelegate, NSWindowDelegate> {
   NSPanel *win;
-  NSStackView *stack, *rowFsrModel, *rowsMako, *rowFpsCap, *rowsAne, *rowLutStr, *rowFgWhy, *rowAneWhy;
+  NSStackView *stack, *rowFsrModel, *rowsMako, *rowWarp, *rowFpsCap, *rowsAne, *rowLutStr, *rowFgWhy, *rowAneWhy;
   NSTextField *lbGame;
   NSImageView *ivGame;
   NSButton *btnReset, *btnResetAne;
@@ -208,7 +208,7 @@
   BOOL hasMako;  // MAKO FG by Eugenio Segala (optional macOS runtime in Application Support/NivoVK/mako-fg)
 
   NSButton *btnPin;
-  NSSegmentedControl *segUpscaler, *segMakoFactor, *segMakoFlow, *segMakoRes;
+  NSSegmentedControl *segUpscaler, *segWarpFactor, *segMakoFactor, *segMakoFlow, *segMakoRes;
   NSPopUpButton *popFsrModel, *popFg, *popMakoPeriod, *popFpsCap;
   NSSwitch *swAne;
   NSSlider *slStr, *slTone, *slGi, *slSpec;
@@ -371,12 +371,13 @@ static const int kFpsCaps[7] = {0, 30, 40, 45, 60, 90, 120};
   // Only Mach9 Stock KK swaps out NivoVK's KosmicKrisp; D3DMetal 4 / WineD3D only override DirectX,
   // so Vulkan games (and dual-API games running Vulkan) still use NivoVK KosmicKrisp live controls.
   BOOL kkActive = ![activeBackend isEqualToString:@"mach9_kk"];
-  for (NSControl *c in @[segUpscaler, popFsrModel, popFg, segMakoFactor, segMakoFlow, segMakoRes, popMakoPeriod, popFpsCap, swAne, popLut, slStr, slTone, slGi,
+  for (NSControl *c in @[segUpscaler, popFsrModel, popFg, segWarpFactor, segMakoFactor, segMakoFlow, segMakoRes, popMakoPeriod, popFpsCap, swAne, popLut, slStr, slTone, slGi,
                          slSpec, slSat, slCon, slDet, slLutStr, btnReset, btnResetAne]) c.enabled = kkActive;
   [segUpscaler setEnabled:kkActive && hasFsr4 forSegment:1];
 
   rowFsrModel.hidden = !(hasFsrModels && segUpscaler.selectedSegment == 1);
   rowsMako.hidden = !(popFg.indexOfSelectedItem == 2 && hasMako);
+  rowWarp.hidden = popFg.indexOfSelectedItem != 3;
   rowFpsCap.hidden = [activeApp hasPrefix:@"store-"];
   rowsAne.hidden = btnResetAne.hidden = (swAne.state != NSControlStateValueOn);
   if (!btnResetAne.hidden)
@@ -444,10 +445,26 @@ static const int kFpsCaps[7] = {0, 30, 40, 45, 60, 90, 120};
   if (stat(path.fileSystemRepresentation, &st) == 0 && time(NULL) - st.st_mtimespec.tv_sec <= 6)
     txt = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
   NSArray *lines = [txt componentsSeparatedByString:@"\n"];
+  // fg.txt is the Vulkan driver's: how many frames NivoFG shows for each real one, and why (mtl_mako_fg.m)
+  NSInteger factor = segWarpFactor.selectedSegment + 2;
+  int shown = 0, real = 0, hz = 0;
+  NSString *fgPath = [ctrlPath.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"fg.txt"];
+  if (stat(fgPath.fileSystemRepresentation, &st) == 0 && time(NULL) - st.st_mtimespec.tv_sec <= 6)
+    sscanf([NSString stringWithContentsOfFile:fgPath encoding:NSUTF8StringEncoding error:nil].UTF8String ?: "", "shown=%d real=%d hz=%d", &shown, &real, &hz);
   NSString *fg = @"", *ane = @"";
-  if (popFg.indexOfSelectedItem >= 3 && [lines containsObject:@"fg=noupscale"]) {
-    NSString *w = nuiFgWhyText(@"noupscale");
-    if (w) fg = [@"Not running: " stringByAppendingString:w];
+  if (popFg.indexOfSelectedItem == 3) {
+    if ([lines containsObject:@"fg=noupscale"]) fg = [@"Not running: " stringByAppendingString:nuiFgWhyText(@"noupscale")];
+    else if (factor > 2 && [lines containsObject:@"fg=ok"]) fg = @"Running at 2×: DX11 and DX12 games don't have 3× and 4× yet.";
+    else if (shown >= 2 && shown < factor && hz > 0) {
+      // The highest cap that leaves room on the screen for this many frames
+      int cap = 0;
+      for (NSInteger i = 1; i < 7; i++) if (kFpsCaps[i] * factor <= hz * 1.03) cap = MAX(cap, kFpsCaps[i]);
+      NSInteger fi = popFpsCap.indexOfSelectedItem;
+      BOOL capped = fi > 0 && kFpsCaps[fi] <= cap;
+      fg = [NSString stringWithFormat:@"Running at %d×: %d real FPS leave no room for %ld× on a %d Hz screen.", shown, real, (long)factor, hz];
+      if (capped) fg = @"";   // the cap is about to take effect
+      else if (cap) fg = [fg stringByAppendingFormat:@" Set Real FPS cap to %d for %ld×.", cap, (long)factor];
+    }
   }
   if (swAne.state == NSControlStateValueOn) {
     NSString *w = [lines containsObject:@"nr=metal3"] ? nuiAneWhyText(@"metal3")
@@ -518,9 +535,10 @@ static const int kFpsCaps[7] = {0, 30, 40, 45, 60, 90, 120};
       slLutStr.doubleValue = MIN(1.0, MAX(0.0, val.doubleValue));
     }
   }
+  segWarpFactor.selectedSegment = warpFactor - 2;
   if (!fgOn) [popFg selectItemAtIndex:0];
   else if ([fgEngVal isEqualToString:@"mako"] && hasMako) [popFg selectItemAtIndex:2];
-  else if ([fgEngVal isEqualToString:@"warp"]) [popFg selectItemAtIndex:1 + warpFactor];
+  else if ([fgEngVal isEqualToString:@"warp"]) [popFg selectItemAtIndex:3];
   else [popFg selectItemAtIndex:1];
   [self updateLabels];
   loading = NO;
@@ -536,7 +554,7 @@ static const int kFpsCaps[7] = {0, 30, 40, 45, 60, 90, 120};
   BOOL fgOn = (popFg.indexOfSelectedItem > 0);
   NSString *fgEng = @"metalfx";
   if (popFg.indexOfSelectedItem == 2 && hasMako) fgEng = @"mako";
-  else if (popFg.indexOfSelectedItem >= 3) fgEng = @"warp";
+  else if (popFg.indexOfSelectedItem == 3) fgEng = @"warp";
   NSString *upscaler = (segUpscaler.selectedSegment == 1 && hasFsr4) ? @"fsr4" : @"metalfx";
   NSInteger li = popLut.indexOfSelectedItem;
   NSString *lval = (li >= 0 && li < (NSInteger)lutNames.count) ? lutNames[li] : @"off";
@@ -555,7 +573,7 @@ static const int kFpsCaps[7] = {0, 30, 40, 45, 60, 90, 120};
   [out appendFormat:@"fg_engine=%@\n", fgEng];
   [out appendFormat:@"fg=%@\n", fgOn ? @"on" : @"off"];
   [out appendFormat:@"mako_factor=%d\n", mfactor];
-  [out appendFormat:@"warp_factor=%ld\n", (long)MAX(2, popFg.indexOfSelectedItem - 1)];
+  [out appendFormat:@"warp_factor=%ld\n", (long)MAX(0, segWarpFactor.selectedSegment) + 2];
   [out appendFormat:@"mako_flow=%.2f\n", mflow];
   [out appendFormat:@"mako_period=%d\n", mperiod];
   [out appendFormat:@"mako_res=%@\n", segMakoRes.selectedSegment == 1 ? @"half" : @"full"];
@@ -619,7 +637,7 @@ static const int kFpsCaps[7] = {0, 30, 40, 45, 60, 90, 120};
 - (NSArray<NSArray *> *)phoneRows {
   return @[
     @[@"upscaler", @"Upscaler", segUpscaler, segUpscaler], @[@"fsr_model", @"FSR 4 model", popFsrModel, rowFsrModel],
-    @[@"fg", @"Frame gen", popFg, popFg], @[@"mako_factor", @"Frames", segMakoFactor, rowsMako], @[@"mako_res", @"Resolution", segMakoRes, rowsMako],
+    @[@"fg", @"Frame gen", popFg, popFg], @[@"warp_factor", @"Frames", segWarpFactor, rowWarp], @[@"mako_factor", @"Frames", segMakoFactor, rowsMako], @[@"mako_res", @"Resolution", segMakoRes, rowsMako],
     @[@"mako_flow", @"Motion detail", segMakoFlow, rowsMako], @[@"mako_period", @"Mode", popMakoPeriod, rowsMako],
     @[@"fps_cap", @"Real FPS cap", popFpsCap, rowFpsCap],
     @[@"NivoANE"], @[@"mode", @"On", swAne, swAne], @[@"strength", @"Strength", slStr, rowsAne], @[@"vx_tone", @"Tone", slTone, rowsAne],
@@ -892,14 +910,15 @@ static BOOL nivoWineRuns(void) {
   [popFsrModel selectItemAtIndex:kFsrLite];
   popFsrModel.toolTip = @"Fastest first. Full is AMD's larger model. Reduced Grid takes less GPU time. A model that can't do the game's resolution runs as Lite. The first time you pick one, the game can pause for a few seconds.";
   rowFsrModel = [self row:@"FSR 4 model" control:popFsrModel];
-  popFg = [self popup:@[@"Off", @"MetalFX 2×", hasMako ? @"MAKO" : makoOld ? @"MAKO (update needed)" : @"MAKO (not installed)", @"NivoFG 2×", @"NivoFG 3×", @"NivoFG 4×"]];
+  popFg = [self popup:@[@"Off", @"MetalFX 2×", hasMako ? @"MAKO" : makoOld ? @"MAKO (update needed)" : @"MAKO (not installed)", @"NivoFG"]];
   [popFg itemAtIndex:2].enabled = hasMako;
   [popFg itemAtIndex:3].toolTip = @"NivoFG: NivoVK's own frame generation, the cheapest on the GPU. Drivers that don't have it run MetalFX 2× instead.";
-  [popFg itemAtIndex:4].toolTip = @"Two generated frames for each real one. For 35 to 45 real FPS on a 120 Hz screen. Costs some real FPS. DX12 games run 2×.";
-  [popFg itemAtIndex:5].toolTip = @"Three generated frames for each real one. For about 30 real FPS on a 120 Hz screen. Costs some real FPS. DX12 games run 2×.";
   popFg.toolTip = hasMako ? @"MAKO FG is by Eugenio Segala. Turn it on for the game in the Launcher before you press Play."
                           : makoOld ? @"Update MAKO FG in the NivoVK Launcher: Settings, Add-ons."
                                     : @"Download MAKO FG in the NivoVK Launcher: Settings, Add-ons.";
+  segWarpFactor = [self segments:@[@"2×", @"3×", @"4×"]];
+  segWarpFactor.toolTip = @"Frames shown for each real one. On a 120 Hz screen 3× needs 40 real FPS or less and 4× needs 30 or less; above that it runs 2×. DX11 and DX12 games run 2×.";
+  rowWarp = [self row:@"Frames" control:segWarpFactor];
   segMakoFactor = [self segments:@[@"2×", @"4×"]];
   segMakoFlow = [self segments:@[@"50%", @"80%", @"100%"]];
   segMakoFlow.selectedSegment = 2;
@@ -939,7 +958,7 @@ static BOOL nivoWineRuns(void) {
   NSView *l1 = [self line], *l2 = [self line];
   stack = nuiStack(NSUserInterfaceLayoutOrientationVertical, 8, @[
     head, lbStatus,
-    [self row:@"Upscaler" control:segUpscaler], rowFsrModel, [self row:@"Frame gen" control:popFg], rowFgWhy, rowsMako, rowFpsCap, l1,
+    [self row:@"Upscaler" control:segUpscaler], rowFsrModel, [self row:@"Frame gen" control:popFg], rowWarp, rowFgWhy, rowsMako, rowFpsCap, l1,
     [self header:@"NivoANE" accessories:@[btnResetAne, swAne]], rowAneWhy, rowsAne, l2,
     [self header:@"Picture" accessories:@[btnReset]],
     [self sliderRow:@"Saturation" min:0.5 max:1.5 val:1.0 help:@"Colour intensity." slider:&slSat label:&lbSat],

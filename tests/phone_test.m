@@ -65,7 +65,19 @@ static BOOL code(NSString *r, int c) { return [r hasSuffix:[NSString stringWithF
   post(@"{\"k\":\"mode\",\"v\":0}"); OK([[self get:@"mode"] isEqual:@"off"]);
   post(@"{\"k\":\"strength\",\"v\":0.5}"); OK([[self get:@"strength"] isEqual:@"1.00"]);   // hidden while NivoANE is off
   post(@"{\"k\":\"mode\",\"v\":1}"); OK([[self get:@"mode"] isEqual:@"on"]);
-  post(@"{\"k\":\"fg\",\"v\":3,\"t\":\"NivoFG 2×\"}"); OK([[self get:@"fg_engine"] isEqual:@"warp"] && [[self get:@"fg"] isEqual:@"on"]);
+  post(@"{\"k\":\"fg\",\"v\":3,\"t\":\"NivoFG\"}"); OK([[self get:@"fg_engine"] isEqual:@"warp"] && [[self get:@"fg"] isEqual:@"on"]);
+  post(@"{\"k\":\"warp_factor\",\"v\":1,\"t\":\"3×\"}"); OK([[self get:@"warp_factor"] isEqual:@"3"] && !rowWarp.hidden);
+  // Fewer frames than chosen: the panel says why, and which cap helps
+  NSString *fgt = [ctrlPath.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"fg.txt"], *stt = [ctrlPath.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"status.txt"];
+  [@"shown=2 real=63 hz=120\n" writeToFile:fgt atomically:YES encoding:NSUTF8StringEncoding error:nil]; [self loadWhy];
+  OK(!rowFgWhy.hidden && [lbFgWhy.stringValue containsString:@"63 real FPS"] && [lbFgWhy.stringValue hasSuffix:@"cap to 40 for 3×."]);
+  segWarpFactor.selectedSegment = 2; [self onChanged:segWarpFactor]; [self loadWhy]; OK([lbFgWhy.stringValue hasSuffix:@"cap to 30 for 4×."]);
+  segWarpFactor.selectedSegment = 1; [popFpsCap selectItemAtIndex:2]; [self onChanged:popFpsCap]; [self loadWhy]; OK(rowFgWhy.hidden);
+  [popFpsCap selectItemAtIndex:0]; [self onChanged:popFpsCap];
+  [@"shown=3 real=39 hz=120\n" writeToFile:fgt atomically:YES encoding:NSUTF8StringEncoding error:nil]; [self loadWhy]; OK(rowFgWhy.hidden);
+  [@"fg=ok\napi=dx12\n" writeToFile:stt atomically:YES encoding:NSUTF8StringEncoding error:nil]; [self loadWhy]; OK([lbFgWhy.stringValue containsString:@"DX12"]);
+  [NSFileManager.defaultManager removeItemAtPath:stt error:nil];
+  [@"shown=2 real=63 hz=120\n" writeToFile:fgt atomically:YES encoding:NSUTF8StringEncoding error:nil]; [self loadWhy];
   post(@"{\"k\":\"fg\",\"v\":2,\"t\":\"MAKO (not installed)\"}"); OK([[self get:@"fg_engine"] isEqual:@"warp"]);
   post(@"{\"k\":\"fg\",\"v\":1,\"t\":\"Something else\"}"); OK([[self get:@"fg_engine"] isEqual:@"warp"]);
   for (NSString *bad in @[@"{\"k\":\"fg\",\"v\":-1,\"t\":\"Off\"}", @"{\"k\":\"fg\",\"v\":1e300,\"t\":\"Off\"}", @"{\"k\":\"model\",\"v\":1}", @"{\"k\":\"fps_cap\",\"v\":2.5,\"t\":\"40 FPS\"}"]) OK(code(post(bad), 200));
