@@ -5,10 +5,11 @@ PREFIX ?= /opt/homebrew
 CC      = clang
 CFLAGS  = -fobjc-arc -O2 -Wall -Werror -mmacosx-version-min=15.0
 LDFLAGS = -framework Cocoa -framework QuartzCore -framework UniformTypeIdentifiers
+PHONE_LIBS = -framework Network -framework Security -framework CoreImage
 
 BUILD_DIR = build
 
-.PHONY: all clean install ui-test known-test home-test drivers-test
+.PHONY: all clean install ui-test known-test home-test drivers-test phone-test
 
 all: $(BUILD_DIR)/nivovk $(BUILD_DIR)/nivovk-panel $(BUILD_DIR)/libnivovk_d3dm_mako.dylib $(BUILD_DIR)/libnivovk_winemac.dylib $(BUILD_DIR)/libnivovk_winemetal.dylib $(BUILD_DIR)/libnivovk_loopback.dylib $(BUILD_DIR)/libnivovk_fsr4.dylib
 
@@ -19,8 +20,8 @@ $(BUILD_DIR)/nivovk: src/nivovk_launcher.m src/launcher_ui.h src/report.h src/co
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $<
 	codesign --force --sign - $@
 
-$(BUILD_DIR)/nivovk-panel: src/nivovk_panel.m src/mako_pin.h src/nivo_ui_kit.h | $(BUILD_DIR)
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $<
+$(BUILD_DIR)/nivovk-panel: src/nivovk_panel.m src/mako_pin.h src/nivo_ui_kit.h src/phone.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $(LDFLAGS) $(PHONE_LIBS) -o $@ $<
 	codesign --force --sign - $@
 
 $(BUILD_DIR)/libnivovk_d3dm_mako.dylib: src/mako/d3dm_mako_hook.m src/mako/d3dm_fg_probe.m src/mako/d3dm_fg_cap.m src/mako/d3dm_fg_probe.h src/mako/mtl_mako_fg.m src/mako/mtl_mako_fg.h src/mako/mtl_types.h src/mako/d3dm_fgwarp.m src/mako/d3dm_fgwarp.h src/fgwarp/mtl_fgwarp.m src/fgwarp/mtl_fgwarp.h src/fgwarp/mtl_fgwarp_msl.h | $(BUILD_DIR)
@@ -88,6 +89,11 @@ drivers-test: | $(BUILD_DIR)
 	$(CC) -fobjc-arc -O1 -Wno-unused-function -mmacosx-version-min=15.0 $(LDFLAGS) -o $(BUILD_DIR)/drivers_test tests/drivers_test.m
 	$(BUILD_DIR)/drivers_test $(GET)
 
+# The panel on a phone, in a folder of its own and on the loopback address: make phone-test [OUT=<folder for pictures>]
+phone-test: | $(BUILD_DIR)
+	$(CC) -fobjc-arc -O1 -Wno-unused-function -mmacosx-version-min=15.0 $(LDFLAGS) $(PHONE_LIBS) -framework WebKit -o $(BUILD_DIR)/phone_test tests/phone_test.m
+	$(BUILD_DIR)/phone_test $(if $(OUT),"$(OUT)")
+
 # Checks that the window tests refuse the real NivoVK folder: make home-test
 home-test: | $(BUILD_DIR)
 	$(CC) -fobjc-arc -O1 -Wall -Werror -mmacosx-version-min=15.0 -framework Foundation -o $(BUILD_DIR)/home_test tests/home_test.m
@@ -98,7 +104,7 @@ home-test: | $(BUILD_DIR)
 ui-test: home-test | $(BUILD_DIR)
 	@test -n "$(TEST_HOME)" && test -n "$(OUT)" || { echo "Usage: make ui-test TEST_HOME=<copy> OUT=<folder>"; exit 2; }
 	$(CC) -fobjc-arc -O1 -Wno-unused-function -mmacosx-version-min=15.0 $(LDFLAGS) -o $(BUILD_DIR)/ui_test tests/ui_test.m
-	$(CC) -fobjc-arc -O1 -Wno-unused-function -mmacosx-version-min=15.0 $(LDFLAGS) -o $(BUILD_DIR)/panel_test tests/panel_test.m
+	$(CC) -fobjc-arc -O1 -Wno-unused-function -mmacosx-version-min=15.0 $(LDFLAGS) $(PHONE_LIBS) -o $(BUILD_DIR)/panel_test tests/panel_test.m
 	NIVOVK_HOME="$(TEST_HOME)" $(BUILD_DIR)/ui_test "$(OUT)"
 	NIVOVK_HOME="$(TEST_HOME)" $(BUILD_DIR)/panel_test "$(OUT)"
 
