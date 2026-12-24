@@ -2612,7 +2612,9 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   // Compatibility
   popGfx = [self makePopup:@[@"Vulkan / DX 11 & 12", @"D3DMetal 4 (DX12)", @"Legacy (WineD3D)", @"Fallback (Stock Vulkan)"]];
   popCompiler = [self makePopup:@[@"Standard (MSL)", @"Fast (AIR)"]];
-  popDriver = [self makePopup:[@[[NSString stringWithFormat:@"Newest (%@)", kNivoVKVersion]] arrayByAddingObjectsFromArray:[nivoOlderDrivers() valueForKey:@"firstObject"]]];
+  NSMutableArray<NSString *> *driverItems = [NSMutableArray arrayWithObject:[NSString stringWithFormat:@"Newest (%@)", kNivoVKVersion]];
+  for (NSArray<NSString *> *d in nivoOlderDrivers()) [driverItems addObject:d[0]];
+  popDriver = [self makePopup:driverItems];
   popDriver.accessibilityLabel = @"Driver version";
   capDriver = nuiCaption(@"");
   popCpu = [self makePopup:@[@"FEX", @"CrossArch"]];
