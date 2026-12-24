@@ -11,7 +11,7 @@ BUILD_DIR = build
 
 .PHONY: all clean install fgwarp-test mfx-hook-test ui-test known-test home-test drivers-test phone-test report-test
 
-all: $(BUILD_DIR)/nivovk $(BUILD_DIR)/nivovk-panel $(BUILD_DIR)/libnivovk_d3dm_mako.dylib $(BUILD_DIR)/libnivovk_winemac.dylib $(BUILD_DIR)/libnivovk_winemetal.dylib $(BUILD_DIR)/libnivovk_loopback.dylib $(BUILD_DIR)/libnivovk_fsr4.dylib
+all: $(BUILD_DIR)/nivovk $(BUILD_DIR)/nivovk-panel $(BUILD_DIR)/nivovk-translate $(BUILD_DIR)/libnivovk_d3dm_mako.dylib $(BUILD_DIR)/libnivovk_winemac.dylib $(BUILD_DIR)/libnivovk_winemetal.dylib $(BUILD_DIR)/libnivovk_loopback.dylib $(BUILD_DIR)/libnivovk_fsr4.dylib
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -22,6 +22,11 @@ $(BUILD_DIR)/nivovk: src/nivovk_launcher.m src/launcher_ui.h src/report.h src/co
 
 $(BUILD_DIR)/nivovk-panel: src/nivovk_panel.m src/mako_pin.h src/nivo_ui_kit.h src/phone.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(LDFLAGS) $(PHONE_LIBS) -o $@ $<
+	codesign --force --sign - $@
+
+# Live translation (Apple's Translation framework has no Objective-C interface)
+$(BUILD_DIR)/nivovk-translate: src/translate/translate.swift | $(BUILD_DIR)
+	swiftc -O -parse-as-library -target arm64-apple-macos26.0 -o $@ $<
 	codesign --force --sign - $@
 
 $(BUILD_DIR)/libnivovk_d3dm_mako.dylib: src/mako/d3dm_mako_hook.m src/mako/d3dm_fg_probe.m src/mako/d3dm_fg_cap.m src/mako/d3dm_fg_probe.h src/mako/mfx_depth.h src/mako/mtl_mako_fg.m src/mako/mtl_mako_fg.h src/mako/mtl_types.h src/mako/d3dm_fgwarp.m src/mako/d3dm_fgwarp.h src/fgwarp/mtl_fgwarp.m src/fgwarp/mtl_fgwarp.h src/fgwarp/mtl_fgwarp_msl.h | $(BUILD_DIR)
@@ -63,6 +68,7 @@ install: all
 	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/share/nivovk/assets $(DESTDIR)$(PREFIX)/share/nivovk/luts $(DESTDIR)$(PREFIX)/share/nivovk/lib $(DESTDIR)$(PREFIX)/share/nivovk/gptk $(DESTDIR)$(PREFIX)/share/nivovk/dlss/nvlayer $(DESTDIR)$(PREFIX)/share/nivovk/dlss/ngxcore $(DESTDIR)$(PREFIX)/share/nivovk/dlss/nvapi
 	install -m 755 $(BUILD_DIR)/nivovk $(DESTDIR)$(PREFIX)/bin/nivovk
 	install -m 755 $(BUILD_DIR)/nivovk-panel $(DESTDIR)$(PREFIX)/bin/nivovk-panel
+	install -m 755 $(BUILD_DIR)/nivovk-translate $(DESTDIR)$(PREFIX)/bin/nivovk-translate
 	install -m 755 $(BUILD_DIR)/libnivovk_d3dm_mako.dylib $(DESTDIR)$(PREFIX)/share/nivovk/lib/libnivovk_d3dm_mako.dylib
 	install -m 755 $(BUILD_DIR)/libnivovk_winemac.dylib $(DESTDIR)$(PREFIX)/share/nivovk/lib/libnivovk_winemac.dylib
 	install -m 755 $(BUILD_DIR)/libnivovk_winemetal.dylib $(DESTDIR)$(PREFIX)/share/nivovk/lib/libnivovk_winemetal.dylib

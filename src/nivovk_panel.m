@@ -191,7 +191,7 @@
 
 @interface NivoPanelController : NSObject <NSApplicationDelegate, NSWindowDelegate> {
   NSPanel *win;
-  NSStackView *stack, *rowFsrModel, *rowsMako, *rowWarp, *rowFpsCap, *rowsAne, *rowLutStr, *rowFgWhy, *rowAneWhy;
+  NSStackView *stack, *rowFsrModel, *rowsMako, *rowWarp, *rowFpsCap, *rowTranslate, *rowsAne, *rowLutStr, *rowFgWhy, *rowAneWhy;
   NSTextField *lbGame;
   NSImageView *ivGame;
   NSButton *btnReset, *btnResetAne;
@@ -216,6 +216,9 @@
   NSPopUpButton *popLut;
   NSMutableArray<NSString *> *lutNames;
   NSSlider *slLutStr, *slSplit;
+  NSPopUpButton *popTranslate;
+  NSArray<NSString *> *translateTo;   // languages in popTranslate, from its second item on
+  NSTask *translator;
 
   NSTextField *lbStr, *lbTone, *lbGi, *lbSpec;
   NSTextField *lbSat, *lbCon, *lbDet, *lbLutStr, *lbSplit, *lbStatus, *lbFgWhy, *lbAneWhy;
@@ -617,6 +620,74 @@ static const int kFpsCaps[7] = {0, 30, 40, 45, 60, 90, 120};
   [self writeCtrl];
 }
 
+// Live translation (nivovk-translate, beside this program): the languages that this Mac has installed.
+- (NSString *)translatorPath {
+  NSString *p = [NSBundle.mainBundle.executablePath.stringByResolvingSymlinksInPath.stringByDeletingLastPathComponent
+                  stringByAppendingPathComponent:@"nivovk-translate"];
+  return [NSFileManager.defaultManager isExecutableFileAtPath:p] ? p : nil;
+}
+
+- (void)loadTranslateLanguages {
+  NSString *bin = [self translatorPath];
+  rowTranslate.hidden = bin == nil;
+  if (!bin) return;
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    NSTask *t = [NSTask new]; NSPipe *out = [NSPipe pipe];
+    t.executableURL = [NSURL fileURLWithPath:bin]; t.arguments = @[@"--languages"]; t.standardOutput = out;
+    if (![t launchAndReturnError:nil]) return;
+    NSData *d = [out.fileHandleForReading readDataToEndOfFile];
+    [t waitUntilExit];
+    NSMutableArray *codes = [NSMutableArray array];
+    for (NSString *l in [[[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] componentsSeparatedByString:@"\n"]) {
+      NSArray *f = [l componentsSeparatedByString:@" "];
+      // de-AT, de-CH, ...: the language itself is enough. Chinese has two scripts.
+      if (f.count == 2 && [f[1] isEqual:@"installed"] && (![f[0] containsString:@"-"] || [f[0] isEqual:@"zh-TW"])) [codes addObject:f[0]];
+    }
+    NSString *(^name)(NSString *) = ^(NSString *c) { return [NSLocale.currentLocale localizedStringForLocaleIdentifier:c] ?: c; };
+    [codes sortUsingComparator:^(NSString *a, NSString *b) { return [name(a) localizedCompare:name(b)]; }];
+    dispatch_async(dispatch_get_main_queue(), ^{
+      self->translateTo = codes;
+      for (NSString *c in codes) [self->popTranslate addItemWithTitle:name(c)];
+      [self->popTranslate.menu addItem:NSMenuItem.separatorItem];
+      [self->popTranslate addItemWithTitle:@"Add languages…"];
+    });
+  });
+}
+
+- (void)stopTranslator {
+  if (translator.running) [translator terminate];
+  translator = nil;
+}
+
+// Off at every start of the panel: it reads the screen, so it runs only when asked for.
+- (void)onTranslate:(id)sender {
+  (void)sender;
+  [self stopTranslator];
+  NSInteger i = popTranslate.indexOfSelectedItem;
+  if (i <= 0) return;
+  if (i > (NSInteger)translateTo.count) {
+    [popTranslate selectItemAtIndex:0];
+    [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.Localization-Settings.extension"]];
+    return;
+  }
+  NSTask *t = [NSTask new];
+  t.executableURL = [NSURL fileURLWithPath:[self translatorPath]];
+  t.arguments = @[@"auto", translateTo[(NSUInteger)i - 1]];
+  __weak typeof(self) me = self;
+  t.terminationHandler = ^(NSTask *done) {
+    int rc = done.terminationReason == NSTaskTerminationReasonExit ? done.terminationStatus : 0;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      typeof(self) s = me;
+      if (!s || s->translator != done) return;
+      s->translator = nil;
+      [s->popTranslate selectItemAtIndex:0];
+      if (rc == 4) [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"]];
+    });
+  };
+  if ([t launchAndReturnError:nil]) translator = t;
+  else [popTranslate selectItemAtIndex:0];
+}
+
 - (void)onResetColor:(id)sender {
   (void)sender;
   slSat.doubleValue = slCon.doubleValue = slDet.doubleValue = 1.0;
@@ -989,10 +1060,16 @@ static BOOL nivoLauncherRuns(void) {
   rowLutStr = [self sliderRow:@"LUT strength" min:0.0 max:1.0 val:0.0 help:@"How much of the LUT is mixed in." slider:&slLutStr label:&lbLutStr];
   ((NivoSlider *)slLutStr).defaultValue = 1.0;
 
+  popTranslate = [self popup:@[@"Off"]];
+  popTranslate.target = self; popTranslate.action = @selector(onTranslate:);
+  rowTranslate = [self row:@"Translate" control:popTranslate];
+  popTranslate.toolTip = @"Translates English text in the game and shows it over the game. Everything happens on this Mac. macOS asks once for screen recording, which reading the text needs.";
+  [self loadTranslateLanguages];
+
   NSView *l1 = [self line], *l2 = [self line];
   stack = nuiStack(NSUserInterfaceLayoutOrientationVertical, 8, @[
     head, lbStatus,
-    [self row:@"Upscaler" control:segUpscaler], rowFsrModel, [self row:@"Frame gen" control:popFg], rowWarp, rowFgWhy, rowsMako, rowFpsCap, l1,
+    [self row:@"Upscaler" control:segUpscaler], rowFsrModel, [self row:@"Frame gen" control:popFg], rowWarp, rowFgWhy, rowsMako, rowFpsCap, rowTranslate, l1,
     [self header:@"NivoANE" accessories:@[btnResetAne, swAne]], rowAneWhy, rowsAne, l2,
     [self header:@"Picture" accessories:@[btnReset]],
     [self sliderRow:@"Saturation" min:0.5 max:1.5 val:1.0 help:@"Colour intensity." slider:&slSat label:&lbSat],
