@@ -11,6 +11,10 @@ import ScreenCaptureKit
 import Translation
 import Vision
 
+/// NIVOVK_TRANSLATE_LOG=1 says on the standard error what each round saw.
+let logging = ProcessInfo.processInfo.environment["NIVOVK_TRANSLATE_LOG"] != nil
+func log(_ s: @autoclosure () -> String) { if logging { FileHandle.standardError.write(Data((s() + "\n").utf8)) } }
+
 struct Line { var text: String; var box: CGRect }   // box: 0..1, origin at the bottom left
 
 // MARK: Reading
@@ -117,7 +121,7 @@ final class OverlayView: NSView {
   let pid: pid_t, from: String, translator: Translator
   let view = OverlayView()
   let window = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
-  var before: Set<String> = []
+  var before: Set<String> = [], first = true
 
   init(pid: pid_t, from: String, to: String) {
     self.pid = pid; self.from = from; translator = Translator(from: from, to: to)
@@ -139,20 +143,26 @@ final class OverlayView: NSView {
 
   /// One round. False when the game has no window on screen.
   func update() async -> Bool {
-    guard let w = await gameWindow() else { view.items = []; window.orderOut(nil); return false }
+    guard let w = await gameWindow() else { log("no game window"); view.items = []; window.orderOut(nil); return false }
+    let main = NSScreen.screens.first?.frame.height ?? 0   // ScreenCaptureKit counts from the top
+    window.setFrame(CGRect(x: w.frame.minX, y: main - w.frame.maxY, width: w.frame.width, height: w.frame.height), display: false)
+    if first {   // macOS prepares its text recognition once, which can take a minute
+      first = false
+      view.items = [(Line(text: "", box: CGRect(x: 0.02, y: 0.92, width: 0.2, height: 0.04)), "Getting translation ready…")]
+      window.orderFrontRegardless()
+    }
     let conf = SCStreamConfiguration()
     let scale = min(1, 1920 / w.frame.width) * (w.frame.width < 1200 ? 2 : 1)
     conf.width = Int(w.frame.width * scale); conf.height = Int(w.frame.height * scale); conf.showsCursor = false
-    guard let img = try? await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(desktopIndependentWindow: w), configuration: conf) else { return false }
+    guard let img = try? await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(desktopIndependentWindow: w), configuration: conf) else { log("cannot read the window"); return false }
     let from = self.from
     let lines = joinLines((try? await Task.detached(priority: .utility) { try readLines(img, from: from) }.value) ?? [])
     // Only text that was there the last time too: a line that is still being typed or fading in reads wrong.
     let now = Set(lines.map(\.text)), steady = lines.filter { before.contains($0.text) }
     before = now
+    log("\(w.owningApplication?.applicationName ?? "?") \(Int(w.frame.width))x\(Int(w.frame.height)): \(lines.count) texts, \(steady.count) steady")
     var items: [(Line, String)] = []
     for l in steady { if let t = await translator.cached(l.text), t.caseInsensitiveCompare(l.text) != .orderedSame { items.append((l, t)) } }
-    let main = NSScreen.screens.first?.frame.height ?? 0   // ScreenCaptureKit counts from the top
-    window.setFrame(CGRect(x: w.frame.minX, y: main - w.frame.maxY, width: w.frame.width, height: w.frame.height), display: false)
     view.items = items
     window.orderFrontRegardless()
     // The largest text first, at most four a round: then look again, the text may be gone.
@@ -197,26 +207,31 @@ func picture(_ a: [String]) async -> Int32 {
   return 0
 }
 
+// Not an async main: NSApplication.run inside one blocks the main actor, and nothing after it would run.
 @main struct Main {
-  @MainActor static func main() async {
+  @MainActor static func main() {
     let a = CommandLine.arguments
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    Task { @MainActor in exit(await start(a)) }
+    app.run()
+  }
+
+  @MainActor static func start(_ a: [String]) async -> Int32 {
     if a.count > 1, a[1] == "--languages" {
       let l = LanguageAvailability()
       for lang in await l.supportedLanguages {
         let st = await l.status(from: .init(identifier: "en"), to: lang)
         if st != .unsupported { print("\(lang.minimalIdentifier) \(st == .installed ? "installed" : "available")") }
       }
-      return
+      return 0
     }
-    if a.count > 1, a[1] == "--picture" { exit(await picture(a)) }
-    guard a.count > 2, let pid = a[1] == "auto" ? 0 : pid_t(a[1]) else { print("usage: nivovk-translate <game pid> <to> [from]"); exit(2) }
+    if a.count > 1, a[1] == "--picture" { return await picture(a) }
+    guard a.count > 2, let pid = a[1] == "auto" ? 0 : pid_t(a[1]) else { print("usage: nivovk-translate <game pid | auto> <to> [from]"); return 2 }
     let from = a.count > 3 ? a[3] : "en"
-    guard await languagesReady(from: from, to: a[2]) else { print("status=language"); exit(3) }
-    guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else { print("status=permission"); exit(4) }
-    let app = NSApplication.shared
-    app.setActivationPolicy(.accessory)
-    let o = Overlay(pid: pid, from: from, to: a[2])
-    Task { @MainActor in await o.run(); exit(0) }
-    app.run()
+    guard await languagesReady(from: from, to: a[2]) else { print("status=language"); return 3 }
+    guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else { print("status=permission"); return 4 }
+    await Overlay(pid: pid, from: from, to: a[2]).run()
+    return 0
   }
 }
