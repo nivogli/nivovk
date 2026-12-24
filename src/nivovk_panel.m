@@ -11,6 +11,7 @@
 //   - LUT (.cube):      Picker + Open Folder + Strength
 
 #import "nivo_ui_kit.h"
+#include "mako_pin.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -201,6 +202,7 @@
   NSString *activeBackend;
   BOOL hasFsr4;
   BOOL hasFsrModels;  // the four models; an FSR 4 from an earlier NivoVK has only Lite
+  BOOL makoOld;  // installed, but not the version NivoVK runs
   BOOL hasMako;  // MAKO FG by Eugenio Segala (optional macOS runtime in Application Support/NivoVK/mako-fg)
 
   NSButton *btnPin;
@@ -669,6 +671,9 @@ static const int kFpsCaps[7] = {0, 30, 40, 45, 60, 90, 120};
   NSString *makoHost = (makoEnv && makoEnv[0]) ? @(makoEnv)
                        : [support stringByAppendingPathComponent:@"mako-fg/MAKOFGHost.xpc/Contents/MacOS/mako-fg-host"];
   hasMako = [[NSFileManager defaultManager] isExecutableFileAtPath:makoHost];
+  // The launcher does not run an older helper, so don't offer it here. One set by hand is the user's own choice.
+  makoOld = hasMako && !(makoEnv && makoEnv[0]) && ![nivoSha256File(makoHost) isEqualToString:kMakoHostBinSha];
+  if (makoOld) hasMako = NO;
 
   const CGFloat W = 320.0;
   win = [[NivoStickyPanel alloc] initWithContentRect:NSMakeRect(80, 320, W, 400)
@@ -729,11 +734,12 @@ static const int kFpsCaps[7] = {0, 30, 40, 45, 60, 90, 120};
   [popFsrModel selectItemAtIndex:kFsrLite];
   popFsrModel.toolTip = @"Fastest first. Full is AMD's larger model. Reduced Grid takes less GPU time. A model that can't do the game's resolution runs as Lite. The first time you pick one, the game can pause for a few seconds.";
   rowFsrModel = [self row:@"FSR 4 model" control:popFsrModel];
-  popFg = [self popup:@[@"Off", @"MetalFX 2×", hasMako ? @"MAKO" : @"MAKO (not installed)", @"NivoFG 2×"]];
+  popFg = [self popup:@[@"Off", @"MetalFX 2×", hasMako ? @"MAKO" : makoOld ? @"MAKO (update needed)" : @"MAKO (not installed)", @"NivoFG 2×"]];
   [popFg itemAtIndex:2].enabled = hasMako;
   [popFg itemAtIndex:3].toolTip = @"NivoFG: NivoVK's own frame generation, the cheapest on the GPU. Drivers that don't have it run MetalFX 2× instead.";
   popFg.toolTip = hasMako ? @"MAKO FG is by Eugenio Segala. Turn it on for the game in the Launcher before you press Play."
-                          : @"Download MAKO FG in the NivoVK Launcher: Settings, Add-ons.";
+                          : makoOld ? @"Update MAKO FG in the NivoVK Launcher: Settings, Add-ons."
+                                    : @"Download MAKO FG in the NivoVK Launcher: Settings, Add-ons.";
   segMakoFactor = [self segments:@[@"2×", @"4×"]];
   segMakoFlow = [self segments:@[@"50%", @"80%", @"100%"]];
   segMakoFlow.selectedSegment = 2;

@@ -924,6 +924,10 @@ static int nivoSavedFpsCapFor(NSString *appid) {
       [tips addObject:@{@"id": @"start_failed", @"action": @"gfx", @"value": alt, @"apply": @"Apply",
                         @"text": [NSString stringWithFormat:@"This game didn't start last time. Try switching Graphics to %@ (takes effect next launch).", altName]}];
     }
+    // Off by default since 0.5.1; a few games don't start without it
+    if ([l[@"start_failed"] boolValue] && [gfx isEqualToString:@"auto"] && ![p[@"ray_tracing"] boolValue] && ![dis containsObject:@"start_failed_rt"])
+      [tips addObject:@{@"id": @"start_failed_rt", @"action": @"rt_on", @"apply": @"Apply",
+                        @"text": @"If this game needs ray tracing, turn on Ray tracing (takes effect next launch)."}];
     if ([api isEqualToString:@"vulkan"] && [gfx isEqualToString:@"d3dmetal"] && ![dis containsObject:@"vk_auto"]) {
       [tips addObject:@{@"id": @"vk_auto", @"action": @"gfx", @"value": @"auto", @"apply": @"Apply",
                         @"text": @"This game uses Vulkan. Switch Graphics to Vulkan / DX 11 & 12 (takes effect next launch)."}];
@@ -1078,6 +1082,10 @@ static int nivoSavedFpsCapFor(NSString *appid) {
     [self showSelectedGame];
   } else if ([act isEqualToString:@"dlss_on"] && p) {
     p[@"dlss_hook"] = @YES;
+    nivoSaveConfig(cfg);
+    [self showSelectedGame];
+  } else if ([act isEqualToString:@"rt_on"] && p) {
+    p[@"ray_tracing"] = @YES;
     nivoSaveConfig(cfg);
     [self showSelectedGame];
   } else if ([act isEqualToString:@"mako_on"] && p) {

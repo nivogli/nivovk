@@ -16,6 +16,7 @@
 #import <Cocoa/Cocoa.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <CommonCrypto/CommonDigest.h>
+#include "mako_pin.h"
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,7 +28,7 @@
 
 #include "store_apps.h"
 
-static NSString *const kNivoVKVersion = @"0.5.0";
+static NSString *const kNivoVKVersion = @"0.5.1";
 
 // --- Paths & Config Helpers ---
 
@@ -71,7 +72,6 @@ static NSString *const kMakoReleaseCommit = @"6de4b10a2d43ed7fd05b57137fb0456187
 static NSString *const kMakoReleaseUrl =
   @"https://huggingface.co/eugeniosegala/MAKO-FG/resolve/6de4b10a2d43ed7fd05b57137fb0456187038fc3/runtime/macos-arm64/MAKO-FG-macos-arm64.zip";
 static NSString *const kMakoReleaseSha = @"000ca4eba08624b3a2c6635ca7aefded9e2769367e9b4118d113891610ffb021";
-static NSString *const kMakoHostBinSha = @"b25e2ba2b6194b81ae4c4470500b3c89f023609aa76952efcc615237bd82881b";
 static NSString *const kMakoVersion = @"1.34";
 static NSString *const kMakoServiceName = @"io.nivovk.mako-fg";
 
@@ -82,8 +82,6 @@ static NSString *nivoMakoDir(void) {
 static NSString *nivoMakoXpcPath(void) {
   return [nivoMakoDir() stringByAppendingPathComponent:@"MAKOFGHost.xpc"];
 }
-
-static NSString *nivoSha256File(NSString *path);
 
 static NSString *nivoMakoHostPath(void) {
   NSString *p = [nivoMakoXpcPath() stringByAppendingPathComponent:@"Contents/MacOS/mako-fg-host"];
@@ -761,18 +759,6 @@ static NSMutableDictionary *nivoGameProfile(NSMutableDictionary *cfg, NSString *
 }
 
 // --- PE & SHA-256 checks ---
-
-static NSString *nivoSha256File(NSString *path) {
-  NSData *data = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil];
-  if (!data) return nil;
-  unsigned char digest[CC_SHA256_DIGEST_LENGTH];
-  CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
-  NSMutableString *hex = [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
-  for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
-    [hex appendFormat:@"%02x", digest[i]];
-  }
-  return hex;
-}
 
 // --- Mach9 Wine ---
 // `nivovk setup` downloads Mach9's own Wine build once from the project's GitHub release into
