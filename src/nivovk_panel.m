@@ -4,8 +4,8 @@
 // Rows that do not apply (MAKO options, NivoANE sliders, LUT strength) are hidden, and the window
 // grows and shrinks with them. Controls:
 //   - Upscaler:         MetalFX | FSR 4 with a choice of model (unlocked after Get FSR 4… in the Launcher)
-//   - Frame Gen:        Off | MFX 2× | MAKO FG (MAKO FG by Eugenio Segala, optional download) | NivoFG 2×
-//                       | NivoFG 2× (NivoVK's own frame generation, fg_engine=warp; drivers without it run MetalFX)
+//   - Frame Gen:        Off | MFX 2× | MAKO FG (MAKO FG by Eugenio Segala, optional download)
+//                       | NivoFG 2×, 3×, 4× (NivoVK's own, fg_engine=warp, warp_factor; drivers without it run MetalFX)
 //   - Open NivoANE v1.0: Off | On + Strength, Tone, GI/AO, Specular
 //   - Color & Clarity:  Saturation, Contrast, Detail (+ Reset)
 //   - LUT (.cube):      Picker + Open Folder + Strength
@@ -445,7 +445,7 @@ static const int kFpsCaps[7] = {0, 30, 40, 45, 60, 90, 120};
     txt = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
   NSArray *lines = [txt componentsSeparatedByString:@"\n"];
   NSString *fg = @"", *ane = @"";
-  if (popFg.indexOfSelectedItem == 3 && [lines containsObject:@"fg=noupscale"]) {
+  if (popFg.indexOfSelectedItem >= 3 && [lines containsObject:@"fg=noupscale"]) {
     NSString *w = nuiFgWhyText(@"noupscale");
     if (w) fg = [@"Not running: " stringByAppendingString:w];
   }
@@ -476,6 +476,7 @@ static const int kFpsCaps[7] = {0, 30, 40, 45, 60, 90, 120};
   [popFpsCap selectItemAtIndex:0];
   segMakoRes.selectedSegment = 0;
   BOOL fgOn = NO;
+  NSInteger warpFactor = 2;
   NSString *fgEngVal = @"metalfx";
   for (NSString *raw in [txt componentsSeparatedByString:@"\n"]) {
     NSString *line = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
@@ -491,6 +492,7 @@ static const int kFpsCaps[7] = {0, 30, 40, 45, 60, 90, 120};
     }
     else if ([k isEqualToString:@"fg"]) fgOn = ([val isEqualToString:@"on"] || val.intValue != 0);
     else if ([k isEqualToString:@"fg_engine"]) fgEngVal = val;
+    else if ([k isEqualToString:@"warp_factor"]) warpFactor = MIN(4, MAX(2, val.integerValue));
     else if ([k isEqualToString:@"mako_factor"]) segMakoFactor.selectedSegment = (val.intValue == 4) ? 1 : 0;
     else if ([k isEqualToString:@"mako_flow"]) {
       double fv = val.doubleValue;
@@ -518,7 +520,7 @@ static const int kFpsCaps[7] = {0, 30, 40, 45, 60, 90, 120};
   }
   if (!fgOn) [popFg selectItemAtIndex:0];
   else if ([fgEngVal isEqualToString:@"mako"] && hasMako) [popFg selectItemAtIndex:2];
-  else if ([fgEngVal isEqualToString:@"warp"]) [popFg selectItemAtIndex:3];
+  else if ([fgEngVal isEqualToString:@"warp"]) [popFg selectItemAtIndex:1 + warpFactor];
   else [popFg selectItemAtIndex:1];
   [self updateLabels];
   loading = NO;
@@ -534,7 +536,7 @@ static const int kFpsCaps[7] = {0, 30, 40, 45, 60, 90, 120};
   BOOL fgOn = (popFg.indexOfSelectedItem > 0);
   NSString *fgEng = @"metalfx";
   if (popFg.indexOfSelectedItem == 2 && hasMako) fgEng = @"mako";
-  else if (popFg.indexOfSelectedItem == 3) fgEng = @"warp";
+  else if (popFg.indexOfSelectedItem >= 3) fgEng = @"warp";
   NSString *upscaler = (segUpscaler.selectedSegment == 1 && hasFsr4) ? @"fsr4" : @"metalfx";
   NSInteger li = popLut.indexOfSelectedItem;
   NSString *lval = (li >= 0 && li < (NSInteger)lutNames.count) ? lutNames[li] : @"off";
@@ -553,6 +555,7 @@ static const int kFpsCaps[7] = {0, 30, 40, 45, 60, 90, 120};
   [out appendFormat:@"fg_engine=%@\n", fgEng];
   [out appendFormat:@"fg=%@\n", fgOn ? @"on" : @"off"];
   [out appendFormat:@"mako_factor=%d\n", mfactor];
+  [out appendFormat:@"warp_factor=%ld\n", (long)MAX(2, popFg.indexOfSelectedItem - 1)];
   [out appendFormat:@"mako_flow=%.2f\n", mflow];
   [out appendFormat:@"mako_period=%d\n", mperiod];
   [out appendFormat:@"mako_res=%@\n", segMakoRes.selectedSegment == 1 ? @"half" : @"full"];
@@ -889,9 +892,11 @@ static BOOL nivoWineRuns(void) {
   [popFsrModel selectItemAtIndex:kFsrLite];
   popFsrModel.toolTip = @"Fastest first. Full is AMD's larger model. Reduced Grid takes less GPU time. A model that can't do the game's resolution runs as Lite. The first time you pick one, the game can pause for a few seconds.";
   rowFsrModel = [self row:@"FSR 4 model" control:popFsrModel];
-  popFg = [self popup:@[@"Off", @"MetalFX 2×", hasMako ? @"MAKO" : makoOld ? @"MAKO (update needed)" : @"MAKO (not installed)", @"NivoFG 2×"]];
+  popFg = [self popup:@[@"Off", @"MetalFX 2×", hasMako ? @"MAKO" : makoOld ? @"MAKO (update needed)" : @"MAKO (not installed)", @"NivoFG 2×", @"NivoFG 3×", @"NivoFG 4×"]];
   [popFg itemAtIndex:2].enabled = hasMako;
   [popFg itemAtIndex:3].toolTip = @"NivoFG: NivoVK's own frame generation, the cheapest on the GPU. Drivers that don't have it run MetalFX 2× instead.";
+  [popFg itemAtIndex:4].toolTip = @"Two generated frames for each real one. For 35 to 45 real FPS on a 120 Hz screen. Costs some real FPS. DX12 games run 2×.";
+  [popFg itemAtIndex:5].toolTip = @"Three generated frames for each real one. For about 30 real FPS on a 120 Hz screen. Costs some real FPS. DX12 games run 2×.";
   popFg.toolTip = hasMako ? @"MAKO FG is by Eugenio Segala. Turn it on for the game in the Launcher before you press Play."
                           : makoOld ? @"Update MAKO FG in the NivoVK Launcher: Settings, Add-ons."
                                     : @"Download MAKO FG in the NivoVK Launcher: Settings, Add-ons.";
