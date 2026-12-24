@@ -16,7 +16,21 @@
 
 On top of these come upscaling (**MetalFX** or **FSR 4**), frame generation (**NivoFG 2×**, **MetalFX 2×** or **MAKO FG**), **Open NivoANE v1.0** and a cap on real FPS. The [compatibility matrix](#feature-compatibility-matrix) shows what works with which. Windows itself comes from **Mach9 Wine**, with **FEX** or Apple's **CrossArchitecture** for the processor. D3DMetal 4 and CrossArchitecture (both from Apple's **Game Porting Toolkit 4**), FSR 4 and MAKO FG are optional 1-click downloads.
 
-> **Status: `v0.5.0`**
+> **Status: `v0.5.1`**
+> **What’s new in `v0.5.1`:**
+> - **DOOM: The Dark Ages *(experimental)*:** starts on our Vulkan driver, with ray tracing. Use FEX, not CrossArch: with CrossArch its text flickers. Leave path tracing off.
+> - **Shaders are kept between starts:** every game has its own shader cache. In Path of Exile 2 (Vulkan), shaders compiled for 3 minutes at the first start and not at all at the next ones. **After this update every game compiles its shaders once more.** *Settings → Shader cache* shows the old shared cache and can delete it.
+> - **Steadier in Enshrouded:** [far fewer slow frames than 0.5.0 on an M5 Pro; average FPS about the same: wording depends on the gate].
+> - **Ray tracing switch per game:** off by default, except in DOOM: The Dark Ages. For the Vulkan driver only.
+> - **Tested by NivoVK:** games we tested ourselves show their settings, and one click applies them.
+> - **Control Panel stays out of the way:** it no longer takes the keyboard from the game, and a full-screen game keeps its size after being minimized.
+> - **NivoFG:** [no more lines trailing behind a character when the camera turns].
+> - **MAKO FG 1.34** *(optional download)* with a half-resolution choice that costs less.
+> - **Path of Exile 2:** HDR on Vulkan has the right brightness. DirectX 12 with D3DMetal 4 is still the faster choice: 58 FPS in town against 46 on Vulkan, on an M5 Pro.
+> - **Driver fixes:** render passes that share an image keep their order, and many smaller fixes.
+>
+> <details><summary>Older release notes (v0.3.0 – v0.5.0)</summary>
+>
 > **What’s new in `v0.5.0`:**
 > - **Smart suggestions & better defaults:** Pre-launch & post-launch smart suggestions (detecting DX12/Vulkan/DLSS and dual-API games like PoE2), clear *"why a feature didn't run"* notes, automatic **CrossArch** (when GPTK 4 is installed) and **Fast (AIR)** Vulkan shader compiler defaults, **Community Ratings (`Rate…`)**, and **Report a Problem** (via GitHub or email).
 > - **More stores & non-Steam games *(early support)*:** 1-click **Get Epic Games…**, **Get GOG Galaxy…**, and **Get Battle.net…**, plus **Add Game…** / **Run Installer…** for standalone `.exe` / `.msi` games and automatic **Wine Mono (.NET)** setup.
@@ -26,8 +40,6 @@ On top of these come upscaling (**MetalFX** or **FSR 4**), frame generation (**N
 > - **Open NivoANE on DX11 games:** Works on DirectX 11 games (D3DMetal / DXMT) via NivoVK's Metal 4 bridge queue, in addition to DX12 and Vulkan.
 > - **1-click Apple Game Porting Toolkit 4 (D3DMetal 4 & CrossArch):** Download directly from **Settings → Add-ons** (after accepting Apple's licence) or still import your own DMG.
 > - **Epic & Battle.net reliability fixes (macOS 27):** Patched `wineserver` + `ncrypt.dll` so Epic stays signed in and installs games, Epic Online Services (`II-E1007`) and overlay crash fixes, and automatic Battle.net Update Agent permission repair (`BLZBNTBNA00000005`) + cold-launch game start.
->
-> <details><summary>Older release notes (v0.3.0 – v0.4.6)</summary>
 >
 > **What’s new in `v0.4.6`:**
 > - **Clearer Launcher toolbar:** **Control Panel** is now a labelled button instead of a slider icon, and a new **Settings** (gear) button opens Steam, add-on and update settings, the same window as ⌘,.
@@ -284,7 +296,8 @@ Reduced Grid models can't do every size (8K, for example); NivoVK uses Lite ther
 | Game | API | Status | Notes |
 |---|---|---|---|
 | **Enshrouded** | Vulkan | Verified | Full KosmicKrisp + MetalFX / FSR 4 + MAKO FG 2×/4× or NivoFG 2× + Open NivoANE v1.0 (FEX & CrossArch) |
-| **Path of Exile 2** | Vulkan & DX12 | Verified | Vulkan: DLSS (Streamline) → MetalFX + HDR + MAKO FG or NivoFG 2× + Open NivoANE. DX12: D3DMetal 4 + CrossArch (GPTK 4) + NivoFG 2× (with DLSS on) |
+| **Path of Exile 2** | Vulkan & DX12 | Verified | Vulkan: DLSS (Streamline) → MetalFX + HDR + MAKO FG or NivoFG 2× + Open NivoANE. DX12: D3DMetal 4 + CrossArch (GPTK 4) + NivoFG 2× (with DLSS on). DX12 is faster |
+| **DOOM: The Dark Ages** *(Battle.net)* | Vulkan | Experimental | Ray tracing on, path tracing off, FEX (its text flickers with CrossArch) |
 | **Windrose** | DX12 | Verified | DX12: D3DMetal 4 + CrossArch (GPTK 4) + MAKO FG + Open NivoANE + FSR 4 |
 | **Hearthstone** *(Battle.net)* | DX11 | Verified | Battle.net auto-detection & launch + D3DMetal 4 + CrossArch + Open NivoANE |
 
