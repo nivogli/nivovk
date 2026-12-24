@@ -97,9 +97,9 @@ static NvAPI_Status st_Unload(void)
 
 static NvAPI_Status st_SYS_GetDriverAndBranchVersion(uint32_t *ver, char *branch)
 {
-	if (ver) *ver = 58157u;
-	if (branch) strcpy(branch, "r581_00");
-	logm("NvAPI_SYS_GetDriverAndBranchVersion -> 581.57");
+	if (ver) *ver = 59650u;
+	if (branch) strcpy(branch, "r596_00");
+	logm("NvAPI_SYS_GetDriverAndBranchVersion -> 596.50");
 	return NVAPI_OK;
 }
 
