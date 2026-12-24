@@ -20,7 +20,6 @@ On top of these come upscaling (**MetalFX** or **FSR 4**), frame generation (**N
 > **What’s new in `v0.5.1`:**
 > - **DOOM: The Dark Ages *(experimental)*:** starts on our Vulkan driver, with ray tracing. Use FEX, not CrossArch: with CrossArch its text flickers. Leave path tracing off.
 > - **Shaders are kept between starts:** every game has its own shader cache. In Path of Exile 2 (Vulkan), shaders compiled for 3 minutes at the first start and not at all at the next ones. **After this update every game compiles its shaders once more.** *Settings → Shader cache* shows the old shared cache and can delete it.
-> - **Steadier in Enshrouded:** [far fewer slow frames than 0.5.0 on an M5 Pro; average FPS about the same: wording depends on the gate].
 > - **Ray tracing switch per game:** off by default, except in DOOM: The Dark Ages. For the Vulkan driver only.
 > - **Tested by NivoVK:** games we tested ourselves show their settings, and one click applies them.
 > - **Control Panel stays out of the way:** it no longer takes the keyboard from the game, and a full-screen game keeps its size after being minimized.
