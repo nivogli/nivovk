@@ -23,7 +23,7 @@ On top of these come upscaling (**MetalFX** or **FSR 4**), frame generation (**N
 > - **Ray tracing switch per game:** off by default, except in DOOM: The Dark Ages. For the Vulkan driver only.
 > - **Tested by NivoVK:** games we tested ourselves show their settings, and one click applies them.
 > - **Control Panel stays out of the way:** it no longer takes the keyboard from the game, and a full-screen game keeps its size after being minimized.
-> - **NivoFG:** [no more lines trailing behind a character when the camera turns].
+> - **NivoFG:** no more lines trailing behind a character when the camera turns.
 > - **MAKO FG 1.34** *(optional download)* with a half-resolution choice that costs less.
 > - **Path of Exile 2:** HDR on Vulkan has the right brightness. DirectX 12 with D3DMetal 4 is still the faster choice: 58 FPS in town against 46 on Vulkan, on an M5 Pro.
 > - **Driver fixes:** render passes that share an image keep their order, and many smaller fixes.
