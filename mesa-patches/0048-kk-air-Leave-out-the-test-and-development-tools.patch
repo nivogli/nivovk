@@ -1,7 +1,7 @@
 From ad6532dede32242749cabdde06ad9f4da71d76d5 Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Fri, 25 Dec 2026 03:29:44 +0300
-Subject: [PATCH 048/108] kk/air: Leave out the test and development tools
+Subject: [PATCH 048/109] kk/air: Leave out the test and development tools
 
 The merge request also carries a test runner, its shaders and the scripts
 that generate the AIR declarations. The driver does not need them to build,
@@ -3205,3 +3205,6 @@ index 51c0b653d70..00000000000
 -	rm -f $O/$b.0.ll
 -done
 -exit $rc
+-- 
+2.52.0
+

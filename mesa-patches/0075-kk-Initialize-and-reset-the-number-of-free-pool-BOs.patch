@@ -1,7 +1,7 @@
 From 7399dde0798becd579b9f3fb4c9037f17f0dc445 Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Fri, 25 Dec 2026 03:29:48 +0300
-Subject: [PATCH 075/108] kk: Initialize and reset the number of free pool BOs
+Subject: [PATCH 075/109] kk: Initialize and reset the number of free pool BOs
 
 The number was never initialized, and not reset when the free BOs were
 destroyed. Allocate the pool zeroed and reset the number with the list.
@@ -34,3 +34,6 @@ index 2014798be30..9605811107c 100644
     if (pool == NULL)
        return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
  
+-- 
+2.52.0
+

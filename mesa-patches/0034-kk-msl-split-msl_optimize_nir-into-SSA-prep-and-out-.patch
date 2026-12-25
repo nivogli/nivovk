@@ -1,7 +1,7 @@
 From c810473816690ad22b95c13029552dc3a70ca359 Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 18:20:09 +0300
-Subject: [PATCH 034/108] kk/msl: split msl_optimize_nir into SSA prep and
+Subject: [PATCH 034/109] kk/msl: split msl_optimize_nir into SSA prep and
  out-of-SSA finish
 
 msl_optimize_nir_ssa runs the optimization loop and leaves the shader in
@@ -73,3 +73,6 @@ index 2d6e40c383d..a3490905b6a 100644
  /* Call this before all API-speicific lowerings, it will */
  void msl_preprocess_nir(struct nir_shader *nir);
  
+-- 
+2.52.0
+

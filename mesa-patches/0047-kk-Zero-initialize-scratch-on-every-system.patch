@@ -1,7 +1,7 @@
 From 28c9c25ee4f79178c517b14e3f9649e954d2fce8 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
 Date: Sat, 19 Dec 2026 12:22:18 -0600
-Subject: [PATCH 047/108] kk: Zero-initialize scratch on every system
+Subject: [PATCH 047/109] kk: Zero-initialize scratch on every system
 
 emit_local_vars declares the scratch array without an initializer when
 KK_WORKAROUND_1 is disabled, which kk_parse_environment_options does from
@@ -57,3 +57,6 @@ index 964ffdcec68..885b612ae48 100644
     }
  }
  
+-- 
+2.52.0
+

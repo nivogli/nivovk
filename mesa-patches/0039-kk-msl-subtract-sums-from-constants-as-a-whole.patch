@@ -1,7 +1,7 @@
 From fbfdbac0d69d385f8da3c5444d165cb9fd18a184 Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 14:39:27 +0300
-Subject: [PATCH 039/108] kk/msl: subtract sums from constants as a whole
+Subject: [PATCH 039/109] kk/msl: subtract sums from constants as a whole
 
 Shaders rebuild the z of a unit vector with sqrt(1 - x * x - y * y). With
 x = 1 and y = 1/65535, the smallest value a 16-bit UNORM can hold after the
@@ -143,3 +143,6 @@ index 00000000000..561aa9571ed
 +   EXPECT_LT(z_squared(1.0f, TINY, nir_fp_exact, &progress), 0.0f);
 +   EXPECT_FALSE(progress);
 +}
+-- 
+2.52.0
+

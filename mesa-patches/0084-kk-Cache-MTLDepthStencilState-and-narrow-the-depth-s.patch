@@ -1,7 +1,7 @@
 From a9f7329393ed7c0f4d83b16e993b5d47bf6628e3 Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Fri, 25 Dec 2026 03:29:49 +0300
-Subject: [PATCH 084/108] kk: Cache MTLDepthStencilState and narrow the
+Subject: [PATCH 084/109] kk: Cache MTLDepthStencilState and narrow the
  depth/stencil shader key
 
 A Metal render pipeline does not depend on the depth/stencil state, but
@@ -606,3 +606,6 @@ index ef7c18f4a9e..e7336178b63 100644
           uint32_t pre_render_count;
           /* enum kk_icb_support of render */
           uint8_t icb_support;
+-- 
+2.52.0
+

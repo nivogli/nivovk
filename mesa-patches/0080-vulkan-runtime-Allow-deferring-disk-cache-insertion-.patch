@@ -1,7 +1,7 @@
 From 63dcf8f1a12ecb54a50db091058d7cac9fd22bfa Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Fri, 25 Dec 2026 03:29:48 +0300
-Subject: [PATCH 080/108] vulkan/runtime: Allow deferring disk-cache insertion
+Subject: [PATCH 080/109] vulkan/runtime: Allow deferring disk-cache insertion
  for async shaders
 
 Drivers that compile pipelines asynchronously should not write a shader to
@@ -172,3 +172,6 @@ index 00c5989d5b1..fc21b821aa8 100644
     /** Returns executable properties for this shader
      *
      * This is equivalent to vkGetPipelineExecutableProperties(), only for a
+-- 
+2.52.0
+

@@ -1,7 +1,7 @@
 From 71158fbf1ba05858bb070220dcc8810ef9789c80 Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 18:22:28 +0300
-Subject: [PATCH 036/108] kk/bridge: add mtl_new_library_with_data
+Subject: [PATCH 036/109] kk/bridge: add mtl_new_library_with_data
 
 Creates an MTLLibrary from a metallib held in memory, through
 newLibraryWithData. The stub build returns NULL.
@@ -65,3 +65,6 @@ index c0c415204cd..329eea00d7e 100644
 +{
 +   return NULL;
 +}
+-- 
+2.52.0
+

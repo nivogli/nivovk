@@ -1,7 +1,7 @@
 From 72e67fad316e2ee76ed28c010e5ce66e53f9b5b6 Mon Sep 17 00:00:00 2001
 From: Jarrett Johnson <jarrett.johnson@schrodinger.com>
 Date: Wed, 29 Jul 2026 08:53:21 -0700
-Subject: [PATCH 002/108] kosmickrisp: add Metal acceleration structure bridge
+Subject: [PATCH 002/109] kosmickrisp: add Metal acceleration structure bridge
 
 [Rebased on Mesa main: kept main's new bridge functions next to the added ones; KK_WORKAROUND_18 is taken there, so the library fallback is KK_WORKAROUND_22.]
 ---
@@ -1330,3 +1330,6 @@ index 5d47d73d5b1..068c766b655 100644
     mtl_release(function);
     mtl_release(library);
  
+-- 
+2.52.0
+

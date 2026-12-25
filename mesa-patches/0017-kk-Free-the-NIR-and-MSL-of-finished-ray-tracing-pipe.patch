@@ -1,7 +1,7 @@
 From 433ab1cdefa05185def85175429586c14285ccb7 Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 16:16:18 +0300
-Subject: [PATCH 017/108] kk: Free the NIR and MSL of finished ray tracing
+Subject: [PATCH 017/109] kk: Free the NIR and MSL of finished ray tracing
  pipelines
 
 Also keep only the used part of the MSL text of the other pipelines.
@@ -57,3 +57,6 @@ index 1ee23153796..1ab327f3c0c 100644
     }
  
     *pPipeline_out = kk_rt_pipeline_to_handle(pipeline);
+-- 
+2.52.0
+

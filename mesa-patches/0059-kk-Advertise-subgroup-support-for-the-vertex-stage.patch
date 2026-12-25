@@ -1,7 +1,7 @@
 From 343f0e944a5100c810cd88240b4175ecd8d37ccf Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Fri, 25 Dec 2026 03:29:46 +0300
-Subject: [PATCH 059/108] kk: Advertise subgroup support for the vertex stage
+Subject: [PATCH 059/109] kk: Advertise subgroup support for the vertex stage
 
 Apple GPUs have 32-wide SIMD-groups in all stages, so report the vertex
 stage in subgroupSupportedStages and all stages in
@@ -45,3 +45,6 @@ index cea71a9a629..3c1320b7643 100644
        .maxInlineUniformBlockSize = KK_MAX_INLINE_UNIFORM_BLOCK_SIZE,
        .maxPerStageDescriptorInlineUniformBlocks = 32,
        .maxPerStageDescriptorUpdateAfterBindInlineUniformBlocks = 32,
+-- 
+2.52.0
+

@@ -1,7 +1,7 @@
 From a564560a1e1207fbc36c1493b8100d699cb9e8fd Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
 Date: Fri, 13 Nov 2026 03:28:49 +0400
-Subject: [PATCH 046/108] kk: Write each compute timestamp in a compute encoder
+Subject: [PATCH 046/109] kk: Write each compute timestamp in a compute encoder
  of its own
 
 Only the first 4 vkCmdWriteTimestamp2 calls outside a render pass got a
@@ -188,3 +188,6 @@ index b01a080a591..2e49ea51782 100644
  }
  
  VKAPI_ATTR void VKAPI_CALL
+-- 
+2.52.0
+

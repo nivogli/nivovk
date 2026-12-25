@@ -1,7 +1,7 @@
 From 972c09d478fd74b7f93af4bfa3e4fb255c9889d5 Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Fri, 25 Dec 2026 03:29:47 +0300
-Subject: [PATCH 068/108] kk: Order render passes that share an attachment
+Subject: [PATCH 068/109] kk: Order render passes that share an attachment
 
 Metal 4 does not order render encoders. DOOM: The Dark Ages renders to the
 swapchain image in two passes without a barrier between them, and the
@@ -84,3 +84,6 @@ index f029fe4b7c3..f25db3fed18 100644
     kk_cmd_buffer_dirty_render_pass(cmd);
     mtl_render_pass_descriptor *pass_descriptor =
        mtl_new_render_pass_descriptor();
+-- 
+2.52.0
+

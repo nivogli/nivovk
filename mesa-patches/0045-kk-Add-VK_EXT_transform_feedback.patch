@@ -1,7 +1,7 @@
 From d5ff651995d8e2fc3e952d0157346c4f04a1465d Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
 Date: Mon, 19 Oct 2026 10:02:56 +0800
-Subject: [PATCH 045/108] kk: Add VK_EXT_transform_feedback
+Subject: [PATCH 045/109] kk: Add VK_EXT_transform_feedback
 
 Implement transform feedback through the geometry shader emulation.
 poly's geometry shader lowering writes the captured outputs to the
@@ -1201,3 +1201,6 @@ index 04c19ef6372..e21d1d5b764 100644
    'kk_cmd_dispatch.c',
    'kk_cmd_draw.c',
    'kk_cmd_meta.c',
+-- 
+2.52.0
+

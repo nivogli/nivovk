@@ -1,7 +1,7 @@
 From eec73148feda67fedf2ca9b7ed89e3e25e5aaba1 Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 16:16:17 +0300
-Subject: [PATCH 013/108] kk: Walk ray launches in tiles and without serial
+Subject: [PATCH 013/109] kk: Walk ray launches in tiles and without serial
  chunks
 
 A launch whose scratch did not fit the budget was split into dispatches with
@@ -187,3 +187,6 @@ index 2508c27523f..568bf0e306e 100644
     for (size_t launch_base = 0; launch_base < total_threads;
          launch_base += worker_threads) {
        size_t chunk_threads = MIN2(worker_threads, total_threads - launch_base);
+-- 
+2.52.0
+

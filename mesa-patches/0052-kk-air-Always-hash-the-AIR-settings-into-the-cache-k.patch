@@ -1,7 +1,7 @@
 From 9cd21f724af63dbc2afe21f9dc45239e014655ad Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Fri, 25 Dec 2026 03:29:45 +0300
-Subject: [PATCH 052/108] kk/air: Always hash the AIR settings into the cache
+Subject: [PATCH 052/109] kk/air: Always hash the AIR settings into the cache
  key
 
 The merge request only hashes them when the emitter is on. Ours always
@@ -65,3 +65,6 @@ index 965632b260a..cea71a9a629 100644
  
     unsigned char blake3[BLAKE3_KEY_LEN];
     _mesa_blake3_final(&blake3_ctx, blake3);
+-- 
+2.52.0
+

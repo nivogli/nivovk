@@ -1,7 +1,7 @@
 From 7b8859b77f453e63f4273af6e059a076910b57a1 Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Fri, 25 Dec 2026 03:29:51 +0300
-Subject: [PATCH 099/108] kk: Add NivoFG 2x
+Subject: [PATCH 099/109] kk: Add NivoFG 2x
 
 Our own frame generation warp in compute passes, which runs in place of
 MetalFX's interpolation when the control file says fg_engine=warp. The
@@ -1797,3 +1797,6 @@ index 530a45fa5ad..36453a05d90 100644
        };
     mtl_mako_enqueue_present((struct mtl_mako_session *)mako,
                              kk_device_primary_queue(dev)->mtl_handle,
+-- 
+2.52.0
+

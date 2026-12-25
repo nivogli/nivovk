@@ -1,7 +1,7 @@
 From 95f03e08265d3e7d30476f2207c5878b3a1d78ba Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Fri, 25 Dec 2026 03:29:45 +0300
-Subject: [PATCH 051/108] kk/air: Compare only the offset of bounded constant
+Subject: [PATCH 051/109] kk/air: Compare only the offset of bounded constant
  loads
 
 nir_to_msl checks "offset < size", and the merge request's emitter checks
@@ -178,3 +178,6 @@ index ae902038fde..77fb646ad47 100644
  
  /* Size of the fallback reason buffers below. */
  #define KK_AIR_WHY_SIZE 128
+-- 
+2.52.0
+

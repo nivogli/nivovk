@@ -1,7 +1,7 @@
 From 4c7b79a7921a65efd326766f65eaa4bea62eea36 Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Fri, 25 Dec 2026 03:29:49 +0300
-Subject: [PATCH 087/108] vulkan/wsi/metal: Order the present copy with the
+Subject: [PATCH 087/109] vulkan/wsi/metal: Order the present copy with the
  rendering
 
 The barriers of the blit command buffer had TOP_OF_PIPE as source and
@@ -61,3 +61,6 @@ index b1e3f2ec22d..23ae63830a7 100644
                                0,
                                0, NULL,
                                0, NULL,
+-- 
+2.52.0
+

@@ -1,7 +1,7 @@
 From 71de39aa7eb26b577a9687151cf73283646b76ae Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Fri, 25 Dec 2026 03:29:51 +0300
-Subject: [PATCH 096/108] kk: Add the MAKO FG present hook
+Subject: [PATCH 096/109] kk: Add the MAKO FG present hook
 
 With MESA_KK_MAKO_FG=1, hand the finished images to a separate process that
 generates frames, and present them and the real ones from a session of our
@@ -1915,3 +1915,6 @@ index 22770b5f6ad..5e25de77f1e 100644
     wsi_swapchain_finish(&chain->base);
  
  fail_chain_alloc:
+-- 
+2.52.0
+

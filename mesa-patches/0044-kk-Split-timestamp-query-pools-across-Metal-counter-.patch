@@ -1,7 +1,7 @@
 From 7c7fd14661f7a26e0c338d4d6b4808d75c00f089 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
 Date: Sat, 17 Oct 2026 00:52:54 +0800
-Subject: [PATCH 044/108] kk: Split timestamp query pools across Metal counter
+Subject: [PATCH 044/109] kk: Split timestamp query pools across Metal counter
  heaps
 
 Back a timestamp query pool with as many Metal counter heaps of 4096
@@ -152,3 +152,6 @@ index 8c5abe6e856..c1a79aabe6c 100644
  };
  
  struct kk_oq_state {
+-- 
+2.52.0
+

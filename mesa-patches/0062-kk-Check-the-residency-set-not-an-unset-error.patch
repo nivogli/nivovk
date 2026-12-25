@@ -1,7 +1,7 @@
 From 084d5947815e532ca74c0631ace86efa058c3873 Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Fri, 25 Dec 2026 03:29:46 +0300
-Subject: [PATCH 062/108] kk: Check the residency set, not an unset error
+Subject: [PATCH 062/109] kk: Check the residency set, not an unset error
 
 Metal only sets the error if it fails, so the error variable has no defined
 value otherwise. Check the returned residency set instead.
@@ -29,3 +29,6 @@ index eeca7511391..7746786b8ec 100644
           fprintf(stderr, "Failed to create MTLResidencySet: %s\n", [error.localizedDescription UTF8String]);
        }
  
+-- 
+2.52.0
+

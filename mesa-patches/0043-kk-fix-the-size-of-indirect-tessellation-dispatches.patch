@@ -1,7 +1,7 @@
 From 010c67b449c6a1b48d0a93aee0c9b8c48b7d2ebf Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 15:43:05 +0300
-Subject: [PATCH 043/108] kk: fix the size of indirect tessellation dispatches
+Subject: [PATCH 043/109] kk: fix the size of indirect tessellation dispatches
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit
@@ -181,3 +181,6 @@ index c38cb0045ed..b69a6721360 100644
     }
  
     /* Inter-shader varying optimization - only for graphics pipelines.
+-- 
+2.52.0
+

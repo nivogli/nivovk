@@ -1,0 +1,47 @@
+From 4c7370cecf1d038c9f3d6b4bdf1d78200ed09679 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 09:15:26 +0300
+Subject: [PATCH 107/109] kk: Leave R9G9B9E5 storage images uncompressed
+
+The ground under the water in DOOM: The Dark Ages is missing in patches when
+its R9G9B9E5 storage images are compressed. Images of this format are already
+uncompressed when they are used in transfers, because of failing
+vkCmdCopyImage() tests.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/vulkan/kk_debug.h        | 3 ++-
+ src/kosmickrisp/vulkan/kk_image_layout.c | 3 ++-
+ 2 files changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_debug.h b/src/kosmickrisp/vulkan/kk_debug.h
+index 6157f5f7480..8990b483368 100644
+--- a/src/kosmickrisp/vulkan/kk_debug.h
++++ b/src/kosmickrisp/vulkan/kk_debug.h
+@@ -28,7 +28,8 @@ enum kk_experimental {
+    /* Advertise image view min LOD feature */
+    KK_EXPERIMENTAL_IMAGE_VIEW_MIN_LOD = 1ull << 1,
+    /* Using allowGPUOptimizedContents for this format causes
+-    * vkCmdCopyImage() tests in CTS to fail, but it is otherwise usable */
++    * vkCmdCopyImage() tests in CTS to fail and storage images to render
++    * incorrectly in DOOM: The Dark Ages, but it is otherwise usable */
+    KK_EXPERIMENTAL_OPTIMIZE_E5B9G9R9 = 1ull << 2,
+    /* Using allowGPUOptimizedContents for multisample images causes
+     * multi_renderpass tests in CTS to flake, but it is otherwise usable */
+diff --git a/src/kosmickrisp/vulkan/kk_image_layout.c b/src/kosmickrisp/vulkan/kk_image_layout.c
+index e8659d80dd1..d4b3bbf354b 100644
+--- a/src/kosmickrisp/vulkan/kk_image_layout.c
++++ b/src/kosmickrisp/vulkan/kk_image_layout.c
+@@ -97,7 +97,8 @@ kk_image_layout_can_optimize(const struct kk_physical_device *pdev,
+    if (!KK_EXPERIMENTAL(OPTIMIZE_E5B9G9R9) &&
+        format == PIPE_FORMAT_R9G9B9E5_FLOAT &&
+        (usage &
+-        (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)))
++        (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
++         VK_IMAGE_USAGE_STORAGE_BIT)))
+       return false;
+ 
+    /* Attachment feedback usage may produce incorrect results with
+-- 
+2.52.0
+

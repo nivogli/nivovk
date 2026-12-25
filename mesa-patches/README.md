@@ -1,6 +1,6 @@
 # KosmicKrisp patches for NivoVK
 
-These 108 patches are the source of the KosmicKrisp Vulkan driver that ships in the NivoVK
+These 109 patches are the source of the KosmicKrisp Vulkan driver that ships in the NivoVK
 runtime (`share/nivovk/runtime/kk/lib/libvulkan_kosmickrisp.dylib`). They go straight on top of
 Mesa's `main` branch.
 
@@ -47,7 +47,7 @@ checkout. The driver also builds after every single patch.
   drawable (`MESA_KK_LATE_DRAWABLE=1`) and the live FPS cap.
 - **0093-0100: picture and frame generation:** the Open NivoANE hook, FSR 4, MetalFX and MAKO FG frame
   generation, and our own NivoFG 2x, 3x and 4x.
-- **0101-0106: idTech games:** line mode, sparse buffers, 64-bit atomics, and two settings for
-  DOOM: The Dark Ages.
-- **0107, 0108: a frame logger** (off unless `KK_FRAMELOG_DIR` is set) and the name of the build in the
+- **0101-0107: idTech games:** line mode, sparse buffers, 64-bit atomics, two settings for DOOM: The
+  Dark Ages, and R9G9B9E5 images left uncompressed when shaders write to them.
+- **0108, 0109: a frame logger** (off unless `KK_FRAMELOG_DIR` is set) and the name of the build in the
   pipeline cache key.

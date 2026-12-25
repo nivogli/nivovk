@@ -1,7 +1,7 @@
 From 47dd62a2821067a2cb7f6785063baf1d6ffea1dc Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Fri, 25 Dec 2026 03:29:46 +0300
-Subject: [PATCH 056/108] kk: Write compacted sizes before their queries turn
+Subject: [PATCH 056/109] kk: Write compacted sizes before their queries turn
  available
 
 The size and the availability of a query were written without a barrier
@@ -60,3 +60,6 @@ index d30c25ee025..01d88abe2be 100644
           /* Mark query as available */
           uint64_t available_addr = kk_query_available_addr(pool, query);
           kk_cmd_write_u32(cmd, available_addr, 1);
+-- 
+2.52.0
+

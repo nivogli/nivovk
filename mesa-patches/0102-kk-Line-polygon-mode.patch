@@ -1,7 +1,7 @@
 From 624c322c3510c5caf714d1296f151f80ea85f5c0 Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Fri, 25 Dec 2026 03:29:51 +0300
-Subject: [PATCH 102/108] kk: Line polygon mode
+Subject: [PATCH 102/109] kk: Line polygon mode
 
 DOOM: The Dark Ages does not start without fillModeNonSolid. Lines use
 Metal's fill mode, but VK_POLYGON_MODE_POINT is missing, so only the idTech
@@ -132,3 +132,6 @@ index 1bcaaa16ffd..c6e8e016c8e 100644
        .fragmentStoresAndAtomics = true,
        .fullDrawIndexUint32 = true,
        .geometryShader = true,
+-- 
+2.52.0
+

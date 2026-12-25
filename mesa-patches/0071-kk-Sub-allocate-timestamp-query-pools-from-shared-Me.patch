@@ -1,7 +1,7 @@
 From 594bfe7603c8f8603e583487616d71b425d712c3 Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Fri, 25 Dec 2026 03:29:47 +0300
-Subject: [PATCH 071/108] kk: Sub-allocate timestamp query pools from shared
+Subject: [PATCH 071/109] kk: Sub-allocate timestamp query pools from shared
  Metal counter heaps
 
 Metal 4 allows only 32 counter heaps with 4096 entries each on Apple GPUs.
@@ -318,3 +318,6 @@ index c1a79aabe6c..03e70d93d31 100644
  };
  
  struct kk_oq_state {
+-- 
+2.52.0
+

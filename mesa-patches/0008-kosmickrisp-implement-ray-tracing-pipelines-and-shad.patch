@@ -1,7 +1,7 @@
 From 9feca3a22f94fb56c7f1eff878b28a33a5465d90 Mon Sep 17 00:00:00 2001
 From: Jarrett Johnson <jarrett.johnson@schrodinger.com>
 Date: Wed, 29 Jul 2026 08:57:13 -0700
-Subject: [PATCH 008/108] kosmickrisp: implement ray tracing pipelines and
+Subject: [PATCH 008/109] kosmickrisp: implement ray tracing pipelines and
  shader groups
 
 [Rebased on Mesa main: mtl_new_library() takes an MSL version.]
@@ -795,3 +795,6 @@ index 90a2a26b90e..f253e8259f4 100644
    'kk_sampler.h',
    'kk_sampler.c',
    'kk_shader.h',
+-- 
+2.52.0
+

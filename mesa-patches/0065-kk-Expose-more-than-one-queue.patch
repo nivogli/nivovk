@@ -1,7 +1,7 @@
 From 6ad28e02711eb44fe821ccc31bb0a0cbc295a956 Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Fri, 25 Dec 2026 03:29:47 +0300
-Subject: [PATCH 065/108] kk: Expose more than one queue
+Subject: [PATCH 065/109] kk: Expose more than one queue
 
 Offer the queue families of a desktop GPU: two graphics queues, two compute
 queues and a transfer queue, each a Metal command queue of its own.
@@ -306,3 +306,6 @@ index d86376656ef..c42c61c6d26 100644
  }
  
  VkResult
+-- 
+2.52.0
+

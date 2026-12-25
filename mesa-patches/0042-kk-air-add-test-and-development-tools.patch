@@ -1,7 +1,7 @@
 From bc4b6026526fb14e36a43f6f7ec13ccdbc415a2d Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 14:39:27 +0300
-Subject: [PATCH 042/108] kk/air: add test and development tools
+Subject: [PATCH 042/109] kk/air: add test and development tools
 
 tools/air/fixtures runs small compute shaders on the GPU twice, with
 MESA_KK_AIR off and on, and compares the outputs: integers bit-exact,
@@ -3213,3 +3213,6 @@ index 00000000000..51c0b653d70
 +	rm -f $O/$b.0.ll
 +done
 +exit $rc
+-- 
+2.52.0
+

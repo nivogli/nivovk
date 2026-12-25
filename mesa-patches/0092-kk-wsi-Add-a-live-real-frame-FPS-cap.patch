@@ -1,7 +1,7 @@
 From 0570c65d2c90f3b6c9a19637d90c50c940c1def7 Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Fri, 25 Dec 2026 03:29:50 +0300
-Subject: [PATCH 092/108] kk/wsi: Add a live real-frame FPS cap
+Subject: [PATCH 092/109] kk/wsi: Add a live real-frame FPS cap
 
 Pace vkAcquireNextImageKHR to the fps_cap=<N> value of the file that
 MESA_KK_NR_CTRL names. The file is checked every 500 ms, so the cap can
@@ -258,3 +258,6 @@ index 2e47cad8684..f254554801a 100644
  
     chain->present_info = wsi_metal_create_present_info();
     if (chain->present_info == NULL) {
+-- 
+2.52.0
+

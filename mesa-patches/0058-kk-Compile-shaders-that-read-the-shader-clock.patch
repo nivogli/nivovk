@@ -1,7 +1,7 @@
 From def3d2bdba5167250a1fc2eabf8c7fb47207b797 Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Fri, 25 Dec 2026 03:29:46 +0300
-Subject: [PATCH 058/108] kk: Compile shaders that read the shader clock
+Subject: [PATCH 058/109] kk: Compile shaders that read the shader clock
 
 KosmicKrisp does not advertise VK_KHR_shader_clock, but idTech ships
 shaders that read the clock without it, and those pipelines did not exist:
@@ -100,3 +100,6 @@ index e59a2764c11..d80ac6c1805 100644
     /* msl_preprocess_nir may lower large function temporaries directly to
      * scratch.  Reserve the fixed hit-attribute prefix before that happens so
      * those temporaries cannot overlap attributes shared by the intersection,
+-- 
+2.52.0
+

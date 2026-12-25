@@ -1,7 +1,7 @@
 From e8ecde439b6662c7d768228d7835de8862135e45 Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Fri, 25 Dec 2026 03:29:46 +0300
-Subject: [PATCH 064/108] kk: Reset and replace command allocators
+Subject: [PATCH 064/109] kk: Reset and replace command allocators
 
 Nothing reset the command allocators, so the memory of every command
 recorded through a pool stayed allocated until the pool was destroyed.
@@ -332,3 +332,6 @@ index fac8683d77a..c2b5697d6af 100644
     mtl_device *mtl_handle;
     mtl_compiler *mtl_compiler_handle;
  
+-- 
+2.52.0
+

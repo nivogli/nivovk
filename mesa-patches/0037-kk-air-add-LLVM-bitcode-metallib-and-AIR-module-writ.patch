@@ -1,7 +1,7 @@
 From 877bd64c22dc3ef9932a3cecd3a0f51bd8899856 Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 18:23:17 +0300
-Subject: [PATCH 037/108] kk/air: add LLVM bitcode, metallib and AIR module
+Subject: [PATCH 037/109] kk/air: add LLVM bitcode, metallib and AIR module
  writers
 
 kk_air_bitcode writes an LLVM 14 bitcode stream, the encoding Apple's
@@ -6555,3 +6555,6 @@ index 72a95638559..df6efb57e04 100644
  const char *
  msl_type_for_def(struct hash_table *types, nir_def *def)
  {
+-- 
+2.52.0
+

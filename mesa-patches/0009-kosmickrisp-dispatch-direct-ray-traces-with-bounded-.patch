@@ -1,7 +1,7 @@
 From 2ab1c32198444057bd4f3e2bd6450206246633f8 Mon Sep 17 00:00:00 2001
 From: Jarrett Johnson <jarrett.johnson@schrodinger.com>
 Date: Wed, 29 Jul 2026 08:57:37 -0700
-Subject: [PATCH 009/108] kosmickrisp: dispatch direct ray traces with bounded
+Subject: [PATCH 009/109] kosmickrisp: dispatch direct ray traces with bounded
  scratch
 
 [Rebased on Mesa main: cs_get_compute() takes no placement, barriers take a visibility option, and dispatches record the bound root table and clear their stage from the barrier chain.]
@@ -315,3 +315,6 @@ index 21f8bccdda1..d2f6ac24db0 100644
 +      kk_rt_scratch_release(cmd);
 +   }
 +}
+-- 
+2.52.0
+

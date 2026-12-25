@@ -1,7 +1,7 @@
 From 81d217b1897c7078f054f9715760fd2d3aea0e3d Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Fri, 25 Dec 2026 03:29:51 +0300
-Subject: [PATCH 100/108] kk: Add NivoFG 3x and 4x
+Subject: [PATCH 100/109] kk: Add NivoFG 3x and 4x
 
 Show two or three generated frames for each real one (warp_factor in the
 control file), as long as the screen has refreshes for them. 2x stays the
@@ -138,3 +138,6 @@ index 2002aaa62fe..9b682929cec 100644
        mako_poll_ctrl(s);
  
        if (j->dt_s > 0.004 && j->dt_s < 0.15)
+-- 
+2.52.0
+

@@ -1,7 +1,7 @@
 From 050078f021eb9f7b9abe351b5775a10901fa54fd Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Fri, 25 Dec 2026 03:29:49 +0300
-Subject: [PATCH 082/108] kk: Save compiled shaders in Mesa's disk cache
+Subject: [PATCH 082/109] kk: Save compiled shaders in Mesa's disk cache
 
 kk_physical_device_free_disk_cache() was there, but nothing created the
 cache, so shaders were translated again at every start unless the
@@ -290,3 +290,6 @@ index b88d5f64d7e..abc6155dbb6 100644
           if (result == VK_SUCCESS)
              p_atomic_set(&shader->compile_state, KK_PIPELINE_STATE_READY);
           else
+-- 
+2.52.0
+

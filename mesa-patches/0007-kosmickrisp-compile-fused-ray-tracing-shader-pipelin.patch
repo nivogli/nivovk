@@ -1,7 +1,7 @@
 From 755798197ac62095befb0c3584463035b1211367 Mon Sep 17 00:00:00 2001
 From: Jarrett Johnson <jarrett.johnson@schrodinger.com>
 Date: Wed, 29 Jul 2026 08:56:54 -0700
-Subject: [PATCH 007/108] kosmickrisp: compile fused ray tracing shader
+Subject: [PATCH 007/109] kosmickrisp: compile fused ray tracing shader
  pipelines
 
 [Rebased on Mesa main: call data has separate NIR modes for incoming and outgoing payloads, nir_opt_varyings_bulk() and cmd_set_rt_state() take one more argument, the MSL optimization moved to kk_compile_msl(), and KK_WORKAROUND_16 is taken, so noinline is KK_WORKAROUND_24.]
@@ -2629,3 +2629,6 @@ index 9debd9d8379..90a2a26b90e 100644
    'kk_nir_lower_textures.c',
    'kk_nir_lower_vbo.h',
    'kk_nir_lower_vbo.c',
+-- 
+2.52.0
+

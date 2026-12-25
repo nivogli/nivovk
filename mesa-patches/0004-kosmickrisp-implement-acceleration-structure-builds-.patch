@@ -1,7 +1,7 @@
 From 0e5455193f87cb509c26a82d28d1eb9385d4933d Mon Sep 17 00:00:00 2001
 From: Jarrett Johnson <jarrett.johnson@schrodinger.com>
 Date: Wed, 29 Jul 2026 08:55:42 -0700
-Subject: [PATCH 004/108] kosmickrisp: implement acceleration structure builds
+Subject: [PATCH 004/109] kosmickrisp: implement acceleration structure builds
  and updates
 
 [Rebased on Mesa main: barriers take a visibility option, mtl_new_library() an MSL version and cs_get_compute() no placement; kk_buffer keeps its handle and offset in 'metal'.]
@@ -1714,3 +1714,6 @@ index 680b38f7b2b..9debd9d8379 100644
    'kk_cmd_buffer.h',
    'kk_cmd_buffer.c',
    'kk_cmd_clear.c',
+-- 
+2.52.0
+

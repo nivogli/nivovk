@@ -1,7 +1,7 @@
 From e44439c59932474835797d179733737b1db0986d Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 06:35:27 +0300
-Subject: [PATCH 031/108] kk: Hash all the graphics state the shaders are built
+Subject: [PATCH 031/109] kk: Hash all the graphics state the shaders are built
  from
 
 Pipelines that only differ in their color or input attachment maps got the
@@ -125,3 +125,6 @@ index 15ffdf844f2..6dd5af7acaa 100644
        struct kk_fs_key key;
        kk_populate_fs_key(&key, state);
        _mesa_blake3_update(&blake3_ctx, &key, sizeof(key));
+-- 
+2.52.0
+

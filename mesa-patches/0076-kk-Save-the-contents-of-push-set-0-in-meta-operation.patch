@@ -1,7 +1,7 @@
 From 4500f252462ef9f727b18d0a4d72aeff245298fb Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Fri, 25 Dec 2026 03:29:48 +0300
-Subject: [PATCH 076/108] kk: Save the contents of push set 0 in meta
+Subject: [PATCH 076/109] kk: Save the contents of push set 0 in meta
  operations
 
 Only the pointer was saved. Meta operations write to the same push
@@ -43,3 +43,6 @@ index 4577294e53d..79fdaec2e82 100644
        desc->push_dirty |= BITFIELD_BIT(0);
     }
  
+-- 
+2.52.0
+

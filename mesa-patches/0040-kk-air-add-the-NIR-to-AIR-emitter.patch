@@ -1,7 +1,7 @@
 From 58ec4466e5b9587b9bf2572de1bdde44ba3282e1 Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 14:39:27 +0300
-Subject: [PATCH 040/108] kk/air: add the NIR to AIR emitter
+Subject: [PATCH 040/109] kk/air: add the NIR to AIR emitter
 
 kk_nir_to_air turns the SSA NIR of a compute, vertex or fragment shader
 straight into an AIR 2.8 module and a metallib, with no MSL text and no
@@ -5580,3 +5580,6 @@ index 00000000000..ae902038fde
 +/* Build a minimal empty compute AIR 2.8 metallib for the device-init
 + * compatibility probe (mtl_new_library_with_data). Caller frees out_bin->data. */
 +bool kk_air_self_test_metallib(struct kk_air_binary *out_bin);
+-- 
+2.52.0
+

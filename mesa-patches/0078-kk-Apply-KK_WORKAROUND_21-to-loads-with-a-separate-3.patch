@@ -1,7 +1,7 @@
 From 8372c2471d1bc3c2735b8098bdedfa4f123087b6 Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Fri, 25 Dec 2026 03:29:48 +0300
-Subject: [PATCH 078/108] kk: Apply KK_WORKAROUND_21 to loads with a separate
+Subject: [PATCH 078/109] kk: Apply KK_WORKAROUND_21 to loads with a separate
  32-bit offset
 
 The offset of these loads is widened to 64 bits in the backend, so the pass
@@ -112,3 +112,6 @@ index 050ee2f5953..1ea4f67dbfd 100644
  /* y = x + v (runtime v) is a base of its own: x ^ z feeds y, and y ^ z feeds
   * the address. Collecting first gives the same result for either site order.
   */
+-- 
+2.52.0
+

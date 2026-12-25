@@ -1,7 +1,7 @@
 From 425f69828cd1bdaf352fc3ce9eb9480fdabfc9cb Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Fri, 25 Dec 2026 03:29:51 +0300
-Subject: [PATCH 101/108] kk: Settings for idTech games
+Subject: [PATCH 101/109] kk: Settings for idTech games
 
 idTech checks the vendor ID against a list of PC vendors and rejects
 Apple's, and launchers strip the environment variable that would change it,
@@ -72,3 +72,6 @@ index c30fc9d1cac..1bcaaa16ffd 100644
        .deviceID = 100,
        .deviceType = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU,
  
+-- 
+2.52.0
+

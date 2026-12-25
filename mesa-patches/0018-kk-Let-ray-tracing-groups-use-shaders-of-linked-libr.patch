@@ -1,7 +1,7 @@
 From d579d8c4219c25608ae49127a6bd70efbf391f70 Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 16:16:18 +0300
-Subject: [PATCH 018/108] kk: Let ray tracing groups use shaders of linked
+Subject: [PATCH 018/109] kk: Let ray tracing groups use shaders of linked
  libraries
 
 The shader indices of a group count the stages of the create info and then
@@ -170,3 +170,6 @@ index 1ab327f3c0c..d5be0a41b62 100644
     /* Step 4: Compile all shaders together with group information */
     /* Intersection shaders now run in compute context (trace_ray_recursive)
      * where intersection_query is legal, so ray queries in pipelines with
+-- 
+2.52.0
+

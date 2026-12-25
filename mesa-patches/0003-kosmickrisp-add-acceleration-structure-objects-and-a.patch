@@ -1,7 +1,7 @@
 From 919b15fd1c5d274a95399d8bcff0be67051f9d48 Mon Sep 17 00:00:00 2001
 From: Jarrett Johnson <jarrett.johnson@schrodinger.com>
 Date: Wed, 29 Jul 2026 08:54:37 -0700
-Subject: [PATCH 003/108] kosmickrisp: add acceleration structure objects and
+Subject: [PATCH 003/109] kosmickrisp: add acceleration structure objects and
  addressing
 
 [Rebased on Mesa main: fit to main's kk_buffer layout, command buffer and barrier code and per-commit queue tracking, and map the acceleration structure and ray tracing stages in main's new stage translation.]
@@ -1681,3 +1681,6 @@ index 6f848f902c8..680b38f7b2b 100644
    'kk_bo.h',
    'kk_bo.c',
    'kk_buffer_view.h',
+-- 
+2.52.0
+

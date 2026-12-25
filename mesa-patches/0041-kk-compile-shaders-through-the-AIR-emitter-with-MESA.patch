@@ -1,7 +1,7 @@
 From 982ef3fbf37f2aaddaf85bd414479584e7d10370 Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 01:30:23 +0300
-Subject: [PATCH 041/108] kk: compile shaders through the AIR emitter with
+Subject: [PATCH 041/109] kk: compile shaders through the AIR emitter with
  MESA_KK_AIR=1
 
 With MESA_KK_AIR=1, kk_compile_msl emits each shader as a metallib from
@@ -1058,3 +1058,6 @@ index f7a74ea120a..5e202b3d904 100644
  };
  
  struct kk_shader {
+-- 
+2.52.0
+

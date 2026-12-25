@@ -1,7 +1,7 @@
 From bf2277ef8341787251095b6c9583bbebf14e8fce Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Fri, 25 Dec 2026 03:29:50 +0300
-Subject: [PATCH 093/108] kk: Add the neural filter hook
+Subject: [PATCH 093/109] kk: Add the neural filter hook
 
 MESA_KK_NR loads a library that runs a neural filter on the output of
 MetalFX, and MESA_KK_NR_GENERIC=1 runs it on the present blit for games
@@ -762,3 +762,6 @@ index f254554801a..6d60ea33986 100644
        !(pCreateInfo->flags & VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT) &&
        !vk_dev->enabled_extensions.GOOGLE_display_timing;
     if (chain->late_drawable) {
+-- 
+2.52.0
+

@@ -1,7 +1,7 @@
 From 45b1ddd8cd0c13bb0cbee5a176230b06cf3a371c Mon Sep 17 00:00:00 2001
 From: Jarrett Johnson <jarrett.johnson@schrodinger.com>
 Date: Wed, 29 Jul 2026 08:57:57 -0700
-Subject: [PATCH 011/108] kosmickrisp: advertise and document ray tracing
+Subject: [PATCH 011/109] kosmickrisp: advertise and document ray tracing
  support
 
 [Rebased on Mesa main: it advertises VK_KHR_deferred_host_operations already, and workaround numbers 16 to 18 are taken, so they are 24 to 22 here.]
@@ -355,3 +355,6 @@ index a6e4a1ca726..899fd7df75f 100644
     };
  
     char gpu_name[256u];
+-- 
+2.52.0
+

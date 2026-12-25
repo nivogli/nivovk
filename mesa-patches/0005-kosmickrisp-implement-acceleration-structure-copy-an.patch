@@ -1,7 +1,7 @@
 From 1b62e76ce19aa3631753ea8ed8b1f8e0a226fdc9 Mon Sep 17 00:00:00 2001
 From: Jarrett Johnson <jarrett.johnson@schrodinger.com>
 Date: Wed, 29 Jul 2026 08:55:54 -0700
-Subject: [PATCH 005/108] kosmickrisp: implement acceleration structure copy
+Subject: [PATCH 005/109] kosmickrisp: implement acceleration structure copy
  and serialization
 
 [Rebased on Mesa main: barriers take a visibility option, timestamp pools no longer have an index table, and main's kk_query_stages() names the acceleration structure stage for compacted sizes.]
@@ -743,3 +743,6 @@ index 0670fd594cd..8c5abe6e856 100644
 +uint64_t kk_query_available_addr(struct kk_query_pool *pool, uint32_t query);
 +
  #endif /* KK_QUERY_POOL_H */
+-- 
+2.52.0
+

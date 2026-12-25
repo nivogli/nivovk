@@ -1,7 +1,7 @@
 From 5d2e2afef6e895d89cdd5b13c16a91d6bebc7408 Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Fri, 25 Dec 2026 03:29:50 +0300
-Subject: [PATCH 094/108] kk: Add the FSR 4 bridge
+Subject: [PATCH 094/109] kk: Add the FSR 4 bridge
 
 MESA_KK_FSR4 loads a library that upscales with FSR 4 in place of MetalFX.
 It is off by default.
@@ -376,3 +376,6 @@ index 8d0b65dfbc7..5b5c2da834d 100644
        for (size_t i = 0; i < c->count; i++) {
           [c->entries[i].scaler release];
        }
+-- 
+2.52.0
+

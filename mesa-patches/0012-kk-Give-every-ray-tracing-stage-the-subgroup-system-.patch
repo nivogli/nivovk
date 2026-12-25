@@ -1,7 +1,7 @@
 From 11fdf173f9ab07f7c33d978af8230fef1453346b Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 16:16:17 +0300
-Subject: [PATCH 012/108] kk: Give every ray tracing stage the subgroup system
+Subject: [PATCH 012/109] kk: Give every ray tracing stage the subgroup system
  values
 
 The raygen kernel never declared them, so no stage could read them, and a
@@ -121,3 +121,6 @@ index 1d9c0bf4975..0208bf55615 100644
  
     char *ret = ctx.text->buf;
     ralloc_steal(mem_ctx, ctx.text->buf);
+-- 
+2.52.0
+

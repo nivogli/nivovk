@@ -1,7 +1,7 @@
 From 9fb9455a849e81bbc5d7478446724236c3403528 Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Thu, 19 Nov 2026 22:28:36 +0300
-Subject: [PATCH 027/108] kk: guard image fences on null descriptors
+Subject: [PATCH 027/109] kk: guard image fences on null descriptors
 
 kk_nir_lower_textures emits an image fence after every store or atomic
 on a readable image, and it runs before kk_nir_lower_null_images.  The
@@ -79,3 +79,6 @@ index 81071ece1fd..3b6103d97d3 100644
     b->cursor = nir_before_instr(instr);
  
     nir_def *def;
+-- 
+2.52.0
+

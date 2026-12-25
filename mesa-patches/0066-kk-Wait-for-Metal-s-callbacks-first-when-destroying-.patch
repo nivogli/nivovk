@@ -1,7 +1,7 @@
 From 9f1b7d3914e06b4338fc31f377afa349421c20e5 Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Fri, 25 Dec 2026 03:29:47 +0300
-Subject: [PATCH 066/108] kk: Wait for Metal's callbacks first when destroying
+Subject: [PATCH 066/109] kk: Wait for Metal's callbacks first when destroying
  a device
 
 The application has waited for its work, but Metal may still have to call
@@ -56,3 +56,6 @@ index 67629e9416b..6918d88a5b5 100644
 +void kk_queue_wait_for_commits(struct kk_queue *queue);
 +
  #endif
+-- 
+2.52.0
+

@@ -1,7 +1,7 @@
 From 0ce39d2b50feac52e993330a8c7858980b147789 Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 09:49:31 +0300
-Subject: [PATCH 032/108] kk/msl: mask the count of 8 and 16-bit shifts
+Subject: [PATCH 032/109] kk/msl: mask the count of 8 and 16-bit shifts
 
 NIR shifts use only the low log2(bit size) bits of the count, and
 nir_opt_algebraic relies on that when it removes an explicit mask.
@@ -55,3 +55,6 @@ index 45da5f11ee6..1e0fe29a04a 100644
        break;
     case nir_op_ige:
     case nir_op_uge:
+-- 
+2.52.0
+

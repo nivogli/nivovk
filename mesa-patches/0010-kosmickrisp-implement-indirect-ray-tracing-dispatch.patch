@@ -1,7 +1,7 @@
 From 99e76f38d158afa073158c6d48ddc19ae9d88618 Mon Sep 17 00:00:00 2001
 From: Jarrett Johnson <jarrett.johnson@schrodinger.com>
 Date: Wed, 29 Jul 2026 08:57:43 -0700
-Subject: [PATCH 010/108] kosmickrisp: implement indirect ray tracing dispatch
+Subject: [PATCH 010/109] kosmickrisp: implement indirect ray tracing dispatch
 
 [Rebased on Mesa main: cs_get_compute() takes no placement and barriers take a visibility option.]
 ---
@@ -207,3 +207,6 @@ index d2f6ac24db0..2508c27523f 100644
 +                                                  cmd->state.rt.local_size);
 +   kk_rt_scratch_release(cmd);
 +}
+-- 
+2.52.0
+

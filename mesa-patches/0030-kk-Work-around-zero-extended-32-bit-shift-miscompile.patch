@@ -1,7 +1,7 @@
 From c411840396616b04fc9727f3b66bebd94c09c6e8 Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Fri, 20 Nov 2026 09:21:44 +0300
-Subject: [PATCH 030/108] kk: Work around zero-extended 32-bit shift miscompile
+Subject: [PATCH 030/109] kk: Work around zero-extended 32-bit shift miscompile
 
 Apple's Metal compiler miscompiles a 64-bit address whose offset is the
 zero-extension of a 32-bit left shift (or of a multiplication by a
@@ -851,3 +851,6 @@ index 3bf65a082dd..15ffdf844f2 100644
        modify_nir_info(nir);
        shader->vk.stack_size = nir->scratch_size;
        shader->vk.scratch_size = nir->scratch_size;
+-- 
+2.52.0
+
