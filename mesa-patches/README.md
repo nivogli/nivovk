@@ -1,6 +1,6 @@
 # KosmicKrisp patches for NivoVK
 
-These 109 patches are the source of the KosmicKrisp Vulkan driver that ships in the NivoVK
+These 113 patches are the source of the KosmicKrisp Vulkan driver that ships in the NivoVK
 runtime (`share/nivovk/runtime/kk/lib/libvulkan_kosmickrisp.dylib`). They go straight on top of
 Mesa's `main` branch.
 
@@ -8,7 +8,7 @@ Mesa's `main` branch.
 |---|---|
 | Mesa base commit | `f725b21c8d5` ([mesa/mesa](https://gitlab.freedesktop.org/mesa/mesa), `main`) |
 | Build recipe | `bin/build-mesa.sh` from [Mach9](https://github.com/allquixotic/mach9), tag `arm64-11.20-4` |
-| NivoVK runtime | 0.5.1 (`runtime/kk/BUILD-INFO.txt` names the commit and driver SHA-256) |
+| NivoVK runtime | 0.5.2 (`runtime/kk/BUILD-INFO.txt` names the commit and driver SHA-256) |
 
 Up to 0.5.0 the driver was based on `athei/mesa`. The patches of those versions are in this
 folder at their release tags.
@@ -51,3 +51,5 @@ checkout. The driver also builds after every single patch.
   Dark Ages, and a fence between reads and writes of the same image in a shader.
 - **0108, 0109: a frame logger** (off unless `KK_FRAMELOG_DIR` is set) and the name of the build in the
   pipeline cache key.
+- **0110-0113: new in 0.5.2:** fewer guards around min and max, a feature DOOM: The Dark Ages needs on
+  M1 to M4, the new build name, and the name of a refused feature in the log.

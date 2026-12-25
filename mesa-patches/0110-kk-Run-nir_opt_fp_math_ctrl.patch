@@ -1,0 +1,36 @@
+From 42e68b1c61c8cbd94e67a1851778bfad04ce7881 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 16:05:41 +0300
+Subject: [PATCH 110/113] kk: Run nir_opt_fp_math_ctrl
+
+Metal's fmin and fmax do not order signed zeros, so KosmicKrisp adds a
+compare, two casts, a bitwise operation and a select to each one that has
+to preserve them. Games that ask for signed zeros everywhere pay for that
+in every min and max, although most results only reach a comparison or a
+texture coordinate, where the sign of a zero has no effect.
+
+nir_opt_fp_math_ctrl removes the requirement where it cannot be observed,
+as other drivers already do.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/compiler/nir_to_msl.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.c b/src/kosmickrisp/compiler/nir_to_msl.c
+index 925d565045f..f87c778232f 100644
+--- a/src/kosmickrisp/compiler/nir_to_msl.c
++++ b/src/kosmickrisp/compiler/nir_to_msl.c
+@@ -3503,6 +3503,9 @@ msl_optimize_nir_ssa(struct nir_shader *nir, uint64_t disabled_workarounds,
+     * the store. */
+    NIR_PASS(_, nir, nir_opt_shrink_stores, false);
+    NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
++   /* Metal's min and max do not order signed zeros, so ours carry a guard when
++    * they have to. Drop the requirement where the sign cannot be observed. */
++   NIR_PASS(_, nir, nir_opt_fp_math_ctrl);
+    if (preserve_rt_derefs) {
+       NIR_PASS(_, nir, nir_opt_constant_folding);
+       NIR_PASS(_, nir, nir_opt_dce);
+-- 
+2.52.0
+

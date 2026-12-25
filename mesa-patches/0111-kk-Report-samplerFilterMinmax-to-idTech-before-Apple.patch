@@ -1,0 +1,54 @@
+From 731c366ed95f767b85fcf63b538ee15805491f14 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:36:49 +0300
+Subject: [PATCH 111/113] kk: Report samplerFilterMinmax to idTech before
+ Apple10
+
+DOOM: The Dark Ages always enables samplerFilterMinmax. Metal only has
+sampler reduction modes since Apple10, so vkCreateDevice failed with
+VK_ERROR_FEATURE_NOT_PRESENT on older GPUs and the game did not start.
+
+Add it to the partial features. VK_EXT_sampler_filter_minmax stays off
+and no format reports support for it there.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/vulkan/kk_physical_device.c | 11 ++++++++---
+ 1 file changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index 1e353b1abd7..4d33996d209 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -46,12 +46,16 @@ kk_get_vk_version()
+ }
+ 
+ /* DOOM: The Dark Ages does not start without fillModeNonSolid,
+- * shaderBufferInt64Atomics, sparseBinding and sparseResidencyBuffer. We cannot
+- * support them completely, so only its engine gets them:
++ * samplerFilterMinmax, shaderBufferInt64Atomics, sparseBinding and
++ * sparseResidencyBuffer. We cannot support them completely, so only its engine
++ * gets them:
+  *
+  * - VK_POLYGON_MODE_POINT is not implemented.
+  * - 64-bit atomics in fragment shaders are not atomic, see
+  *   kk_nir_lower_atomic64.
++ * - Metal has sampler reduction modes since Apple10. Before that, samplers
++ *   ignore VkSamplerReductionModeCreateInfo and no format reports
++ *   VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_MINMAX_BIT.
+  * - Metal has no texture views of sparse buffers, so there are no buffer views
+  *   either.
+  */
+@@ -333,7 +337,8 @@ kk_get_device_features(
+       .imagelessFramebuffer = true,
+       .multiDrawIndirect = true,
+       .runtimeDescriptorArray = true,
+-      .samplerFilterMinmax = supported_extensions->EXT_sampler_filter_minmax,
++      .samplerFilterMinmax =
++         supported_extensions->EXT_sampler_filter_minmax || partial_features,
+       .samplerMirrorClampToEdge = true,
+       .scalarBlockLayout = true,
+       .separateDepthStencilLayouts = true,
+-- 
+2.52.0
+

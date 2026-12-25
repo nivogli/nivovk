@@ -1,0 +1,56 @@
+From 1ed3ec13fc5121353517a341023e6917b79408ec Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:37:20 +0300
+Subject: [PATCH 113/113] [local] vulkan: Name the refused feature in release
+ builds
+
+vk_errorf() prints nothing without a debug callback, so a problem report did
+not show why vkCreateDevice failed.
+
+Assisted-by: LLM
+---
+ src/vulkan/util/vk_physical_device_features_gen.py | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/src/vulkan/util/vk_physical_device_features_gen.py b/src/vulkan/util/vk_physical_device_features_gen.py
+index 35b26495d20..d4ffc5d6179 100644
+--- a/src/vulkan/util/vk_physical_device_features_gen.py
++++ b/src/vulkan/util/vk_physical_device_features_gen.py
+@@ -236,6 +236,7 @@ vk_set_physical_device_features_1_0(struct vk_features *all_features,
+ TEMPLATE_C = Template(COPYRIGHT + """
+ /* This file generated from ${filename}, don't edit directly. */
+ 
++#include "util/log.h"
+ #include "vk_common_entrypoints.h"
+ #include "vk_log.h"
+ #include "vk_physical_device.h"
+@@ -249,9 +250,11 @@ check_physical_device_features(struct vk_physical_device *physical_device,
+                                const char *struct_name)
+ {
+ % for flag in pdev_features:
+-   if (enabled->${flag} && !supported->${flag})
++   if (enabled->${flag} && !supported->${flag}) {
++      mesa_logw("vkCreateDevice: %s.%s not supported", struct_name, "${flag}");
+       return vk_errorf(physical_device, VK_ERROR_FEATURE_NOT_PRESENT,
+                        "%s.%s not supported", struct_name, "${flag}");
++   }
+ % endfor
+ 
+    return VK_SUCCESS;
+@@ -362,9 +365,12 @@ vk_physical_device_check_device_features(struct vk_physical_device *physical_dev
+          const ${f.c_type} *a = &supported_${f.c_type};
+          const ${f.c_type} *b = features;
+ % for flag in f.features:
+-         if (b->${flag} && !a->${flag})
++         if (b->${flag} && !a->${flag}) {
++            mesa_logw("vkCreateDevice: %s.%s not supported", "${f.c_type}",
++                      "${flag}");
+             return vk_errorf(physical_device, VK_ERROR_FEATURE_NOT_PRESENT,
+                              "%s.%s not supported", "${f.c_type}", "${flag}");
++         }
+ % endfor
+          break;
+       }
+-- 
+2.52.0
+

@@ -1,0 +1,22 @@
+From e5d5436358c7068925713e415bf613fbfc739a8b Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:36:49 +0300
+Subject: [PATCH 112/113] kk: Build and pipeline-cache identity for KK-0.5.2a
+
+Assisted-by: LLM
+---
+ src/vulkan/wsi/kk_perf_variant.h | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/vulkan/wsi/kk_perf_variant.h b/src/vulkan/wsi/kk_perf_variant.h
+index 9df89cfbe99..72c606fc15a 100644
+--- a/src/vulkan/wsi/kk_perf_variant.h
++++ b/src/vulkan/wsi/kk_perf_variant.h
+@@ -1,3 +1,3 @@
+ /* Names an Enshrouded perf-test build of KosmicKrisp (enshrouded-kk tools/kk_logger_patch_upstream.py). */
+ #pragma once
+-#define KK_PERF_VARIANT_NAME "KK051i"
++#define KK_PERF_VARIANT_NAME "KK052a"
+-- 
+2.52.0
+
