@@ -1123,6 +1123,8 @@ static BOOL nivoLauncherRuns(void) {
   if (n.object != win) return;
   if (!phone.address) { [NSApp terminate:nil]; return; }
   [popPhone close];
+  [self stopTranslator];   // the phone can't turn it off
+  if (popTranslate.numberOfItems) [popTranslate selectItemAtIndex:0];
   closed = YES;
   noOwner = 0;
 }
