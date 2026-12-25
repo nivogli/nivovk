@@ -1,0 +1,146 @@
+From 9a394b1924be17604b3ac87fdb88aec2c17c51a2 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 03:29:49 +0300
+Subject: [PATCH 085/108] kk: Merge the stores to a color output
+
+Alpha to coverage only looked at the last store of the first output, and
+blending and swizzled formats assumed that a store starts at red. Fixes
+dEQP-VK.pipeline.*.alpha_to_coverage.output_scalarized.*.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/vulkan/kk_shader.c | 106 ++++++++++++++++++++++++++++-
+ 1 file changed, 103 insertions(+), 3 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index 4017bef110f..30198c10d8f 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -389,6 +389,101 @@ type_size_vec4(const struct glsl_type *type, bool bindless)
+    return glsl_count_attribute_slots(type, false);
+ }
+ 
++/* A shader can write the components of a color output with several stores, or
++ * start past the first one. The passes that handle alpha, blending and formats
++ * expect a single store that starts at red, so build that.
++ *
++ * nir_lower_io_vars_to_temporaries leaves all stores in the last block. */
++static bool
++kk_nir_merge_color_stores(nir_shader *nir)
++{
++   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++   nir_block *block = nir_impl_last_block(impl);
++   bool progress = false;
++
++   for (unsigned rt = 0u; rt < 2u * MAX_DRAW_BUFFERS; ++rt) {
++      const unsigned location = FRAG_RESULT_DATA0 + rt / 2u;
++      const unsigned dual_source = rt % 2u;
++      nir_intrinsic_instr *last = NULL;
++      nir_scalar channels[NIR_MAX_VEC_COMPONENTS];
++      unsigned written = 0u, stores = 0u;
++      bool simple = true;
++
++      nir_foreach_instr(instr, block) {
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++
++         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++         const bool is_store = intr->intrinsic == nir_intrinsic_store_output;
++         if (!is_store && intr->intrinsic != nir_intrinsic_load_output)
++            continue;
++
++         const nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
++         if (sem.location != location ||
++             sem.dual_source_blend_index != dual_source)
++            continue;
++
++         /* A load between two stores has to see the first one. */
++         if (!is_store) {
++            simple &= stores == 0u;
++            continue;
++         }
++
++         nir_def *value = intr->src[0].ssa;
++         const unsigned first = nir_intrinsic_component(intr);
++         simple &= nir_src_is_const(intr->src[1]) &&
++                   nir_src_as_uint(intr->src[1]) == 0u &&
++                   first + value->num_components <= 4u &&
++                   (!last || last->src[0].ssa->bit_size == value->bit_size);
++         if (!simple)
++            break;
++
++         u_foreach_bit(c, nir_intrinsic_write_mask(intr)) {
++            channels[first + c] = nir_get_scalar(value, c);
++            written |= BITFIELD_BIT(first + c);
++         }
++         stores++;
++         last = intr;
++      }
++
++      if (!simple || !written ||
++          (stores == 1u && nir_intrinsic_component(last) == 0u))
++         continue;
++
++      nir_builder b = nir_builder_at(nir_before_instr(&last->instr));
++      const unsigned count = util_last_bit(written);
++      nir_def *undef = nir_undef(&b, 1u, last->src[0].ssa->bit_size);
++      for (unsigned c = 0u; c < count; ++c) {
++         if (!(written & BITFIELD_BIT(c)))
++            channels[c] = nir_get_scalar(undef, 0u);
++      }
++
++      nir_src_rewrite(&last->src[0], nir_vec_scalars(&b, channels, count));
++      last->num_components = count;
++      nir_intrinsic_set_component(last, 0u);
++      nir_intrinsic_set_write_mask(last, written);
++
++      nir_foreach_instr_safe(instr, block) {
++         if (instr == &last->instr)
++            break;
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++
++         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++         if (intr->intrinsic != nir_intrinsic_store_output)
++            continue;
++
++         const nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
++         if (sem.location == location &&
++             sem.dual_source_blend_index == dual_source)
++            nir_instr_remove(instr);
++      }
++      progress = true;
++   }
++
++   return nir_progress(progress, impl, nir_metadata_control_flow);
++}
++
+ static bool
+ kk_nir_swizzle_fragment_output(nir_builder *b, nir_intrinsic_instr *intrin,
+                                void *data)
+@@ -423,10 +518,13 @@ kk_nir_swizzle_fragment_output(nir_builder *b, nir_intrinsic_instr *intrin,
+             channel_swizzle[channel_unswizzle[i]] = i;
+ 
+          b->cursor = nir_before_instr(&intrin->instr);
+-         nir_def *to_replace = intrin->src[0].ssa;
+-         nir_def *swizzled = nir_swizzle(b, to_replace, channel_swizzle,
+-                                         to_replace->num_components);
++         /* What is written may move to any channel. */
++         assert(nir_intrinsic_component(intrin) == 0u);
++         nir_def *to_replace = nir_pad_vec4(b, intrin->src[0].ssa);
++         nir_def *swizzled = nir_swizzle(b, to_replace, channel_swizzle, 4u);
+          nir_src_rewrite(&intrin->src[0], swizzled);
++         intrin->num_components = 4u;
++         nir_intrinsic_set_write_mask(intrin, 0xf);
+       } else {
+          b->cursor = nir_after_instr(&intrin->instr);
+          nir_def *to_replace = &intrin->def;
+@@ -619,6 +717,8 @@ kk_lower_fs(struct kk_device *dev, nir_shader *nir,
+    nir->info.fs.uses_sample_shading |=
+       state->ms && state->ms->sample_shading_enable;
+ 
++   NIR_PASS(_, nir, kk_nir_merge_color_stores);
++
+    /* Must be lowered before blending */
+    if (state->ms) {
+       NIR_PASS(_, nir, msl_nir_lower_multisample_alpha,

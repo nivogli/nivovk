@@ -1,0 +1,102 @@
+From def3d2bdba5167250a1fc2eabf8c7fb47207b797 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 03:29:46 +0300
+Subject: [PATCH 058/108] kk: Compile shaders that read the shader clock
+
+KosmicKrisp does not advertise VK_KHR_shader_clock, but idTech ships
+shaders that read the clock without it, and those pipelines did not exist:
+DOOM: The Dark Ages drew its opaque surfaces flat. Replace the clock with
+zero. Also give the subgroup system values to every ray tracing stage; only
+the raygen kernel had them, and a hit shader that read one failed to
+compile the whole pipeline.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/compiler/nir_to_msl.c | 20 ++++++++++++++++----
+ src/kosmickrisp/vulkan/kk_shader.c    | 22 ++++++++++++++++++++++
+ 2 files changed, 38 insertions(+), 4 deletions(-)
+
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.c b/src/kosmickrisp/compiler/nir_to_msl.c
+index 7cb0a08c6a7..ad1685ea0e7 100644
+--- a/src/kosmickrisp/compiler/nir_to_msl.c
++++ b/src/kosmickrisp/compiler/nir_to_msl.c
+@@ -107,6 +107,18 @@ static const char *sysval_table[SYSTEM_VALUE_MAX] = {
+ static const char *sysval_sample_mask_in_post_depth_coverage =
+    "uint gl_SampleMask [[sample_mask, post_depth_coverage]]";
+ 
++/* Only the kernel, which is the raygen shader, has Metal's attributes. The
++ * functions of the other ray tracing stages read them from rt_ctx. */
++static const char *
++rt_context_prefix(const struct nir_to_msl_ctx *ctx)
++{
++   return ctx->uses_ray_tracing &&
++                mesa_shader_stage_is_rt(ctx->shader->info.stage) &&
++                ctx->shader->info.stage != MESA_SHADER_RAYGEN
++             ? "rt_ctx."
++             : "";
++}
++
+ static void
+ emit_sysvals(struct nir_to_msl_ctx *ctx, nir_shader *shader)
+ {
+@@ -1496,16 +1508,16 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
+       P(ctx, "));\n");
+       break;
+    case nir_intrinsic_load_subgroup_size:
+-      P(ctx, "gl_SubGroupSize;\n");
++      P(ctx, "%sgl_SubGroupSize;\n", rt_context_prefix(ctx));
+       break;
+    case nir_intrinsic_load_subgroup_invocation:
+-      P(ctx, "gl_SubGroupInvocation;\n");
++      P(ctx, "%sgl_SubGroupInvocation;\n", rt_context_prefix(ctx));
+       break;
+    case nir_intrinsic_load_num_subgroups:
+-      P(ctx, "gl_NumSubGroups;\n");
++      P(ctx, "%sgl_NumSubGroups;\n", rt_context_prefix(ctx));
+       break;
+    case nir_intrinsic_load_subgroup_id:
+-      P(ctx, "gl_SubGroupID;\n");
++      P(ctx, "%sgl_SubGroupID;\n", rt_context_prefix(ctx));
+       break;
+    case nir_intrinsic_load_workgroup_id:
+       P(ctx, "gl_WorkGroupID;\n");
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index e59a2764c11..d80ac6c1805 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -80,6 +80,25 @@ kk_get_spirv_options(struct vk_physical_device *vk_pdev,
+ 
+ static void kk_nir_lower_rt(nir_shader *nir);
+ 
++/* Metal has no shader clock, so neither VK_KHR_shader_clock nor its features
++ * are advertised. idTech ships shaders that read it all the same (DOOM: The
++ * Dark Ages, for its cost heat maps), and those must still compile: a clock
++ * that stands still satisfies every use that only takes differences, and lets
++ * the optimizer drop the code around it. */
++static bool
++kk_nir_lower_shader_clock(nir_builder *b, nir_intrinsic_instr *intrin,
++                          UNUSED void *data)
++{
++   if (intrin->intrinsic != nir_intrinsic_shader_clock)
++      return false;
++
++   b->cursor = nir_before_instr(&intrin->instr);
++   nir_def_replace(&intrin->def,
++                   nir_imm_zero(b, intrin->def.num_components,
++                                intrin->def.bit_size));
++   return true;
++}
++
+ void
+ kk_preprocess_nir(struct vk_physical_device *vk_pdev, nir_shader *nir,
+                   UNUSED const struct vk_pipeline_robustness_state *rs)
+@@ -93,6 +112,9 @@ kk_preprocess_nir(struct vk_physical_device *vk_pdev, nir_shader *nir,
+     */
+    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+ 
++   NIR_PASS(_, nir, nir_shader_intrinsics_pass, kk_nir_lower_shader_clock,
++            nir_metadata_control_flow, NULL);
++
+    /* msl_preprocess_nir may lower large function temporaries directly to
+     * scratch.  Reserve the fixed hit-attribute prefix before that happens so
+     * those temporaries cannot overlap attributes shared by the intersection,

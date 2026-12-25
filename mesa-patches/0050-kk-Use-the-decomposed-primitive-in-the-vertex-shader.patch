@@ -1,0 +1,67 @@
+From 4bbda11a8adc6c13f81997edfdefecd62a87e1fc Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 03:29:45 +0300
+Subject: [PATCH 050/108] kk: Use the decomposed primitive in the vertex shader
+ key
+
+The topology class of the render pipeline and the point size depend on the
+primitive after decomposition, where the merge request uses the reduced
+one. Also set the alpha to coverage and alpha to one bits of the fragment
+key in one place, since both are lowered into the shader.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/vulkan/kk_shader.c | 12 +++++++-----
+ 1 file changed, 7 insertions(+), 5 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index d8239f3ea31..f21d42aed26 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -140,6 +140,7 @@ kk_get_logical_color_att_index(const struct vk_graphics_pipeline_state *state,
+                                uint8_t i);
+ 
+ struct kk_vs_key {
++   /* Point size and the topology class of the render pipeline */
+    enum mesa_prim prim;
+    struct vk_vertex_input_state vi;
+    /* Depth clipping and clamping can both be off, see kk_lower_hw_vs */
+@@ -152,7 +153,7 @@ kk_populate_vs_key(struct kk_vs_key *key,
+ {
+    memset(key, 0, sizeof(*key));
+    key->prim =
+-      u_reduced_prim(vk_topology_to_mesa(state->ia->primitive_topology));
++      u_decomposed_prim(vk_topology_to_mesa(state->ia->primitive_topology));
+    key->vi = *state->vi;
+    key->no_depth_clip_clamp =
+       kk_is_possible_both_depth_clip_clamp(state, false);
+@@ -165,8 +166,9 @@ struct kk_fs_key {
+    uint32_t rasterization_samples;
+    uint16_t static_sample_mask;
+    bool sample_shading_enable;
+-   bool alpha_to_coverage_enable;
+-   bool alpha_to_one_enable;
++   /* Both are lowered into the shader, see kk_lower_fs */
++   bool alpha_to_coverage;
++   bool alpha_to_one;
+    bool has_depth;
+    bool has_stencil;
+    bool dynamic_input_attachment_map;
+@@ -207,8 +209,6 @@ kk_populate_fs_key(struct kk_fs_key *key,
+       key->rasterization_samples = state->ms->rasterization_samples;
+       key->static_sample_mask = state->ms->sample_mask;
+       key->sample_shading_enable = state->ms->sample_shading_enable;
+-      key->alpha_to_coverage_enable = state->ms->alpha_to_coverage_enable;
+-      key->alpha_to_one_enable = state->ms->alpha_to_one_enable;
+    }
+ 
+    /* Depth writes are removed unless there's an actual attachment */
+@@ -227,6 +227,8 @@ kk_populate_fs_key(struct kk_fs_key *key,
+    key->has_cb = state->cb != NULL;
+    key->has_ds = has_static_depth_stencil_state(state);
+    key->has_ms = state->ms != NULL;
++   key->alpha_to_coverage = state->ms && state->ms->alpha_to_coverage_enable;
++   key->alpha_to_one = state->ms && state->ms->alpha_to_one_enable;
+    key->depth_clip_clamp = kk_is_possible_both_depth_clip_clamp(state, true);
+ 
+    /* The attachment maps are lowered into the shader */

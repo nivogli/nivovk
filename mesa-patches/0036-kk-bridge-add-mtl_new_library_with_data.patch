@@ -1,0 +1,67 @@
+From 71158fbf1ba05858bb070220dcc8810ef9789c80 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 18:22:28 +0300
+Subject: [PATCH 036/108] kk/bridge: add mtl_new_library_with_data
+
+Creates an MTLLibrary from a metallib held in memory, through
+newLibraryWithData. The stub build returns NULL.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/bridge/mtl_device.h       |  2 ++
+ src/kosmickrisp/bridge/mtl_device.m       | 18 ++++++++++++++++++
+ src/kosmickrisp/bridge/stubs/mtl_device.c |  6 ++++++
+ 3 files changed, 26 insertions(+)
+
+diff --git a/src/kosmickrisp/bridge/mtl_device.h b/src/kosmickrisp/bridge/mtl_device.h
+index 8107908d3aa..fd4a9d8df2f 100644
+--- a/src/kosmickrisp/bridge/mtl_device.h
++++ b/src/kosmickrisp/bridge/mtl_device.h
+@@ -70,5 +70,7 @@ mtl_buffer *mtl_new_buffer_with_bytes_no_copy(mtl_device *device, void *ptr,
+                                               uint64_t size_B);
+ mtl_command_allocator *mtl_new_command_allocator(mtl_device *device);
+ mtl_command_buffer *mtl_new_command_buffer(mtl_device *device);
++mtl_library *mtl_new_library_with_data(mtl_device *device, const void *bytes,
++                                       size_t length);
+ 
+ #endif /* MTL_DEVICE_H */
+diff --git a/src/kosmickrisp/bridge/mtl_device.m b/src/kosmickrisp/bridge/mtl_device.m
+index b02191c5aea..2d140721ddf 100644
+--- a/src/kosmickrisp/bridge/mtl_device.m
++++ b/src/kosmickrisp/bridge/mtl_device.m
+@@ -376,3 +376,21 @@ mtl_new_command_buffer(mtl_device *device)
+       return [dev newCommandBuffer];
+    }
+ }
++
++mtl_library *
++mtl_new_library_with_data(mtl_device *device, const void *bytes, size_t length)
++{
++   @autoreleasepool {
++      id<MTLDevice> dev = (id<MTLDevice>)device;
++      /* DISPATCH_DATA_DESTRUCTOR_DEFAULT copies the bytes now */
++      dispatch_data_t ddata = dispatch_data_create(
++         bytes, length, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
++      NSError *error = nil;
++      id<MTLLibrary> lib = [dev newLibraryWithData:ddata error:&error];
++      dispatch_release(ddata);
++      if (lib == nil)
++         fprintf(stderr, "Failed to create MTLLibrary from AIR binary: %s\n",
++                 [error.localizedDescription UTF8String]);
++      return (mtl_library *)lib;
++   }
++}
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_device.c b/src/kosmickrisp/bridge/stubs/mtl_device.c
+index c0c415204cd..329eea00d7e 100644
+--- a/src/kosmickrisp/bridge/stubs/mtl_device.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_device.c
+@@ -180,3 +180,9 @@ mtl_new_command_buffer(mtl_device *device)
+ {
+    return NULL;
+ }
++
++mtl_library *
++mtl_new_library_with_data(mtl_device *device, const void *bytes, size_t length)
++{
++   return NULL;
++}

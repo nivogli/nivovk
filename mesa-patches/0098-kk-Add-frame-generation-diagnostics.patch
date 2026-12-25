@@ -1,0 +1,2069 @@
+From f02a930b3fb070b038d97c937f08151397705d09 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 03:29:51 +0300
+Subject: [PATCH 098/108] kk: Add frame generation diagnostics
+
+MESA_KK_MFXFG_DIAG names a file that can replace the camera values MetalFX
+is told and print depth values. MESA_KK_FG_CAPTURE records 24 frames of the
+inputs and the generated frame for offline tests. MESA_KK_FG_NO_HUD_STEP
+ignores HUD passes and layers. Without them nothing changes.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/bridge/mtl_mako_fg.m       |  81 ++-
+ src/kosmickrisp/bridge/mtl_metalfx.h       |  17 +-
+ src/kosmickrisp/bridge/mtl_metalfx.m       |  72 ++-
+ src/kosmickrisp/bridge/stubs/mtl_metalfx.c |   5 +-
+ src/kosmickrisp/vulkan/kk_cmd_dispatch.c   |   2 +
+ src/kosmickrisp/vulkan/kk_cmd_draw.c       |   3 +
+ src/kosmickrisp/vulkan/kk_cmd_interp.c     |   2 +-
+ src/kosmickrisp/vulkan/kk_cmd_mfxfg.c      | 156 ++++-
+ src/kosmickrisp/vulkan/kk_cmd_mfxfg.h      |  35 ++
+ src/kosmickrisp/vulkan/kk_image.h          |   3 +
+ src/kosmickrisp/vulkan/kk_mfxfg_cap.c      | 663 +++++++++++++++++++++
+ src/kosmickrisp/vulkan/kk_mfxfg_cap.h      | 154 +++++
+ src/kosmickrisp/vulkan/kk_mfxfg_diag.c     | 308 ++++++++++
+ src/kosmickrisp/vulkan/kk_mfxfg_diag.h     |  67 +++
+ src/kosmickrisp/vulkan/meson.build         |   4 +
+ 15 files changed, 1521 insertions(+), 51 deletions(-)
+ create mode 100644 src/kosmickrisp/vulkan/kk_mfxfg_cap.c
+ create mode 100644 src/kosmickrisp/vulkan/kk_mfxfg_cap.h
+ create mode 100644 src/kosmickrisp/vulkan/kk_mfxfg_diag.c
+ create mode 100644 src/kosmickrisp/vulkan/kk_mfxfg_diag.h
+
+diff --git a/src/kosmickrisp/bridge/mtl_mako_fg.m b/src/kosmickrisp/bridge/mtl_mako_fg.m
+index 009ecb91239..5c384a5aa76 100644
+--- a/src/kosmickrisp/bridge/mtl_mako_fg.m
++++ b/src/kosmickrisp/bridge/mtl_mako_fg.m
+@@ -448,6 +448,9 @@ mako_alloc_surfaces(struct mtl_mako_session *s)
+                                                         mipmapped:NO];
+       desc.storageMode = MTLStorageModeShared;
+       desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView;
++      /* MetalFX may get one as its HUD texture. */
++      if (getenv("MESA_KK_MFXFG_DIAG"))
++         desc.usage |= MTLTextureUsageRenderTarget;
+       id<MTLTexture> t = [s->dev newTextureWithDescriptor:desc
+                                                 iosurface:(__bridge IOSurfaceRef)surf
+                                                     plane:0];
+@@ -983,22 +986,39 @@ mako_present_local(struct mtl_mako_session *s, const struct mako_job *j,
+    if (!mako_wait(s->kk_done_event, j->copy_ready_val, "game"))
+       return false;
+ 
++   const uint64_t seq = s->local_seq + 1;
++   const unsigned slot = (unsigned)(seq % 2);
++   id<MTLTexture> real = s->tex[slot];
++   id<MTLTexture> out = s->tex[2];
++   struct mtl_metalfx_interp_params interp = j->local.interp;
++
++   id<MTLCommandBuffer> cmd = nil;
++   if (interp.ui_composited) {
++      /* MetalFX reads the finished image, so it has to be there first. */
++      if (s->slot_done_val[slot] > 0 &&
++          !mako_wait(s->slot_done[slot], s->slot_done_val[slot], "last image"))
++         return false;
++      cmd = [s->blit_queue commandBuffer];
++      mako_encode_copy_in(s, cmd, j->src_tex, real);
++      [cmd commit];
++      [cmd waitUntilCompleted];
++      interp.ui = (mtl_texture *)real;
++   }
++
+    const uint64_t generated =
+-      mtl_mfxfg_queue_run(j->local.queue, &j->local.interp, j->local.serial,
++      mtl_mfxfg_queue_run(j->local.queue, &interp, j->local.serial,
+                           s->kk_done_event, j->copy_ready_val);
+    if (!generated)
+       return false;
++   s->local_seq = seq;
+ 
+-   const uint64_t seq = ++s->local_seq;
+-   const unsigned slot = (unsigned)(seq % 2);
+-   id<MTLTexture> real = s->tex[slot];
+-   id<MTLTexture> out = s->tex[2];
+-
+-   id<MTLCommandBuffer> cmd = [s->blit_queue commandBuffer];
+-   [cmd encodeWaitForEvent:s->kk_done_event value:j->copy_ready_val];
+-   if (s->slot_done_val[slot] > 0)
+-      [cmd encodeWaitForEvent:s->slot_done[slot] value:s->slot_done_val[slot]];
+-   mako_encode_copy_in(s, cmd, j->src_tex, real);
++   cmd = [s->blit_queue commandBuffer];
++   if (!interp.ui) {
++      [cmd encodeWaitForEvent:s->kk_done_event value:j->copy_ready_val];
++      if (s->slot_done_val[slot] > 0)
++         [cmd encodeWaitForEvent:s->slot_done[slot] value:s->slot_done_val[slot]];
++      mako_encode_copy_in(s, cmd, j->src_tex, real);
++   }
+    /* The game gets its image back without waiting for the generation. */
+    [cmd encodeSignalEvent:s->img_done_event value:img_sig_val];
+    [cmd commit];
+@@ -1011,15 +1031,36 @@ mako_present_local(struct mtl_mako_session *s, const struct mako_job *j,
+    if (s->out_done_val > 0)
+       [cmd encodeWaitForEvent:s->out_done value:s->out_done_val];
+ 
+-   id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+-   [enc setComputePipelineState:s->composite_pso];
+-   [enc setTexture:real atIndex:0];
+-   [enc setTexture:(id<MTLTexture>)j->local.interp.color atIndex:1];
+-   [enc setTexture:(id<MTLTexture>)j->local.interp.output atIndex:2];
+-   [enc setTexture:out atIndex:3];
+-   [enc dispatchThreadgroups:MTLSizeMake((s->width + 15) / 16, (s->height + 15) / 16, 1)
+-       threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+-   [enc endEncoding];
++   if (interp.ui) {
++      /* The HUD is in it already. */
++      mako_encode_copy_in(s, cmd, (id<MTLTexture>)interp.output, out);
++   } else {
++      id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
++      [enc setComputePipelineState:s->composite_pso];
++      [enc setTexture:real atIndex:0];
++      [enc setTexture:(id<MTLTexture>)interp.color atIndex:1];
++      [enc setTexture:(id<MTLTexture>)interp.output atIndex:2];
++      [enc setTexture:out atIndex:3];
++      [enc dispatchThreadgroups:MTLSizeMake((s->width + 15) / 16, (s->height + 15) / 16, 1)
++          threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
++      [enc endEncoding];
++   }
++   if (interp.capture) {
++      /* MESA_KK_FG_CAPTURE: the generated frame as it is, before the HUD. */
++      id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
++      [blit copyFromTexture:(id<MTLTexture>)interp.output
++                     sourceSlice:0
++                     sourceLevel:0
++                    sourceOrigin:MTLOriginMake(0, 0, 0)
++                      sourceSize:MTLSizeMake(interp.capture_width,
++                                             interp.capture_height, 1)
++                        toBuffer:(id<MTLBuffer>)interp.capture
++               destinationOffset:interp.capture_offset_B
++          destinationBytesPerRow:interp.capture_stride_B
++        destinationBytesPerImage:interp.capture_stride_B *
++                                 interp.capture_height];
++      [blit endEncoding];
++   }
+    [cmd encodeSignalEvent:s->local_ready value:seq];
+    const struct mtl_mako_local_frame local = j->local;
+    [cmd addCompletedHandler:^(id<MTLCommandBuffer> done) {
+diff --git a/src/kosmickrisp/bridge/mtl_metalfx.h b/src/kosmickrisp/bridge/mtl_metalfx.h
+index 3739baa5ccb..758638afb9b 100644
+--- a/src/kosmickrisp/bridge/mtl_metalfx.h
++++ b/src/kosmickrisp/bridge/mtl_metalfx.h
+@@ -50,18 +50,27 @@ struct mtl_metalfx_interp_params {
+    float delta_time, near_plane, far_plane, fov, aspect;
+    bool depth_reversed;
+    bool reset;
++   /* MetalFX keeps the HUD still itself, from ui: color with the HUD on it. The
++    * presenter sets ui, which is NULL otherwise. */
++   bool ui_composited;
++   mtl_texture *ui;
++   /* MESA_KK_FG_CAPTURE: where the generated output is copied once it is
++    * made, rows of capture_width pixels without padding, or NULL. */
++   mtl_buffer *capture;
++   size_t capture_offset_B, capture_stride_B;
++   uint32_t capture_width, capture_height;
+ };
+ 
+ /* The frame interpolator (MESA_KK_MFX_INTERP=1). *interp is the caller's cache:
+  * created on first use, rebuilt when a size or format changes. Returns false if
+  * it can't be made or can't take these textures; *fresh says a new one was made
+- * and history is gone. *color_usage and *output_usage are what the caller's own
+- * textures need. */
++ * and history is gone. ui may be NULL. *color_usage and *output_usage are what
++ * the caller's own textures need. */
+ bool mtl_metalfx_interp_prepare(void **interp, mtl_device *device,
+                                 mtl_compiler *compiler, mtl_texture *output,
+                                 mtl_texture *depth, mtl_texture *motion,
+-                                bool *fresh, uint64_t *color_usage,
+-                                uint64_t *output_usage);
++                                mtl_texture *ui, bool *fresh,
++                                uint64_t *color_usage, uint64_t *output_usage);
+ void mtl_metalfx_interp_encode(void *interp, mtl_device *device,
+                                mtl_command_buffer *cmd_buf, mtl_fence *fence,
+                                const struct mtl_metalfx_interp_params *params);
+diff --git a/src/kosmickrisp/bridge/mtl_metalfx.m b/src/kosmickrisp/bridge/mtl_metalfx.m
+index 573f112bf8e..b0dec73bc0d 100644
+--- a/src/kosmickrisp/bridge/mtl_metalfx.m
++++ b/src/kosmickrisp/bridge/mtl_metalfx.m
+@@ -764,6 +764,7 @@ struct kk_interp_state {
+    bool anr_used_ever;
+    bool anr_failed;
+    bool force_mfx_reset;
++   MTLPixelFormat ui_fmt; /* invalid: made without a UI texture */
+    unsigned anr_consec_fails;
+    struct kk_anr_ctrl_poll ctrl;
+ };
+@@ -779,14 +780,16 @@ bool
+ mtl_metalfx_interp_prepare(void **interp, mtl_device *device,
+                            mtl_compiler *compiler, mtl_texture *output_tex,
+                            mtl_texture *depth_tex, mtl_texture *motion_tex,
+-                           bool *fresh, uint64_t *color_usage,
+-                           uint64_t *output_usage)
++                           mtl_texture *ui_tex, bool *fresh,
++                           uint64_t *color_usage, uint64_t *output_usage)
+ {
+    @autoreleasepool {
+       id<MTLDevice> dev = (id<MTLDevice>)device;
+       id<MTLTexture> output = (id<MTLTexture>)output_tex;
+       id<MTLTexture> depth = (id<MTLTexture>)depth_tex;
+       id<MTLTexture> motion = (id<MTLTexture>)motion_tex;
++      id<MTLTexture> ui = (id<MTLTexture>)ui_tex;
++      const MTLPixelFormat ui_fmt = ui ? ui.pixelFormat : MTLPixelFormatInvalid;
+       struct kk_interp_state *st = (struct kk_interp_state *)*interp;
+       if (!st) {
+          st = calloc(1, sizeof(*st));
+@@ -802,7 +805,8 @@ mtl_metalfx_interp_prepare(void **interp, mtl_device *device,
+           fi.inputHeight != depth.height ||
+           fi.colorTextureFormat != output.pixelFormat ||
+           fi.depthTextureFormat != depth.pixelFormat ||
+-          fi.motionTextureFormat != motion.pixelFormat) {
++          fi.motionTextureFormat != motion.pixelFormat ||
++          st->ui_fmt != ui_fmt) {
+          if (st->anr_used_ever && device) {
+             const struct kk_anr_lib *lib = anr_get_lib();
+             if (lib->anr_ready && lib->anr_release)
+@@ -821,6 +825,8 @@ mtl_metalfx_interp_prepare(void **interp, mtl_device *device,
+             d.outputTextureFormat = output.pixelFormat;
+             d.depthTextureFormat = depth.pixelFormat;
+             d.motionTextureFormat = motion.pixelFormat;
++            if (ui)
++               d.uiTextureFormat = ui_fmt;
+             d.inputWidth = depth.width;
+             d.inputHeight = depth.height;
+             d.outputWidth = output.width;
+@@ -830,17 +836,19 @@ mtl_metalfx_interp_prepare(void **interp, mtl_device *device,
+             [d release];
+          }
+          st->fi = fi;
+-         mesa_logi("interpolator colour %lux%lu fmt %lu, depth %lux%lu fmt %lu, motion fmt %lu: %s",
++         st->ui_fmt = ui_fmt;
++         mesa_logi("interpolator colour %lux%lu fmt %lu, depth %lux%lu fmt %lu, motion fmt %lu, ui fmt %lu: %s",
+                    (unsigned long)output.width, (unsigned long)output.height,
+                    (unsigned long)output.pixelFormat, (unsigned long)depth.width,
+                    (unsigned long)depth.height, (unsigned long)depth.pixelFormat,
+-                   (unsigned long)motion.pixelFormat, fi ? "created" : "FAILED");
++                   (unsigned long)motion.pixelFormat, (unsigned long)ui_fmt, fi ? "created" : "FAILED");
+       }
+       if (!fi)
+          return false;
+ 
+       if ((depth.usage & fi.depthTextureUsage) != fi.depthTextureUsage ||
+-          (motion.usage & fi.motionTextureUsage) != fi.motionTextureUsage) {
++          (motion.usage & fi.motionTextureUsage) != fi.motionTextureUsage ||
++          (ui && (ui.usage & fi.uiTextureUsage) != fi.uiTextureUsage)) {
+          return false;
+       }
+       *color_usage = fi.colorTextureUsage | MTLTextureUsageShaderRead;
+@@ -991,7 +999,7 @@ mtl_metalfx_interp_encode(void *interp, mtl_device *device,
+       if (!st || !st->fi)
+          return;
+ 
+-      if (anr_try_encode(st, device, cmd_buf, fence, p))
++      if (!p->ui && anr_try_encode(st, device, cmd_buf, fence, p))
+          return;
+ 
+       id<MTL4FXFrameInterpolator> fi = st->fi;
+@@ -1000,7 +1008,8 @@ mtl_metalfx_interp_encode(void *interp, mtl_device *device,
+       fi.depthTexture = (id<MTLTexture>)p->depth;
+       fi.motionTexture = (id<MTLTexture>)p->motion;
+       fi.outputTexture = (id<MTLTexture>)p->output;
+-      fi.uiTexture = nil;
++      fi.uiTexture = (id<MTLTexture>)p->ui;
++      fi.uiTextureComposited = p->ui != NULL;
+       fi.motionVectorScaleX = p->motion_scale_x;
+       fi.motionVectorScaleY = p->motion_scale_y;
+       fi.jitterOffsetX = p->jitter_x;
+@@ -1022,6 +1031,7 @@ mtl_metalfx_interp_encode(void *interp, mtl_device *device,
+       fi.depthTexture = nil;
+       fi.motionTexture = nil;
+       fi.outputTexture = nil;
++      fi.uiTexture = nil;
+    }
+ }
+ 
+@@ -1136,10 +1146,13 @@ struct mtl_mfxfg_queue {
+    void *interp;
+    /* What interp was made for */
+    NSUInteger width, height, in_width, in_height;
+-   MTLPixelFormat color_fmt, depth_fmt, motion_fmt;
++   MTLPixelFormat color_fmt, depth_fmt, motion_fmt, ui_fmt;
++   /* The last HUD images, which the presenter makes: in own_set */
++   id<MTLTexture> ui[2];
+    uint64_t value, last_serial;
+ 
+    int failed;
++   bool ui_failed;
+    dispatch_group_t feedback;
+    uint64_t gpu_ns;
+    uint32_t gpu_runs;
+@@ -1200,6 +1213,26 @@ mfxfg_queue_wait(struct mtl_mfxfg_queue *q, uint64_t value)
+    return false;
+ }
+ 
++static bool
++mfxfg_queue_add_ui(struct mtl_mfxfg_queue *q, mtl_texture *texture)
++{
++   id<MTLTexture> ui = (id<MTLTexture>)texture;
++   if (ui == q->ui[0] || ui == q->ui[1])
++      return true;
++
++   /* A run may use the one it replaces. */
++   if (!mfxfg_queue_wait(q, q->value))
++      return false;
++   if (q->ui[1])
++      [q->own_set removeAllocation:q->ui[1]];
++   [q->ui[1] release];
++   q->ui[1] = q->ui[0];
++   q->ui[0] = [ui retain];
++   [q->own_set addAllocation:ui];
++   [q->own_set commit];
++   return true;
++}
++
+ /* Returns false if this frame can't be interpolated. */
+ static bool
+ mfxfg_queue_prepare(struct mtl_mfxfg_queue *q,
+@@ -1208,12 +1241,16 @@ mfxfg_queue_prepare(struct mtl_mfxfg_queue *q,
+    id<MTLTexture> output = (id<MTLTexture>)p->output;
+    id<MTLTexture> depth = (id<MTLTexture>)p->depth;
+    id<MTLTexture> motion = (id<MTLTexture>)p->motion;
++   const MTLPixelFormat ui_fmt =
++      p->ui ? ((id<MTLTexture>)p->ui).pixelFormat : MTLPixelFormatInvalid;
+ 
++   if (p->ui && q->ui_failed)
++      return false;
+    if (q->width != output.width || q->height != output.height ||
+        q->in_width != depth.width || q->in_height != depth.height ||
+        q->color_fmt != output.pixelFormat ||
+        q->depth_fmt != depth.pixelFormat ||
+-       q->motion_fmt != motion.pixelFormat) {
++       q->motion_fmt != motion.pixelFormat || q->ui_fmt != ui_fmt) {
+       /* Prepare replaces the interpolator. */
+       if (!mfxfg_queue_wait(q, q->value))
+          return false;
+@@ -1224,16 +1261,23 @@ mfxfg_queue_prepare(struct mtl_mfxfg_queue *q,
+       q->color_fmt = output.pixelFormat;
+       q->depth_fmt = depth.pixelFormat;
+       q->motion_fmt = motion.pixelFormat;
++      q->ui_fmt = ui_fmt;
+    }
+ 
+    uint64_t color_usage = 0, output_usage = 0;
+    if (mtl_metalfx_interp_prepare(&q->interp, q->dev, q->compiler, p->output,
+-                                  p->depth, p->motion, fresh, &color_usage,
+-                                  &output_usage) &&
++                                  p->depth, p->motion, p->ui, fresh,
++                                  &color_usage, &output_usage) &&
+        mtl_metalfx_texture_matches(p->color, p->output, color_usage) &&
+        mtl_metalfx_texture_matches(p->prev_color, p->output, color_usage) &&
+        mtl_metalfx_texture_matches(p->output, p->output, output_usage))
+-      return true;
++      return !p->ui || mfxfg_queue_add_ui(q, p->ui);
++
++   if (p->ui) {
++      mesa_logw("MetalFX can't keep the HUD still itself with these images");
++      q->ui_failed = true;
++      return false;
++   }
+ 
+    mesa_logw("MetalFX can't interpolate these images, frame generation off");
+    __atomic_store_n(&q->failed, 1, __ATOMIC_RELEASE);
+@@ -1337,6 +1381,8 @@ mtl_mfxfg_queue_destroy(struct mtl_mfxfg_queue *q)
+          [q->runs[i].cmd release];
+          [q->runs[i].alloc release];
+       }
++      [q->ui[0] release];
++      [q->ui[1] release];
+       [q->own_set release];
+       [q->queue release];
+       [q->scratch release];
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_metalfx.c b/src/kosmickrisp/bridge/stubs/mtl_metalfx.c
+index 420df377474..96d29201def 100644
+--- a/src/kosmickrisp/bridge/stubs/mtl_metalfx.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_metalfx.c
+@@ -23,8 +23,9 @@ mtl_metalfx_cache_destroy(struct mtl_metalfx_cache **cache)
+ bool
+ mtl_metalfx_interp_prepare(void **interp, mtl_device *device,
+                            mtl_compiler *compiler, mtl_texture *output,
+-                           mtl_texture *depth, mtl_texture *motion, bool *fresh,
+-                           uint64_t *color_usage, uint64_t *output_usage)
++                           mtl_texture *depth, mtl_texture *motion,
++                           mtl_texture *ui, bool *fresh, uint64_t *color_usage,
++                           uint64_t *output_usage)
+ {
+    return false;
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_dispatch.c b/src/kosmickrisp/vulkan/kk_cmd_dispatch.c
+index 84c82f6c844..abee921c98c 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_dispatch.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_dispatch.c
+@@ -329,6 +329,8 @@ kk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX,
+       return;
+ 
+    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
++   KK_MFXFG_PROBE(cmd, KK_MFXFG_PROBE_DISPATCH,
++                  ((const uint32_t[]){groupCountX, groupCountY, groupCountZ}));
+ 
+    struct kk_descriptor_state *desc = &cmd->state.cs.descriptors;
+    desc->root_dirty |= desc->root.cs.base_group[0] != baseGroupX;
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index b436c897e97..dfbd49231e2 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -354,6 +354,7 @@ kk_CmdBeginRendering(VkCommandBuffer commandBuffer,
+ 
+    struct kk_rendering_state *render = &cmd->state.gfx.render;
+ 
++   KK_MFXFG_PROBE(cmd, KK_MFXFG_PROBE_PASS, pRenderingInfo);
+    if (unlikely(dev->mfxfg.enabled))
+       kk_cmd_mfxfg_begin_rendering(cmd, pRenderingInfo);
+ 
+@@ -646,6 +647,7 @@ kk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+    struct kk_rendering_state *render = &cmd->state.gfx.render;
+    bool need_meta_resolve = false;
++   KK_MFXFG_PROBE(cmd, KK_MFXFG_PROBE_END_PASS, NULL);
+ 
+    /* Translate render state back to VK for meta */
+    VkRenderingAttachmentInfo vk_color_att[KK_MAX_RTS];
+@@ -1749,6 +1751,7 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
+ static void
+ kk_flush_gfx_state(struct kk_cmd_buffer *cmd)
+ {
++   KK_MFXFG_PROBE(cmd, KK_MFXFG_PROBE_DRAW, NULL);
+    struct kk_graphics_state *gfx = &cmd->state.gfx;
+    struct kk_descriptor_state *desc = &gfx->descriptors;
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_interp.c b/src/kosmickrisp/vulkan/kk_cmd_interp.c
+index b061c4c58a2..955a2b90b0b 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_interp.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_interp.c
+@@ -324,7 +324,7 @@ kk_cmd_interp_after_scale(struct kk_cmd_buffer *cmd, struct kk_image *output,
+    if (!mtl_metalfx_interp_prepare(&it->interpolator, dev->mtl_handle,
+                                    dev->mtl_compiler_handle, mo,
+                                    depth->planes[0].mtl_handle,
+-                                   motion->planes[0].mtl_handle, &rebuilt,
++                                   motion->planes[0].mtl_handle, NULL, &rebuilt,
+                                    &color_usage, &output_usage) ||
+        !kk_interp_ensure(dev, &it->hist[0], mo, color_usage, &rebuilt) ||
+        !kk_interp_ensure(dev, &it->hist[1], mo, color_usage, &rebuilt) ||
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_mfxfg.c b/src/kosmickrisp/vulkan/kk_cmd_mfxfg.c
+index 3eb0dfbfddc..63bb4670bac 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_mfxfg.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_mfxfg.c
+@@ -50,6 +50,92 @@
+ /* MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget */
+ #define KK_MFXFG_COPY_USAGE 5ull
+ 
++int kk_mfxfg_probe_armed;
++static struct {
++   int on;
++   int64_t next_ns;
++   unsigned lines;
++} mfxfg_probe;
++
++static void
++mfxfg_probe_image(const char *what, struct kk_image *image,
++                  VkAttachmentLoadOp load)
++{
++   fprintf(stderr, " %s %ux%u f%d%s load%d", what, image->vk.extent.width,
++           image->vk.extent.height, image->vk.format,
++           image->wsi_interp_chain ? " SWAP" : "", load);
++}
++
++void
++kk_cmd_mfxfg_probe(struct kk_cmd_buffer *cmd, enum kk_mfxfg_probe what,
++                   const void *arg)
++{
++   struct kk_device_mfxfg *fg = &kk_cmd_buffer_device(cmd)->mfxfg;
++   simple_mtx_lock(&fg->lock);
++   if (what == KK_MFXFG_PROBE_SCALE) {
++      const int64_t now = os_time_get_nano();
++      if (now >= mfxfg_probe.next_ns) {
++         mfxfg_probe.next_ns = now + 10000000000ll;
++         mfxfg_probe.lines = 0;
++         p_atomic_set(&kk_mfxfg_probe_armed, 1);
++      }
++   }
++   if (kk_mfxfg_probe_armed && what != KK_MFXFG_PROBE_DRAW &&
++       ++mfxfg_probe.lines > 300)
++      p_atomic_set(&kk_mfxfg_probe_armed, 0);
++   if (!kk_mfxfg_probe_armed) {
++      simple_mtx_unlock(&fg->lock);
++      return;
++   }
++   switch (what) {
++   case KK_MFXFG_PROBE_SCALE: {
++      const struct mtl_metalfx_params *p = arg;
++      fprintf(stderr, "[kk-fgprobe] %p scale %ux%u -> %ux%u\n", (void *)cmd,
++              p->content_width, p->content_height, p->out_width, p->out_height);
++      break;
++   }
++   case KK_MFXFG_PROBE_PASS: {
++      const VkRenderingInfo *info = arg;
++      fprintf(stderr, "[kk-fgprobe] %p pass %ux%u", (void *)cmd,
++              info->renderArea.extent.width, info->renderArea.extent.height);
++      for (uint32_t i = 0; i < info->colorAttachmentCount; i++) {
++         VK_FROM_HANDLE(kk_image_view, view, info->pColorAttachments[i].imageView);
++         if (view)
++            mfxfg_probe_image("c", container_of(view->vk.image, struct kk_image, vk),
++                              info->pColorAttachments[i].loadOp);
++      }
++      if (info->pDepthAttachment && info->pDepthAttachment->imageView) {
++         VK_FROM_HANDLE(kk_image_view, view, info->pDepthAttachment->imageView);
++         mfxfg_probe_image("d", container_of(view->vk.image, struct kk_image, vk),
++                           info->pDepthAttachment->loadOp);
++      }
++      fprintf(stderr, "\n");
++      cmd->mfxfg.probe_draws = 0;
++      break;
++   }
++   case KK_MFXFG_PROBE_DRAW:
++      cmd->mfxfg.probe_draws++;
++      break;
++   case KK_MFXFG_PROBE_END_PASS:
++      fprintf(stderr, "[kk-fgprobe] %p end pass, %u draws\n", (void *)cmd,
++              cmd->mfxfg.probe_draws);
++      break;
++   case KK_MFXFG_PROBE_DISPATCH: {
++      const uint32_t *g = arg;
++      fprintf(stderr, "[kk-fgprobe] %p dispatch %ux%ux%u\n", (void *)cmd, g[0],
++              g[1], g[2]);
++      break;
++   }
++   case KK_MFXFG_PROBE_PRESENT:
++      fprintf(stderr, "[kk-fgprobe] %p present %ux%u\n", (void *)cmd,
++              ((struct kk_image *)arg)->vk.extent.width,
++              ((struct kk_image *)arg)->vk.extent.height);
++      p_atomic_set(&kk_mfxfg_probe_armed, 0);
++      break;
++   }
++   simple_mtx_unlock(&fg->lock);
++}
++
+ void
+ kk_device_mfxfg_init(struct kk_device *dev)
+ {
+@@ -59,8 +145,15 @@ kk_device_mfxfg_init(struct kk_device *dev)
+    fg->reset_pending = true;
+    fg->enabled = dev->mfx.enabled && mtl_mako_enabled() &&
+                  debug_get_bool_option("MESA_KK_MFX_FG", false);
+-   if (fg->enabled)
++   if (fg->enabled) {
+       fprintf(stderr, "[kk-mfxfg] on\n");
++      mfxfg_probe.on = debug_get_bool_option("MESA_KK_FG_PROBE", false);
++      fg->no_hud_step = debug_get_bool_option("MESA_KK_FG_NO_HUD_STEP", false);
++      if (fg->no_hud_step)
++         fprintf(stderr, "[kk-mfxfg] no HUD step (test)\n");
++      kk_mfxfg_diag_init(&fg->diag);
++      kk_fgcap_init(dev, &fg->cap);
++   }
+ }
+ 
+ /* How long a texture that a size change replaced is kept. A frame in flight
+@@ -131,6 +224,8 @@ kk_device_mfxfg_finish(struct kk_device *dev)
+       mfxfg_retire_scale(fg, &fg->scales[i]);
+    mfxfg_free_retired(dev, INT64_MAX);
+    util_dynarray_fini(&fg->retired);
++   kk_mfxfg_diag_finish(dev, &fg->diag);
++   kk_fgcap_finish(dev, &fg->cap);
+    fg->enabled = false;
+    simple_mtx_destroy(&fg->lock);
+ }
+@@ -256,6 +351,8 @@ kk_cmd_mfxfg_after_scale(struct kk_cmd_buffer *cmd, struct kk_image *depth,
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+    struct kk_device_mfxfg *fg = &dev->mfxfg;
+ 
++   if (unlikely(mfxfg_probe.on))
++      kk_cmd_mfxfg_probe(cmd, KK_MFXFG_PROBE_SCALE, params);
+    if (!mfxfg_active(fg, cmd))
+       return;
+ 
+@@ -293,6 +390,8 @@ kk_cmd_mfxfg_after_scale(struct kk_cmd_buffer *cmd, struct kk_image *depth,
+    kk_cmd_barrier(cmd, MTL_STAGE_ALL, MTL_STAGE_ALL);
+    mfxfg_copy(cmd, params->depth, scale->depth, depth);
+    mfxfg_copy(cmd, params->motion, scale->motion, motion);
++   kk_mfxfg_diag_copy_depth(cmd, &fg->diag, depth, params);
++   scale->cap = kk_fgcap_copy_scale(cmd, &fg->cap, depth, motion, params);
+    kk_cmd_barrier(cmd, MTL_STAGE_ALL, MTL_STAGE_ALL);
+    cs_end(cmd);
+ 
+@@ -300,9 +399,11 @@ out:
+    simple_mtx_unlock(&fg->lock);
+ }
+ 
+-/* Copies image, as it is now, to a slot for the submission of cmd. */
++/* Copies image, as it is now, to a slot for the submission of cmd. hud_pass:
++ * before the HUD pass, not at the present. */
+ static void
+-mfxfg_keep_image(struct kk_cmd_buffer *cmd, struct kk_image *image)
++mfxfg_keep_image(struct kk_cmd_buffer *cmd, struct kk_image *image,
++                 bool hud_pass)
+ {
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+    struct kk_device_mfxfg *fg = &dev->mfxfg;
+@@ -323,6 +424,14 @@ mfxfg_keep_image(struct kk_cmd_buffer *cmd, struct kk_image *image)
+ 
+    kk_cmd_barrier(cmd, MTL_STAGE_ALL, MTL_STAGE_ALL);
+    mfxfg_copy(cmd, swap, slot->hudless, image);
++   if (unlikely(fg->cap.dir)) {
++      simple_mtx_lock(&fg->lock);
++      cmd->mfxfg.cap_slot = kk_fgcap_copy_hudless(cmd, &fg->cap, image);
++      cmd->mfxfg.cap_hud_pass = hud_pass;
++      image->fgcap_piece = hud_pass ? cmd->mfxfg.cap_slot : NULL;
++      image->fgcap_clip = fg->cap.clip;
++      simple_mtx_unlock(&fg->lock);
++   }
+    kk_cmd_barrier(cmd, MTL_STAGE_ALL, MTL_STAGE_ALL);
+    cs_end(cmd);
+    cmd->mfxfg.slot = slot;
+@@ -395,7 +504,7 @@ kk_cmd_mfxfg_dispatch(struct kk_cmd_buffer *cmd, const struct kk_shader *shader,
+    kk_cmd_interp_replay(cmd, dispatch);
+    kk_cmd_barrier(cmd, MTL_STAGE_ALL, MTL_STAGE_ALL);
+    cs_end(cmd);
+-   mfxfg_keep_image(cmd, swap);
++   mfxfg_keep_image(cmd, swap, true);
+    kk_cmd_barrier(cmd, MTL_STAGE_ALL, MTL_STAGE_ALL);
+    mfxfg_copy(cmd, scale->hud_save, layer, image);
+    kk_cmd_barrier(cmd, MTL_STAGE_ALL, MTL_STAGE_ALL);
+@@ -423,7 +532,7 @@ kk_cmd_mfxfg_begin_rendering(struct kk_cmd_buffer *cmd,
+ 
+    if (cmd->mfxfg.slot || info->colorAttachmentCount != 1 ||
+        cmd->metal.render || (info->flags & VK_RENDERING_RESUMING_BIT) ||
+-       !mfxfg_active(fg, cmd))
++       !mfxfg_active(fg, cmd) || fg->no_hud_step)
+       return;
+    VK_FROM_HANDLE(kk_image_view, view, info->pColorAttachments[0].imageView);
+    if (!view)
+@@ -451,7 +560,7 @@ kk_cmd_mfxfg_begin_rendering(struct kk_cmd_buffer *cmd,
+    cmd->mfxfg.target = NULL;
+    if (kk_cmd_wsi_filter_before_hud(cmd, image))
+       image->wsi_filtered = true;
+-   mfxfg_keep_image(cmd, image);
++   mfxfg_keep_image(cmd, image, true);
+    image->mfxfg_kept = cmd->mfxfg.slot != NULL;
+    cmd->mfxfg.target = image;
+ }
+@@ -461,12 +570,26 @@ kk_cmd_mfxfg_before_present(struct kk_cmd_buffer *cmd, struct kk_image *image)
+ {
+    struct kk_device_mfxfg *fg = &kk_cmd_buffer_device(cmd)->mfxfg;
+ 
++   KK_MFXFG_PROBE(cmd, KK_MFXFG_PROBE_PRESENT, image);
+    simple_mtx_lock(&fg->lock);
+    fg->swap_width = image->vk.extent.width;
+    fg->swap_height = image->vk.extent.height;
+    simple_mtx_unlock(&fg->lock);
+    const bool kept = image->mfxfg_kept;
+    image->mfxfg_kept = false;
++   struct kk_fgcap_piece *cap_piece = image->fgcap_piece;
++   image->fgcap_piece = NULL;
++   if (unlikely(cap_piece) && (kept || cmd->mfxfg.slot)) {
++      /* The image as it is presented, HUD included. The caller has put a
++       * barrier after the filter, if it ran. */
++      simple_mtx_lock(&fg->lock);
++      if (fg->cap.state == KK_FGCAP_ARMED) {
++         kk_cmd_barrier(cmd, MTL_STAGE_ALL, MTL_STAGE_ALL);
++         kk_fgcap_copy_hud(cmd, &fg->cap, cap_piece, image->fgcap_clip, image);
++         kk_cmd_barrier(cmd, MTL_STAGE_ALL, MTL_STAGE_ALL);
++      }
++      simple_mtx_unlock(&fg->lock);
++   }
+    if (kept || cmd->mfxfg.slot || !mfxfg_active(fg, cmd))
+       return;
+ 
+@@ -475,7 +598,7 @@ kk_cmd_mfxfg_before_present(struct kk_cmd_buffer *cmd, struct kk_image *image)
+    fg->no_hud += scaled;
+    simple_mtx_unlock(&fg->lock);
+    if (scaled)
+-      mfxfg_keep_image(cmd, image);
++      mfxfg_keep_image(cmd, image, false);
+ }
+ 
+ static void
+@@ -490,7 +613,6 @@ static void
+ mfxfg_submit_scale(struct kk_device *dev, struct kk_mfxfg_scale *scale)
+ {
+    struct kk_device_mfxfg *fg = &dev->mfxfg;
+-
+    /* The last frame didn't reach a swapchain image. */
+    if (fg->scale) {
+       mfxfg_drop(&fg->scale->uses);
+@@ -506,11 +628,15 @@ mfxfg_submit_scale(struct kk_device *dev, struct kk_mfxfg_scale *scale)
+    fg->frames++;
+    mfxfg_log(fg, now);
+    mfxfg_free_retired(dev, now - KK_MFXFG_RETIRE_NS);
++   if (kk_mfxfg_diag_poll(&fg->diag, now))
++      fg->reset_pending = true;
++   kk_fgcap_poll(dev, &fg->cap, now);
++   kk_fgcap_scale_submitted(&fg->cap, scale->cap);
+ }
+ 
+ static void
+-mfxfg_submit_slot(struct kk_device *dev, struct kk_mfxfg_slot *slot,
+-                  struct kk_image *image)
++mfxfg_submit_slot(struct kk_device *dev, struct kk_cmd_buffer *cmd,
++                  struct kk_mfxfg_slot *slot, struct kk_image *image)
+ {
+    struct kk_device_mfxfg *fg = &dev->mfxfg;
+    struct kk_mfxfg_scale *scale = fg->scale;
+@@ -564,7 +690,11 @@ mfxfg_submit_slot(struct kk_device *dev, struct kk_mfxfg_slot *slot,
+          .depth_reversed = params->depth_reversed,
+          .reset = fg->reset_pending,
+       };
++      kk_mfxfg_diag_apply(&fg->diag, &slot->interp);
+       slot->serial = ++fg->serial;
++      kk_fgcap_frame(&fg->cap, scale->cap, cmd->mfxfg.cap_slot, params, true,
++                     cmd->mfxfg.cap_hud_pass, &slot->interp, fg->dt,
++                     fg->dt_ema, os_time_get_nano());
+       /* Takes over the uses the device had. */
+       slot->prev = fg->prev;
+       slot->scale = scale;
+@@ -572,6 +702,10 @@ mfxfg_submit_slot(struct kk_device *dev, struct kk_mfxfg_slot *slot,
+       fg->prev = NULL;
+       fg->generated++;
+    } else {
++      if (scale)
++         kk_fgcap_frame(&fg->cap, scale->cap, cmd->mfxfg.cap_slot,
++                        &scale->params, false, cmd->mfxfg.cap_hud_pass,
++                        &slot->interp, fg->dt, fg->dt_ema, os_time_get_nano());
+       mfxfg_drop_prev(fg);
+       if (scale)
+          mfxfg_drop(&scale->uses);
+@@ -612,7 +746,7 @@ kk_cmd_mfxfg_submitted(struct kk_cmd_buffer *cmd)
+    if (cmd->mfxfg.scale)
+       mfxfg_submit_scale(dev, cmd->mfxfg.scale);
+    if (cmd->mfxfg.slot)
+-      mfxfg_submit_slot(dev, cmd->mfxfg.slot, cmd->mfxfg.slot_image);
++      mfxfg_submit_slot(dev, cmd, cmd->mfxfg.slot, cmd->mfxfg.slot_image);
+    simple_mtx_unlock(&fg->lock);
+    cmd->mfxfg = (struct kk_cmd_mfxfg){0};
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_mfxfg.h b/src/kosmickrisp/vulkan/kk_cmd_mfxfg.h
+index b18d2d3885b..c3b5f4dac40 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_mfxfg.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_mfxfg.h
+@@ -9,6 +9,8 @@
+ #include "util/simple_mtx.h"
+ #include "util/u_dynarray.h"
+ 
++#include "kk_mfxfg_cap.h"
++#include "kk_mfxfg_diag.h"
+ #include "kosmickrisp/bridge/mtl_metalfx.h"
+ #include "vulkan/vulkan_core.h"
+ 
+@@ -32,6 +34,7 @@ struct kk_mfxfg_scale {
+    mtl_texture *depth, *motion;
+    struct mtl_metalfx_params params;
+    int uses;
++   struct kk_fgcap_piece *cap; /* MESA_KK_FG_CAPTURE: its copies, or NULL */
+    /* A HUD layer (kk_cmd_mfxfg.c) before its HUD, and as the game left it */
+    mtl_texture *hud_pre, *hud_save;
+ };
+@@ -58,12 +61,18 @@ struct kk_mfxfg_slot {
+  * submitted. */
+ struct kk_cmd_mfxfg {
+    struct kk_mfxfg_scale *scale;
++   /* MESA_KK_FG_PROBE: draws in the current render pass. */
++   unsigned probe_draws;
+    struct kk_mfxfg_slot *slot;
+    struct kk_image *slot_image;
+    struct kk_image *target; /* the last swapchain image it has rendered to */
+    /* A HUD layer whose copy before the HUD is in scale->hud_pre */
+    struct kk_image *hud_layer;
+    bool uses_filter_image;
++   /* MESA_KK_FG_CAPTURE: the copies of the slot's image, and whether it was
++    * kept before a HUD pass. */
++   struct kk_fgcap_piece *cap_slot;
++   bool cap_hud_pass;
+ };
+ 
+ struct kk_device_mfxfg {
+@@ -78,6 +87,10 @@ struct kk_device_mfxfg {
+    int64_t recorded_ns; /* when a scale was last recorded */
+    uint32_t swap_width, swap_height; /* of the last presented image */
+    bool hud_layer_found;
++   /* MESA_KK_FG_NO_HUD_STEP (test only): ignore HUD passes and HUD layers, as
++    * in a game the driver knows nothing about, so hudless is taken at
++    * present and the warp's still-pixel fallback runs. */
++   bool no_hud_step;
+ 
+    /* In submission order */
+    uint64_t serial;
+@@ -87,6 +100,9 @@ struct kk_device_mfxfg {
+    int64_t last_ns;
+    bool reset_pending;
+ 
++   struct kk_mfxfg_diag diag;
++   struct kk_fgcap cap;
++
+    int64_t log_ns;
+    unsigned frames, generated, skip_first, skip_reset, skip_slow, skip_busy,
+       skip_size, no_hud;
+@@ -111,6 +127,25 @@ void kk_cmd_mfxfg_dispatch(struct kk_cmd_buffer *cmd,
+ /* In the command buffer submitted with the present of image. */
+ void kk_cmd_mfxfg_before_present(struct kk_cmd_buffer *cmd,
+                                  struct kk_image *image);
++/* MESA_KK_FG_PROBE=1: what one frame does between its scale and its present,
++ * every 10 s. Diagnostics. */
++enum kk_mfxfg_probe {
++   KK_MFXFG_PROBE_SCALE,
++   KK_MFXFG_PROBE_PASS,
++   KK_MFXFG_PROBE_DRAW,
++   KK_MFXFG_PROBE_END_PASS,
++   KK_MFXFG_PROBE_DISPATCH,
++   KK_MFXFG_PROBE_PRESENT,
++};
++extern int kk_mfxfg_probe_armed;
++void kk_cmd_mfxfg_probe(struct kk_cmd_buffer *cmd, enum kk_mfxfg_probe what,
++                        const void *arg);
++#define KK_MFXFG_PROBE(cmd, what, arg)                                         \
++   do {                                                                        \
++      if (unlikely(kk_mfxfg_probe_armed))                                      \
++         kk_cmd_mfxfg_probe(cmd, what, arg);                                   \
++   } while (0)
++
+ /* After the first submission of cmd, in submission order. */
+ /* Whether kk_cmd_mfxfg_submitted has to follow the commit of cmd. */
+ bool kk_cmd_mfxfg_has_work(const struct kk_cmd_buffer *cmd);
+diff --git a/src/kosmickrisp/vulkan/kk_image.h b/src/kosmickrisp/vulkan/kk_image.h
+index 5bd42cbc8e3..5bbfbadff9a 100644
+--- a/src/kosmickrisp/vulkan/kk_image.h
++++ b/src/kosmickrisp/vulkan/kk_image.h
+@@ -62,6 +62,9 @@ struct kk_image {
+    /* While it is recorded for its next present: kept for a slot already, and
+     * filtered already. Read and cleared when that present is recorded. */
+    bool mfxfg_kept;
++   /* MESA_KK_FG_CAPTURE: the copies of it kept with it, and their clip. */
++   struct kk_fgcap_piece *fgcap_piece;
++   uint32_t fgcap_clip;
+    bool wsi_filtered;
+    /* Was presented without a PQ conversion, so it can be filtered in place. */
+    bool wsi_in_place;
+diff --git a/src/kosmickrisp/vulkan/kk_mfxfg_cap.c b/src/kosmickrisp/vulkan/kk_mfxfg_cap.c
+new file mode 100644
+index 00000000000..f94e08681c4
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_mfxfg_cap.c
+@@ -0,0 +1,663 @@
++/*
++ * Copyright 2026 Sercan Firat, Nivogli
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "kk_mfxfg_cap.h"
++#include "kk_bo.h"
++#include "kk_cmd_buffer.h"
++#include "kk_device.h"
++#include "kk_image.h"
++
++#include "kosmickrisp/bridge/mtl_bridge.h"
++
++#include "util/format/u_format.h"
++#include "util/macros.h"
++#include "util/u_atomic.h"
++#include "vk_format.h"
++
++#include <errno.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <time.h>
++#include <unistd.h>
++
++#define CAP_POLL_NS  500000000ll
++/* By then the GPU is done with the last frame's copies. */
++#define CAP_DRAIN_NS 2000000000ll
++/* A clip that hasn't filled by then is written as it is. */
++#define CAP_ARMED_NS 10000000000ll
++/* A late present, or a command buffer of the clip submitted again, may still
++ * copy to the clip's memory until then. */
++#define CAP_KEEP_NS  30000000000ll
++
++/* Written at the end of every part before a clip, so a part that the GPU
++ * didn't write can be told apart: no 16 bytes of an image are this by
++ * chance. */
++static const uint32_t cap_unwritten[4] = {0x46474341, 0x50dead00, 0x55e1e55u,
++                                          0x7f800001};
++
++static const char *const cap_part_names[KK_FGCAP_PARTS] = {
++   [KK_FGCAP_HUDLESS] = "hudless",
++   [KK_FGCAP_HUD] = "hud",
++   [KK_FGCAP_GEN] = "gen",
++   [KK_FGCAP_DEPTH] = "depth",
++   [KK_FGCAP_MOTION] = "motion",
++};
++
++static bool
++cap_is_slot_part(enum kk_fgcap_part part)
++{
++   return part <= KK_FGCAP_GEN;
++}
++
++static uint64_t
++cap_part_size(const struct kk_fgcap_layout *l)
++{
++   return (uint64_t)l->width * l->height * l->bpp;
++}
++
++void
++kk_fgcap_init(struct kk_device *dev, struct kk_fgcap *cap)
++{
++   cap->dev = dev;
++   cap->dir = getenv("MESA_KK_FG_CAPTURE");
++   if (cap->dir && !cap->dir[0])
++      cap->dir = NULL;
++   if (cap->dir)
++      fprintf(stderr, "[kk-fgcap] create %s/go to record %u frames\n",
++              cap->dir, KK_FGCAP_FRAMES);
++}
++
++static void
++cap_free(struct kk_device *dev, struct kk_fgcap *cap)
++{
++   for (unsigned i = 0; i < KK_FGCAP_PIECES; i++) {
++      struct kk_fgcap_piece *pieces[2] = {&cap->scale_pieces[i],
++                                          &cap->slot_pieces[i]};
++      for (unsigned p = 0; p < 2; p++) {
++         if (pieces[p]->bo)
++            kk_destroy_bo(dev, pieces[p]->bo);
++         pieces[p]->bo = NULL;
++         pieces[p]->taken = false;
++         memset(pieces[p]->recorded, 0, sizeof(pieces[p]->recorded));
++      }
++   }
++   cap->scale_used = cap->slot_used = cap->frame_count = 0;
++}
++
++void
++kk_fgcap_finish(struct kk_device *dev, struct kk_fgcap *cap)
++{
++   if (cap->state == KK_FGCAP_ALLOC || cap->state == KK_FGCAP_WRITING ||
++       cap->state == KK_FGCAP_FREE)
++      thrd_join(cap->writer, NULL);
++   cap_free(dev, cap);
++   cap->state = KK_FGCAP_IDLE;
++}
++
++/* The bytes per pixel a part is copied with, or 0 if it can't be. */
++static uint32_t
++cap_bpp(VkFormat format, bool depth)
++{
++   if (depth) {
++      switch (format) {
++      case VK_FORMAT_D32_SFLOAT:
++      case VK_FORMAT_D32_SFLOAT_S8_UINT:
++      case VK_FORMAT_R32_SFLOAT:
++         return 4;
++      case VK_FORMAT_D16_UNORM:
++         return 2;
++      default:
++         return 0;
++      }
++   }
++   const enum pipe_format pf = vk_format_to_pipe_format(format);
++   if (pf == PIPE_FORMAT_NONE || util_format_is_compressed(pf) ||
++       util_format_is_depth_or_stencil(pf))
++      return 0;
++   return util_format_get_blocksize(pf);
++}
++
++static void
++cap_see(struct kk_fgcap *cap, enum kk_fgcap_part part, VkFormat format,
++        uint32_t width, uint32_t height)
++{
++   cap->seen[part] = (struct kk_fgcap_layout){
++      .format = format,
++      .width = width,
++      .height = height,
++      .bpp = cap_bpp(format, part == KK_FGCAP_DEPTH),
++   };
++}
++
++static void
++cap_mark_unwritten(struct kk_fgcap *cap, struct kk_fgcap_piece *piece,
++                   uint64_t offset[KK_FGCAP_PARTS], enum kk_fgcap_part part)
++{
++   const uint64_t end = offset[part] + cap_part_size(&cap->layout[part]);
++   memcpy((uint8_t *)piece->bo->cpu + end - sizeof(cap_unwritten),
++          cap_unwritten, sizeof(cap_unwritten));
++}
++
++static bool
++cap_written(const struct kk_fgcap *cap, const struct kk_fgcap_piece *piece,
++            const uint64_t offset[KK_FGCAP_PARTS], enum kk_fgcap_part part)
++{
++   const uint64_t end = offset[part] + cap_part_size(&cap->layout[part]);
++   return memcmp((const uint8_t *)piece->bo->cpu + end - sizeof(cap_unwritten),
++                 cap_unwritten, sizeof(cap_unwritten)) != 0;
++}
++
++/* Where each part of a piece starts in its buffer. Every offset is a multiple
++ * of 16, as the copies need a multiple of the pixel size. */
++static uint64_t
++cap_offsets(const struct kk_fgcap *cap, bool slot,
++            uint64_t offset[KK_FGCAP_PARTS])
++{
++   uint64_t size = 0;
++   for (unsigned p = 0; p < KK_FGCAP_PARTS; p++) {
++      offset[p] = 0;
++      if (cap_is_slot_part(p) != slot)
++         continue;
++      offset[p] = size;
++      size += align64(cap_part_size(&cap->layout[p]), 256);
++   }
++   return size;
++}
++
++static bool
++cap_alloc(struct kk_device *dev, struct kk_fgcap *cap)
++{
++   uint64_t offset[KK_FGCAP_PARTS];
++   for (unsigned s = 0; s < 2; s++) {
++      const bool slot = s == 1;
++      const uint64_t size = cap_offsets(cap, slot, offset);
++      for (unsigned i = 0; i < KK_FGCAP_PIECES; i++) {
++         struct kk_fgcap_piece *piece =
++            slot ? &cap->slot_pieces[i] : &cap->scale_pieces[i];
++         if (kk_alloc_bo(dev, &dev->vk.base, size, 256, &piece->bo) !=
++             VK_SUCCESS) {
++            piece->bo = NULL;
++            return false;
++         }
++         for (unsigned p = 0; p < KK_FGCAP_PARTS; p++) {
++            if (cap_is_slot_part(p) == slot)
++               cap_mark_unwritten(cap, piece, offset, p);
++         }
++      }
++   }
++   return true;
++}
++
++static void
++cap_read_name(struct kk_fgcap *cap, const char *go)
++{
++   char line[48] = "";
++   FILE *file = fopen(go, "r");
++   if (file) {
++      if (!fgets(line, sizeof(line), file))
++         line[0] = '\0';
++      fclose(file);
++   }
++   /* Only a plain name: it becomes a folder. */
++   size_t n = 0;
++   for (const char *c = line; *c && n < sizeof(cap->name) - 1; c++) {
++      if ((*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') ||
++          (*c >= '0' && *c <= '9') || *c == '-' || *c == '_')
++         cap->name[n++] = *c;
++      else if (*c == '\n' || *c == '\r')
++         break;
++   }
++   cap->name[n] = '\0';
++
++   char stamp[20];
++   const time_t t = time(NULL);
++   struct tm tm;
++   localtime_r(&t, &tm);
++   strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", &tm);
++   char name[sizeof(cap->name)];
++   snprintf(name, sizeof(name), "%s%s%s", stamp, n ? "-" : "", cap->name);
++   memcpy(cap->name, name, sizeof(name));
++}
++
++static int
++cap_alloc_thread(void *data)
++{
++   struct kk_fgcap *cap = data;
++   cap->alloc_ok = cap_alloc(cap->dev, cap);
++   if (!cap->alloc_ok)
++      cap_free(cap->dev, cap);
++   p_atomic_set(&cap->writer_done, 1);
++   return 0;
++}
++
++static int
++cap_free_thread(void *data)
++{
++   struct kk_fgcap *cap = data;
++   cap_free(cap->dev, cap);
++   p_atomic_set(&cap->writer_done, 1);
++   return 0;
++}
++
++/* Runs fn on the thread, or returns false. */
++static bool
++cap_thread(struct kk_fgcap *cap, thrd_start_t fn)
++{
++   p_atomic_set(&cap->writer_done, 0);
++   return thrd_create(&cap->writer, fn, cap) == thrd_success;
++}
++
++static void
++cap_start(struct kk_fgcap *cap, const char *go)
++{
++   for (unsigned p = 0; p < KK_FGCAP_PARTS; p++) {
++      const struct kk_fgcap_layout *l = &cap->seen[p];
++      if (p != KK_FGCAP_GEN && p != KK_FGCAP_HUD &&
++          (!l->bpp || !l->width || !l->height)) {
++         fprintf(stderr, "[kk-fgcap] can't record: no %s seen yet, or its "
++                         "format %d can't be copied\n",
++                 cap_part_names[p], l->format);
++         unlink(go);
++         return;
++      }
++   }
++   memcpy(cap->layout, cap->seen, sizeof(cap->layout));
++   /* The generated frame is an image like hudless. */
++   cap->layout[KK_FGCAP_GEN] = cap->layout[KK_FGCAP_HUDLESS];
++   cap->layout[KK_FGCAP_HUD] = cap->layout[KK_FGCAP_HUDLESS];
++
++   cap_read_name(cap, go);
++   if (!cap_thread(cap, cap_alloc_thread)) {
++      fprintf(stderr, "[kk-fgcap] can't start a thread, nothing recorded\n");
++      unlink(go);
++      return;
++   }
++   cap->state = KK_FGCAP_ALLOC;
++}
++
++static void
++cap_arm(struct kk_fgcap *cap, int64_t now)
++{
++   cap->scale_number = 0;
++   cap->clip++;
++   cap->missed_scale = cap->missed_slot = cap->size_changed = 0;
++   memset(cap->frames, 0, sizeof(cap->frames));
++   cap->drain_ns = now; /* when it was armed */
++   cap->state = KK_FGCAP_ARMED;
++   fprintf(stderr, "[kk-fgcap] recording %s: %u frames of %ux%u\n", cap->name,
++           KK_FGCAP_FRAMES, cap->layout[KK_FGCAP_HUDLESS].width,
++           cap->layout[KK_FGCAP_HUDLESS].height);
++}
++
++static void
++cap_format(FILE *f, const struct kk_fgcap_layout *l, enum kk_fgcap_part part)
++{
++   const char *name = util_format_name(vk_format_to_pipe_format(l->format));
++   fprintf(f,
++           "    \"%s\": {\"format\": \"%s\", \"vk_format\": %d, \"width\": %u, "
++           "\"height\": %u, \"bytes_per_pixel\": %u%s}",
++           cap_part_names[part], name, l->format, l->width, l->height, l->bpp,
++           part == KK_FGCAP_DEPTH &&
++                 l->format == VK_FORMAT_D32_SFLOAT_S8_UINT
++              ? ", \"note\": \"the depth part only\""
++              : "");
++}
++
++static const char *
++cap_write_part(const struct kk_fgcap *cap, const char *dir,
++               const struct kk_fgcap_frame *frame,
++               const struct kk_fgcap_piece *piece, enum kk_fgcap_part part)
++{
++   if (!piece)
++      return "no piece";
++   if (!piece->recorded[part])
++      return "not recorded";
++   uint64_t offset[KK_FGCAP_PARTS];
++   cap_offsets(cap, cap_is_slot_part(part), offset);
++   if (!cap_written(cap, piece, offset, part))
++      return "not written by the GPU";
++
++   char path[1024];
++   snprintf(path, sizeof(path), "%s/%03u-%s.raw", dir, (unsigned)frame->number,
++            cap_part_names[part]);
++   FILE *f = fopen(path, "wb");
++   if (!f)
++      return "can't write";
++   const uint64_t size = cap_part_size(&cap->layout[part]);
++   const bool ok =
++      fwrite((const uint8_t *)piece->bo->cpu + offset[part], 1, size, f) == size;
++   return fclose(f) || !ok ? "can't write" : "ok";
++}
++
++static int
++cap_writer(void *data)
++{
++   struct kk_fgcap *cap = data;
++   char dir[1024], path[1100];
++   snprintf(dir, sizeof(dir), "%s/%s", cap->dir, cap->name);
++   if (mkdir(dir, 0755) && errno != EEXIST) {
++      fprintf(stderr, "[kk-fgcap] can't make %s\n", dir);
++      goto out;
++   }
++
++   snprintf(path, sizeof(path), "%s/meta.json", dir);
++   FILE *f = fopen(path, "w");
++   if (!f) {
++      fprintf(stderr, "[kk-fgcap] can't write %s\n", path);
++      goto out;
++   }
++   fprintf(f, "{\n  \"clip\": \"%s\",\n  \"frames_wanted\": %u,\n", cap->name,
++           KK_FGCAP_FRAMES);
++   fprintf(f, "  \"missed\": {\"no_scale_piece\": %u, \"no_slot_piece\": %u, "
++              "\"size_changed\": %u},\n",
++           cap->missed_scale, cap->missed_slot, cap->size_changed);
++   fprintf(f, "  \"parts\": {\n");
++   for (unsigned p = 0; p < KK_FGCAP_PARTS; p++) {
++      cap_format(f, &cap->layout[p], p);
++      fprintf(f, "%s\n", p + 1 < KK_FGCAP_PARTS ? "," : "");
++   }
++   fprintf(f, "  },\n  \"frames\": [\n");
++
++   unsigned written = 0;
++   for (unsigned i = 0; i < cap->frame_count; i++) {
++      const struct kk_fgcap_frame *fr = &cap->frames[i];
++      const struct mtl_metalfx_params *pa = &fr->params;
++      const struct mtl_metalfx_interp_params *in = &fr->interp;
++      fprintf(f,
++              "    {\"number\": %u, \"submitted_ns\": %lld, \"dt\": %.6f, "
++              "\"dt_ema\": %.6f, \"hud_pass\": %s, \"generated\": %s,\n"
++              "     \"content\": [%u, %u], \"out\": [%u, %u], "
++              "\"jitter\": [%.6f, %.6f], \"motion_scale\": [%.6f, %.6f], "
++              "\"pre_exposure\": %.6f, \"reset\": %s, \"depth_reversed\": %s,\n",
++              (unsigned)fr->number, (long long)fr->ns, fr->dt, fr->dt_ema,
++              fr->hud_pass ? "true" : "false",
++              fr->generate ? "true" : "false", pa->content_width,
++              pa->content_height, pa->out_width, pa->out_height, pa->jitter_x,
++              pa->jitter_y, pa->motion_scale_x, pa->motion_scale_y,
++              pa->pre_exposure, pa->reset ? "true" : "false",
++              pa->depth_reversed ? "true" : "false");
++      if (fr->generate)
++         fprintf(f,
++                 "     \"x25\": {\"delta_time\": %.6f, \"near\": %g, "
++                 "\"far\": %g, \"fov\": %g, \"aspect\": %.6f, "
++                 "\"depth_reversed\": %s, \"reset\": %s, \"ui\": %s},\n",
++                 in->delta_time, in->near_plane, in->far_plane, in->fov,
++                 in->aspect, in->depth_reversed ? "true" : "false",
++                 in->reset ? "true" : "false",
++                 in->ui_composited ? "true" : "false");
++      fprintf(f, "     \"files\": {");
++      for (unsigned p = 0; p < KK_FGCAP_PARTS; p++) {
++         const struct kk_fgcap_piece *piece =
++            cap_is_slot_part(p) ? fr->slot : fr->scale;
++         const char *status =
++            p == KK_FGCAP_GEN && !fr->generate
++               ? "not generated"
++            : p == KK_FGCAP_HUD && !fr->hud_pass
++               ? "no HUD pass: hudless is the presented image"
++               : cap_write_part(cap, dir, fr, piece, p);
++         written += !strcmp(status, "ok");
++         fprintf(f, "%s\"%s\": \"%s\"", p ? ", " : "", cap_part_names[p],
++                 status);
++      }
++      fprintf(f, "}}%s\n", i + 1 < cap->frame_count ? "," : "");
++   }
++   fprintf(f, "  ]\n}\n");
++   if (fclose(f))
++      fprintf(stderr, "[kk-fgcap] can't write %s\n", path);
++   fprintf(stderr, "[kk-fgcap] wrote %s: %u frames, %u files\n", dir,
++           cap->frame_count, written);
++
++out:
++   snprintf(path, sizeof(path), "%s/go", cap->dir);
++   unlink(path);
++   p_atomic_set(&cap->writer_done, 1);
++   return 0;
++}
++
++void
++kk_fgcap_poll(struct kk_device *dev, struct kk_fgcap *cap, int64_t now)
++{
++   if (!cap->dir)
++      return;
++
++   switch (cap->state) {
++   case KK_FGCAP_IDLE: {
++      if (cap->poll_ns && now - cap->poll_ns < CAP_POLL_NS)
++         return;
++      cap->poll_ns = now;
++      char go[1024];
++      snprintf(go, sizeof(go), "%s/go", cap->dir);
++      struct stat st;
++      if (!stat(go, &st))
++         cap_start(cap, go);
++      return;
++   }
++   case KK_FGCAP_ALLOC:
++      if (!p_atomic_read(&cap->writer_done))
++         return;
++      thrd_join(cap->writer, NULL);
++      if (cap->alloc_ok) {
++         cap_arm(cap, now);
++      } else {
++         char go[1024];
++         snprintf(go, sizeof(go), "%s/go", cap->dir);
++         fprintf(stderr, "[kk-fgcap] not enough memory for a clip, nothing "
++                         "recorded\n");
++         unlink(go);
++         cap->state = KK_FGCAP_IDLE;
++         cap->poll_ns = now;
++      }
++      return;
++   case KK_FGCAP_ARMED:
++      if (cap->frame_count < KK_FGCAP_FRAMES &&
++          cap->scale_used < KK_FGCAP_PIECES &&
++          cap->slot_used < KK_FGCAP_PIECES &&
++          now - cap->drain_ns < CAP_ARMED_NS)
++         return;
++      cap->state = KK_FGCAP_DRAIN;
++      cap->drain_ns = now;
++      return;
++   case KK_FGCAP_DRAIN:
++      if (now - cap->drain_ns < CAP_DRAIN_NS)
++         return;
++      if (!cap_thread(cap, cap_writer)) {
++         char go[1024];
++         snprintf(go, sizeof(go), "%s/go", cap->dir);
++         fprintf(stderr, "[kk-fgcap] can't start the writer, clip dropped\n");
++         unlink(go);
++         cap->state = KK_FGCAP_KEEP;
++         cap->drain_ns = now;
++         return;
++      }
++      cap->state = KK_FGCAP_WRITING;
++      return;
++   case KK_FGCAP_WRITING:
++      if (!p_atomic_read(&cap->writer_done))
++         return;
++      thrd_join(cap->writer, NULL);
++      cap->state = KK_FGCAP_KEEP;
++      cap->drain_ns = now;
++      return;
++   case KK_FGCAP_KEEP:
++      if (now - cap->drain_ns < CAP_KEEP_NS)
++         return;
++      if (cap_thread(cap, cap_free_thread))
++         cap->state = KK_FGCAP_FREE;
++      return;
++   case KK_FGCAP_FREE:
++      if (!p_atomic_read(&cap->writer_done))
++         return;
++      thrd_join(cap->writer, NULL);
++      cap->state = KK_FGCAP_IDLE;
++      cap->poll_ns = now;
++      return;
++   }
++}
++
++void
++kk_fgcap_scale_submitted(struct kk_fgcap *cap, struct kk_fgcap_piece *piece)
++{
++   if (cap->state != KK_FGCAP_ARMED)
++      return;
++   /* Every scale counts, so a frame missed leaves a gap in the numbers. */
++   const uint64_t number = cap->scale_number++;
++   if (piece && piece->taken && piece->clip == cap->clip)
++      piece->number = number;
++}
++
++static struct kk_fgcap_piece *
++cap_take(struct kk_fgcap *cap, bool slot)
++{
++   unsigned *used = slot ? &cap->slot_used : &cap->scale_used;
++   if (cap->state != KK_FGCAP_ARMED || *used >= KK_FGCAP_PIECES) {
++      if (cap->state == KK_FGCAP_ARMED) {
++         if (slot)
++            cap->missed_slot++;
++         else
++            cap->missed_scale++;
++      }
++      return NULL;
++   }
++   struct kk_fgcap_piece *piece =
++      slot ? &cap->slot_pieces[*used] : &cap->scale_pieces[*used];
++   (*used)++;
++   piece->taken = true;
++   piece->clip = cap->clip;
++   return piece;
++}
++
++static bool
++cap_same(struct kk_fgcap *cap, enum kk_fgcap_part part)
++{
++   const struct kk_fgcap_layout *a = &cap->layout[part],
++                                *b = &cap->seen[part];
++   if (a->format == b->format && a->width == b->width &&
++       a->height == b->height)
++      return true;
++   cap->size_changed++;
++   return false;
++}
++
++static void
++cap_copy(struct kk_cmd_buffer *cmd, struct kk_fgcap *cap,
++         struct kk_fgcap_piece *piece, enum kk_fgcap_part part,
++         mtl_texture *texture, bool depth_of_ds)
++{
++   const struct kk_fgcap_layout *l = &cap->layout[part];
++   uint64_t offset[KK_FGCAP_PARTS];
++   cap_offsets(cap, cap_is_slot_part(part), offset);
++   struct mtl_buffer_image_copy copy = {
++      .image_size = {l->width, l->height, 1},
++      .image_origin = {0, 0, 0},
++      .buffer = piece->bo->map,
++      .image = texture,
++      .buffer_offset_B = offset[part],
++      .buffer_stride_B = l->width * l->bpp,
++      .buffer_2d_image_size_B = cap_part_size(l),
++      .options = depth_of_ds ? MTL_BLIT_OPTION_DEPTH_FROM_DEPTH_STENCIL
++                             : MTL_BLIT_OPTION_NONE,
++   };
++   mtl_copy_from_texture_to_buffer(cs_get_compute(cmd), &copy);
++   piece->recorded[part] = true;
++}
++
++struct kk_fgcap_piece *
++kk_fgcap_copy_scale(struct kk_cmd_buffer *cmd, struct kk_fgcap *cap,
++                    const struct kk_image *depth, const struct kk_image *motion,
++                    const struct mtl_metalfx_params *params)
++{
++   if (!cap->dir)
++      return NULL;
++   cap_see(cap, KK_FGCAP_DEPTH, depth->vk.format, params->content_width,
++           params->content_height);
++   cap_see(cap, KK_FGCAP_MOTION, motion->vk.format, params->content_width,
++           params->content_height);
++   if (cap->state != KK_FGCAP_ARMED)
++      return NULL;
++   if (!cap_same(cap, KK_FGCAP_DEPTH) || !cap_same(cap, KK_FGCAP_MOTION))
++      return NULL;
++
++   struct kk_fgcap_piece *piece = cap_take(cap, false);
++   if (!piece)
++      return NULL;
++   cap_copy(cmd, cap, piece, KK_FGCAP_DEPTH, params->depth,
++            depth->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT);
++   cap_copy(cmd, cap, piece, KK_FGCAP_MOTION, params->motion, false);
++   return piece;
++}
++
++struct kk_fgcap_piece *
++kk_fgcap_copy_hudless(struct kk_cmd_buffer *cmd, struct kk_fgcap *cap,
++                      const struct kk_image *image)
++{
++   if (!cap->dir)
++      return NULL;
++   cap_see(cap, KK_FGCAP_HUDLESS, image->vk.format, image->vk.extent.width,
++           image->vk.extent.height);
++   if (cap->state != KK_FGCAP_ARMED || !cap_same(cap, KK_FGCAP_HUDLESS))
++      return NULL;
++   struct kk_fgcap_piece *piece = cap_take(cap, true);
++   if (piece)
++      cap_copy(cmd, cap, piece, KK_FGCAP_HUDLESS, image->planes[0].mtl_handle,
++               false);
++   return piece;
++}
++
++void
++kk_fgcap_copy_hud(struct kk_cmd_buffer *cmd, struct kk_fgcap *cap,
++                  struct kk_fgcap_piece *piece, uint32_t clip,
++                  const struct kk_image *image)
++{
++   /* The piece may be from an earlier clip, freed or taken again since. */
++   if (cap->state != KK_FGCAP_ARMED || !piece->taken || !piece->bo ||
++       piece->clip != clip || clip != cap->clip)
++      return;
++   cap_copy(cmd, cap, piece, KK_FGCAP_HUD, image->planes[0].mtl_handle, false);
++}
++
++void
++kk_fgcap_frame(struct kk_fgcap *cap, struct kk_fgcap_piece *scale,
++               struct kk_fgcap_piece *slot,
++               const struct mtl_metalfx_params *params, bool generate,
++               bool hud_pass, struct mtl_metalfx_interp_params *interp,
++               double dt, double dt_ema, int64_t now)
++{
++   if (cap->state != KK_FGCAP_ARMED || cap->frame_count >= KK_FGCAP_FRAMES)
++      return;
++   /* A piece from an earlier clip has been freed, or taken again. */
++   if (scale && (!scale->taken || scale->clip != cap->clip))
++      scale = NULL;
++   if (slot && (!slot->taken || slot->clip != cap->clip))
++      slot = NULL;
++   if (!scale || !slot)
++      return;
++
++   struct kk_fgcap_frame *frame = &cap->frames[cap->frame_count++];
++   *frame = (struct kk_fgcap_frame){
++      .number = scale->number,
++      .ns = now,
++      .dt = dt,
++      .dt_ema = dt_ema,
++      .params = *params,
++      .generate = generate,
++      .hud_pass = hud_pass,
++      .scale = scale,
++      .slot = slot,
++   };
++   if (generate) {
++      const struct kk_fgcap_layout *l = &cap->layout[KK_FGCAP_GEN];
++      uint64_t offset[KK_FGCAP_PARTS];
++      cap_offsets(cap, true, offset);
++      interp->capture = slot->bo->map;
++      interp->capture_offset_B = offset[KK_FGCAP_GEN];
++      interp->capture_stride_B = l->width * l->bpp;
++      interp->capture_width = l->width;
++      interp->capture_height = l->height;
++      slot->recorded[KK_FGCAP_GEN] = true;
++      frame->interp = *interp;
++   }
++}
+diff --git a/src/kosmickrisp/vulkan/kk_mfxfg_cap.h b/src/kosmickrisp/vulkan/kk_mfxfg_cap.h
+new file mode 100644
+index 00000000000..d31ca1c4f9f
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_mfxfg_cap.h
+@@ -0,0 +1,154 @@
++/*
++ * Copyright 2026 Sercan Firat, Nivogli
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef KK_MFXFG_CAP_H
++#define KK_MFXFG_CAP_H 1
++
++#include "kosmickrisp/bridge/mtl_metalfx.h"
++#include "vulkan/vulkan_core.h"
++
++#include <stdbool.h>
++#include <stdint.h>
++#include "c11/threads.h"
++
++struct kk_bo;
++struct kk_cmd_buffer;
++struct kk_device;
++struct kk_image;
++
++/* Records short clips of what MetalFX frame generation works from, for testing
++ * frame generation offline: MESA_KK_FG_CAPTURE=<dir>, with MESA_KK_MFX_FG=1 and
++ * X25 generating frames. For diagnostic builds only.
++ *
++ * Creating <dir>/go starts a clip of KK_FGCAP_FRAMES frames; a name on its
++ * first line names the clip. The memory for the clip is taken first, then the
++ * frames are copied to it as they are recorded, and once the GPU is done with
++ * them a thread writes <dir>/<name>/ and deletes go. The memory is taken and
++ * freed off the submission path, and kept for a while after the clip is
++ * written, as the GPU may still be about to write to it:
++ *
++ * meta.json            sizes, formats and every frame's numbers
++ * NNN-hudless.raw      the swapchain image before the HUD pass
++ * NNN-hud.raw          the same image when it is presented, HUD included
++ * NNN-gen.raw          the frame X25 generated between NNN-1 and NNN
++ * NNN-depth.raw        depth after the DLSS scale, the depth part only
++ * NNN-motion.raw       motion after the DLSS scale
++ *
++ * Images are raw rows without padding, in the formats meta.json gives. NNN is
++ * the frame number in the clip: a missing number is a frame that wasn't
++ * captured, so frames are never taken for consecutive when they aren't. */
++
++#define KK_FGCAP_FRAMES 24
++/* Pieces recorded while the last frames are still being put together. */
++#define KK_FGCAP_PIECES (KK_FGCAP_FRAMES + 4)
++
++enum kk_fgcap_part {
++   KK_FGCAP_HUDLESS,
++   KK_FGCAP_HUD,
++   KK_FGCAP_GEN,
++   KK_FGCAP_DEPTH,
++   KK_FGCAP_MOTION,
++   KK_FGCAP_PARTS,
++};
++
++/* The layout of a part in every frame of a clip, from the frame before it. */
++struct kk_fgcap_layout {
++   VkFormat format;
++   uint32_t width, height, bpp;
++};
++
++/* Copies recorded together: the scale's depth and motion, or the image's
++ * hudless, HUD and generated versions. A piece is used once in a clip. */
++struct kk_fgcap_piece {
++   struct kk_bo *bo; /* every part of the piece, at its offset */
++   bool recorded[KK_FGCAP_PARTS];
++   bool taken;
++   uint32_t clip;   /* the clip it was taken for */
++   uint64_t number; /* scale pieces: the clip's frame number */
++};
++
++struct kk_fgcap_frame {
++   uint64_t number;
++   int64_t ns;
++   double dt, dt_ema;
++   struct mtl_metalfx_params params;
++   bool generate, hud_pass;
++   struct mtl_metalfx_interp_params interp;
++   struct kk_fgcap_piece *scale, *slot;
++};
++
++enum kk_fgcap_state {
++   KK_FGCAP_IDLE,
++   KK_FGCAP_ALLOC,   /* the thread takes the memory */
++   KK_FGCAP_ARMED,   /* copying frames */
++   KK_FGCAP_DRAIN,   /* waiting for the GPU */
++   KK_FGCAP_WRITING, /* the thread writes the clip */
++   KK_FGCAP_KEEP,    /* written, the memory not freed yet */
++   KK_FGCAP_FREE,    /* the thread frees the memory */
++};
++
++/* Guarded by the mfxfg lock, except what the thread owns while the state is
++ * KK_FGCAP_ALLOC, KK_FGCAP_WRITING or KK_FGCAP_FREE: the pieces and frames. */
++struct kk_fgcap {
++   const char *dir; /* NULL: off */
++   struct kk_device *dev;
++   enum kk_fgcap_state state;
++   uint32_t clip; /* counts clips, from 1 */
++   int64_t poll_ns, drain_ns;
++   char name[96];
++
++   /* From the last frame, whether a clip is being recorded or not. */
++   struct kk_fgcap_layout seen[KK_FGCAP_PARTS];
++
++   struct kk_fgcap_layout layout[KK_FGCAP_PARTS];
++   struct kk_fgcap_piece scale_pieces[KK_FGCAP_PIECES];
++   struct kk_fgcap_piece slot_pieces[KK_FGCAP_PIECES];
++   unsigned scale_used, slot_used;
++   uint64_t scale_number; /* scales submitted in this clip */
++   struct kk_fgcap_frame frames[KK_FGCAP_FRAMES];
++   unsigned frame_count;
++   unsigned missed_scale, missed_slot, size_changed;
++
++   thrd_t writer;
++   int writer_done;
++   bool alloc_ok;
++};
++
++void kk_fgcap_init(struct kk_device *dev, struct kk_fgcap *cap);
++/* Waits for a clip being written, and frees it. */
++void kk_fgcap_finish(struct kk_device *dev, struct kk_fgcap *cap);
++
++/* Once a frame, at the submission of a scale. */
++void kk_fgcap_poll(struct kk_device *dev, struct kk_fgcap *cap, int64_t now);
++/* At the submission of a scale, with its piece or NULL: numbers it. */
++void kk_fgcap_scale_submitted(struct kk_fgcap *cap,
++                              struct kk_fgcap_piece *piece);
++
++/* In the recording of a scale, between barriers: a piece for it, or NULL. */
++struct kk_fgcap_piece *kk_fgcap_copy_scale(struct kk_cmd_buffer *cmd,
++                                           struct kk_fgcap *cap,
++                                           const struct kk_image *depth,
++                                           const struct kk_image *motion,
++                                           const struct mtl_metalfx_params *params);
++/* When an image is kept for a slot, between barriers: a piece for it, or
++ * NULL. */
++struct kk_fgcap_piece *kk_fgcap_copy_hudless(struct kk_cmd_buffer *cmd,
++                                             struct kk_fgcap *cap,
++                                             const struct kk_image *image);
++/* Before the present of an image whose hudless copy is in piece, taken for
++ * clip, between barriers. */
++void kk_fgcap_copy_hud(struct kk_cmd_buffer *cmd, struct kk_fgcap *cap,
++                       struct kk_fgcap_piece *piece, uint32_t clip,
++                       const struct kk_image *image);
++
++/* When a scale and a slot are put together into a frame, at submission. Sets
++ * where the generated frame goes. */
++void kk_fgcap_frame(struct kk_fgcap *cap, struct kk_fgcap_piece *scale,
++                    struct kk_fgcap_piece *slot,
++                    const struct mtl_metalfx_params *params, bool generate,
++                    bool hud_pass, struct mtl_metalfx_interp_params *interp,
++                    double dt, double dt_ema, int64_t now);
++
++#endif /* KK_MFXFG_CAP_H */
+diff --git a/src/kosmickrisp/vulkan/kk_mfxfg_diag.c b/src/kosmickrisp/vulkan/kk_mfxfg_diag.c
+new file mode 100644
+index 00000000000..21555e03582
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_mfxfg_diag.c
+@@ -0,0 +1,308 @@
++/*
++ * Copyright 2026 Sercan Firat, Nivogli
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "kk_mfxfg_diag.h"
++#include "kk_bo.h"
++#include "kk_cmd_buffer.h"
++#include "kk_device.h"
++#include "kk_image.h"
++
++#include "kosmickrisp/bridge/mtl_bridge.h"
++#include "kosmickrisp/bridge/mtl_metalfx.h"
++
++#include "util/format/u_format.h"
++#include "util/macros.h"
++#include "util/os_time.h"
++#include "vk_format.h"
++
++#include <math.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++
++#define DIAG_POLL_NS      500000000ll
++#define DIAG_DEPTH_NS     5000000000ll
++/* By then the frame has been submitted and the GPU is done with it. */
++#define DIAG_DEPTH_AGE_NS 1000000000ll
++
++/* Whole rows of depth are copied, and a few values of each are printed. */
++#define DIAG_ROWS      9
++#define DIAG_COLUMNS   9
++#define DIAG_MAX_WIDTH 8192
++#define DIAG_STRIDE_B  (DIAG_MAX_WIDTH * sizeof(float))
++
++/* Not a depth value, so it shows what the GPU hasn't written. */
++#define DIAG_UNWRITTEN -1.0f
++
++static const struct kk_mfxfg_diag_settings diag_defaults = {
++   .depth_reversed = -1,
++};
++
++void
++kk_mfxfg_diag_init(struct kk_mfxfg_diag *diag)
++{
++   diag->now = diag_defaults;
++   diag->path = getenv("MESA_KK_MFXFG_DIAG");
++   if (diag->path && !diag->path[0])
++      diag->path = NULL;
++   if (diag->path)
++      fprintf(stderr, "[kk-mfxfg-diag] reading %s\n", diag->path);
++}
++
++void
++kk_mfxfg_diag_finish(struct kk_device *dev, struct kk_mfxfg_diag *diag)
++{
++   if (diag->depth_bo)
++      kk_destroy_bo(dev, diag->depth_bo);
++   diag->depth_bo = NULL;
++}
++
++static bool
++diag_float(const char *value, float min, float max, float *out)
++{
++   char *end;
++   const float f = strtof(value, &end);
++   if (end == value || *end || !isfinite(f) || f < min || f > max)
++      return false;
++   *out = f;
++   return true;
++}
++
++static bool
++diag_bool(const char *value, bool *out)
++{
++   if (strcmp(value, "0") && strcmp(value, "1"))
++      return false;
++   *out = value[0] == '1';
++   return true;
++}
++
++static bool
++diag_key(struct kk_mfxfg_diag_settings *s, const char *key, const char *value)
++{
++   if (!strcmp(key, "near"))
++      return diag_float(value, 1e-6f, 1e6f, &s->near_plane);
++   if (!strcmp(key, "far"))
++      return diag_float(value, 1e-6f, 1e9f, &s->far_plane);
++   if (!strcmp(key, "fov"))
++      return diag_float(value, 1.0f, 179.0f, &s->fov);
++   if (!strcmp(key, "ui"))
++      return diag_bool(value, &s->ui);
++   if (!strcmp(key, "depth_log"))
++      return diag_bool(value, &s->depth_log);
++   if (!strcmp(key, "depth_reversed")) {
++      bool reversed;
++      if (!strcmp(value, "auto")) {
++         s->depth_reversed = -1;
++         return true;
++      }
++      if (!diag_bool(value, &reversed))
++         return false;
++      s->depth_reversed = reversed;
++      return true;
++   }
++   return false;
++}
++
++static int
++diag_compare(const void *a, const void *b)
++{
++   const float x = *(const float *)a, y = *(const float *)b;
++   return (x > y) - (x < y);
++}
++
++static void
++diag_print_depth(struct kk_mfxfg_diag *diag)
++{
++   const float *values = diag->depth_bo->cpu;
++   const uint32_t width = diag->depth_width;
++   float *sorted = malloc(width * sizeof(float));
++   if (!sorted)
++      return;
++
++   float min = INFINITY, max = -INFINITY, median[DIAG_ROWS];
++   unsigned zeros = 0, ones = 0;
++   fprintf(stderr, "[kk-mfxfg-diag] depth %ux%u, the game says %s, rows from "
++                   "the top, values from the left:\n",
++           width, diag->depth_height,
++           diag->depth_reversed ? "reversed" : "not reversed");
++   for (unsigned r = 0; r < DIAG_ROWS; r++) {
++      const float *row = values + r * DIAG_MAX_WIDTH;
++      for (uint32_t x = 0; x < width; x++) {
++         min = MIN2(min, row[x]);
++         max = MAX2(max, row[x]);
++         zeros += row[x] == 0.0f;
++         ones += row[x] == 1.0f;
++      }
++      memcpy(sorted, row, width * sizeof(float));
++      qsort(sorted, width, sizeof(float), diag_compare);
++      median[r] = sorted[width / 2];
++
++      fprintf(stderr, "[kk-mfxfg-diag]   median %.7f |", median[r]);
++      for (unsigned c = 0; c < DIAG_COLUMNS; c++)
++         fprintf(stderr, " %.7f", row[(2 * c + 1) * width / (2 * DIAG_COLUMNS)]);
++      fprintf(stderr, "\n");
++   }
++   /* Seen from above, the ground is nearest at the bottom of the screen. */
++   const float top = median[0], bottom = median[DIAG_ROWS - 1];
++   fprintf(stderr,
++           "[kk-mfxfg-diag]   min %.7f max %.7f, %.1f%% are 0, %.1f%% are 1; "
++           "if the bottom is nearer than the top, depth is %s\n",
++           min, max, 100.0 * zeros / (width * DIAG_ROWS),
++           100.0 * ones / (width * DIAG_ROWS),
++           bottom > top   ? "reversed"
++           : bottom < top ? "not reversed"
++                          : "undecided");
++   free(sorted);
++}
++
++static void
++diag_read_depth(struct kk_mfxfg_diag *diag, int64_t now)
++{
++   if (!diag->depth_waiting || now - diag->depth_ns < DIAG_DEPTH_AGE_NS)
++      return;
++
++   const float *values = diag->depth_bo->cpu;
++   for (unsigned r = 0; r < DIAG_ROWS; r++) {
++      const float *row = values + r * DIAG_MAX_WIDTH;
++      for (uint32_t x = 0; x < diag->depth_width; x++) {
++         if (row[x] != DIAG_UNWRITTEN)
++            continue;
++         /* Still not done, or the command buffer was never submitted. */
++         if (now - diag->depth_ns > DIAG_DEPTH_NS)
++            diag->depth_waiting = false;
++         return;
++      }
++   }
++   diag_print_depth(diag);
++   diag->depth_waiting = false;
++}
++
++bool
++kk_mfxfg_diag_poll(struct kk_mfxfg_diag *diag, int64_t now)
++{
++   if (!diag->path)
++      return false;
++   diag_read_depth(diag, now);
++   if (diag->poll_ns && now - diag->poll_ns < DIAG_POLL_NS)
++      return false;
++   diag->poll_ns = now;
++
++   struct stat st;
++   if (stat(diag->path, &st) ||
++       (st.st_ino == diag->ino &&
++        st.st_mtimespec.tv_sec == diag->mtime.tv_sec &&
++        st.st_mtimespec.tv_nsec == diag->mtime.tv_nsec))
++      return false;
++   FILE *file = fopen(diag->path, "r");
++   if (!file)
++      return false;
++   diag->ino = st.st_ino;
++   diag->mtime = st.st_mtimespec;
++
++   struct kk_mfxfg_diag_settings s = diag_defaults;
++   char line[128];
++   while (fgets(line, sizeof(line), file)) {
++      line[strcspn(line, "\r\n")] = '\0';
++      char *value = strchr(line, '=');
++      if (!line[0] || line[0] == '#')
++         continue;
++      if (value)
++         *value++ = '\0';
++      if (!value || !diag_key(&s, line, value))
++         fprintf(stderr, "[kk-mfxfg-diag] ignored: %s=%s\n", line,
++                 value ? value : "");
++   }
++   fclose(file);
++
++   const struct kk_mfxfg_diag_settings old = diag->now;
++   diag->now = s;
++   if (s.near_plane == old.near_plane && s.far_plane == old.far_plane &&
++       s.fov == old.fov && s.depth_reversed == old.depth_reversed &&
++       s.ui == old.ui && s.depth_log == old.depth_log)
++      return false;
++
++   const char *reversed = s.depth_reversed < 0 ? "auto"
++                          : s.depth_reversed   ? "1"
++                                               : "0";
++   fprintf(stderr,
++           "[kk-mfxfg-diag] near %g far %g fov %g (0: default) "
++           "depth_reversed %s ui %d depth_log %d\n",
++           s.near_plane, s.far_plane, s.fov, reversed, s.ui, s.depth_log);
++   return true;
++}
++
++void
++kk_mfxfg_diag_copy_depth(struct kk_cmd_buffer *cmd, struct kk_mfxfg_diag *diag,
++                         const struct kk_image *depth,
++                         const struct mtl_metalfx_params *params)
++{
++   if (!diag->now.depth_log || diag->depth_waiting || diag->depth_unsupported)
++      return;
++   const int64_t now = os_time_get_nano();
++   if (diag->depth_ns && now - diag->depth_ns < DIAG_DEPTH_NS)
++      return;
++
++   const VkFormat format = depth->vk.format;
++   const uint32_t width = params->content_width;
++   const uint32_t height = params->content_height;
++   if ((format != VK_FORMAT_D32_SFLOAT && format != VK_FORMAT_R32_SFLOAT &&
++        format != VK_FORMAT_D32_SFLOAT_S8_UINT) ||
++       !width || width > DIAG_MAX_WIDTH || height < DIAG_ROWS) {
++      fprintf(stderr, "[kk-mfxfg-diag] can't read depth: %s %ux%u\n",
++              util_format_name(vk_format_to_pipe_format(format)), width, height);
++      diag->depth_unsupported = true;
++      return;
++   }
++
++   struct kk_device *dev = kk_cmd_buffer_device(cmd);
++   if (!diag->depth_bo &&
++       kk_alloc_bo(dev, &dev->vk.base, DIAG_ROWS * DIAG_STRIDE_B, 256,
++                   &diag->depth_bo) != VK_SUCCESS) {
++      diag->depth_bo = NULL;
++      diag->depth_unsupported = true;
++      return;
++   }
++   float *values = diag->depth_bo->cpu;
++   for (unsigned i = 0; i < DIAG_ROWS * DIAG_MAX_WIDTH; i++)
++      values[i] = DIAG_UNWRITTEN;
++
++   for (unsigned r = 0; r < DIAG_ROWS; r++) {
++      struct mtl_buffer_image_copy copy = {
++         .image_size = {width, 1, 1},
++         .image_origin = {0, (2 * r + 1) * height / (2 * DIAG_ROWS), 0},
++         .buffer = diag->depth_bo->map,
++         .image = params->depth,
++         .buffer_offset_B = r * DIAG_STRIDE_B,
++         .buffer_stride_B = DIAG_STRIDE_B,
++         .options = format == VK_FORMAT_D32_SFLOAT_S8_UINT
++                       ? MTL_BLIT_OPTION_DEPTH_FROM_DEPTH_STENCIL
++                       : MTL_BLIT_OPTION_NONE,
++      };
++      mtl_copy_from_texture_to_buffer(cs_get_compute(cmd), &copy);
++   }
++   diag->depth_width = width;
++   diag->depth_height = height;
++   diag->depth_reversed = params->depth_reversed;
++   diag->depth_ns = now;
++   diag->depth_waiting = true;
++}
++
++void
++kk_mfxfg_diag_apply(const struct kk_mfxfg_diag *diag,
++                    struct mtl_metalfx_interp_params *interp)
++{
++   const struct kk_mfxfg_diag_settings *s = &diag->now;
++   if (s->near_plane > 0.0f)
++      interp->near_plane = s->near_plane;
++   if (s->far_plane > 0.0f)
++      interp->far_plane = s->far_plane;
++   if (s->fov > 0.0f)
++      interp->fov = s->fov;
++   if (s->depth_reversed >= 0)
++      interp->depth_reversed = s->depth_reversed;
++   interp->ui_composited = s->ui;
++}
+diff --git a/src/kosmickrisp/vulkan/kk_mfxfg_diag.h b/src/kosmickrisp/vulkan/kk_mfxfg_diag.h
+new file mode 100644
+index 00000000000..85b099fc83c
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_mfxfg_diag.h
+@@ -0,0 +1,67 @@
++/*
++ * Copyright 2026 Sercan Firat, Nivogli
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef KK_MFXFG_DIAG_H
++#define KK_MFXFG_DIAG_H 1
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <sys/types.h>
++#include <time.h>
++
++struct kk_bo;
++struct kk_cmd_buffer;
++struct kk_device;
++struct kk_image;
++struct mtl_metalfx_interp_params;
++struct mtl_metalfx_params;
++
++struct kk_mfxfg_diag_settings {
++   float near_plane, far_plane, fov; /* 0: as without diagnostics */
++   int depth_reversed;               /* -1: what the game says */
++   bool ui;                          /* MetalFX keeps the HUD still itself */
++   bool depth_log;
++};
++
++/* Experiments with MetalFX frame generation, MESA_KK_MFXFG_DIAG=<file>. The
++ * file is read again when it changes, and has one key=value per line:
++ *
++ * near, far, fov   the camera MetalFX is told, fov in vertical degrees
++ * depth_reversed   auto, 0 or 1
++ * ui               1: MetalFX gets the finished image and keeps its HUD still,
++ *                  0: the composite pass does it
++ * depth_log        1: print depth values every 5 s
++ *
++ * A key that isn't there has its default. Guarded by the mfxfg lock. */
++struct kk_mfxfg_diag {
++   const char *path; /* NULL: off */
++   struct kk_mfxfg_diag_settings now;
++   int64_t poll_ns;
++   ino_t ino;
++   struct timespec mtime;
++
++   struct kk_bo *depth_bo;
++   bool depth_waiting; /* the GPU has yet to write depth_bo, or it's unread */
++   bool depth_unsupported;
++   int64_t depth_ns; /* when it was recorded */
++   uint32_t depth_width, depth_height;
++   bool depth_reversed;
++};
++
++void kk_mfxfg_diag_init(struct kk_mfxfg_diag *diag);
++void kk_mfxfg_diag_finish(struct kk_device *dev, struct kk_mfxfg_diag *diag);
++
++/* Once a frame. Returns true if the settings have changed. */
++bool kk_mfxfg_diag_poll(struct kk_mfxfg_diag *diag, int64_t now);
++/* Records a copy of some depth values when it's time to. The caller has put
++ * barriers around it. */
++void kk_mfxfg_diag_copy_depth(struct kk_cmd_buffer *cmd,
++                              struct kk_mfxfg_diag *diag,
++                              const struct kk_image *depth,
++                              const struct mtl_metalfx_params *params);
++void kk_mfxfg_diag_apply(const struct kk_mfxfg_diag *diag,
++                         struct mtl_metalfx_interp_params *interp);
++
++#endif /* KK_MFXFG_DIAG_H */
+diff --git a/src/kosmickrisp/vulkan/meson.build b/src/kosmickrisp/vulkan/meson.build
+index 2a9516f43b7..3ee5a23f291 100644
+--- a/src/kosmickrisp/vulkan/meson.build
++++ b/src/kosmickrisp/vulkan/meson.build
+@@ -73,6 +73,10 @@ kk_files = files(
+   'kk_cmd_metalfx.c',
+   'kk_cmd_mfxfg.c',
+   'kk_cmd_mfxfg.h',
++  'kk_mfxfg_cap.c',
++  'kk_mfxfg_cap.h',
++  'kk_mfxfg_diag.c',
++  'kk_mfxfg_diag.h',
+   'kk_cmd_pool.h',
+   'kk_cmd_pool.c',
+   'kk_debug.h',

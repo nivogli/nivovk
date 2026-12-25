@@ -1,0 +1,764 @@
+From bf2277ef8341787251095b6c9583bbebf14e8fce Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 03:29:50 +0300
+Subject: [PATCH 093/108] kk: Add the neural filter hook
+
+MESA_KK_NR loads a library that runs a neural filter on the output of
+MetalFX, and MESA_KK_NR_GENERIC=1 runs it on the present blit for games
+without DLSS. A control file changes its settings while the game runs. It
+is off by default.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/bridge/meson.build      |   2 +
+ src/kosmickrisp/bridge/mtl_nr.h         |  50 +++++
+ src/kosmickrisp/bridge/mtl_nr.m         | 234 ++++++++++++++++++++++++
+ src/kosmickrisp/bridge/stubs/mtl_nr.c   |  22 +++
+ src/kosmickrisp/vulkan/kk_cmd_metalfx.c | 119 +++++++++++-
+ src/kosmickrisp/vulkan/kk_device.h      |  10 +
+ src/kosmickrisp/vulkan/kk_wsi.c         | 160 ++++++++++++++++
+ src/vulkan/wsi/wsi_common_metal.c       |   4 +-
+ 8 files changed, 591 insertions(+), 10 deletions(-)
+ create mode 100644 src/kosmickrisp/bridge/mtl_nr.h
+ create mode 100644 src/kosmickrisp/bridge/mtl_nr.m
+ create mode 100644 src/kosmickrisp/bridge/stubs/mtl_nr.c
+
+diff --git a/src/kosmickrisp/bridge/meson.build b/src/kosmickrisp/bridge/meson.build
+index ffc0cc0bffa..c9f801a8457 100644
+--- a/src/kosmickrisp/bridge/meson.build
++++ b/src/kosmickrisp/bridge/meson.build
+@@ -22,6 +22,7 @@ if host_machine.system() == 'darwin'
+     'mtl_heap.m',
+     'mtl_icb.m',
+     'mtl_metalfx.m',
++    'mtl_nr.m',
+     'mtl_render_state.m',
+     'mtl_residency_set.m',
+     'mtl_sampler.m',
+@@ -43,6 +44,7 @@ else
+     'stubs/mtl_heap.c',
+     'stubs/mtl_icb.c',
+     'stubs/mtl_metalfx.c',
++    'stubs/mtl_nr.c',
+     'stubs/mtl_render_state.c',
+     'stubs/mtl_residency_set.c',
+     'stubs/mtl_sampler.c',
+diff --git a/src/kosmickrisp/bridge/mtl_nr.h b/src/kosmickrisp/bridge/mtl_nr.h
+new file mode 100644
+index 00000000000..85232152ccc
+--- /dev/null
++++ b/src/kosmickrisp/bridge/mtl_nr.h
+@@ -0,0 +1,50 @@
++/*
++ * Copyright 2026 Sercan Firat, Nivogli
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef MTL_NR_H
++#define MTL_NR_H 1
++
++#include "mtl_types.h"
++
++#include <stdbool.h>
++#include <stdint.h>
++
++/* Local experiment (MESA_KK_NR=1): runs a neural renderer from an external
++ * library (libnrmetal, loaded with dlopen from $MESA_KK_NR_LIB, weights in
++ * $MESA_KK_NR_DIR) in place on the MetalFX output, on the game's Metal 4
++ * command buffer. Nothing is built into KK; without the library it does
++ * nothing. */
++struct mtl_nr;
++
++struct mtl_nr_params {
++   float paper_white, strength;
++   uint32_t seed;
++   bool reset; /* history invalid (first frame, camera cut) */
++   float pre_exposure;
++   float mv_to_uv_x, mv_to_uv_y;
++   float mv_uv_scale_x, mv_uv_scale_y;
++   /* v2 depth + jitter + explicit placement fields */
++   bool depth_reversed;
++   uint32_t placement; /* 0 = Post-MetalFX, 1 = Pre-MetalFX */
++   uint32_t content_width, content_height;
++   float jitter_x, jitter_y;
++   float depth_uv_scale_x, depth_uv_scale_y;
++};
++
++/* Returns false and encodes nothing if the library, weights or texture are
++ * unusable. *nr is created on first use and recreated if the size changes. */
++bool mtl_nr_encode(struct mtl_nr **nr, mtl_device *device,
++                   mtl_command_buffer *cmd_buf, mtl_texture *scene,
++                   mtl_texture *motion, mtl_texture *depth,
++                   uint32_t width, uint32_t height,
++                   const struct mtl_nr_params *params, bool verbose);
++
++/* Live check for Pre-MetalFX ("Neural Upstream") vs Post-MetalFX placement.
++ * Defaults to MESA_KK_NR_PRE_MFX env; live-overridden by placement=pre|post in ctrl.txt. */
++bool mtl_nr_is_pre_mfx(void);
++
++void mtl_nr_destroy(struct mtl_nr **nr);
++
++#endif /* MTL_NR_H */
+diff --git a/src/kosmickrisp/bridge/mtl_nr.m b/src/kosmickrisp/bridge/mtl_nr.m
+new file mode 100644
+index 00000000000..eabe907912e
+--- /dev/null
++++ b/src/kosmickrisp/bridge/mtl_nr.m
+@@ -0,0 +1,234 @@
++/*
++ * Copyright 2026 Sercan Firat, Nivogli
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "mtl_nr.h"
++
++#define MESA_LOG_TAG "kk-nr"
++#include "util/log.h"
++
++#include <Metal/MTL4CommandBuffer.h>
++#include <Metal/Metal.h>
++
++#include <dlfcn.h>
++#include <pthread.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++
++/* Frozen v1 layout matching nr_params in tools/nr-metal/lib/nrmetal.h. */
++struct nr_params_abi {
++   float paper_white, style, tone, structure, skin, intensity, strength;
++   unsigned seed;
++   int auto_mask;
++   float blend, mvsign;
++   int reset;
++   float pre_exposure;
++   float mv_to_uv_x, mv_to_uv_y;
++   float mv_uv_scale_x, mv_uv_scale_y;
++};
++
++/* Versioned v2 layout (starts with size + version + flags) for depth/jitter/placement. */
++#define NR_ABI_V2_VERSION       2u
++#define NR_ABI_FLAG_DEPTH_REV   (1u << 0)
++#define NR_ABI_FLAG_PRE_MFX     (1u << 1)
++
++struct nr_params_abi_v2 {
++   uint32_t size;
++   uint32_t version;
++   uint32_t flags;
++   uint32_t content_width, content_height;
++   float jitter_x, jitter_y;
++   float depth_uv_scale_x, depth_uv_scale_y;
++   struct nr_params_abi base;
++};
++_Static_assert(sizeof(struct nr_params_abi) == 68, "nr_params_abi v1 size frozen");
++_Static_assert(sizeof(struct nr_params_abi_v2) == 104, "nr_params_abi_v2 size");
++
++typedef void *(*nr_create_fn)(id<MTLDevice>, const char *, int, int, char *, int);
++typedef int (*nr_encode_fn)(void *, id<MTL4CommandBuffer>, id<MTLTexture>,
++                            id<MTLTexture>, const struct nr_params_abi *);
++typedef int (*nr_encode_v2_fn)(void *, id<MTL4CommandBuffer>, id<MTLTexture>,
++                               id<MTLTexture>, id<MTLTexture>,
++                               const struct nr_params_abi_v2 *);
++typedef void (*nr_destroy_fn)(void *);
++
++struct mtl_nr {
++   void *lib;
++   nr_create_fn create;
++   nr_encode_fn encode;
++   nr_encode_v2_fn encode_v2;
++   nr_destroy_fn destroy;
++   void *ctx;
++   uint32_t width, height;
++   bool failed;
++   unsigned encodes;
++};
++
++bool
++mtl_nr_encode(struct mtl_nr **out, mtl_device *device,
++              mtl_command_buffer *cmd_buf, mtl_texture *scene,
++              mtl_texture *motion, mtl_texture *depth,
++              uint32_t width,
++              uint32_t height, const struct mtl_nr_params *params,
++              bool verbose)
++{
++   struct mtl_nr *nr = *out;
++   if (!nr) {
++      nr = calloc(1, sizeof(*nr));
++      if (!nr)
++         return false;
++      *out = nr;
++      const char *path = getenv("MESA_KK_NR_LIB");
++      nr->lib = path ? dlopen(path, RTLD_NOW) : NULL;
++      if (nr->lib) {
++         nr->create = (nr_create_fn)dlsym(nr->lib, "nr_create");
++         nr->encode = (nr_encode_fn)dlsym(nr->lib, "nr_encode_mtl4");
++         nr->encode_v2 = (nr_encode_v2_fn)dlsym(nr->lib, "nr_encode_mtl4_v2");
++         nr->destroy = (nr_destroy_fn)dlsym(nr->lib, "nr_destroy");
++      }
++      if (!nr->create || (!nr->encode && !nr->encode_v2) || !nr->destroy) {
++         mesa_logw("cannot load library from MESA_KK_NR_LIB (%s)", path ? path : "unset");
++         nr->failed = true;
++      } else if (nr->encode_v2) {
++         mesa_logi("using versioned nr_encode_mtl4_v2 (depth+jitter+placement)");
++      }
++   }
++   if (nr->failed)
++      return false;
++
++   id<MTLTexture> tex = (id<MTLTexture>)scene;
++   if (!nr->ctx) {
++      const uint32_t def_w = tex.width > 3840 ? (uint32_t)tex.width : 3840;
++      const uint32_t def_h = tex.height > 2160 ? (uint32_t)tex.height : 2160;
++      const uint32_t cw = (uint32_t)(getenv("MESA_KK_NR_MAX_W") ? atoi(getenv("MESA_KK_NR_MAX_W")) : def_w);
++      const uint32_t ch = (uint32_t)(getenv("MESA_KK_NR_MAX_H") ? atoi(getenv("MESA_KK_NR_MAX_H")) : def_h);
++      const char *dir = getenv("MESA_KK_NR_DIR");
++      char err[512] = "";
++      nr->ctx = dir ? nr->create((id<MTLDevice>)device, dir, cw, ch, err, sizeof(err)) : NULL;
++      if (!nr->ctx) {
++         mesa_logw("create failed (%s)", dir ? err : "MESA_KK_NR_DIR unset");
++         nr->failed = true;
++         return false;
++      }
++      nr->width = width;
++      nr->height = height;
++      mesa_logi("created for up to %ux%u, scene format %lu usage 0x%lx", cw, ch,
++                (unsigned long)tex.pixelFormat, (unsigned long)tex.usage);
++   }
++
++   const struct nr_params_abi p = {
++      .paper_white = params->paper_white,
++      .style = 0.0f,
++      .tone = 1.0f,
++      .structure = 1.0f,
++      .skin = -1.0f,
++      .intensity = 1.0f,
++      .strength = params->strength,
++      .seed = params->seed,
++      .auto_mask = 1,
++      .blend = 0.0f,
++      .mvsign = 1.0f,
++      .reset = params->reset,
++      .pre_exposure = params->pre_exposure,
++      .mv_to_uv_x = params->mv_to_uv_x,
++      .mv_to_uv_y = params->mv_to_uv_y,
++      .mv_uv_scale_x = params->mv_uv_scale_x,
++      .mv_uv_scale_y = params->mv_uv_scale_y,
++   };
++   int rc = 0;
++   if (nr->encode_v2) {
++      const struct nr_params_abi_v2 p2 = {
++         .size = (uint32_t)sizeof(struct nr_params_abi_v2),
++         .version = NR_ABI_V2_VERSION,
++         .flags = (params->depth_reversed ? NR_ABI_FLAG_DEPTH_REV : 0u) |
++                  (params->placement ? NR_ABI_FLAG_PRE_MFX : 0u),
++         .content_width = params->content_width,
++         .content_height = params->content_height,
++         .jitter_x = params->jitter_x,
++         .jitter_y = params->jitter_y,
++         .depth_uv_scale_x = params->depth_uv_scale_x,
++         .depth_uv_scale_y = params->depth_uv_scale_y,
++         .base = p,
++      };
++      rc = nr->encode_v2(nr->ctx, (id<MTL4CommandBuffer>)cmd_buf, tex,
++                         (id<MTLTexture>)motion, (id<MTLTexture>)depth, &p2);
++   } else {
++      rc = nr->encode(nr->ctx, (id<MTL4CommandBuffer>)cmd_buf, tex,
++                      (id<MTLTexture>)motion, &p);
++   }
++   if (rc == 0) {
++      mesa_logw_once("scene %lux%lu format %lu unsupported or larger than MESA_KK_NR_MAX_W/H", (unsigned long)tex.width, (unsigned long)tex.height, (unsigned long)tex.pixelFormat);
++      return false;
++   }
++   if (verbose && (++nr->encodes % 120) == 1)
++      mesa_logi("encode %u (%s)", nr->encodes, rc == 1 ? "in place" : "via work texture");
++   return true;
++}
++
++bool
++mtl_nr_is_pre_mfx(void)
++{
++   static bool init, pre_mfx, env_default;
++   static ino_t ino;
++   static time_t mt_sec;
++   static long mt_nsec;
++   static unsigned checks;
++   /* Recording, submission and presentation ask from threads of their own. */
++   static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
++   pthread_mutex_lock(&mutex);
++   if (!init) {
++      init = true;
++      const char *e = getenv("MESA_KK_NR_PRE_MFX");
++      env_default = e && atoi(e) != 0;
++      pre_mfx = env_default;
++   }
++   if ((++checks % 4) == 1) {
++      const char *path = getenv("MESA_KK_NR_CTRL");
++      char def[1024];
++      if (!path) {
++         snprintf(def, sizeof(def), "%s/nr-local/ctrl.txt",
++                  getenv("HOME") ? getenv("HOME") : ".");
++         path = def;
++      }
++      struct stat st;
++      if (stat(path, &st) == 0 &&
++          (st.st_ino != ino || st.st_mtimespec.tv_sec != mt_sec ||
++           st.st_mtimespec.tv_nsec != mt_nsec)) {
++         ino = st.st_ino;
++         mt_sec = st.st_mtimespec.tv_sec;
++         mt_nsec = st.st_mtimespec.tv_nsec;
++         bool cur = env_default;
++         FILE *f = fopen(path, "r");
++         if (f) {
++            char k[64], v[64], line[256];
++            while (fgets(line, sizeof(line), f)) {
++               if (sscanf(line, " %63[^=]=%63s", k, v) == 2 &&
++                   !strcmp(k, "placement")) {
++                  cur = !strcmp(v, "pre");
++               }
++            }
++            fclose(f);
++         }
++         pre_mfx = cur;
++      }
++   }
++   return pre_mfx;
++   pthread_mutex_unlock(&mutex);
++}
++
++void
++mtl_nr_destroy(struct mtl_nr **out)
++{
++   struct mtl_nr *nr = *out;
++   if (!nr)
++      return;
++   if (nr->ctx && nr->destroy)
++      nr->destroy(nr->ctx);
++   if (nr->lib)
++      dlclose(nr->lib);
++   free(nr);
++   *out = NULL;
++}
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_nr.c b/src/kosmickrisp/bridge/stubs/mtl_nr.c
+new file mode 100644
+index 00000000000..55fb4f28e45
+--- /dev/null
++++ b/src/kosmickrisp/bridge/stubs/mtl_nr.c
+@@ -0,0 +1,22 @@
++/*
++ * Copyright 2026 Sercan Firat, Nivogli
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "mtl_nr.h"
++
++bool
++mtl_nr_encode(struct mtl_nr **nr, mtl_device *device,
++              mtl_command_buffer *cmd_buf, mtl_texture *scene,
++              mtl_texture *motion, mtl_texture *depth,
++              uint32_t width,
++              uint32_t height, const struct mtl_nr_params *params,
++              bool verbose)
++{
++   return false;
++}
++
++void
++mtl_nr_destroy(struct mtl_nr **nr)
++{
++}
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_metalfx.c b/src/kosmickrisp/vulkan/kk_cmd_metalfx.c
+index d30b0583073..59cecd944a3 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_metalfx.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_metalfx.c
+@@ -14,6 +14,7 @@
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+ #include "kosmickrisp/bridge/mtl_metalfx.h"
++#include "kosmickrisp/bridge/mtl_nr.h"
+ #include "kosmickrisp/bridge/mtl_sync.h"
+ 
+ #undef MESA_LOG_TAG
+@@ -99,15 +100,6 @@ kk_cmd_metalfx_intercept(struct kk_cmd_buffer *cmd,
+       dev->mfx.fence = mtl_new_fence(dev->mtl_handle);
+    const unsigned n = ++dev->mfx.encodes;
+ 
+-   /* MetalFX's encoders aren't in KK's order, so bracket them with non-empty
+-    * compute encoders. Before: write 4-byte scratch, update the fence MetalFX
+-    * waits on, and end the encoder (also ending any render pass in progress). */
+-   struct kk_ptr pre_scratch = kk_pool_alloc(cmd, 4, 4);
+-   if (pre_scratch.gpu)
+-      kk_cmd_write(cmd, (struct libkk_imm_write){pre_scratch.gpu, 0});
+-   mtl_update_fence(cs_get_compute(cmd), dev->mfx.fence, MTL_STAGE_ALL);
+-   cs_end(cmd);
+-
+    const struct mtl_metalfx_params params = {
+       .color = color->planes[0].mtl_handle,
+       .depth = depth->planes[0].mtl_handle,
+@@ -125,6 +117,81 @@ kk_cmd_metalfx_intercept(struct kk_cmd_buffer *cmd,
+       .reset = info->reset != 0,
+       .depth_reversed = (info->flags & KK_MFX_FLAG_DEPTH_INVERTED) != 0,
+    };
++
++   const bool nr_pre_mfx = dev->mfx.nr_enabled && mtl_nr_is_pre_mfx();
++   const float mv_to_uv_x =
++      (params.motion_scale_x != 0.0f && params.content_width)
++         ? (params.motion_scale_x / (float)params.content_width)
++         : 1.0f;
++   const float mv_to_uv_y =
++      (params.motion_scale_y != 0.0f && params.content_height)
++         ? (params.motion_scale_y / (float)params.content_height)
++         : 1.0f;
++   const float mv_uv_scale_x =
++      motion->vk.extent.width
++         ? ((float)params.content_width / (float)motion->vk.extent.width)
++         : 1.0f;
++   const float mv_uv_scale_y =
++      motion->vk.extent.height
++         ? ((float)params.content_height / (float)motion->vk.extent.height)
++         : 1.0f;
++   const float depth_uv_scale_x =
++      depth->vk.extent.width
++         ? ((float)params.content_width / (float)depth->vk.extent.width)
++         : 1.0f;
++   const float depth_uv_scale_y =
++      depth->vk.extent.height
++         ? ((float)params.content_height / (float)depth->vk.extent.height)
++         : 1.0f;
++   struct mtl_nr_params nr_params = {
++      .paper_white = dev->mfx.nr_paper_white,
++      .strength = dev->mfx.nr_strength,
++      .seed = n,
++      .reset = info->reset != 0,
++      .pre_exposure = params.pre_exposure,
++      .mv_to_uv_x = mv_to_uv_x,
++      .mv_to_uv_y = mv_to_uv_y,
++      .mv_uv_scale_x = mv_uv_scale_x,
++      .mv_uv_scale_y = mv_uv_scale_y,
++      .depth_reversed = params.depth_reversed,
++      .placement = 0,
++      .content_width = params.content_width,
++      .content_height = params.content_height,
++      .jitter_x = params.jitter_x,
++      .jitter_y = params.jitter_y,
++      .depth_uv_scale_x = depth_uv_scale_x,
++      .depth_uv_scale_y = depth_uv_scale_y,
++   };
++
++   /* Neural Upstream (Pre-MetalFX): run NR on internal render-res `color`
++    * before MetalFX upscales it, cutting pixel count 2.5x-4x with zero
++    * bilinear residual blur. */
++   if (nr_pre_mfx) {
++      cs_end(cmd);
++      if (dev->mfx.last_nr_was_generic) {
++         nr_params.reset = true;
++      }
++      nr_params.placement = 1;
++      if (mtl_nr_encode(&dev->mfx.nr, dev->mtl_handle, cmd->metal.cmd_buf,
++                        color->planes[0].mtl_handle,
++                        motion->planes[0].mtl_handle,
++                        depth->planes[0].mtl_handle, params.content_width,
++                        params.content_height, &nr_params, dev->mfx.log)) {
++         p_atomic_set(&dev->mfx.last_mfx_present_seq,
++                      p_atomic_read(&dev->mfx.present_seq));
++         dev->mfx.last_nr_was_generic = false;
++      }
++   }
++
++   /* MetalFX's encoders aren't in KK's order, so bracket them with non-empty
++    * compute encoders. Before: write 4-byte scratch, update the fence MetalFX
++    * waits on, and end the encoder (also ending any render pass in progress). */
++   struct kk_ptr pre_scratch = kk_pool_alloc(cmd, 4, 4);
++   if (pre_scratch.gpu)
++      kk_cmd_write(cmd, (struct libkk_imm_write){pre_scratch.gpu, 0});
++   mtl_update_fence(cs_get_compute(cmd), dev->mfx.fence, MTL_STAGE_ALL);
++   cs_end(cmd);
++
+    const bool encoded = mtl_metalfx_temporal_encode(
+       &dev->mfx.cache, dev->mtl_handle, dev->mtl_compiler_handle,
+       cmd->metal.cmd_buf, dev->mfx.fence, &params, n, dev->mfx.log);
+@@ -138,6 +205,25 @@ kk_cmd_metalfx_intercept(struct kk_cmd_buffer *cmd,
+       if (post_scratch.gpu)
+          kk_cmd_write(cmd, (struct libkk_imm_write){post_scratch.gpu, 0});
+       cs_end(cmd);
++
++      /* Post-MetalFX NR (default): runs in place on the scaled `output`. */
++      if (dev->mfx.nr_enabled && !nr_pre_mfx) {
++         simple_mtx_lock(&dev->mfx.lock);
++         if (dev->mfx.last_nr_was_generic) {
++            nr_params.reset = true;
++         }
++         nr_params.placement = 0;
++         if (mtl_nr_encode(&dev->mfx.nr, dev->mtl_handle, cmd->metal.cmd_buf,
++                           output->planes[0].mtl_handle,
++                           motion->planes[0].mtl_handle,
++                           depth->planes[0].mtl_handle, info->out_width,
++                           info->out_height, &nr_params, dev->mfx.log)) {
++            p_atomic_set(&dev->mfx.last_mfx_present_seq,
++                         p_atomic_read(&dev->mfx.present_seq));
++            dev->mfx.last_nr_was_generic = false;
++         }
++         simple_mtx_unlock(&dev->mfx.lock);
++      }
+    }
+    return true;
+ }
+@@ -190,6 +276,10 @@ kk_device_metalfx_init(struct kk_device *dev)
+    dev->mfx.enabled = debug_get_bool_option("MESA_KK_MFX", false);
+    dev->mfx.log = debug_get_bool_option("MESA_KK_MFX_LOG", false);
+    simple_mtx_init(&dev->mfx.lock, mtx_plain);
++   dev->mfx.nr_enabled = dev->mfx.enabled && debug_get_bool_option("MESA_KK_NR", false);
++   dev->mfx.nr_generic = debug_get_bool_option("MESA_KK_NR_GENERIC", false);
++   dev->mfx.nr_paper_white = debug_get_num_option("MESA_KK_NR_PAPER_X100", 100) / 100.0f;
++   dev->mfx.nr_strength = debug_get_num_option("MESA_KK_NR_STRENGTH_X100", 100) / 100.0f;
+    if (dev->mfx.enabled) {
+       dev->mfx.next_push_constants = dev->exposed_dispatch_table.CmdPushConstants;
+       dev->exposed_dispatch_table.CmdPushConstants = kk_mfx_CmdPushConstants;
+@@ -210,6 +300,17 @@ kk_device_metalfx_finish(struct kk_device *dev)
+                 (uint64_t)p_atomic_read(&dev->mfx.push_v1_calls),
+                 (uint64_t)p_atomic_read(&dev->mfx.push_v2_calls));
+    }
++   if (dev->mfx.gen_img != VK_NULL_HANDLE) {
++      dev->vk.dispatch_table.DestroyImage(kk_device_to_handle(dev),
++                                          dev->mfx.gen_img, NULL);
++      dev->mfx.gen_img = VK_NULL_HANDLE;
++   }
++   if (dev->mfx.gen_mem != VK_NULL_HANDLE) {
++      dev->vk.dispatch_table.FreeMemory(kk_device_to_handle(dev),
++                                        dev->mfx.gen_mem, NULL);
++      dev->mfx.gen_mem = VK_NULL_HANDLE;
++   }
++   mtl_nr_destroy(&dev->mfx.nr);
+    mtl_metalfx_cache_destroy(&dev->mfx.cache);
+    if (dev->mfx.fence)
+       mtl_release(dev->mfx.fence);
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+index 9828e4688b2..7c0e9e27e97 100644
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -247,6 +247,16 @@ struct kk_device {
+       uint64_t push_v2_calls;
+       PFN_vkCmdPushConstants next_push_constants;
+       PFN_vkCmdPushConstants2KHR next_push_constants2;
++      bool nr_enabled;
++      bool nr_generic;
++      float nr_paper_white, nr_strength;
++      struct mtl_nr *nr;
++      uint64_t present_seq;
++      uint64_t last_mfx_present_seq;
++      bool last_nr_was_generic;
++      VkImage gen_img;
++      VkDeviceMemory gen_mem;
++      uint32_t gen_w, gen_h;
+    } mfx;
+ 
+    struct rb_tree buffer_addr_tree; /* Tree<kk_buffer*> */
+diff --git a/src/kosmickrisp/vulkan/kk_wsi.c b/src/kosmickrisp/vulkan/kk_wsi.c
+index 8c0e4656a73..2514d443741 100644
+--- a/src/kosmickrisp/vulkan/kk_wsi.c
++++ b/src/kosmickrisp/vulkan/kk_wsi.c
+@@ -13,11 +13,13 @@
+ #include "kk_image.h"
+ #include "kk_instance.h"
+ #include "wsi_common.h"
++#include "util/u_atomic.h"
+ 
+ #include "util/macros.h"
+ #include "util/u_debug.h"
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
++#include "kosmickrisp/bridge/mtl_nr.h"
+ 
+ static PFN_vkVoidFunction
+ kk_instance_get_proc_addr_unchecked(const struct vk_instance *instance,
+@@ -71,17 +73,175 @@ kk_bind_drawable_to_vkimage(VkImage vk_image, void *drawable)
+    return VK_SUCCESS;
+ }
+ 
++static bool
++kk_wsi_ensure_gen_nr_image(struct kk_device *dev, uint32_t w, uint32_t h)
++{
++   if (dev->mfx.gen_img != VK_NULL_HANDLE &&
++       dev->mfx.gen_w == w && dev->mfx.gen_h == h)
++      return true;
++
++   VkDevice vk_dev = kk_device_to_handle(dev);
++   if (dev->mfx.gen_img != VK_NULL_HANDLE) {
++      if (dev->queue_count > 0u) {
++         const VkImage old_img = dev->mfx.gen_img;
++         simple_mtx_unlock(&dev->mfx.lock);
++         dev->vk.dispatch_table.DeviceWaitIdle(vk_dev);
++         simple_mtx_lock(&dev->mfx.lock);
++         /* Another thread may have used or replaced it without the lock. */
++         if (dev->mfx.gen_img != old_img)
++            return false;
++      }
++      if (dev->mfx.gen_img != VK_NULL_HANDLE) {
++         dev->vk.dispatch_table.DestroyImage(vk_dev, dev->mfx.gen_img, NULL);
++         dev->mfx.gen_img = VK_NULL_HANDLE;
++      }
++      if (dev->mfx.gen_mem != VK_NULL_HANDLE) {
++         dev->vk.dispatch_table.FreeMemory(vk_dev, dev->mfx.gen_mem, NULL);
++         dev->mfx.gen_mem = VK_NULL_HANDLE;
++      }
++      dev->mfx.gen_w = 0;
++      dev->mfx.gen_h = 0;
++   }
++
++   const VkImageCreateInfo img_info = {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
++      .imageType = VK_IMAGE_TYPE_2D,
++      .format = VK_FORMAT_R16G16B16A16_SFLOAT,
++      .extent = {w, h, 1},
++      .mipLevels = 1,
++      .arrayLayers = 1,
++      .samples = VK_SAMPLE_COUNT_1_BIT,
++      .tiling = VK_IMAGE_TILING_OPTIMAL,
++      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
++               VK_IMAGE_USAGE_SAMPLED_BIT |
++               VK_IMAGE_USAGE_STORAGE_BIT |
++               VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
++               VK_IMAGE_USAGE_TRANSFER_DST_BIT,
++      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
++   };
++
++   VkImage img = VK_NULL_HANDLE;
++   if (dev->vk.dispatch_table.CreateImage(vk_dev, &img_info, NULL, &img) !=
++       VK_SUCCESS)
++      return false;
++
++   VkMemoryRequirements2 reqs = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
++   };
++   const VkImageMemoryRequirementsInfo2 req_info = {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
++      .image = img,
++   };
++   dev->vk.dispatch_table.GetImageMemoryRequirements2(vk_dev, &req_info, &reqs);
++   if (reqs.memoryRequirements.memoryTypeBits == 0) {
++      dev->vk.dispatch_table.DestroyImage(vk_dev, img, NULL);
++      return false;
++   }
++
++   const VkMemoryAllocateInfo alloc_info = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++      .allocationSize = reqs.memoryRequirements.size,
++      .memoryTypeIndex = (uint32_t)(ffs(reqs.memoryRequirements.memoryTypeBits) - 1),
++   };
++   VkDeviceMemory mem = VK_NULL_HANDLE;
++   if (dev->vk.dispatch_table.AllocateMemory(vk_dev, &alloc_info, NULL, &mem) !=
++       VK_SUCCESS) {
++      dev->vk.dispatch_table.DestroyImage(vk_dev, img, NULL);
++      return false;
++   }
++
++   const VkBindImageMemoryInfo bind_info = {
++      .sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO,
++      .image = img,
++      .memory = mem,
++      .memoryOffset = 0,
++   };
++   if (dev->vk.dispatch_table.BindImageMemory2(vk_dev, 1, &bind_info) !=
++       VK_SUCCESS) {
++      dev->vk.dispatch_table.DestroyImage(vk_dev, img, NULL);
++      dev->vk.dispatch_table.FreeMemory(vk_dev, mem, NULL);
++      return false;
++   }
++
++   dev->mfx.gen_img = img;
++   dev->mfx.gen_mem = mem;
++   dev->mfx.gen_w = w;
++   dev->mfx.gen_h = h;
++   return true;
++}
++
+ static void
+ kk_wsi_cmd_blit_image(VkCommandBuffer vk_cmd, const VkBlitImageInfo2 *blit_info,
+                       bool opaque_alpha, float pq_scale)
+ {
++   VK_FROM_HANDLE(kk_cmd_buffer, cmd, vk_cmd);
+    VK_FROM_HANDLE(kk_image, src, blit_info->srcImage);
++   VK_FROM_HANDLE(kk_image, dst, blit_info->dstImage);
++   struct kk_device *dev = kk_cmd_buffer_device(cmd);
+ 
+    /* The blit samples the source through a view the meta path creates for
+     * itself, and that view is where the alpha gets dropped. The value is a
+     * property of the swapchain, so it never changes for a given image. */
+    src->wsi_opaque_alpha = opaque_alpha;
+ 
++   uint64_t seq = p_atomic_inc_return(&dev->mfx.present_seq);
++   uint64_t last_mfx = p_atomic_read(&dev->mfx.last_mfx_present_seq);
++   if (dev->mfx.nr_generic && seq > 8 && (seq - last_mfx) > 8 &&
++       blit_info->regionCount == 1 &&
++       dst->vk.extent.width >= 64 && dst->vk.extent.height >= 64) {
++      const uint32_t w = dst->vk.extent.width;
++      const uint32_t h = dst->vk.extent.height;
++      simple_mtx_lock(&dev->mfx.lock);
++      if (kk_wsi_ensure_gen_nr_image(dev, w, h)) {
++         VK_FROM_HANDLE(kk_image, gen_img, dev->mfx.gen_img);
++         gen_img->wsi_opaque_alpha = opaque_alpha;
++
++         /* Pass 1: decode/blit swapchain src -> linear FP16 intermediate. */
++         VkBlitImageInfo2 to_gen = *blit_info;
++         to_gen.dstImage = dev->mfx.gen_img;
++         to_gen.dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++         if (pq_scale > 0.0f)
++            kk_cmd_blit_image_pq_to_linear(vk_cmd, &to_gen, pq_scale);
++         else
++            kk_CmdBlitImage2(vk_cmd, &to_gen);
++
++         /* Pass 2: run Open NivoANE / Color / LUTs in place on FP16 intermediate. */
++         cs_end(cmd);
++         float pw = dev->mfx.nr_paper_white;
++         if (pq_scale > 0.0f && pw <= 1.0f)
++            pw = 2.5f;
++         struct mtl_nr_params nr_params = {
++            .paper_white = pw,
++            .strength = dev->mfx.nr_strength,
++            .pre_exposure = 1.0f,
++            .seed = (unsigned)seq,
++            .reset = !dev->mfx.last_nr_was_generic,
++            .content_width = w,
++            .content_height = h,
++         };
++         dev->mfx.last_nr_was_generic = true;
++         mtl_nr_encode(&dev->mfx.nr, dev->mtl_handle, cmd->metal.cmd_buf,
++                       gen_img->planes[0].mtl_handle, NULL, NULL,
++                       w, h, &nr_params, dev->mfx.log);
++
++         /* Pass 3: KK meta fullscreen draw from FP16 intermediate -> drawable. */
++         VkImageBlit2 from_reg = blit_info->pRegions[0];
++         from_reg.srcSubresource = from_reg.dstSubresource;
++         from_reg.srcOffsets[0] = from_reg.dstOffsets[0];
++         from_reg.srcOffsets[1] = from_reg.dstOffsets[1];
++         VkBlitImageInfo2 from_gen = *blit_info;
++         from_gen.srcImage = dev->mfx.gen_img;
++         from_gen.srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++         from_gen.pRegions = &from_reg;
++         kk_CmdBlitImage2(vk_cmd, &from_gen);
++
++         simple_mtx_unlock(&dev->mfx.lock);
++         return;
++      }
++      simple_mtx_unlock(&dev->mfx.lock);
++   }
++
+    if (pq_scale > 0.0f) {
+       kk_cmd_blit_image_pq_to_linear(vk_cmd, blit_info, pq_scale);
+       return;
+diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
+index f254554801a..6d60ea33986 100644
+--- a/src/vulkan/wsi/wsi_common_metal.c
++++ b/src/vulkan/wsi/wsi_common_metal.c
+@@ -1379,7 +1379,9 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+    chain->pq_scale = pq_scale;
+    VK_FROM_HANDLE(vk_device, vk_dev, device);
+    const char *late = getenv("MESA_KK_LATE_DRAWABLE");
+-   chain->late_drawable = !is_sw_driver && late && atoi(late) &&
++   const char *nr_gen = getenv("MESA_KK_NR_GENERIC");
++   chain->late_drawable = !is_sw_driver &&
++      ((late && atoi(late)) || (nr_gen && atoi(nr_gen))) &&
+       !(pCreateInfo->flags & VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT) &&
+       !vk_dev->enabled_extensions.GOOGLE_display_timing;
+    if (chain->late_drawable) {

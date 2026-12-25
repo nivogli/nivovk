@@ -1,0 +1,174 @@
+From 63dcf8f1a12ecb54a50db091058d7cac9fd22bfa Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 03:29:48 +0300
+Subject: [PATCH 080/108] vulkan/runtime: Allow deferring disk-cache insertion
+ for async shaders
+
+Drivers that compile pipelines asynchronously should not write a shader to
+the disk cache before its compilation is complete. Add an optional
+should_disk_cache() hook that skips the write when the object is added, and
+vk_pipeline_cache_object_put_disk_cache() to write it later.
+
+Assisted-by: LLM
+---
+ src/vulkan/runtime/vk_pipeline.c       | 14 +++++++++++
+ src/vulkan/runtime/vk_pipeline_cache.c | 35 ++++++++++++++++++--------
+ src/vulkan/runtime/vk_pipeline_cache.h | 20 +++++++++++++++
+ src/vulkan/runtime/vk_shader.h         |  6 +++++
+ 4 files changed, 64 insertions(+), 11 deletions(-)
+
+diff --git a/src/vulkan/runtime/vk_pipeline.c b/src/vulkan/runtime/vk_pipeline.c
+index 403310d7784..28f459b4fc4 100644
+--- a/src/vulkan/runtime/vk_pipeline.c
++++ b/src/vulkan/runtime/vk_pipeline.c
+@@ -513,6 +513,19 @@ vk_pipeline_shader_serialize(struct vk_pipeline_cache_object *object,
+    return shader->ops->serialize(device, shader, blob);
+ }
+ 
++static bool
++vk_pipeline_shader_should_disk_cache(struct vk_pipeline_cache_object *object,
++                                     struct disk_cache *disk_cache)
++{
++   struct vk_shader *shader = vk_shader_from_cache_obj(object);
++   struct vk_device *device = shader->base.device;
++
++   if (!shader->ops->should_disk_cache)
++      return true;
++
++   return shader->ops->should_disk_cache(device, shader, disk_cache);
++}
++
+ static void
+ vk_shader_init_cache_obj(struct vk_device *device, struct vk_shader *shader,
+                          const void *key_data, size_t key_size)
+@@ -570,6 +583,7 @@ vk_pipeline_shader_destroy(struct vk_device *device,
+ static const struct vk_pipeline_cache_object_ops pipeline_shader_cache_ops = {
+    .serialize = vk_pipeline_shader_serialize,
+    .deserialize = vk_pipeline_shader_deserialize_cb,
++   .should_disk_cache = vk_pipeline_shader_should_disk_cache,
+    .destroy = vk_pipeline_shader_destroy,
+ };
+ 
+diff --git a/src/vulkan/runtime/vk_pipeline_cache.c b/src/vulkan/runtime/vk_pipeline_cache.c
+index 225ba3a870f..e00a9f35a5c 100644
+--- a/src/vulkan/runtime/vk_pipeline_cache.c
++++ b/src/vulkan/runtime/vk_pipeline_cache.c
+@@ -427,6 +427,27 @@ vk_pipeline_cache_lookup_object(struct vk_pipeline_cache *cache,
+    return object;
+ }
+ 
++void
++vk_pipeline_cache_object_put_disk_cache(struct disk_cache *disk_cache,
++                                        struct vk_pipeline_cache_object *object)
++{
++   if (!disk_cache || !object->ops->serialize)
++      return;
++
++   struct blob blob;
++   blob_init(&blob);
++
++   if (object->ops->serialize(object, &blob) && !blob.out_of_memory) {
++      cache_key cache_key;
++      disk_cache_compute_key(disk_cache, object->key_data,
++                             object->key_size, cache_key);
++
++      disk_cache_put(disk_cache, cache_key, blob.data, blob.size, NULL);
++   }
++
++   blob_finish(&blob);
++}
++
+ struct vk_pipeline_cache_object *
+ vk_pipeline_cache_add_object(struct vk_pipeline_cache *cache,
+                              struct vk_pipeline_cache_object *object)
+@@ -441,18 +462,10 @@ vk_pipeline_cache_add_object(struct vk_pipeline_cache *cache,
+ 
+       struct disk_cache *disk_cache = get_disk_cache(cache);
+       if (!cache->skip_disk_cache && object->ops->serialize && disk_cache) {
+-         struct blob blob;
+-         blob_init(&blob);
+-
+-         if (object->ops->serialize(object, &blob) && !blob.out_of_memory) {
+-            cache_key cache_key;
+-            disk_cache_compute_key(disk_cache, object->key_data,
+-                                   object->key_size, cache_key);
+-
+-            disk_cache_put(disk_cache, cache_key, blob.data, blob.size, NULL);
++         if (!object->ops->should_disk_cache ||
++             object->ops->should_disk_cache(object, disk_cache)) {
++            vk_pipeline_cache_object_put_disk_cache(disk_cache, object);
+          }
+-
+-         blob_finish(&blob);
+       }
+    }
+ 
+diff --git a/src/vulkan/runtime/vk_pipeline_cache.h b/src/vulkan/runtime/vk_pipeline_cache.h
+index 05f778b1a43..4b539bf2be5 100644
+--- a/src/vulkan/runtime/vk_pipeline_cache.h
++++ b/src/vulkan/runtime/vk_pipeline_cache.h
+@@ -35,6 +35,7 @@ extern "C" {
+ /* #include "util/blob.h" */
+ struct blob;
+ struct blob_reader;
++struct disk_cache;
+ 
+ /* #include "util/set.h" */
+ struct set;
+@@ -82,6 +83,16 @@ struct vk_pipeline_cache_object_ops {
+                                                    size_t key_size,
+                                                    struct blob_reader *blob);
+ 
++   /** Optional hook to defer disk-cache insertion
++    *
++    * Called by vk_pipeline_cache_add_object() right before writing a newly
++    * inserted object to disk_cache.  If provided and returning false, the
++    * immediate disk-cache write is skipped and the driver is responsible for
++    * calling vk_pipeline_cache_object_put_disk_cache() once ready.
++    */
++   bool (*should_disk_cache)(struct vk_pipeline_cache_object *object,
++                             struct disk_cache *disk_cache);
++
+    /** Destroys the object
+     *
+     * Called when vk_pipeline_cache_object.ref_cnt hits 0.
+@@ -265,6 +276,15 @@ struct vk_pipeline_cache_object * MUST_CHECK
+ vk_pipeline_cache_add_object(struct vk_pipeline_cache *cache,
+                              struct vk_pipeline_cache_object *object);
+ 
++/** Writes a pipeline cache object directly to a Mesa disk_cache
++ *
++ * Intended for drivers that deferred the initial disk-cache write via
++ * vk_pipeline_cache_object_ops::should_disk_cache().
++ */
++void
++vk_pipeline_cache_object_put_disk_cache(struct disk_cache *disk_cache,
++                                        struct vk_pipeline_cache_object *object);
++
+ /** Creates and inserts an object into the pipeline cache
+  *
+  * This function takes serialized data and emplaces the deserialized object
+diff --git a/src/vulkan/runtime/vk_shader.h b/src/vulkan/runtime/vk_shader.h
+index 00c5989d5b1..fc21b821aa8 100644
+--- a/src/vulkan/runtime/vk_shader.h
++++ b/src/vulkan/runtime/vk_shader.h
+@@ -36,6 +36,7 @@ extern "C" {
+ #endif
+ 
+ struct blob;
++struct disk_cache;
+ struct nir_shader;
+ struct vk_command_buffer;
+ struct vk_device;
+@@ -158,6 +159,11 @@ struct vk_shader_ops {
+                      const struct vk_shader *shader,
+                      struct blob *blob);
+ 
++   /** Optional hook to defer disk-cache insertion for async-compiled shaders */
++   bool (*should_disk_cache)(struct vk_device *device,
++                             struct vk_shader *shader,
++                             struct disk_cache *disk_cache);
++
+    /** Returns executable properties for this shader
+     *
+     * This is equivalent to vkGetPipelineExecutableProperties(), only for a

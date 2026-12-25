@@ -1,0 +1,29 @@
+From 93c82b8cd5ee81cb912b15c1c1d93d4c3ea5f788 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 16:16:30 +0300
+Subject: [PATCH 021/108] kk: Advertise subgroups for the ray tracing stages
+
+They all run in one compute kernel with full 32-wide SIMD groups. DOOM: The
+Dark Ages doesn't start without this.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/vulkan/kk_physical_device.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index 899fd7df75f..442b408fc9c 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -696,7 +696,10 @@ kk_get_device_properties(
+       /* Vulkan 1.1 properties */
+       .subgroupSize = 32,
+       .subgroupSupportedStages =
+-         VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
++         VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT |
++         VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_ANY_HIT_BIT_KHR |
++         VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | VK_SHADER_STAGE_MISS_BIT_KHR |
++         VK_SHADER_STAGE_INTERSECTION_BIT_KHR | VK_SHADER_STAGE_CALLABLE_BIT_KHR,
+       .subgroupSupportedOperations =
+          VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_VOTE_BIT |
+          VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT |

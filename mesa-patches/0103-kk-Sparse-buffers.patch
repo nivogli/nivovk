@@ -1,0 +1,492 @@
+From 391b89ca99ccdb8778707562f5e6afe826694537 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 03:29:52 +0300
+Subject: [PATCH 103/108] kk: Sparse buffers
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+DOOM: The Dark Ages does not start without sparseBinding and
+sparseResidencyBuffer. Use Metal 4 placement sparse buffers with 64 KiB
+pages, backed by the heaps of the bound memory. Metal has no texture views
+of them, so there are no buffer views either, and only the idTech engine
+gets the features, or MESA_KK_PARTIAL_FEATURES=1.
+
+Based on a patch by Alexander Theißen, which credits the Hadron project
+(https://github.com/Broyojo/hadron).
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/bridge/mtl_buffer.h           |  4 ++
+ src/kosmickrisp/bridge/mtl_buffer.m           | 14 ++++++
+ src/kosmickrisp/bridge/mtl_command_queue.h    | 11 +++++
+ src/kosmickrisp/bridge/mtl_command_queue.m    | 31 +++++++++++++
+ src/kosmickrisp/bridge/mtl_heap.h             |  4 +-
+ src/kosmickrisp/bridge/mtl_heap.m             |  4 +-
+ src/kosmickrisp/bridge/stubs/mtl_buffer.c     |  6 +++
+ .../bridge/stubs/mtl_command_queue.c          |  7 +++
+ src/kosmickrisp/bridge/stubs/mtl_heap.c       |  2 +-
+ src/kosmickrisp/vulkan/kk_as_pool.c           |  2 +-
+ src/kosmickrisp/vulkan/kk_bo.c                |  3 +-
+ src/kosmickrisp/vulkan/kk_buffer.c            | 25 +++++++++--
+ src/kosmickrisp/vulkan/kk_cmd_buffer.c        | 10 ++++-
+ src/kosmickrisp/vulkan/kk_image.c             |  5 ++-
+ src/kosmickrisp/vulkan/kk_physical_device.c   | 14 ++++--
+ src/kosmickrisp/vulkan/kk_private.h           |  1 +
+ src/kosmickrisp/vulkan/kk_queue.c             | 43 +++++++++++++++++++
+ 17 files changed, 172 insertions(+), 14 deletions(-)
+
+diff --git a/src/kosmickrisp/bridge/mtl_buffer.h b/src/kosmickrisp/bridge/mtl_buffer.h
+index 00f6532f3bb..6f8291efbb6 100644
+--- a/src/kosmickrisp/bridge/mtl_buffer.h
++++ b/src/kosmickrisp/bridge/mtl_buffer.h
+@@ -13,6 +13,10 @@
+ 
+ struct kk_image_layout;
+ 
++/* A buffer without memory of its own, in pages of 64 KiB, see
++ * mtl_command_queue_update_buffer_mappings */
++mtl_buffer *mtl_new_sparse_buffer(mtl_device *device, uint64_t size_B);
++
+ mtl_buffer *
+ mtl_new_buffer_with_length_on_device(mtl_device *device, size_t size_B,
+                                      enum mtl_resource_options storage_mode);
+diff --git a/src/kosmickrisp/bridge/mtl_buffer.m b/src/kosmickrisp/bridge/mtl_buffer.m
+index 3479ef48c93..c5a443307ce 100644
+--- a/src/kosmickrisp/bridge/mtl_buffer.m
++++ b/src/kosmickrisp/bridge/mtl_buffer.m
+@@ -25,6 +25,20 @@ mtl_new_buffer_with_length_on_device(mtl_device *device, size_t size_B,
+    }
+ }
+ 
++mtl_buffer *
++mtl_new_sparse_buffer(mtl_device *device, uint64_t size_B)
++{
++   @autoreleasepool {
++      id<MTLDevice> dev = (id<MTLDevice>)device;
++      /* Metal refuses other storage modes, but the pages may come from a heap
++       * with shared storage. */
++      return (mtl_buffer *)[dev newBufferWithLength:size_B
++                                            options:MTLResourceStorageModePrivate |
++                                                    MTLResourceHazardTrackingModeUntracked
++                            placementSparsePageSize:MTLSparsePageSize64];
++   }
++}
++
+ uint64_t
+ mtl_buffer_get_length(mtl_buffer *buffer)
+ {
+diff --git a/src/kosmickrisp/bridge/mtl_command_queue.h b/src/kosmickrisp/bridge/mtl_command_queue.h
+index 11b2ba27520..7dff3ce5908 100644
+--- a/src/kosmickrisp/bridge/mtl_command_queue.h
++++ b/src/kosmickrisp/bridge/mtl_command_queue.h
+@@ -32,6 +32,17 @@ void mtl_signal_event(mtl_command_queue *queue, mtl_event *event,
+ void mtl_wait_for_event(mtl_command_queue *queue, mtl_event *event,
+                         uint64_t value);
+ 
++/* Back <page_count> pages of a sparse buffer with the heap's from
++ * <heap_page> on, or with nothing if <heap> is NULL */
++struct mtl_sparse_buffer_mapping {
++   uint64_t buffer_page;
++   uint64_t page_count;
++   uint64_t heap_page;
++};
++void mtl_command_queue_update_buffer_mappings(
++   mtl_command_queue *queue, mtl_buffer *buffer, mtl_heap *heap,
++   const struct mtl_sparse_buffer_mapping *mappings, uint32_t count);
++
+ void mtl_command_queue_commit(mtl_command_queue *queue,
+                               mtl_command_buffer **command_buffers,
+                               uint32_t count, mtl_commit_options *options);
+diff --git a/src/kosmickrisp/bridge/mtl_command_queue.m b/src/kosmickrisp/bridge/mtl_command_queue.m
+index c8ed5bb10b4..11ef293ad54 100644
+--- a/src/kosmickrisp/bridge/mtl_command_queue.m
++++ b/src/kosmickrisp/bridge/mtl_command_queue.m
+@@ -9,6 +9,8 @@
+ #include <Metal/MTLDevice.h>
+ #include <Metal/MTLCommandQueue.h>
+ 
++#include "util/macros.h"
++
+ /* MTL4CommitOptions */
+ mtl_commit_options *
+ mtl_new_commit_options(void)
+@@ -96,6 +98,35 @@ mtl_wait_for_event(mtl_command_queue *queue, mtl_event *event, uint64_t value)
+    }
+ }
+ 
++void
++mtl_command_queue_update_buffer_mappings(
++   mtl_command_queue *queue, mtl_buffer *buffer, mtl_heap *heap,
++   const struct mtl_sparse_buffer_mapping *mappings, uint32_t count)
++{
++   @autoreleasepool {
++      id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)queue;
++      MTL4UpdateSparseBufferMappingOperation ops[64];
++      while (count > 0u) {
++         const uint32_t n = MIN2(count, ARRAY_SIZE(ops));
++         for (uint32_t i = 0u; i < n; i++) {
++            ops[i] = (MTL4UpdateSparseBufferMappingOperation){
++               .mode = heap ? MTLSparseTextureMappingModeMap
++                            : MTLSparseTextureMappingModeUnmap,
++               .bufferRange = NSMakeRange(mappings[i].buffer_page,
++                                          mappings[i].page_count),
++               .heapOffset = mappings[i].heap_page,
++            };
++         }
++         [q updateBufferMappings:(id<MTLBuffer>)buffer
++                            heap:(id<MTLHeap>)heap
++                      operations:ops
++                           count:n];
++         mappings += n;
++         count -= n;
++      }
++   }
++}
++
+ void
+ mtl_command_queue_commit(mtl_command_queue *queue,
+                          mtl_command_buffer **command_buffers, uint32_t count,
+diff --git a/src/kosmickrisp/bridge/mtl_heap.h b/src/kosmickrisp/bridge/mtl_heap.h
+index 25d026ec30e..85d9ace2762 100644
+--- a/src/kosmickrisp/bridge/mtl_heap.h
++++ b/src/kosmickrisp/bridge/mtl_heap.h
+@@ -9,6 +9,7 @@
+ 
+ #include "mtl_types.h"
+ 
++#include <stdbool.h>
+ #include <inttypes.h>
+ 
+ /* TODO_KOSMICKRISP We should move this struct to the bridge side. */
+@@ -16,7 +17,8 @@ struct kk_image_layout;
+ 
+ /* Creation */
+ mtl_heap *mtl_new_heap(mtl_device *device, uint64_t size,
+-                       enum mtl_resource_options resource_options);
++                       enum mtl_resource_options resource_options,
++                       bool sparse);
+ 
+ /* Utils */
+ uint64_t mtl_heap_get_size(mtl_heap *heap);
+diff --git a/src/kosmickrisp/bridge/mtl_heap.m b/src/kosmickrisp/bridge/mtl_heap.m
+index d93d437aa2e..8aa8f173952 100644
+--- a/src/kosmickrisp/bridge/mtl_heap.m
++++ b/src/kosmickrisp/bridge/mtl_heap.m
+@@ -15,7 +15,7 @@
+ /* Creation */
+ mtl_heap *
+ mtl_new_heap(mtl_device *device, uint64_t size,
+-             enum mtl_resource_options resource_options)
++             enum mtl_resource_options resource_options, bool sparse)
+ {
+    @autoreleasepool {
+       id<MTLDevice> dev = (id<MTLDevice>)device;
+@@ -24,6 +24,8 @@ mtl_new_heap(mtl_device *device, uint64_t size,
+       descriptor.resourceOptions = (MTLResourceOptions)resource_options;
+       descriptor.size = size;
+       descriptor.sparsePageSize = MTLSparsePageSize16;
++      if (sparse)
++         descriptor.maxCompatiblePlacementSparsePageSize = MTLSparsePageSize64;
+       return [dev newHeapWithDescriptor:descriptor];
+    }
+ }
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_buffer.c b/src/kosmickrisp/bridge/stubs/mtl_buffer.c
+index c74ca93380e..1095b410bde 100644
+--- a/src/kosmickrisp/bridge/stubs/mtl_buffer.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_buffer.c
+@@ -6,6 +6,12 @@
+ 
+ #include "mtl_buffer.h"
+ 
++mtl_buffer *
++mtl_new_sparse_buffer(mtl_device *device, uint64_t size_B)
++{
++   return NULL;
++}
++
+ mtl_buffer *
+ mtl_new_buffer_with_length_on_device(mtl_device *device, size_t size_B,
+                                      enum mtl_resource_options storage_mode)
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_command_queue.c b/src/kosmickrisp/bridge/stubs/mtl_command_queue.c
+index e5687e5f7f8..ea6f46c3f18 100644
+--- a/src/kosmickrisp/bridge/stubs/mtl_command_queue.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_command_queue.c
+@@ -49,6 +49,13 @@ mtl_wait_for_event(mtl_command_queue *queue, mtl_event *event, uint64_t value)
+ {
+ }
+ 
++void
++mtl_command_queue_update_buffer_mappings(
++   mtl_command_queue *queue, mtl_buffer *buffer, mtl_heap *heap,
++   const struct mtl_sparse_buffer_mapping *mappings, uint32_t count)
++{
++}
++
+ void
+ mtl_command_queue_commit(mtl_command_queue *queue,
+                          mtl_command_buffer **command_buffers, uint32_t count,
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_heap.c b/src/kosmickrisp/bridge/stubs/mtl_heap.c
+index bd904be2578..c6e9c86ead7 100644
+--- a/src/kosmickrisp/bridge/stubs/mtl_heap.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_heap.c
+@@ -9,7 +9,7 @@
+ /* Creation */
+ mtl_heap *
+ mtl_new_heap(mtl_device *device, uint64_t size,
+-             enum mtl_resource_options resource_options)
++             enum mtl_resource_options resource_options, bool sparse)
+ {
+    return NULL;
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_as_pool.c b/src/kosmickrisp/vulkan/kk_as_pool.c
+index da7bb8fd85c..d9c7cfeea4c 100644
+--- a/src/kosmickrisp/vulkan/kk_as_pool.c
++++ b/src/kosmickrisp/vulkan/kk_as_pool.c
+@@ -63,7 +63,7 @@ slab_create(struct kk_device *dev, struct list_head *owner, uint64_t size_B,
+       allocation = slab->buffer;
+    } else {
+       slab->heap = mtl_new_heap(dev->mtl_handle, size_B,
+-                                MTL_RESOURCE_STORAGE_MODE_PRIVATE);
++                                MTL_RESOURCE_STORAGE_MODE_PRIVATE, false);
+       allocation = slab->heap;
+    }
+    if (!allocation) {
+diff --git a/src/kosmickrisp/vulkan/kk_bo.c b/src/kosmickrisp/vulkan/kk_bo.c
+index e23e12d1671..67d871743d5 100644
+--- a/src/kosmickrisp/vulkan/kk_bo.c
++++ b/src/kosmickrisp/vulkan/kk_bo.c
+@@ -54,7 +54,8 @@ kk_alloc_bo(struct kk_device *dev, struct vk_object_base *log_obj,
+    }
+ 
+    mtl_heap *handle =
+-      mtl_new_heap(dev->mtl_handle, size_B, KK_MTL_RESOURCE_OPTIONS);
++      mtl_new_heap(dev->mtl_handle, size_B, KK_MTL_RESOURCE_OPTIONS,
++                   dev->vk.enabled_features.sparseBinding);
+    if (handle == NULL) {
+       result = vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY, "%m");
+       goto fail_heap;
+diff --git a/src/kosmickrisp/vulkan/kk_buffer.c b/src/kosmickrisp/vulkan/kk_buffer.c
+index 9f8f6ae2f13..940f6883278 100644
+--- a/src/kosmickrisp/vulkan/kk_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_buffer.c
+@@ -27,6 +27,9 @@ kk_get_buffer_alignment(const struct kk_physical_device *pdev, uint64_t size,
+     * view is created, we should align to the worst case scenario. For this, we
+     * need to request all supported format alignments and take the largest one.
+     */
++   if (create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT)
++      alignment = MAX2(alignment, KK_SPARSE_PAGE_SIZE);
++
+    return alignment;
+ }
+ 
+@@ -46,6 +49,20 @@ kk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
+    if (!buffer)
+       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
++   if (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) {
++      buffer->metal.handle = mtl_new_sparse_buffer(
++         dev->mtl_handle, align64(buffer->vk.size, KK_SPARSE_PAGE_SIZE));
++      if (buffer->metal.handle == NULL) {
++         vk_buffer_destroy(&dev->vk, pAllocator, &buffer->vk);
++         return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++      }
++
++      buffer->vk.device_address =
++         mtl_buffer_get_gpu_address(buffer->metal.handle);
++      kk_buffer_add_to_addr_tree(dev, buffer);
++      kk_device_add_allocation_to_residency_set(dev, buffer->metal.handle);
++   }
++
+    *pBuffer = kk_buffer_to_handle(buffer);
+ 
+    return VK_SUCCESS;
+@@ -75,6 +92,9 @@ kk_DestroyBuffer(VkDevice device, VkBuffer _buffer,
+       }
+    }
+ 
++   if (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT)
++      kk_device_remove_allocation_from_residency_set(dev, buffer->metal.handle);
++
+    if (buffer->metal.handle)
+       mtl_release(buffer->metal.handle);
+ 
+@@ -131,9 +151,8 @@ kk_GetPhysicalDeviceExternalBufferProperties(
+     */
+    assert(pExternalBufferInfo->handleType != 0);
+ 
+-   /* All of the current flags are for sparse which we don't support yet.
+-    * Even when we do support it, doing sparse on external memory sounds
+-    * sketchy.  Also, just disallowing flags is the safe option.
++   /* All of the current flags are for sparse, and doing sparse on external
++    * memory sounds sketchy.  Also, just disallowing flags is the safe option.
+     */
+    if (pExternalBufferInfo->flags)
+       goto unsupported;
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index 6f161a22015..5dfa513afae 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -312,6 +312,14 @@ kk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
+    }
+    mtl_begin_command_buffer(cmd->metal.cmd_buf, cmd->metal.allocator->handle);
+ 
++   /* Metal leaves it to us to wait for updates of sparse mappings. */
++   struct kk_device *dev = kk_cmd_buffer_device(cmd);
++   if (dev->vk.enabled_features.sparseBinding &&
++       cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
++      cmd->barrier.pending.after |= MTL_STAGE_RESOURCE_STATE;
++      cmd->barrier.pending.before |= kk_enabled_stages(dev);
++   }
++
+    return VK_SUCCESS;
+ 
+ fail_allocator:
+@@ -351,7 +359,7 @@ kk_cmd_flush_pending_barriers(struct kk_cmd_buffer *cmd,
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+    enum mtl_stages enabled_stages = kk_enabled_stages(dev);
+ 
+-   cmd->barrier.pending.after &= enabled_stages;
++   cmd->barrier.pending.after &= enabled_stages | MTL_STAGE_RESOURCE_STATE;
+    cmd->barrier.pending.before &= enabled_stages;
+ 
+    if (cmd->barrier.pending.before != 0u && cmd->barrier.pending.after != 0u) {
+diff --git a/src/kosmickrisp/vulkan/kk_image.c b/src/kosmickrisp/vulkan/kk_image.c
+index 386941b0fb8..7b2176b9497 100644
+--- a/src/kosmickrisp/vulkan/kk_image.c
++++ b/src/kosmickrisp/vulkan/kk_image.c
+@@ -337,8 +337,9 @@ kk_GetPhysicalDeviceImageFormatProperties2(
+    if (ycbcr_info && pImageFormatInfo->type != VK_IMAGE_TYPE_2D)
+       return VK_ERROR_FORMAT_NOT_SUPPORTED;
+ 
+-   /* Don't support sparse residency */
+-   if ((pImageFormatInfo->flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT))
++   /* Only buffers can be sparse */
++   if (pImageFormatInfo->flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
++                                  VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT))
+       return VK_ERROR_FORMAT_NOT_SUPPORTED;
+ 
+    /* From the Vulkan 1.3.279 spec:
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index c6e8e016c8e..687f25779e0 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -49,6 +49,8 @@ kk_get_vk_version()
+  * support them completely, so only its engine gets them:
+  *
+  * - VK_POLYGON_MODE_POINT is not implemented.
++ * - Metal has no texture views of sparse buffers, so there are no buffer views
++ *   either.
+  */
+ static bool
+ kk_has_partial_features(const struct kk_instance *instance)
+@@ -282,6 +284,8 @@ kk_get_device_features(
+       .shaderImageGatherExtended = true,
+       .shaderInt16 = true,
+       .shaderInt64 = true,
++      .sparseBinding = partial_features,
++      .sparseResidencyBuffer = partial_features,
+       .shaderResourceMinLod = true,
+       .shaderSampledImageArrayDynamicIndexing = true,
+       .shaderStorageBufferArrayDynamicIndexing = true,
+@@ -1434,20 +1438,24 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
+     * ones of the game. */
+    const bool single_queue =
+       debug_get_bool_option("MESA_KK_SINGLE_QUEUE", false);
++   const VkQueueFlags sparse_flag =
++      kk_has_partial_features(instance) ? VK_QUEUE_SPARSE_BINDING_BIT : 0;
+    pdev->queue_families[pdev->queue_family_count++] = (struct kk_queue_family){
+       .queue_flags =
+-         VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT,
++         VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT |
++         sparse_flag,
+       .queue_count = single_queue ? 1 : 2,
+    };
+    if (!single_queue) {
+       pdev->queue_families[pdev->queue_family_count++] =
+          (struct kk_queue_family){
+-            .queue_flags = VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT,
++            .queue_flags = VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT |
++                           sparse_flag,
+             .queue_count = 2,
+          };
+       pdev->queue_families[pdev->queue_family_count++] =
+          (struct kk_queue_family){
+-            .queue_flags = VK_QUEUE_TRANSFER_BIT,
++            .queue_flags = VK_QUEUE_TRANSFER_BIT | sparse_flag,
+             .queue_count = 1,
+          };
+    }
+diff --git a/src/kosmickrisp/vulkan/kk_private.h b/src/kosmickrisp/vulkan/kk_private.h
+index 06caa22a7a6..a8585332f59 100644
+--- a/src/kosmickrisp/vulkan/kk_private.h
++++ b/src/kosmickrisp/vulkan/kk_private.h
+@@ -41,6 +41,7 @@
+ #define KK_MAX_SAMPLE_LOCATION         (0.9375f)
+ 
+ #define KK_SPARSE_ADDR_SPACE_SIZE (1ull << 39)
++#define KK_SPARSE_PAGE_SIZE       (64u * 1024u)
+ 
+ #define KK_RAY_TRACING_GROUP_HANDLE_SIZE 32
+ #define KK_RAY_HIT_ATTRIBS_SIZE          32
+diff --git a/src/kosmickrisp/vulkan/kk_queue.c b/src/kosmickrisp/vulkan/kk_queue.c
+index eb694eb6c39..d7ea11f459f 100644
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -275,6 +275,46 @@ unlock:
+    return result;
+ }
+ 
++static void
++kk_queue_bind_sparse_buffer(struct kk_queue *queue,
++                            const VkSparseBufferMemoryBindInfo *info)
++{
++   VK_FROM_HANDLE(kk_buffer, buffer, info->buffer);
++   struct mtl_sparse_buffer_mapping mappings[64];
++   mtl_heap *heap = NULL;
++   uint32_t count = 0u;
++
++   /* The binds take effect in their order, so only neighbours of the same heap
++    * go together. */
++   for (uint32_t i = 0u; i < info->bindCount; i++) {
++      const VkSparseMemoryBind *bind = &info->pBinds[i];
++      VK_FROM_HANDLE(kk_device_memory, mem, bind->memory);
++      mtl_heap *bind_heap = mem ? mem->bo->mtl_handle : NULL;
++
++      /* Imported host memory has no heap. No memory type we report for it is
++       * one that sparse buffers accept without external handle types. */
++      assert(!mem || bind_heap);
++
++      if (count == ARRAY_SIZE(mappings) || (count > 0u && bind_heap != heap)) {
++         mtl_command_queue_update_buffer_mappings(
++            queue->mtl_handle, buffer->metal.handle, heap, mappings, count);
++         count = 0u;
++      }
++      heap = bind_heap;
++      /* Only a bind that reaches the end of the buffer may have a size that is
++       * not a multiple of the page size. */
++      mappings[count++] = (struct mtl_sparse_buffer_mapping){
++         .buffer_page = bind->resourceOffset / KK_SPARSE_PAGE_SIZE,
++         .page_count = DIV_ROUND_UP(bind->size, KK_SPARSE_PAGE_SIZE),
++         .heap_page = mem ? bind->memoryOffset / KK_SPARSE_PAGE_SIZE : 0u,
++      };
++   }
++
++   if (count > 0u)
++      mtl_command_queue_update_buffer_mappings(
++         queue->mtl_handle, buffer->metal.handle, heap, mappings, count);
++}
++
+ static VkResult
+ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+ {
+@@ -297,6 +337,9 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+     * Otherwise, users are playing with fire. */
+    kk_device_make_resources_resident(dev);
+ 
++   for (uint32_t i = 0u; i < submit->buffer_bind_count; i++)
++      kk_queue_bind_sparse_buffer(queue, &submit->buffer_binds[i]);
++
+    struct kk_cmd_buffer *pending[KK_MAX_COMMIT_CMD_BUFFERS];
+    uint32_t pending_count = 0u;
+ 

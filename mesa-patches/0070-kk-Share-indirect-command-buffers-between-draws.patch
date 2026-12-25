@@ -1,0 +1,626 @@
+From 7b23ea06f9981c232b04c0338578aafeaf60b371 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 03:29:47 +0300
+Subject: [PATCH 070/108] kk: Share indirect command buffers between draws
+
+Every draw with an indirect count allocated its own indirect command
+buffer, rounded up to a power of two, from lists kept per command pool.
+Metal's indirect command buffers take about 750 bytes per command, so
+many small draws and many pools add up to far more memory than the
+commands need.
+
+Allocate indirect command buffers of one fixed size and let draws take
+ranges of commands from them. A draw that does not fit in what is left
+continues in the next one: the generator runs once per indirect command
+buffer and only writes the commands of its range.
+
+Keep the free ones on the device so that all command pools share them,
+and release those that stayed unused for a while. They are also released
+when the application trims a pool or resets it with
+VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/vulkan/kk_cmd_buffer.c | 46 ++++++++------
+ src/kosmickrisp/vulkan/kk_cmd_buffer.h | 15 ++---
+ src/kosmickrisp/vulkan/kk_cmd_draw.c   | 65 +++++++++++++-------
+ src/kosmickrisp/vulkan/kk_cmd_pool.c   | 48 +--------------
+ src/kosmickrisp/vulkan/kk_cmd_pool.h   | 10 ---
+ src/kosmickrisp/vulkan/kk_device.c     | 84 ++++++++++++++++++++++++++
+ src/kosmickrisp/vulkan/kk_device.h     | 38 +++++++++++-
+ src/kosmickrisp/vulkan/kk_device_lib.c | 22 ++++---
+ 8 files changed, 212 insertions(+), 116 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index 2f8f48a24e9..5c68dee1b6d 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -60,9 +60,8 @@ kk_cmd_release_resources(struct kk_device *dev, struct kk_cmd_buffer *cmd)
+    }
+    util_dynarray_clear(&cmd->large_bos);
+ 
+-   util_dynarray_foreach(&cmd->icbs, struct kk_cmd_icb, icb)
+-      kk_cmd_pool_return_icb(pool, icb->cls, icb->icb);
+-   util_dynarray_clear(&cmd->icbs);
++   kk_device_return_icbs(dev, &cmd->icbs);
++   cmd->num_icb_commands = 0u;
+ 
+    util_dynarray_clear(&cmd->post_render_writes);
+    util_dynarray_clear(&cmd->ts_resolves);
+@@ -369,24 +368,33 @@ kk_cmd_flush_pending_barriers(struct kk_cmd_buffer *cmd,
+    cmd->barrier.pending.after = 0u;
+ }
+ 
+-/* Returns an indirect command buffer of at least max_count commands from the
+- * command pool, or NULL if max_count is too large.  It goes back to the pool
+- * when the command buffer is reset or destroyed. */
+-mtl_indirect_command_buffer *
+-kk_cmd_get_icb(struct kk_cmd_buffer *cmd, uint32_t max_count)
++/* Allocates consecutive commands in the ICBs of the command buffer: command i
++ * is command i % KK_ICB_NUM_COMMANDS of ICB i / KK_ICB_NUM_COMMANDS. They are
++ * free again when the command buffer is reset or destroyed. Returns false if
++ * Metal can't create an ICB. */
++bool
++kk_cmd_alloc_icb_commands(struct kk_cmd_buffer *cmd, uint32_t count,
++                          uint32_t *first_out)
+ {
+-   uint32_t log2 = MAX2(util_logbase2_ceil(max_count), KK_ICB_MIN_LOG2);
+-   uint32_t cls = log2 - KK_ICB_MIN_LOG2;
+-   if (cls >= KK_ICB_CLASSES)
+-      return NULL;
+-
+-   mtl_indirect_command_buffer *icb =
+-      kk_cmd_pool_get_icb(kk_cmd_buffer_pool(cmd), cls);
+-   if (icb) {
+-      struct kk_cmd_icb entry = {.icb = icb, .cls = cls};
+-      util_dynarray_append(&cmd->icbs, entry);
++   struct kk_device *dev = kk_cmd_buffer_device(cmd);
++   const uint32_t first = cmd->num_icb_commands;
++
++   if (unlikely(count > UINT32_MAX - KK_ICB_NUM_COMMANDS - first))
++      return false;
++
++   const uint32_t num_icbs = DIV_ROUND_UP(first + count, KK_ICB_NUM_COMMANDS);
++   while (util_dynarray_num_elements(&cmd->icbs,
++                                     mtl_indirect_command_buffer *) <
++          num_icbs) {
++      mtl_indirect_command_buffer *icb = kk_device_get_icb(dev);
++      if (unlikely(!icb))
++         return false;
++      util_dynarray_append(&cmd->icbs, icb);
+    }
+-   return icb;
++
++   cmd->num_icb_commands = first + count;
++   *first_out = first;
++   return true;
+ }
+ 
+ void
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+index b419c0beaec..e3a49b60940 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -311,11 +311,6 @@ struct kk_ts_resolve {
+    uint64_t dst_addr;
+ };
+ 
+-struct kk_cmd_icb {
+-   mtl_indirect_command_buffer *icb;
+-   uint32_t cls;
+-};
+-
+ struct kk_ts_stage_entry {
+    mtl_counter_heap *heap;
+    enum mtl_render_stages stage;
+@@ -336,9 +331,11 @@ struct kk_cmd_buffer {
+       mtl_compute_encoder *compute;
+    } metal;
+ 
+-   /* Indirect command buffers taken from the command pool (struct
+-    * kk_cmd_icb) */
++   /* Indirect command buffers taken from the device
++    * (mtl_indirect_command_buffer *), and how many of their commands draws
++    * use */
+    struct util_dynarray icbs;
++   uint32_t num_icb_commands;
+    /* Pending timestamp resolves (struct kk_ts_resolve). */
+    struct util_dynarray ts_resolves;
+    /* Timestamps already sampled by the current render encoder. (struct
+@@ -446,8 +443,8 @@ mtl_render_encoder *cs_get_render(struct kk_cmd_buffer *cmd);
+ mtl_compute_encoder *cs_get_compute(struct kk_cmd_buffer *cmd);
+ void kk_cmd_flush_ts_resolves(struct kk_cmd_buffer *cmd);
+ void cs_end(struct kk_cmd_buffer *cmd);
+-mtl_indirect_command_buffer *kk_cmd_get_icb(struct kk_cmd_buffer *cmd,
+-                                            uint32_t max_count);
++bool kk_cmd_alloc_icb_commands(struct kk_cmd_buffer *cmd, uint32_t count,
++                               uint32_t *first_out);
+ void kk_cmd_bind_root_to_argument_table(struct kk_cmd_buffer *cmd,
+                                         uint64_t addr);
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index dae95ef1e89..738aa443ca5 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -2737,9 +2737,9 @@ kk_draw_can_use_icb(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+ /* Indirect-count draw without CPU work per draw and without ending the
+  * render encoder.  A rasterizer-disabled vertex shader (dev->icb.gen_vs)
+  * runs in the render encoder, encodes the first min(count, draw_count) draws
+- * into an ICB and writes its execution range, then a barrier orders it
+- * before executeCommandsInBuffer.  Returns false if the draw has to take the
+- * existing path.
++ * into one or more ICBs and writes an execution range for each, then a barrier
++ * orders it before executeCommandsInBuffer.  Returns false if the draw has to
++ * take the existing path.
+  *
+  * A shader write that feeds the count or indirect buffer inside the same
+  * render pass is only legal from a pre-rasterization stage in a VkRenderPass
+@@ -2765,9 +2765,22 @@ kk_draw_icb(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+    if (gfx->need_to_start_render_pass)
+       kk_flush_gfx_state(cmd);
+ 
+-   /* kk_pool_alloc and kk_pool_upload set the command buffer error */
+-   struct kk_ptr range = kk_pool_alloc(cmd, 2 * sizeof(uint32_t), 8u);
+-   if (unlikely(!range.gpu))
++   uint32_t first_command;
++   if (unlikely(
++          !kk_cmd_alloc_icb_commands(cmd, data->draw_count, &first_command)))
++      return false;
++
++   /* One range and one run of the generator for each ICB the draw uses.
++    * kk_pool_alloc and kk_pool_upload set the command buffer error. */
++   const uint32_t first_icb = first_command / KK_ICB_NUM_COMMANDS;
++   const uint32_t num_icbs =
++      (first_command + data->draw_count - 1u) / KK_ICB_NUM_COMMANDS -
++      first_icb + 1u;
++   const uint32_t range_size_B = 2u * sizeof(uint32_t);
++   struct kk_ptr ranges = kk_pool_alloc(cmd, num_icbs * range_size_B, 8u);
++   struct kk_ptr args_ptr =
++      kk_pool_alloc(cmd, num_icbs * sizeof(struct kk_icb_gen_args), 8u);
++   if (unlikely(!ranges.gpu || !args_ptr.gpu))
+       return false;
+ 
+    /* The generator writes draw_id per draw.  The other fields are only used
+@@ -2785,18 +2798,10 @@ kk_draw_icb(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+    if (unlikely(!tmpl.gpu || (data->upload_mask && !per_draw.gpu)))
+       return false;
+ 
+-   /* Last, so that no failure above leaves an unused ICB with the command
+-    * buffer */
+-   mtl_indirect_command_buffer *icb = kk_cmd_get_icb(cmd, data->draw_count);
+-   if (unlikely(!icb))
+-      return false;
+-
+    struct kk_addr_range index = data->index_buffer;
+    struct kk_icb_gen_args args = {
+-      .icb_id = mtl_icb_resource_id(icb),
+       .count_addr = data->predicate_addr[0],
+       .indirect_addr = data->indirect_command.addr,
+-      .range_addr = range.gpu,
+       .index_addr = data->indexed ? index.addr : 0u,
+       .root_addr = cmd->state.root_addr,
+       .sampler_addr = dev->samplers.table.bo->gpu,
+@@ -2813,10 +2818,6 @@ kk_draw_icb(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+                        data->predicate_op[1] == KK_PREDICATE_EQ_ZERO,
+    };
+ 
+-   struct kk_ptr args_gpu = kk_pool_upload(cmd, &args, sizeof(args), 8u);
+-   if (unlikely(!args_gpu.gpu))
+-      return false;
+-
+    mtl_render_encoder *enc = cs_get_render(cmd);
+    uint32_t view_mask = gfx->render.view_mask;
+    bool multiview = util_bitcount(view_mask) > 1u;
+@@ -2825,10 +2826,28 @@ kk_draw_icb(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+       mtl_set_vertex_amplification_count(enc, &zero_layer, 1u);
+    }
+ 
+-   mtl_set_address(cmd->argument_table, args_gpu.gpu, 0u);
++   mtl_indirect_command_buffer **icbs = util_dynarray_element(
++      &cmd->icbs, mtl_indirect_command_buffer *, first_icb);
++   struct kk_icb_gen_args *all_args = args_ptr.cpu;
++
+    mtl_render_set_pipeline_state(enc, dev->icb.gen_vs);
+-   mtl_draw_primitives(enc, MTL_PRIMITIVE_TYPE_POINT, 0u, data->draw_count,
+-                       1u, 0u);
++   args.first_command = first_command % KK_ICB_NUM_COMMANDS;
++   for (uint32_t i = 0u; i < num_icbs; i++) {
++      args.icb_id = mtl_icb_resource_id(icbs[i]);
++      args.range_addr = ranges.gpu + i * range_size_B;
++      args.num_draws = MIN2(data->draw_count - args.first_draw,
++                            KK_ICB_NUM_COMMANDS - args.first_command);
++      all_args[i] = args;
++
++      mtl_set_address(cmd->argument_table,
++                      args_ptr.gpu + i * sizeof(struct kk_icb_gen_args), 0u);
++      mtl_draw_primitives(enc, MTL_PRIMITIVE_TYPE_POINT, args.first_draw,
++                          args.num_draws, 1u, 0u);
++
++      args.first_draw += args.num_draws;
++      args.first_command = 0u;
++   }
++   assert(args.first_draw == data->draw_count);
+ 
+    /* Metal documents no stage for the ICB and execution range reads of
+     * executeCommandsInBuffer.  Vertex to vertex with device visibility was
+@@ -2849,7 +2868,9 @@ kk_draw_icb(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+    mtl_render_set_pipeline_state(enc, vs->pipeline.gfx.render);
+    mtl_set_address(cmd->argument_table, cmd->state.root_addr, 0u);
+ 
+-   mtl_render_execute_icb_indirect(enc, icb, range.gpu);
++   for (uint32_t i = 0u; i < num_icbs; i++)
++      mtl_render_execute_icb_indirect(enc, icbs[i],
++                                      ranges.gpu + i * range_size_B);
+ 
+    if (cmd->state.shaders[MESA_SHADER_FRAGMENT])
+       kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_FRAGMENT);
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_pool.c b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+index 4b1c3d09958..2014798be30 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_pool.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+@@ -187,31 +187,6 @@ kk_cmd_pool_return_cmd_buf(struct kk_cmd_pool *pool,
+    util_dynarray_append(&pool->metal.free_cmd_bufs, cmd_buf);
+ }
+ 
+-/* Returns a free ICB of class cls, or a new one */
+-mtl_indirect_command_buffer *
+-kk_cmd_pool_get_icb(struct kk_cmd_pool *pool, uint32_t cls)
+-{
+-   struct util_dynarray *free_icbs = &pool->metal.free_icbs[cls];
+-   if (util_dynarray_num_elements(free_icbs, mtl_indirect_command_buffer *) >
+-       0u)
+-      return util_dynarray_pop(free_icbs, mtl_indirect_command_buffer *);
+-
+-   struct kk_device *dev = kk_cmd_pool_device(pool);
+-   mtl_indirect_command_buffer *icb =
+-      mtl_new_icb(dev->mtl_handle, 1u << (cls + KK_ICB_MIN_LOG2));
+-   /* Resident until the pool releases it */
+-   if (icb)
+-      kk_device_add_allocation_to_residency_set(dev, icb);
+-   return icb;
+-}
+-
+-void
+-kk_cmd_pool_return_icb(struct kk_cmd_pool *pool, uint32_t cls,
+-                       mtl_indirect_command_buffer *icb)
+-{
+-   util_dynarray_append(&pool->metal.free_icbs[cls], icb);
+-}
+-
+ VKAPI_ATTR VkResult VKAPI_CALL
+ kk_CreateCommandPool(VkDevice _device,
+                      const VkCommandPoolCreateInfo *pCreateInfo,
+@@ -235,8 +210,6 @@ kk_CreateCommandPool(VkDevice _device,
+ 
+    pool->metal.free_allocators = UTIL_DYNARRAY_INIT;
+    pool->metal.free_cmd_bufs = UTIL_DYNARRAY_INIT;
+-   for (uint32_t i = 0; i < KK_ICB_CLASSES; i++)
+-      pool->metal.free_icbs[i] = UTIL_DYNARRAY_INIT;
+ 
+    list_inithead(&pool->free_bos);
+ 
+@@ -245,25 +218,9 @@ kk_CreateCommandPool(VkDevice _device,
+    return VK_SUCCESS;
+ }
+ 
+-static void
+-kk_cmd_pool_release_icbs(struct kk_cmd_pool *pool)
+-{
+-   struct kk_device *dev = kk_cmd_pool_device(pool);
+-
+-   for (uint32_t i = 0; i < KK_ICB_CLASSES; i++) {
+-      util_dynarray_foreach(&pool->metal.free_icbs[i],
+-                            mtl_indirect_command_buffer *, icb) {
+-         kk_device_remove_allocation_from_residency_set(dev, *icb);
+-         mtl_release(*icb);
+-      }
+-      util_dynarray_clear(&pool->metal.free_icbs[i]);
+-   }
+-}
+-
+ static void
+ kk_cmd_pool_release_mtl_objects(struct kk_cmd_pool *pool)
+ {
+-   kk_cmd_pool_release_icbs(pool);
+    util_dynarray_foreach(&pool->metal.free_allocators,
+                          struct kk_cmd_allocator *, allocator) {
+       /* All command buffers of the pool have been reset or freed. */
+@@ -295,8 +252,6 @@ kk_DestroyCommandPool(VkDevice _device, VkCommandPool commandPool,
+    kk_cmd_pool_release_mtl_objects(pool);
+    util_dynarray_fini(&pool->metal.free_allocators);
+    util_dynarray_fini(&pool->metal.free_cmd_bufs);
+-   for (uint32_t i = 0; i < KK_ICB_CLASSES; i++)
+-      util_dynarray_fini(&pool->metal.free_icbs[i]);
+    vk_free2(&device->vk.alloc, pAllocator, pool);
+ }
+ 
+@@ -312,6 +267,7 @@ kk_ResetCommandPool(VkDevice _device, VkCommandPool commandPool,
+ 
+    if (flags & VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT) {
+       kk_cmd_pool_release_mtl_objects(pool);
++      kk_device_release_free_icbs(kk_cmd_pool_device(pool));
+    }
+ 
+    return VK_SUCCESS;
+@@ -325,7 +281,7 @@ kk_TrimCommandPool(VkDevice device, VkCommandPool commandPool,
+ 
+    vk_command_pool_trim(&pool->vk, flags);
+    kk_cmd_pool_destroy_bos(pool);
+-   kk_cmd_pool_release_icbs(pool);
++   kk_device_release_free_icbs(kk_cmd_pool_device(pool));
+ }
+ 
+ void
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_pool.h b/src/kosmickrisp/vulkan/kk_cmd_pool.h
+index 823d11b57ac..f05b92dfac0 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_pool.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_pool.h
+@@ -17,10 +17,6 @@
+ #define KK_CMD_BO_SIZE     (1024 * 128)
+ #define KK_CMD_POOL_BO_MAX 32
+ 
+-/* Indirect command buffer (ICB) classes: class c holds 64 << c commands */
+-#define KK_ICB_CLASSES  15u
+-#define KK_ICB_MIN_LOG2 6u
+-
+ /* Recyclable command buffer BO, used for both push buffers and upload */
+ struct kk_cmd_bo {
+    struct kk_bo *bo;
+@@ -79,8 +75,6 @@ struct kk_cmd_pool {
+       /** struct kk_cmd_allocator *, those no command buffer is recording with */
+       struct util_dynarray free_allocators;
+       struct util_dynarray free_cmd_bufs;
+-      /* Free ICBs (mtl_indirect_command_buffer *) by class */
+-      struct util_dynarray free_icbs[KK_ICB_CLASSES];
+    } metal;
+ };
+ 
+@@ -114,10 +108,6 @@ kk_cmd_allocator_unuse(struct kk_cmd_allocator *allocator)
+ mtl_command_buffer *kk_cmd_pool_get_cmd_buf(struct kk_cmd_pool *pool);
+ void kk_cmd_pool_return_cmd_buf(struct kk_cmd_pool *pool,
+                                 mtl_command_buffer *cmd_buf);
+-mtl_indirect_command_buffer *kk_cmd_pool_get_icb(struct kk_cmd_pool *pool,
+-                                                 uint32_t cls);
+-void kk_cmd_pool_return_icb(struct kk_cmd_pool *pool, uint32_t cls,
+-                            mtl_indirect_command_buffer *icb);
+ 
+ void kk_cmd_pool_set_label(struct kk_cmd_pool *pool, const char *label);
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index 98e1f326eb0..c45db5bec75 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -484,6 +484,81 @@ kk_device_init_residency_sets(struct kk_device *dev)
+    return ok;
+ }
+ 
++mtl_indirect_command_buffer *
++kk_device_get_icb(struct kk_device *dev)
++{
++   mtl_indirect_command_buffer *icb = NULL;
++
++   simple_mtx_lock(&dev->icb.lock);
++   uint32_t num_free =
++      util_dynarray_num_elements(&dev->icb.free, mtl_indirect_command_buffer *);
++   if (num_free > 0u) {
++      icb = util_dynarray_pop(&dev->icb.free, mtl_indirect_command_buffer *);
++      dev->icb.num_unused = MIN2(dev->icb.num_unused, num_free - 1u);
++   }
++   simple_mtx_unlock(&dev->icb.lock);
++
++   if (icb == NULL) {
++      icb = mtl_new_icb(dev->mtl_handle, KK_ICB_NUM_COMMANDS);
++      /* Resident until it is released */
++      if (icb)
++         kk_device_add_allocation_to_residency_set(dev, icb);
++   }
++   return icb;
++}
++
++/* Releases the first num_icbs free ICBs. The lock must be held. */
++static void
++release_free_icbs_locked(struct kk_device *dev, uint32_t num_icbs)
++{
++   struct util_dynarray *free = &dev->icb.free;
++   uint32_t num_free =
++      util_dynarray_num_elements(free, mtl_indirect_command_buffer *);
++   mtl_indirect_command_buffer **icbs = util_dynarray_begin(free);
++
++   assert(num_icbs <= num_free);
++   for (uint32_t i = 0u; i < num_icbs; i++) {
++      kk_device_remove_allocation_from_residency_set(dev, icbs[i]);
++      mtl_release(icbs[i]);
++   }
++
++   if (num_icbs > 0u) {
++      memmove(icbs, icbs + num_icbs, (num_free - num_icbs) * sizeof(*icbs));
++      free->size -= num_icbs * sizeof(*icbs);
++   }
++
++   dev->icb.num_unused = num_free - num_icbs;
++   dev->icb.num_returns = 0u;
++}
++
++void
++kk_device_return_icbs(struct kk_device *dev, struct util_dynarray *icbs)
++{
++   if (icbs->size == 0u)
++      return;
++
++   simple_mtx_lock(&dev->icb.lock);
++   util_dynarray_append_dynarray(&dev->icb.free, icbs);
++
++   /* ICBs are taken from the end of the list, so the ones at the start are
++    * those that were not needed. */
++   if (++dev->icb.num_returns >= KK_ICB_RELEASE_INTERVAL)
++      release_free_icbs_locked(dev, dev->icb.num_unused);
++   simple_mtx_unlock(&dev->icb.lock);
++
++   util_dynarray_clear(icbs);
++}
++
++void
++kk_device_release_free_icbs(struct kk_device *dev)
++{
++   simple_mtx_lock(&dev->icb.lock);
++   release_free_icbs_locked(dev, util_dynarray_num_elements(
++                                    &dev->icb.free,
++                                    mtl_indirect_command_buffer *));
++   simple_mtx_unlock(&dev->icb.lock);
++}
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+                 const VkDeviceCreateInfo *pCreateInfo,
+@@ -535,6 +610,9 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+    if (!kk_device_init_residency_sets(dev))
+       goto fail_compiler;
+ 
++   simple_mtx_init(&dev->icb.lock, mtx_plain);
++   dev->icb.free = UTIL_DYNARRAY_INIT;
++
+    simple_mtx_init(&dev->deferred_retired_buffers_lock, mtx_plain);
+    dev->deferred_retired_buffers = UTIL_DYNARRAY_INIT;
+ 
+@@ -616,6 +694,9 @@ fail_ray_tracing:
+    kk_device_release_retired_buffers(dev, &dev->deferred_retired_buffers);
+    util_dynarray_fini(&dev->deferred_retired_buffers);
+    simple_mtx_destroy(&dev->deferred_retired_buffers_lock);
++   kk_device_release_free_icbs(dev);
++   util_dynarray_fini(&dev->icb.free);
++   simple_mtx_destroy(&dev->icb.lock);
+    kk_device_finish_residency_sets(dev);
+ fail_compiler:
+    kk_release_compiler(dev);
+@@ -663,6 +744,9 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+    kk_device_release_retired_buffers(dev, &dev->deferred_retired_buffers);
+    util_dynarray_fini(&dev->deferred_retired_buffers);
+    simple_mtx_destroy(&dev->deferred_retired_buffers_lock);
++   kk_device_release_free_icbs(dev);
++   util_dynarray_fini(&dev->icb.free);
++   simple_mtx_destroy(&dev->icb.lock);
+ 
+    util_dynarray_fini(&dev->blas_registry);
+    simple_mtx_destroy(&dev->blas_registry_lock);
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+index d556639e491..c569942532e 100644
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -169,6 +169,18 @@ struct kk_device {
+    struct {
+       bool enabled;
+       mtl_render_pipeline_state *gen_vs;
++
++      /** Protects the members below */
++      simple_mtx_t lock;
++
++      /** mtl_indirect_command_buffer *, those no command buffer holds */
++      struct util_dynarray free;
++
++      /** Length of the start of the list that was not used lately */
++      uint32_t num_unused;
++
++      /** Command buffers that returned ICBs since the last release */
++      uint32_t num_returns;
+    } icb;
+ 
+    /* Kinds of render passes that had a draw with an indirect count which can't
+@@ -214,7 +226,17 @@ struct kk_device {
+    simple_mtx_t deferred_retired_buffers_lock;
+ };
+ 
+-/* Arguments of the ICB generator.  The layout must match
++/* All ICBs have the same size, so any command buffer can reuse any of them.
++ * Draws share them, and larger draws use several. A command takes about 750
++ * bytes and 0.3 us to create on Apple M5 Pro, so this is 3 MB and 1.3 ms. */
++#define KK_ICB_NUM_COMMANDS 4096u
++
++/* Creating ICBs is slow, so free ones are kept. Those that stayed free while
++ * this many command buffers returned theirs are released. */
++#define KK_ICB_RELEASE_INTERVAL 1024u
++
++/* Arguments of the ICB generator, which fills the commands of one ICB for
++ * num_draws draws starting at first_draw.  The layout must match
+  * kk_icb_gen_args_msl in kk_device_lib.c, which nothing checks. */
+ struct kk_icb_gen_args {
+    uint64_t icb_id;          /* MTLResourceID of the ICB */
+@@ -234,9 +256,13 @@ struct kk_icb_gen_args {
+    uint32_t prim_type;        /* MTLPrimitiveType */
+    uint32_t per_draw_size_el; /* per-draw data size in uint32s, or 0 */
+    uint32_t cond_inverted;
++   uint32_t first_draw;
++   uint32_t num_draws;
++   uint32_t first_command; /* ICB command of first_draw */
++   uint32_t pad;
+ };
+ 
+-static_assert(sizeof(struct kk_icb_gen_args) == 112,
++static_assert(sizeof(struct kk_icb_gen_args) == 128,
+               "kk_icb_gen_args must match kk_icb_gen_args_msl");
+ static_assert(offsetof(struct kk_icb_gen_args, max_draws) == 88,
+               "kk_icb_gen_args must match kk_icb_gen_args_msl");
+@@ -257,6 +283,14 @@ kk_device_physical(const struct kk_device *dev)
+    return (struct kk_physical_device *)dev->vk.physical;
+ }
+ 
++/* Returns a free ICB or a new one, or NULL if Metal can't create it */
++mtl_indirect_command_buffer *kk_device_get_icb(struct kk_device *dev);
++
++/* Takes back all ICBs in the array, and clears it */
++void kk_device_return_icbs(struct kk_device *dev, struct util_dynarray *icbs);
++
++void kk_device_release_free_icbs(struct kk_device *dev);
++
+ VkResult kk_device_init_meta(struct kk_device *dev);
+ void kk_device_finish_meta(struct kk_device *dev);
+ VkResult kk_device_init_lib(struct kk_device *dev);
+diff --git a/src/kosmickrisp/vulkan/kk_device_lib.c b/src/kosmickrisp/vulkan/kk_device_lib.c
+index 47b71740e1c..e2224b145d0 100644
+--- a/src/kosmickrisp/vulkan/kk_device_lib.c
++++ b/src/kosmickrisp/vulkan/kk_device_lib.c
+@@ -65,11 +65,12 @@ fail:
+ 
+ /* Fills an indirect command buffer from indirect draw commands inside the
+  * render pass.  It runs as a rasterizer-disabled vertex shader with one
+- * vertex per draw slot.  Vertex 0 writes the execution range: the draw count,
+- * clamped to max_draws, or 0 if conditional rendering discards the draws.
+- * Every vertex below the draw count encodes its draw, or resets its command
+- * if the draw is empty.  kk_icb_gen_args_msl must match struct
+- * kk_icb_gen_args in kk_device.h, which nothing checks.
++ * vertex per draw, from first_draw on.  The first one writes the execution
++ * range, which is empty if all of these draws are past the draw count or
++ * conditional rendering discards them.  Every vertex below the draw count
++ * encodes its draw, or resets its command if the draw is empty.
++ * kk_icb_gen_args_msl must match struct kk_icb_gen_args in kk_device.h, which
++ * nothing checks.
+  */
+ static const char kk_icb_gen_msl[] =
+    "#include <metal_stdlib>\n"
+@@ -92,6 +93,10 @@ static const char kk_icb_gen_msl[] =
+    "   uint prim_type;\n"
+    "   uint per_draw_size_el;\n"
+    "   uint cond_inverted;\n"
++   "   uint first_draw;\n"
++   "   uint num_draws;\n"
++   "   uint first_command;\n"
++   "   uint pad;\n"
+    "};\n"
+    "static inline uint eval_draw_count(device const kk_icb_gen_args_msl &a)\n"
+    "{\n"
+@@ -106,12 +111,13 @@ static const char kk_icb_gen_msl[] =
+    "                          device const kk_icb_gen_args_msl &a [[buffer(0)]])\n"
+    "{\n"
+    "   uint actual_count = eval_draw_count(a);\n"
+-   "   if (i == 0u) {\n"
+-   "      *a.range_out = uint2(0u, actual_count);\n"
++   "   if (i == a.first_draw) {\n"
++   "      uint left = actual_count - min(actual_count, a.first_draw);\n"
++   "      *a.range_out = uint2(a.first_command, min(left, a.num_draws));\n"
+    "   }\n"
+    "   if (i >= actual_count)\n"
+    "      return;\n"
+-   "   render_command cmd(a.icb, i);\n"
++   "   render_command cmd(a.icb, a.first_command + i - a.first_draw);\n"
+    "   device const uint *d = a.indirect_data + (uint64_t)i * a.in_stride_el;\n"
+    "   uint count        = d[0];\n"
+    "   uint instance_cnt = d[1];\n"

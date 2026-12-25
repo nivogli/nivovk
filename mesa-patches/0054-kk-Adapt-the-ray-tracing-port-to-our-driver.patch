@@ -1,0 +1,381 @@
+From ce2be1497bb01a645530d1671346d4e2a7d951f8 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 03:29:45 +0300
+Subject: [PATCH 054/108] kk: Adapt the ray tracing port to our driver
+
+Barriers take a visibility option, pipelines a call stack depth, and trace
+dispatches keep the root table and the barrier chain up to date like the
+other dispatches. Follow the separate NIR modes for incoming and outgoing
+call data. Provide every entry point of the acceleration structure
+extension, since vkGetDeviceProcAddr() must return one even if its feature
+is off, and Enshrouded does not start without them.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/compiler/msl_private.h        |  6 ++
+ src/kosmickrisp/compiler/nir_to_msl.c         | 72 +++++++++++++++----
+ src/kosmickrisp/compiler/nir_to_msl.h         |  5 +-
+ src/kosmickrisp/compiler/nir_to_msl_rt.c      | 10 ++-
+ .../vulkan/kk_acceleration_structure.c        | 47 +++++++++++-
+ .../vulkan/kk_cmd_acceleration_structure.c    |  4 ++
+ src/kosmickrisp/vulkan/kk_cmd_dispatch.c      |  2 +-
+ src/kosmickrisp/vulkan/kk_device_lib.c        |  5 ++
+ src/kosmickrisp/vulkan/kk_shader.c            |  4 +-
+ 9 files changed, 137 insertions(+), 18 deletions(-)
+
+diff --git a/src/kosmickrisp/compiler/msl_private.h b/src/kosmickrisp/compiler/msl_private.h
+index cabe7ee2387..3ded581da65 100644
+--- a/src/kosmickrisp/compiler/msl_private.h
++++ b/src/kosmickrisp/compiler/msl_private.h
+@@ -79,6 +79,10 @@ struct nir_to_msl_ctx {
+    unsigned short indentlevel;
+    struct io_slot_info inputs_info[NUM_TOTAL_VARYING_SLOTS];
+    struct io_slot_info outputs_info[NUM_TOTAL_VARYING_SLOTS];
++   bool uses_ray_tracing; /* RT stage or ray queries */
++   /* All stages of a fused ray tracing kernel, NULL for other shaders */
++   struct nir_shader **rt_shaders;
++   uint32_t rt_shader_count;
+    struct hash_table *ray_query_vars; // Maps nir_variable* -> unique ID
+    unsigned ray_query_counter;
+    struct kk_rt_scratch_layout scratch_layout; // For ray tracing payload offsets
+@@ -149,6 +153,8 @@ void msl_src_as_const(struct nir_to_msl_ctx *ctx, nir_src *src);
+ 
+ void msl_emit_io_blocks(struct nir_to_msl_ctx *ctx, nir_shader *shader);
+ 
++void msl_emit_constant_data(struct nir_to_msl_ctx *ctx, nir_shader *shader);
++
+ void msl_emit_output_var(struct nir_to_msl_ctx *ctx, nir_shader *shader);
+ 
+ void msl_gather_io_info(struct nir_to_msl_ctx *ctx,
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.c b/src/kosmickrisp/compiler/nir_to_msl.c
+index 885b612ae48..7cb0a08c6a7 100644
+--- a/src/kosmickrisp/compiler/nir_to_msl.c
++++ b/src/kosmickrisp/compiler/nir_to_msl.c
+@@ -1129,6 +1129,20 @@ memory_modes_to_msl(struct nir_to_msl_ctx *ctx, nir_variable_mode modes)
+       P(ctx, "mem_flags::mem_none");
+ }
+ 
++/* The stages of a fused ray tracing kernel share one source, so each of them
++ * needs its own name for its constant data. */
++static void
++constant_data_suffix(struct nir_to_msl_ctx *ctx, const nir_shader *shader)
++{
++   for (uint32_t i = 0; i < ctx->rt_shader_count; i++) {
++      if (ctx->rt_shaders[i] == shader) {
++         P(ctx, "_%u", i);
++         return;
++      }
++   }
++   assert(!ctx->rt_shaders && "unknown ray tracing stage");
++}
++
+ enum {
+    RQ_INITIALIZE_RAY_QUERY = 0,
+    RQ_INITIALIZE_ACCEL_STRUCT = 1,
+@@ -1896,8 +1910,10 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
+       P(ctx, ";\n");
+       break;
+    case nir_intrinsic_load_constant:
+-      P(ctx, "*(constant %s*)((constant uchar *)constant_data + %u + ",
+-        msl_type_for_def(ctx->types, &instr->def), nir_intrinsic_base(instr));
++      P(ctx, "*(constant %s*)((constant uchar *)constant_data",
++        msl_type_for_def(ctx->types, &instr->def));
++      constant_data_suffix(ctx, ctx->shader);
++      P(ctx, " + %u + ", nir_intrinsic_base(instr));
+       src_to_msl(ctx, &instr->src[0]);
+       P(ctx, ");\n");
+       break;
+@@ -2031,8 +2047,10 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
+        * visible to a subsequent texture read within the same thread without
+        * an explicit fence. Vulkan guarantees this within a single invocation,
+        * so we insert the fence here to bridge the gap. */
+-      P_IND(ctx, "atomic_thread_fence(mem_flags::mem_texture, "
+-                 "memory_order_seq_cst, thread_scope::thread_scope_device);\n");
++      if (ctx->uses_ray_tracing)
++         P_IND(ctx,
++               "atomic_thread_fence(mem_flags::mem_texture, "
++               "memory_order_seq_cst, thread_scope::thread_scope_device);\n");
+       break;
+    case nir_intrinsic_bindless_image_atomic:
+       src_to_msl(ctx, &instr->src[0]);
+@@ -3387,6 +3405,27 @@ msl_preprocess_nir(struct nir_shader *nir)
+    msl_nir_lower_subgroups(nir);
+ }
+ 
++bool
++msl_uses_ray_tracing(const struct nir_shader *nir)
++{
++   if (mesa_shader_stage_is_rt(nir->info.stage))
++      return true;
++
++   /* nir->info.ray_queries is only right after nir_shader_gather_info, so look
++    * at the variables themselves. */
++   nir_foreach_variable_in_shader(var, (nir_shader *)nir) {
++      if (var->data.ray_query)
++         return true;
++   }
++   nir_foreach_function_impl(impl, (nir_shader *)nir) {
++      nir_foreach_function_temp_variable(var, impl) {
++         if (var->data.ray_query)
++            return true;
++      }
++   }
++   return false;
++}
++
+ bool
+ msl_optimize_nir_ssa(struct nir_shader *nir, uint64_t disabled_workarounds,
+                      int32_t opaque_zero_root_offset)
+@@ -3397,8 +3436,7 @@ msl_optimize_nir_ssa(struct nir_shader *nir, uint64_t disabled_workarounds,
+     * objects and the payload/hit-attribute derefs both have to survive until
+     * the ray tracing lowering has consumed them. Every other stage keeps the
+     * full optimization coverage. */
+-   const bool preserve_rt_derefs =
+-      mesa_shader_stage_is_rt(nir->info.stage) || nir->info.ray_queries > 0;
++   const bool preserve_rt_derefs = msl_uses_ray_tracing(nir);
+ 
+    NIR_PASS(_, nir, nir_lower_int64);
+    do {
+@@ -3438,8 +3476,10 @@ msl_optimize_nir_ssa(struct nir_shader *nir, uint64_t disabled_workarounds,
+     * the store. */
+    NIR_PASS(_, nir, nir_opt_shrink_stores, false);
+    NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
+-   NIR_PASS(_, nir, nir_opt_constant_folding);
+-   NIR_PASS(_, nir, nir_opt_dce);
++   if (preserve_rt_derefs) {
++      NIR_PASS(_, nir, nir_opt_constant_folding);
++      NIR_PASS(_, nir, nir_opt_dce);
++   }
+    /* KK_WORKAROUND_21: after the loop so nir_opt_algebraic cannot fold the
+     * mask (or the opaque-zero ixor) back. CSE merges subtrees widened for several users and DCE drops
+     * the 32-bit instructions that are no longer used.
+@@ -3667,7 +3707,7 @@ predeclare_ssa_values(struct nir_to_msl_ctx *ctx, nir_function_impl *impl)
+ /* Emitted as uint words rather than individual bytes to keep the
+  * generated source small.
+  */
+-static void
++void
+ msl_emit_constant_data(struct nir_to_msl_ctx *ctx, nir_shader *shader)
+ {
+    if (!shader->constant_data_size)
+@@ -3676,7 +3716,9 @@ msl_emit_constant_data(struct nir_to_msl_ctx *ctx, nir_shader *shader)
+    const uint8_t *cdata = (const uint8_t *)shader->constant_data;
+    const uint32_t size = shader->constant_data_size;
+ 
+-   P(ctx, "constant uint constant_data[%u] = {", DIV_ROUND_UP(size, 4u));
++   P(ctx, "constant uint constant_data");
++   constant_data_suffix(ctx, shader);
++   P(ctx, "[%u] = {", DIV_ROUND_UP(size, 4u));
+    for (uint32_t i = 0u; i < size; i += 4u) {
+       uint32_t word = 0u;
+       for (uint32_t b = 0u; b < 4u && i + b < size; ++b)
+@@ -3698,6 +3740,7 @@ nir_to_msl(nir_shader *shader, struct nir_to_msl_options *options)
+       .shader = shader,
+       .text = _mesa_string_buffer_create(options->mem_ctx, 1024),
+       .disabled_workarounds = options->disabled_workarounds,
++      .uses_ray_tracing = msl_uses_ray_tracing(shader),
+       .ray_query_vars = _mesa_hash_table_create(
+          options->mem_ctx, _mesa_hash_pointer, _mesa_key_pointer_equal),
+    };
+@@ -3709,10 +3752,13 @@ nir_to_msl(nir_shader *shader, struct nir_to_msl_options *options)
+        shader->info.stage == MESA_SHADER_TESS_CTRL)
+       P(&ctx, "#include <metal_compute>\n");
+    P(&ctx, "#include <metal_stdlib>\n");
+-   P(&ctx, "#include <metal_raytracing>\n");
+-   P(&ctx, "#include <simd/simd.h>\n");
++   if (ctx.uses_ray_tracing) {
++      P(&ctx, "#include <metal_raytracing>\n");
++      P(&ctx, "#include <simd/simd.h>\n");
++   }
+    P(&ctx, "using namespace metal;\n");
+-   P(&ctx, "using namespace raytracing;\n");
++   if (ctx.uses_ray_tracing)
++      P(&ctx, "using namespace raytracing;\n");
+ 
+    msl_emit_constant_data(&ctx, shader);
+ 
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.h b/src/kosmickrisp/compiler/nir_to_msl.h
+index 66db18d1f16..5616c6256fc 100644
+--- a/src/kosmickrisp/compiler/nir_to_msl.h
++++ b/src/kosmickrisp/compiler/nir_to_msl.h
+@@ -161,6 +161,9 @@ static const nir_shader_compiler_options kk_nir_options = {
+    .io_options = nir_io_mediump_is_32bit | nir_io_non_interpolated_as_uint,
+ };
+ 
++/* Whether the shader is a ray tracing stage or holds a ray query. */
++bool msl_uses_ray_tracing(const struct nir_shader *nir);
++
+ /* Combines all NIR shaders of a ray tracing pipeline into a single MSL
+  * compute shader.
+  *
+@@ -180,7 +183,7 @@ char *rt_nir_to_msl(nir_shader **shaders, uint32_t shader_count,
+                     struct kk_rt_group *groups, uint32_t group_count,
+                     uint64_t rt_pipeline_flags,
+                     const struct shader_binding_table_info *sbt_options,
+-                    void *mem_ctx);
++                    uint64_t disabled_workarounds, void *mem_ctx);
+ 
+ /* Shared with nir_to_msl_rt.c */
+ 
+diff --git a/src/kosmickrisp/compiler/nir_to_msl_rt.c b/src/kosmickrisp/compiler/nir_to_msl_rt.c
+index 9e4348b3f80..fcc8ccaabc7 100644
+--- a/src/kosmickrisp/compiler/nir_to_msl_rt.c
++++ b/src/kosmickrisp/compiler/nir_to_msl_rt.c
+@@ -1987,7 +1987,7 @@ rt_nir_to_msl(nir_shader **shaders, uint32_t shader_count,
+               struct kk_rt_group *groups, uint32_t group_count,
+               uint64_t rt_pipeline_flags,
+               const struct shader_binding_table_info *sbt_options,
+-              void *mem_ctx)
++              uint64_t disabled_workarounds, void *mem_ctx)
+ {
+    /* Find the raygen shader (not necessarily at index 0 when using pipeline
+     * libraries) */
+@@ -2013,6 +2013,11 @@ rt_nir_to_msl(nir_shader **shaders, uint32_t shader_count,
+ 
+    struct nir_to_msl_ctx ctx = {
+       .shader = raygen_shader,
++      .uses_ray_tracing = true,
++      .rt_shaders = shaders,
++      .rt_shader_count = shader_count,
++      /* KK_WORKAROUND_19 is for fragment shaders after a GS */
++      .disabled_workarounds = disabled_workarounds | BITFIELD64_BIT(19),
+       .text = _mesa_string_buffer_create(mem_ctx, 1024),
+       .ray_query_vars = _mesa_hash_table_create(mem_ctx, _mesa_hash_pointer,
+                                                 _mesa_key_pointer_equal),
+@@ -2031,6 +2036,9 @@ rt_nir_to_msl(nir_shader **shaders, uint32_t shader_count,
+    P(&ctx, "using namespace metal;\n");
+    P(&ctx, "using namespace raytracing;\n");
+ 
++   for (uint32_t i = 0; i < shader_count; i++)
++      msl_emit_constant_data(&ctx, shaders[i]);
++
+    msl_emit_io_blocks(&ctx, raygen_shader);
+ 
+    emit_msl_helper_structures(&ctx);
+diff --git a/src/kosmickrisp/vulkan/kk_acceleration_structure.c b/src/kosmickrisp/vulkan/kk_acceleration_structure.c
+index 701b248bc0d..64679f21ebf 100644
+--- a/src/kosmickrisp/vulkan/kk_acceleration_structure.c
++++ b/src/kosmickrisp/vulkan/kk_acceleration_structure.c
+@@ -217,10 +217,55 @@ kk_BuildAccelerationStructuresKHR(
+    const VkAccelerationStructureBuildGeometryInfoKHR *pInfos,
+    const VkAccelerationStructureBuildRangeInfoKHR *const *ppBuildRangeInfos)
+ {
+-   UNREACHABLE("Unimplemented");
+    return VK_ERROR_FEATURE_NOT_PRESENT;
+ }
+ 
++/* We expose neither accelerationStructureHostCommands nor
++ * accelerationStructureIndirectBuild, so nothing may call the functions below.
++ * They still have to exist: vkGetDeviceProcAddr() must return a pointer for
++ * every command of an enabled extension, and applications check that. */
++VKAPI_ATTR VkResult VKAPI_CALL
++kk_CopyAccelerationStructureKHR(VkDevice device,
++                                VkDeferredOperationKHR deferredOperation,
++                                const VkCopyAccelerationStructureInfoKHR *pInfo)
++{
++   return VK_ERROR_FEATURE_NOT_PRESENT;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++kk_CopyAccelerationStructureToMemoryKHR(
++   VkDevice device, VkDeferredOperationKHR deferredOperation,
++   const VkCopyAccelerationStructureToMemoryInfoKHR *pInfo)
++{
++   return VK_ERROR_FEATURE_NOT_PRESENT;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++kk_CopyMemoryToAccelerationStructureKHR(
++   VkDevice device, VkDeferredOperationKHR deferredOperation,
++   const VkCopyMemoryToAccelerationStructureInfoKHR *pInfo)
++{
++   return VK_ERROR_FEATURE_NOT_PRESENT;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++kk_WriteAccelerationStructuresPropertiesKHR(
++   VkDevice device, uint32_t accelerationStructureCount,
++   const VkAccelerationStructureKHR *pAccelerationStructures,
++   VkQueryType queryType, size_t dataSize, void *pData, size_t stride)
++{
++   return VK_ERROR_FEATURE_NOT_PRESENT;
++}
++
++VKAPI_ATTR void VKAPI_CALL
++kk_CmdBuildAccelerationStructuresIndirectKHR(
++   VkCommandBuffer commandBuffer, uint32_t infoCount,
++   const VkAccelerationStructureBuildGeometryInfoKHR *pInfos,
++   const VkDeviceAddress *pIndirectDeviceAddresses,
++   const uint32_t *pIndirectStrides, const uint32_t *const *ppMaxPrimitiveCounts)
++{
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ kk_GetDeviceAccelerationStructureCompatibilityKHR(
+    VkDevice device, const VkAccelerationStructureVersionInfoKHR *pVersionInfo,
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_acceleration_structure.c b/src/kosmickrisp/vulkan/kk_cmd_acceleration_structure.c
+index 38ad2497e92..d696c866969 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_acceleration_structure.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_acceleration_structure.c
+@@ -198,6 +198,10 @@ kk_copy_vertex_data_aligned(struct kk_cmd_buffer *cmd, mtl_buffer *src_buffer,
+    mtl_blit_encoder *blit = kk_blit_encoder(cmd);
+    mtl_copy_from_buffer_to_buffer(blit, src_buffer, src_offset, aligned_bo->map,
+                                   0, size);
++   /* The build that reads the copy is recorded in the same encoder. */
++   mtl_barrier_after_encoder_stages(blit, MTL_STAGE_BLIT,
++                                    MTL_STAGE_ACCELERATION_STRUCTURE,
++                                    MTL_VISIBILITY_OPTION_DEVICE);
+ 
+    return aligned_bo;
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_dispatch.c b/src/kosmickrisp/vulkan/kk_cmd_dispatch.c
+index 329c3068458..02193e1d7ee 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_dispatch.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_dispatch.c
+@@ -102,7 +102,7 @@ kk_flush_rt_state(struct kk_cmd_buffer *cmd)
+ 
+    if (desc->push_dirty)
+       kk_cmd_buffer_flush_push_descriptors(cmd, desc);
+-   if (desc->root_dirty)
++   if (desc->root_dirty || !desc->root.addr)
+       kk_upload_descriptor_root(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR);
+ 
+    if (desc->root.addr)
+diff --git a/src/kosmickrisp/vulkan/kk_device_lib.c b/src/kosmickrisp/vulkan/kk_device_lib.c
+index 2ed562d6635..47b71740e1c 100644
+--- a/src/kosmickrisp/vulkan/kk_device_lib.c
++++ b/src/kosmickrisp/vulkan/kk_device_lib.c
+@@ -557,6 +557,10 @@ kk_device_init_lib(struct kk_device *dev)
+    if (result != VK_SUCCESS)
+       return result;
+ 
++   /* Only the acceleration structure and trace commands use the MSL kernels. */
++   if (!dev->vk.enabled_features.accelerationStructure)
++      return VK_SUCCESS;
++
+    /* Initialize direct MSL pipelines */
+    for (uint32_t i = 0; i < ARRAY_SIZE(msl_lib_shaders); i++) {
+       result = init_msl_pipeline(
+@@ -594,6 +598,7 @@ kk_device_finish_lib(struct kk_device *dev)
+ 
+    for (uint32_t i = 0; i < KK_LIB_COUNT; ++i)
+       mtl_release(dev->lib_pipelines[i]);
++
+    if (dev->icb.gen_vs)
+       mtl_release(dev->icb.gen_vs);
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index f21d42aed26..e59a2764c11 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -2792,7 +2792,9 @@ kk_compile_ray_tracing_pipeline(struct kk_device *device, uint32_t shader_count,
+       kk_nir_lower_sbt_options_kk();
+    ray_gen_shader->msl_code =
+       rt_nir_to_msl(rt_nir_shaders, shader_count, &scratch_layout, groups,
+-                    group_count, infos[0].rt_flags, &sbt_info, NULL);
++                    group_count, infos[0].rt_flags, &sbt_info,
++                    kk_device_physical(device)->settings.disabled_workarounds,
++                    NULL);
+ 
+    if (KK_DEBUG(MSL))
+       mesa_logi("RT mega shader MSL:\n%s\n", ray_gen_shader->msl_code);

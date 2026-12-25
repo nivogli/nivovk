@@ -1,0 +1,59 @@
+From 433ab1cdefa05185def85175429586c14285ccb7 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 16:16:18 +0300
+Subject: [PATCH 017/108] kk: Free the NIR and MSL of finished ray tracing
+ pipelines
+
+Also keep only the used part of the MSL text of the other pipelines.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/compiler/nir_to_msl.c            |  6 ++++--
+ src/kosmickrisp/vulkan/kk_ray_tracing_pipeline.c | 15 +++++++++++++--
+ 2 files changed, 17 insertions(+), 4 deletions(-)
+
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.c b/src/kosmickrisp/compiler/nir_to_msl.c
+index e5532cf686a..7c47fc7421b 100644
+--- a/src/kosmickrisp/compiler/nir_to_msl.c
++++ b/src/kosmickrisp/compiler/nir_to_msl.c
+@@ -3728,10 +3728,12 @@ nir_to_msl(nir_shader *shader, struct nir_to_msl_options *options)
+    emit_output_return(&ctx, shader);
+    ctx.indentlevel--;
+    P(&ctx, "}\n");
+-   char *ret = ctx.text->buf;
++   /* The buffer grows by doubling, and the caller may keep the text for as long
++    * as the pipeline lives. */
++   char *ret =
++      ralloc_strndup(options->mem_ctx, ctx.text->buf, ctx.text->length);
+    _mesa_hash_table_destroy(ctx.types, NULL);
+    _mesa_hash_table_destroy(ctx.ray_query_vars, NULL);
+-   ralloc_steal(options->mem_ctx, ctx.text->buf);
+    ralloc_free(ctx.text);
+    return ret;
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_ray_tracing_pipeline.c b/src/kosmickrisp/vulkan/kk_ray_tracing_pipeline.c
+index 1ee23153796..1ab327f3c0c 100644
+--- a/src/kosmickrisp/vulkan/kk_ray_tracing_pipeline.c
++++ b/src/kosmickrisp/vulkan/kk_ray_tracing_pipeline.c
+@@ -574,8 +574,19 @@ kk_rt_pipeline_create(struct kk_device *dev, struct vk_pipeline_cache *cache,
+          }
+       }
+ 
+-      // mesa_logi("  Group %u: type=%d, %u stages\n", i, group->type,
+-      // group->stage_count);
++      for (uint32_t stage_idx = 0; stage_idx < group->stage_count; stage_idx++)
++         group->stages[stage_idx].nir = NULL;
++   }
++
++   /* Only libraries are linked again, so nothing reads the NIR or the MSL of a
++    * complete pipeline. They take several MB per pipeline. */
++   for (uint32_t i = 0; i < total_stages; i++) {
++      struct kk_shader *stage = pipeline->stages[i].shader;
++      ralloc_free(stage->nir);
++      stage->nir = NULL;
++      ralloc_free((void *)stage->msl_code);
++      stage->msl_code = NULL;
++      pipeline->stages[i].nir = NULL;
+    }
+ 
+    *pPipeline_out = kk_rt_pipeline_to_handle(pipeline);

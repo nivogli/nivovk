@@ -1,0 +1,42 @@
+From df0ab9e84e6df2aa0a252f02d5af940eac0e8eb8 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 03:29:45 +0300
+Subject: [PATCH 053/108] kk: Release the ICB generator after the library
+ pipelines
+
+No change in behavior.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/vulkan/kk_cmd_draw.c   | 1 -
+ src/kosmickrisp/vulkan/kk_device_lib.c | 5 ++---
+ 2 files changed, 2 insertions(+), 4 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index c72ee157f12..f029fe4b7c3 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -2706,7 +2706,6 @@ kk_draw_icb(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+    if (cmd->state.shaders[MESA_SHADER_FRAGMENT])
+       kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_FRAGMENT);
+    kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_VERTEX);
+-
+    return true;
+ }
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_device_lib.c b/src/kosmickrisp/vulkan/kk_device_lib.c
+index e6851790672..2ed562d6635 100644
+--- a/src/kosmickrisp/vulkan/kk_device_lib.c
++++ b/src/kosmickrisp/vulkan/kk_device_lib.c
+@@ -592,9 +592,8 @@ kk_device_finish_lib(struct kk_device *dev)
+    for (uint32_t i = 0; i < LIBKK_NUM_PROGRAMS; ++i)
+       mtl_release(dev->precompiled_cache.shaders[i].pipeline);
+ 
+-   if (dev->icb.gen_vs)
+-      mtl_release(dev->icb.gen_vs);
+-
+    for (uint32_t i = 0; i < KK_LIB_COUNT; ++i)
+       mtl_release(dev->lib_pipelines[i]);
++   if (dev->icb.gen_vs)
++      mtl_release(dev->icb.gen_vs);
+ }

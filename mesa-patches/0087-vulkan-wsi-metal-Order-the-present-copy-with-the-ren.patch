@@ -1,0 +1,63 @@
+From 4c7b79a7921a65efd326766f65eaa4bea62eea36 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 03:29:49 +0300
+Subject: [PATCH 087/108] vulkan/wsi/metal: Order the present copy with the
+ rendering
+
+The barriers of the blit command buffer had TOP_OF_PIPE as source and
+BOTTOM_OF_PIPE as destination, which make no Metal barrier. The copy could
+read blocks that were not written yet, which showed as magenta or black
+blocks, and the next frame could render to the image while the copy still
+read it. Use all commands on both sides.
+
+Assisted-by: LLM
+---
+ src/vulkan/wsi/wsi_common_metal.c | 13 ++++++++++---
+ 1 file changed, 10 insertions(+), 3 deletions(-)
+
+diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
+index b1e3f2ec22d..23ae63830a7 100644
+--- a/src/vulkan/wsi/wsi_common_metal.c
++++ b/src/vulkan/wsi/wsi_common_metal.c
+@@ -483,7 +483,7 @@ wsi_cmd_blit_image_to_image(const struct wsi_swapchain *chain,
+          {
+             .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+             .pNext = NULL,
+-            .srcAccessMask = 0,
++            .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+             .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+             .oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+             .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+@@ -518,8 +518,12 @@ wsi_cmd_blit_image_to_image(const struct wsi_swapchain *chain,
+          },
+       };
+       const uint32_t img_mem_barrier_count = 2;
++      /* The game's rendering is a source of the first barrier of each blit command
++       * buffer: the queue's semaphore wait orders the command buffers but does
++       * not make compute and tile writes of the image visible to this one, and
++       * TOP_OF_PIPE would make no Metal barrier at all. */
+       wsi->CmdPipelineBarrier(image->blit.cmd_buffers[i],
+-                              VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
++                              VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                               VK_PIPELINE_STAGE_TRANSFER_BIT,
+                               0,
+                               0, NULL,
+@@ -563,6 +567,9 @@ wsi_cmd_blit_image_to_image(const struct wsi_swapchain *chain,
+       wsi->metal.cmd_blit_image(image->blit.cmd_buffers[i], &blit_info,
+                                 metal_chain->opaque_composition);
+ 
++      /* The next frame that renders to the image may start as soon as this
++       * command buffer is submitted, with an acquire semaphore that is
++       * already signaled. It has to wait until the blit has read the image. */
+       img_mem_barriers[0].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+       img_mem_barriers[0].dstAccessMask = 0;
+       img_mem_barriers[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+@@ -573,7 +580,7 @@ wsi_cmd_blit_image_to_image(const struct wsi_swapchain *chain,
+       img_mem_barriers[1].newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+       wsi->CmdPipelineBarrier(image->blit.cmd_buffers[i],
+                               VK_PIPELINE_STAGE_TRANSFER_BIT,
+-                              VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
++                              VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                               0,
+                               0, NULL,
+                               0, NULL,

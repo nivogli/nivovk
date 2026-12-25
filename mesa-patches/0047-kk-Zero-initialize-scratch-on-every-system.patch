@@ -1,0 +1,59 @@
+From 28c9c25ee4f79178c517b14e3f9649e954d2fce8 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Sat, 19 Dec 2026 12:22:18 -0600
+Subject: [PATCH 047/108] kk: Zero-initialize scratch on every system
+
+emit_local_vars declares the scratch array without an initializer when
+KK_WORKAROUND_1 is disabled, which kk_parse_environment_options does from
+macOS 27 on. A load of a private variable nothing wrote gives an
+undefined value in SPIR-V, but reading the uninitialized array is
+undefined behavior in MSL. The Metal compiler of macOS 27.0.1 on an M4
+Max used it to drop the exits of bounded loops in a fragment shader that
+compare against such an element, and the GPU hung (mesa#16923). macOS
+27.3 on an M5 Max keeps the exits for that shader, but the read stays
+undefined.
+
+Always zero-initialize the array, as the workaround did before macOS 27.
+The workaround's entry in workarounds.rst stays, with a log line.
+
+(cherry picked from commit a78d7f7b3b2db2bf9ae277faa1a6d25f7153c819)
+(cherry picked from commit 94d836e34ed436d3d2bf29ceb010fefb92ad8a80)
+---
+ docs/drivers/kosmickrisp/workarounds.rst |  1 +
+ src/kosmickrisp/compiler/nir_to_msl.c    | 11 +++++------
+ 2 files changed, 6 insertions(+), 6 deletions(-)
+
+diff --git a/docs/drivers/kosmickrisp/workarounds.rst b/docs/drivers/kosmickrisp/workarounds.rst
+index 6ec0656bb4b..8d6e446c0bc 100644
+--- a/docs/drivers/kosmickrisp/workarounds.rst
++++ b/docs/drivers/kosmickrisp/workarounds.rst
+@@ -610,6 +610,7 @@ Initialize scratch to avoid issue.
+ | Log:
+ | 2025-05-14: Workaround implemented and reported to Apple
+ | 2025-06-14: Apple reported back saying it is now fixed in macOS 26 Beta (Build 25A5279m)
++| 2026-12-19: Scratch is now zero-initialized on every system, so the workaround is gone: reading uninitialized scratch is undefined behavior in MSL, and the Metal compiler of macOS 27.0.1 can drop the exits of bounded loops that compare against it (mesa#16923)
+ 
+ 
+ 
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.c b/src/kosmickrisp/compiler/nir_to_msl.c
+index 964ffdcec68..885b612ae48 100644
+--- a/src/kosmickrisp/compiler/nir_to_msl.c
++++ b/src/kosmickrisp/compiler/nir_to_msl.c
+@@ -244,12 +244,11 @@ emit_local_vars(struct nir_to_msl_ctx *ctx, nir_shader *shader)
+             shader->info.shared_size);
+    }
+    if (shader->scratch_size) {
+-      /* KK_WORKAROUND_1 */
+-      if (ctx->disabled_workarounds & BITFIELD64_BIT(1)) {
+-         P_IND(ctx, "uchar scratch[%d];\n", shader->scratch_size);
+-      } else {
+-         P_IND(ctx, "uchar scratch[%d] = {0};\n", shader->scratch_size);
+-      }
++      /* A load of a private variable nothing wrote gives an undefined value
++       * in SPIR-V, but reading an uninitialized array is undefined behavior
++       * in MSL, and the Metal compiler can drop the exit of a bounded loop
++       * that compares against such a value. */
++      P_IND(ctx, "uchar scratch[%d] = {0};\n", shader->scratch_size);
+    }
+ }
+ 

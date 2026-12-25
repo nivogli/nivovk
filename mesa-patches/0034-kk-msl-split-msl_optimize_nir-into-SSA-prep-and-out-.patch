@@ -1,0 +1,75 @@
+From c810473816690ad22b95c13029552dc3a70ca359 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 18:20:09 +0300
+Subject: [PATCH 034/108] kk/msl: split msl_optimize_nir into SSA prep and
+ out-of-SSA finish
+
+msl_optimize_nir_ssa runs the optimization loop and leaves the shader in
+SSA form; msl_finish_nir_for_msl takes it out of SSA for the MSL printer.
+msl_optimize_nir still runs both, so its callers and the MSL output are
+unchanged. The AIR emitter takes the SSA form.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/compiler/nir_to_msl.c | 19 +++++++++++++++++--
+ src/kosmickrisp/compiler/nir_to_msl.h |  6 ++++++
+ 2 files changed, 23 insertions(+), 2 deletions(-)
+
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.c b/src/kosmickrisp/compiler/nir_to_msl.c
+index 1345d52316c..77a41b0f6a6 100644
+--- a/src/kosmickrisp/compiler/nir_to_msl.c
++++ b/src/kosmickrisp/compiler/nir_to_msl.c
+@@ -3435,8 +3435,8 @@ msl_preprocess_nir(struct nir_shader *nir)
+ }
+ 
+ bool
+-msl_optimize_nir(struct nir_shader *nir, uint64_t disabled_workarounds,
+-                 int32_t opaque_zero_root_offset)
++msl_optimize_nir_ssa(struct nir_shader *nir, uint64_t disabled_workarounds,
++                     int32_t opaque_zero_root_offset)
+ {
+    bool progress;
+ 
+@@ -3501,10 +3501,25 @@ msl_optimize_nir(struct nir_shader *nir, uint64_t disabled_workarounds,
+       }
+    }
+    NIR_PASS(_, nir, msl_nir_lower_algebraic_late);
++
++   return progress;
++}
++
++void
++msl_finish_nir_for_msl(struct nir_shader *nir)
++{
+    NIR_PASS(_, nir, nir_convert_from_ssa, true, false);
+    NIR_PASS(_, nir, nir_trivialize_registers);
+    NIR_PASS(_, nir, nir_opt_copy_prop);
++}
+ 
++bool
++msl_optimize_nir(struct nir_shader *nir, uint64_t disabled_workarounds,
++                 int32_t opaque_zero_root_offset)
++{
++   bool progress =
++      msl_optimize_nir_ssa(nir, disabled_workarounds, opaque_zero_root_offset);
++   msl_finish_nir_for_msl(nir);
+    return progress;
+ }
+ 
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.h b/src/kosmickrisp/compiler/nir_to_msl.h
+index 2d6e40c383d..a3490905b6a 100644
+--- a/src/kosmickrisp/compiler/nir_to_msl.h
++++ b/src/kosmickrisp/compiler/nir_to_msl.h
+@@ -47,6 +47,12 @@ char *nir_to_msl(nir_shader *shader, struct nir_to_msl_options *options);
+ bool msl_optimize_nir(struct nir_shader *nir, uint64_t disabled_workarounds,
+                       int32_t opaque_zero_root_offset);
+ 
++/* The two halves of msl_optimize_nir: optimization in pure SSA form (the
++ * input of the AIR emitter), then out of SSA for the MSL printer. */
++bool msl_optimize_nir_ssa(struct nir_shader *nir, uint64_t disabled_workarounds,
++                          int32_t opaque_zero_root_offset);
++void msl_finish_nir_for_msl(struct nir_shader *nir);
++
+ /* Call this before all API-speicific lowerings, it will */
+ void msl_preprocess_nir(struct nir_shader *nir);
+ 

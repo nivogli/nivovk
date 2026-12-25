@@ -1,0 +1,45 @@
+From 4500f252462ef9f727b18d0a4d72aeff245298fb Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 03:29:48 +0300
+Subject: [PATCH 076/108] kk: Save the contents of push set 0 in meta
+ operations
+
+Only the pointer was saved. Meta operations write to the same push
+descriptor set, so the application's descriptors were lost.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/vulkan/kk_cmd_meta.c | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_meta.c b/src/kosmickrisp/vulkan/kk_cmd_meta.c
+index 4577294e53d..79fdaec2e82 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_meta.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_meta.c
+@@ -91,7 +91,7 @@ struct kk_meta_save {
+    } pipeline;
+    struct kk_conditional_rendering_state cond_render;
+    struct kk_descriptor_set *desc0;
+-   struct kk_push_descriptor_set *push_desc0;
++   struct kk_push_descriptor_set push_desc0;
+    struct kk_addr_range vb0;
+    struct kk_buffer_address desc0_set_addr;
+    bool has_push_desc0;
+@@ -139,7 +139,7 @@ kk_meta_begin(struct kk_cmd_buffer *cmd, struct kk_meta_save *save,
+    save->desc0 = desc->sets[0];
+    save->has_push_desc0 = desc->push[0];
+    if (save->has_push_desc0)
+-      save->push_desc0 = desc->push[0];
++      save->push_desc0 = *desc->push[0];
+ 
+    static_assert(sizeof(save->push) == sizeof(desc->root.push),
+                  "Size mismatch for push in meta_save");
+@@ -170,7 +170,7 @@ kk_meta_end(struct kk_cmd_buffer *cmd, struct kk_meta_save *save,
+       desc->set_sizes[0] = save->desc0->size;
+       desc->push_dirty &= ~BITFIELD_BIT(0);
+    } else if (save->has_push_desc0) {
+-      desc->push[0] = save->push_desc0;
++      *desc->push[0] = save->push_desc0;
+       desc->push_dirty |= BITFIELD_BIT(0);
+    }
+ 

@@ -1,0 +1,357 @@
+From 45b1ddd8cd0c13bb0cbee5a176230b06cf3a371c Mon Sep 17 00:00:00 2001
+From: Jarrett Johnson <jarrett.johnson@schrodinger.com>
+Date: Wed, 29 Jul 2026 08:57:57 -0700
+Subject: [PATCH 011/108] kosmickrisp: advertise and document ray tracing
+ support
+
+[Rebased on Mesa main: it advertises VK_KHR_deferred_host_operations already, and workaround numbers 16 to 18 are taken, so they are 24 to 22 here.]
+---
+ docs/drivers/kosmickrisp.rst                | 95 ++++++++++++++++++++-
+ docs/drivers/kosmickrisp/workarounds.rst    | 68 +++++++++++++++
+ docs/features.txt                           | 20 +++--
+ docs/relnotes/new_features.txt              |  5 ++
+ src/.clang-format                           |  1 +
+ src/kosmickrisp/vulkan/kk_physical_device.c | 43 ++++++++++
+ 6 files changed, 226 insertions(+), 6 deletions(-)
+
+diff --git a/docs/drivers/kosmickrisp.rst b/docs/drivers/kosmickrisp.rst
+index fdb3d288781..57a6ff78f58 100644
+--- a/docs/drivers/kosmickrisp.rst
++++ b/docs/drivers/kosmickrisp.rst
+@@ -75,7 +75,7 @@ Environment variables
+ 
+ KosmicKrisp specific environment variables:
+ 
+-- ``MESA_KK_DEBUG``: ``msl`` to log all generated Metal Shading Language (MSL) shaders. ``force_robustness`` to force robustness on all shaders.
++- ``MESA_KK_DEBUG``: ``msl`` to log all generated Metal Shading Language (MSL) shaders. ``force_robustness`` to force robustness on all shaders. ``nir`` is also accepted but currently has no effect.
+ - ``MESA_KK_GPU_CAPTURE``: Enables Metal capture, can be controlled using debug utils labels or using ``MESA_KK_GPU_CAPTURE_IMMEDIATELY``. Set to ``1`` to activate.
+ - ``MESA_KK_GPU_CAPTURE_IMMEDIATELY``: Starts Metal capture at device creation and ends it at device destruction. Set to ``1`` to activate.
+ - ``MESA_KK_GPU_CAPTURE_DIRECTORY``: Metal capture will be saved to the specified directory. Defaults to Xcode if no path is provided.
+@@ -119,6 +119,99 @@ resource to do this testing and triage failures will result in a delay of the
+ MR review. Typically the LunarG engineer needs to spend considerable time
+ resolving regressions in the M1/M2/OS26 category.
+ 
++Ray tracing
++***********
++
++KosmicKrisp exposes ``VK_KHR_acceleration_structure``, ``VK_KHR_ray_query``,
++``VK_KHR_ray_tracing_pipeline``, ``VK_KHR_ray_tracing_maintenance1``,
++``VK_KHR_pipeline_library`` and ``VK_KHR_deferred_host_operations``. These are
++built on top of Metal ray tracing: acceleration structures are
++``MTLAccelerationStructure`` objects, and a ray tracing pipeline is compiled
++into a single MSL compute kernel holding every shader group of that pipeline,
++plus an intersection function linked into a Metal intersection function table
++to handle procedural (AABB) geometry.
++
++Because Vulkan exposes state that Metal acceleration structures do not carry
++(per-geometry and per-instance flags, shader binding table record offsets,
++BLAS handles), KosmicKrisp keeps that data in side buffers referenced from a
++driver-owned acceleration structure header.
++
++Ray tracing pipelines keep their call stack, ray payloads and hit attributes in
++a driver-owned device scratch buffer, so giving every ray in a launch its own
++frame would make that buffer grow with the launch size. KosmicKrisp instead
++dispatches only as many workers as fit in a 16 MiB scratch budget, and the
++raygen kernel loops over the launch so each worker handles several logical
++rays in turn. At least one worker always runs, so the allocation can exceed the
++budget when a single frame is larger than 16 MiB. Pipelines that declare
++``VK_DYNAMIC_STATE_RAY_TRACING_PIPELINE_STACK_SIZE_KHR`` additionally shrink
++the per-worker frame to the size passed to
++``vkCmdSetRayTracingPipelineStackSizeKHR``, plus room for the hit attribute
++prefix the traversal loop writes at the deepest frame, and never past the
++compiled layout. That lets more workers share the same budget.
++
++The following parts of the ray tracing extensions are not supported:
++
++- Host-side acceleration structure builds
++  (``accelerationStructureHostCommands``). All builds, copies and queries must
++  be recorded into a command buffer.
++- Indirect acceleration structure builds
++  (``accelerationStructureIndirectBuild``), i.e.
++  ``vkCmdBuildAccelerationStructuresIndirectKHR``. Ray tracing dispatch
++  itself is indirect-capable: both ``vkCmdTraceRaysIndirectKHR`` and
++  ``vkCmdTraceRaysIndirect2KHR`` are supported.
++- Acceleration structure and shader group handle capture/replay
++  (``accelerationStructureCaptureReplay`` and
++  ``rayTracingPipelineShaderGroupHandleCaptureReplay``);
++  ``shaderGroupHandleCaptureReplaySize`` is therefore reported as 0.
++- Update-after-bind acceleration structure descriptors
++  (``descriptorBindingAccelerationStructureUpdateAfterBind``), even though
++  every other descriptor type KosmicKrisp exposes supports update-after-bind
++  and the matching
++  ``maxPerStageDescriptorUpdateAfterBindAccelerationStructures`` and
++  ``maxDescriptorSetUpdateAfterBindAccelerationStructures`` limits are
++  non-zero.
++- ``VK_KHR_ray_tracing_position_fetch``.
++
++In addition, Metal has no notion of a portable serialized acceleration
++structure. ``vkCmdCopyAccelerationStructureToMemoryKHR`` writes a blob holding
++the Vulkan-side data only - the spec header, the per-instance BLAS handles and
++the per-geometry flags - and zeroes the region that would hold the Metal
++acceleration structure itself, since that format is opaque to the driver.
++``vkCmdCopyMemoryToAccelerationStructureKHR`` restores the BLAS handles and the
++geometry flags from the blob, and clones the remaining side tables and the
++Metal acceleration structure itself from the source, which it finds in a
++per-device table keyed on the blob's device address. The table entry is dropped
++once either the source acceleration structure or the buffer the blob was
++written into is destroyed.
++Serialized data can therefore only be deserialized from the buffer it was
++written into, while the acceleration structure it came from is still alive in
++the same process; deserializing anything else logs a warning and leaves the
++destination untouched.
++
++Known issues
++============
++
++Triangles are intersected by Metal's fixed-function intersector, which decides
++on its own what a ray passing exactly through an edge or a vertex shared by
++adjacent triangles hits. KosmicKrisp does not intersect triangles in software,
++so it cannot enforce the watertightness rules the Vulkan specification
++requires.
++
++Ray queries and ray tracing pipelines traverse through that same intersector,
++so the limitation applies to both paths: the
++``dEQP-VK.ray_query.watertightness.*`` and
++``dEQP-VK.ray_tracing_pipeline.watertightness.*`` groups are both affected.
++On the ray query side, every
++``dEQP-VK.ray_query.watertightness.singlehit.*.triangles`` case that runs on
++KosmicKrisp fails: 11 of the 12 cases, the twelfth being skipped because
++``geometryShader`` is not exposed.
++
++The only ray tracing pipeline cases exercised so far are the ten
++``dEQP-VK.ray_tracing_pipeline.watertightness.{0..9}.4096`` cases, which all
++pass. Their ``16384`` and ``65536`` counterparts are deliberately left out of
++routine runs because of their runtime, so no pass or fail count is claimed for
++the ``dEQP-VK.ray_tracing_pipeline.watertightness.*`` group as a whole.
++
+ Metal workarounds
+ *****************
+ 
+diff --git a/docs/drivers/kosmickrisp/workarounds.rst b/docs/drivers/kosmickrisp/workarounds.rst
+index e59d592400c..75ba82ea9dc 100644
+--- a/docs/drivers/kosmickrisp/workarounds.rst
++++ b/docs/drivers/kosmickrisp/workarounds.rst
+@@ -49,6 +49,74 @@ info on what was updated.
+ Workarounds
+ ===========
+ 
++KK_WORKAROUND_24
++----------------
++| macOS version: 26.x
++| Metal ticket: FB20945046 (reporter handle not recorded)
++| Metal ticket status: Waiting resolution
++| CTS test crash: ``dEQP-VK.ray_tracing_pipeline.*``
++| Comments:
++
++The MSL compiler hits an internal compiler error when it inlines the functions
++generated for a ray tracing pipeline. A whole pipeline is compiled into a single
++MSL compute kernel, so every miss, closest hit, any hit and intersection shader,
++the recursive traversal helper, the triangle and AABB intersection handlers and
++the ``OpReportIntersectionKHR`` helper end up as plain MSL functions calling
++each other. Letting the compiler inline them crashes it.
++
++The workaround is to emit ``__attribute__((noinline))`` on every one of those
++generated functions so the MSL compiler never inlines them.
++
++| Log:
++| 2026-07-18: Workaround implemented; the ticket number came in with the ported ray tracing code
++
++KK_WORKAROUND_23
++----------------
++| macOS version: 26.x
++| Metal ticket: Unreported
++| Metal ticket status:
++| CTS test crash: ``dEQP-VK.ray_tracing_pipeline.*``
++| Comments:
++
++The MSL compiler hits an internal compiler error when a multi-component store
++to device memory is emitted as a single dereference-and-assign statement, which
++is what ``nir_intrinsic_store_scratch`` lowers to for ray tracing stages. The
++crash reproduces with ``(*(device uint3*)&scratch[offset]) = value;``.
++
++The workaround is to split the store into two statements, binding the
++dereference to a reference first:
++``device uint3 &ptr = *(device uint3*)&scratch[offset]; ptr = value;``.
++The pair is wrapped in a block scope so the generated reference name cannot
++collide with anything else in the enclosing scope.
++
++| Log:
++| 2026-07-25: Workaround implemented; it came in with the ported ray tracing code, so the exact macOS version it was first hit on was not recorded
++
++KK_WORKAROUND_22
++----------------
++| macOS version: 26.x
++| Metal ticket: Unreported
++| Metal ticket status:
++| CTS test failure: N/A
++| Comments:
++
++``MTL4Compiler``'s ``newLibraryWithDescriptor:error:`` can fail to compile MSL
++source that the device compiler accepts. On top of that, some Metal versions
++write a non-object pointer into the returned ``NSError`` out parameter, so
++dereferencing it to print the failure reason crashes instead of reporting the
++error.
++
++The workaround has two parts. The error is only printed after checking with
++``isKindOfClass:[NSError class]`` that the returned pointer really is an
++``NSError``, and the compilation is retried through
++``compiler.device newLibraryWithSource:options:error:``. Libraries produced by
++the device compiler are accepted by MTL4 pipeline descriptors, so the retry is
++transparent to the rest of the driver. Only if that retry also fails is the
++library reported as unavailable.
++
++| Log:
++| 2026-07-18: Workaround implemented; it came in with the ported ray tracing code, so the exact macOS version it was first hit on was not recorded
++
+ KK_WORKAROUND_20
+ ----------------
+ | macOS version: 26
+diff --git a/docs/features.txt b/docs/features.txt
+index b4793f8df92..a5492184066 100644
+--- a/docs/features.txt
++++ b/docs/features.txt
+@@ -542,7 +542,7 @@ Vulkan 1.4 -- all DONE: anv, hk, lvp, nvk, panvk/v10+, radv/gfx8+, tu/a7xx+, vn
+ 
+ Khronos extensions that are not part of any Vulkan version:
+ 
+-  VK_KHR_acceleration_structure                         DONE (anv/gfx12.5+, lvp, radv/gfx10.3+, tu/a740+, vn)
++  VK_KHR_acceleration_structure                         DONE (anv/gfx12.5+, kk, lvp, radv/gfx10.3+, tu/a740+, vn)
+   VK_KHR_calibrated_timestamps                          DONE (anv, hasvk, hk, kk, nvk, panvk, radv, tu/a750+, vn)
+   VK_KHR_compute_shader_derivatives                     DONE (anv, lvp, nvk, panvk/v9+, radv, tu, vn)
+   VK_KHR_cooperative_matrix                             DONE (anv, lvp, nvk/Turing+, panvk/v11+, radv/gfx11+, vn)
+@@ -575,14 +575,14 @@ Khronos extensions that are not part of any Vulkan version:
+   VK_KHR_performance_query                              DONE (anv, radv/gfx10.3+, tu, v3dv)
+   VK_KHR_pipeline_binary                                DONE (anv, hk, nvk, panvk, radv)
+   VK_KHR_pipeline_executable_properties                 DONE (anv, hasvk, hk, nvk, panvk, pvr, radv, tu, v3dv)
+-  VK_KHR_pipeline_library                               DONE (anv, hk, lvp, nvk, panvk, radv, tu, vn)
++  VK_KHR_pipeline_library                               DONE (anv, hk, kk, lvp, nvk, panvk, radv, tu, vn)
+   VK_KHR_present_id                                     DONE (anv, hasvk, hk, kk, nvk, panvk, pvr, radv, tu, v3dv, vn)
+   VK_KHR_present_id2                                    DONE (anv, hasvk, hk, kk, nvk, panvk, pvr, radv, tu, v3dv, vn)
+   VK_KHR_present_wait                                   DONE (anv, hasvk, hk, kk, nvk, panvk, pvr, radv, tu, v3dv, vn)
+   VK_KHR_present_wait2                                  DONE (anv, hasvk, hk, kk, nvk, panvk, pvr, radv, tu, v3dv, vn)
+-  VK_KHR_ray_query                                      DONE (anv/gfx12.5+, lvp, radv/gfx10.3+, tu/a740+, vn)
+-  VK_KHR_ray_tracing_maintenance1                       DONE (anv/gfx12.5+, lvp, radv/gfx10.3+, tu/a740+, vn)
+-  VK_KHR_ray_tracing_pipeline                           DONE (anv/gfx12.5+, lvp, radv/gfx10.3+, vn)
++  VK_KHR_ray_query                                      DONE (anv/gfx12.5+, kk (*), lvp, radv/gfx10.3+, tu/a740+, vn)
++  VK_KHR_ray_tracing_maintenance1                       DONE (anv/gfx12.5+, kk, lvp, radv/gfx10.3+, tu/a740+, vn)
++  VK_KHR_ray_tracing_pipeline                           DONE (anv/gfx12.5+, kk (*), lvp, radv/gfx10.3+, vn)
+   VK_KHR_ray_tracing_position_fetch                     DONE (anv, lvp, radv/gfx10.3+, vn)
+   VK_KHR_robustness2                                    DONE (anv, hasvk, hk, kk, lvp, nvk, panvk/v10+, pvr, radv, tu, v3dv, vn)
+   VK_KHR_shader_abort                                   DONE (radv)
+@@ -770,6 +770,16 @@ Khronos extensions that are not part of any Vulkan version:
+   VK_VALVE_shader_mixed_float_dot_product               DONE (radv/{vega20,navi14,gfx10.3+})
+   VK_VALVE_video_encode_rgb_conversion                  DONE (radv)
+ 
++(*) kk relies on Metal's fixed-function triangle intersector and cannot enforce
++    the watertightness rules the Vulkan specification requires. Both traversal
++    paths use that intersector, so the dEQP-VK.ray_query.watertightness.* and
++    dEQP-VK.ray_tracing_pipeline.watertightness.* cases are affected. The ray
++    query single-hit triangle cases are known to fail. On the pipeline side
++    only dEQP-VK.ray_tracing_pipeline.watertightness.{0..9}.4096 has been run,
++    where all 10 cases pass; the 16384 and 65536 variants stay excluded from
++    routine runs because of their runtime, so no result is claimed for the
++    group as a whole. See docs/drivers/kosmickrisp.rst for details.
++
+ Rusticl OpenCL 1.0 -- all DONE:
+   Image support                                         DONE
+ 
+diff --git a/docs/relnotes/new_features.txt b/docs/relnotes/new_features.txt
+index b59e1477200..5cb4b11b656 100644
+--- a/docs/relnotes/new_features.txt
++++ b/docs/relnotes/new_features.txt
+@@ -73,3 +73,8 @@ VK_EXT_depth_clamp_control on pvr
+ SPV_KHR_float_controls2 on rusticl
+ SPV_INTEL_fp_fast_math_mode on rusticl
+ Completed OpenCL 2.0 coarse grain buffer SVM support for freedreno
++VK_KHR_acceleration_structure on kk
++VK_KHR_pipeline_library on kk
++VK_KHR_ray_query on kk
++VK_KHR_ray_tracing_maintenance1 on kk
++VK_KHR_ray_tracing_pipeline on kk
+diff --git a/src/.clang-format b/src/.clang-format
+index 5282e36bc4a..8b5ca766cac 100644
+--- a/src/.clang-format
++++ b/src/.clang-format
+@@ -68,6 +68,7 @@ ForEachMacros:
+   - rb_tree_foreach_rev_safe
+   - rb_tree_foreach_safe
+   - uinterval_tree_foreach
++  - u64interval_tree_foreach
+ 
+   - set_foreach
+   - set_foreach_remove
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index a6e4a1ca726..899fd7df75f 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -48,6 +48,7 @@ kk_get_device_extensions(const struct kk_instance *instance,
+    *ext = (struct vk_device_extension_table){
+       /* Vulkan 1.1 */
+       .KHR_16bit_storage = true,
++      .KHR_acceleration_structure = true,
+       .KHR_bind_memory2 = true,
+       .KHR_dedicated_allocation = true,
+       .KHR_descriptor_update_template = true,
+@@ -60,6 +61,10 @@ kk_get_device_extensions(const struct kk_instance *instance,
+       .KHR_maintenance2 = true,
+       .KHR_maintenance3 = true,
+       .KHR_multiview = true,
++      .KHR_pipeline_library = true,
++      .KHR_ray_query = true,
++      .KHR_ray_tracing_maintenance1 = true,
++      .KHR_ray_tracing_pipeline = true,
+       .KHR_relaxed_block_layout = true,
+       .KHR_sampler_ycbcr_conversion = true,
+       .KHR_shader_draw_parameters = true,
+@@ -506,6 +511,21 @@ kk_get_device_features(
+       /* VK_KHR_shader_subgroup_uniform_control_flow */
+       .shaderSubgroupUniformControlFlow = true,
+ 
++      /* VK_KHR_acceleration_structure */
++      .accelerationStructure = true,
++
++      /* VK_KHR_ray_query */
++      .rayQuery = true,
++
++      /* VK_KHR_ray_tracing_pipeline */
++      .rayTracingPipeline = true,
++      .rayTracingPipelineTraceRaysIndirect = true,
++      .rayTraversalPrimitiveCulling = true,
++
++      /* VK_KHR_ray_tracing_maintenance1 */
++      .rayTracingMaintenance1 = true,
++      .rayTracingPipelineTraceRaysIndirect2 = true,
++
+       /* VK_EXT_shader_atomic_float */
+       .shaderBufferFloat32Atomics = true,
+       .shaderBufferFloat32AtomicAdd = true,
+@@ -899,6 +919,29 @@ kk_get_device_properties(
+ 
+       /* VK_KHR_fragment_shader_barycentric */
+       .triStripVertexOrderIndependentOfProvokingVertex = false,
++
++      /* VK_KHR_ray_tracing_pipeline */
++      .shaderGroupHandleSize = KK_RAY_TRACING_GROUP_HANDLE_SIZE,
++      .maxRayRecursionDepth = 31,
++      .maxShaderGroupStride = 16384,
++      .shaderGroupBaseAlignment = KK_RAY_TRACING_GROUP_HANDLE_SIZE,
++      .shaderGroupHandleCaptureReplaySize = 0, /* Not supported */
++      .maxRayDispatchInvocationCount = 1U << 30,
++      .shaderGroupHandleAlignment = KK_RAY_TRACING_GROUP_HANDLE_SIZE,
++      .maxRayHitAttributeSize = KK_RAY_HIT_ATTRIBS_SIZE,
++
++      /* VK_KHR_acceleration_structure */
++      //.maxTriangleCount = UINT32_MAX, // ??
++      .maxGeometryCount = (1 << 24) - 1,
++      .maxInstanceCount = (1 << 24) - 1,
++      .maxPrimitiveCount = (1 << 29) - 1,
++      .maxPerStageDescriptorAccelerationStructures = KK_MAX_DESCRIPTORS,
++      .maxPerStageDescriptorUpdateAfterBindAccelerationStructures =
++         KK_MAX_DESCRIPTORS,
++      .maxDescriptorSetAccelerationStructures = KK_MAX_DESCRIPTORS,
++      .maxDescriptorSetUpdateAfterBindAccelerationStructures =
++         KK_MAX_DESCRIPTORS,
++      .minAccelerationStructureScratchOffsetAlignment = 256,
+    };
+ 
+    char gpu_name[256u];

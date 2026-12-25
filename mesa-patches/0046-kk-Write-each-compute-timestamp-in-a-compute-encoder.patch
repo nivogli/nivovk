@@ -1,0 +1,190 @@
+From a564560a1e1207fbc36c1493b8100d699cb9e8fd Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Fri, 13 Nov 2026 03:28:49 +0400
+Subject: [PATCH 046/108] kk: Write each compute timestamp in a compute encoder
+ of its own
+
+Only the first 4 vkCmdWriteTimestamp2 calls outside a render pass got a
+value until something ended the Metal compute encoder, all four the same.
+The later ones read 0 or the query's older timestamp.
+
+Metal's headers call the timestamp granularity a hint and document
+neither a limit on writes nor a need for a dispatch. Measured with a Metal
+program that encodes what the driver does, on an Apple M5 Max with macOS
+27.2.1: at MTL4TimestampGranularityRelaxed, of the writes encoded after
+the first dispatch of a compute encoder the first 4 are performed, with
+one value, whatever counter heap entries they name. A later write leaves
+its entry as it was.
+
+vkCmdWriteTimestamp2 encodes a dispatch before each write, and now ends
+the compute encoder after the write, which also resolves it. Precise
+granularity was rejected: its sample does not wait for the consumer
+barrier at the start of its encoder.
+
+A timestamp written in a render encoder waits only for the earlier draws
+of that encoder, and the driver gives later timestamps at the same stage
+of an encoder the first one's value. So inside a render pass, a timestamp
+at a stage other than TOP_OF_PIPE or NONE now ends the render encoder, as
+compute work inside a render pass does, and takes the compute path, which
+waits for its stage of all earlier commands. The next draw restarts the
+render pass. TOP_OF_PIPE and NONE wait for nothing and keep the render
+encoder write.
+
+Timestamps at TOP_OF_PIPE or NONE have an empty first synchronization
+scope, so consecutive ones may share one sample. Outside a render pass,
+one written while no encoder has started since the last of them resolves
+that one's sample into its queries instead of sampling again. vkd3d-proton
+writes one such timestamp per query when it creates a D3D12 timestamp
+query heap, which now costs one sample in all and one resolve per query.
+
+A Vulkan repro of timestamps around long dispatches, draws and copies,
+inside and outside render passes, fails with relaxed granularity and
+several writes per encoder, and fails with precise granularity for a
+timestamp after a render pass. Without the render pass split, a timestamp
+first in a render pass after a long dispatch reads a time before the
+dispatch has finished. With this commit those cases pass.
+
+Each timestamp that takes a sample from a compute encoder now ends that
+encoder, and one at a waiting stage inside a render pass also splits the
+render pass. Each query still gets a counter heap resolve of its own, at
+the end of the encoder that wrote its sample or, for one that shares a
+sample, when it is written.
+
+(cherry picked from commit be8af681272faf590e726d8c3184b615e54ac3c7)
+---
+ src/kosmickrisp/bridge/mtl_encoder.m   | 10 +++++++
+ src/kosmickrisp/vulkan/kk_cmd_buffer.c |  3 +++
+ src/kosmickrisp/vulkan/kk_cmd_buffer.h |  8 ++++++
+ src/kosmickrisp/vulkan/kk_query_pool.c | 37 ++++++++++++++++++++++++++
+ 4 files changed, 58 insertions(+)
+
+diff --git a/src/kosmickrisp/bridge/mtl_encoder.m b/src/kosmickrisp/bridge/mtl_encoder.m
+index 6bd21418b6b..92b144ed811 100644
+--- a/src/kosmickrisp/bridge/mtl_encoder.m
++++ b/src/kosmickrisp/bridge/mtl_encoder.m
+@@ -539,6 +539,16 @@ mtl_compute_write_timestamp(mtl_compute_encoder *encoder,
+       id<MTL4ComputeCommandEncoder> enc =
+          (id<MTL4ComputeCommandEncoder>)encoder;
+       id<MTL4CounterHeap> h = (id<MTL4CounterHeap>)heap;
++      /* Metal's headers call the granularity a hint and document neither a
++       * limit on timestamp writes nor a need for a dispatch. Measured on an
++       * Apple M5 Max with macOS 27.2.1: at relaxed granularity, of the writes
++       * encoded after the first dispatch of a compute encoder the first 4 are
++       * performed, with one value, and a later one leaves its entry as it
++       * was, so the caller encodes a dispatch before each write and ends the
++       * encoder after it. Precise granularity performs every write, but a
++       * barrier that makes the encoder wait for a render encoder before it
++       * does not delay the sample: a timestamp after a render pass read a
++       * time before that render pass had run. */
+       [enc writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed
+                                 intoHeap:h
+                                  atIndex:index];
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index 967c9bd69a0..176a068ba07 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -67,6 +67,7 @@ kk_cmd_release_resources(struct kk_device *dev, struct kk_cmd_buffer *cmd)
+    util_dynarray_clear(&cmd->post_render_writes);
+    util_dynarray_clear(&cmd->ts_resolves);
+    util_dynarray_clear(&cmd->ts_stage_map);
++   cmd->ts_shared.heap = NULL;
+ 
+    /* A submitted command buffer may only be reset or freed after its work has
+     * completed, so any buffers left here are safe to release. An unsubmitted
+@@ -392,6 +393,7 @@ cs_start_render(struct kk_cmd_buffer *cmd)
+ 
+    cmd->metal.render = mtl_new_render_command_encoder_with_descriptor(
+       cmd->metal.cmd_buf, state->render_pass_descriptor);
++   cmd->ts_shared.heap = NULL;
+ 
+    kk_cmd_flush_pending_barriers(cmd, cmd->metal.render);
+    kk_encoder_update_debug(cmd, cmd->metal.render);
+@@ -453,6 +455,7 @@ cs_get_compute(struct kk_cmd_buffer *cmd)
+ 
+    if (cmd->metal.compute == NULL) {
+       cmd->metal.compute = mtl_new_compute_command_encoder(cmd->metal.cmd_buf);
++      cmd->ts_shared.heap = NULL;
+       mtl_compute_set_argument_table(cmd->metal.compute, cmd->argument_table);
+       kk_encoder_update_debug(cmd, cmd->metal.compute);
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+index d4399521cf1..d62c068fd3b 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -326,6 +326,14 @@ struct kk_cmd_buffer {
+    /* Timestamps already sampled by the current render encoder. (struct
+     * kk_ts_stage_entry). */
+    struct util_dynarray ts_stage_map;
++   /* The sample of the last timestamp at NONE or TOP_OF_PIPE that a compute
++    * encoder wrote, until the next encoder starts; heap is NULL otherwise.
++    * Timestamps at those stages until then share it (kk_CmdWriteTimestamp2).
++    */
++   struct {
++      mtl_counter_heap *heap;
++      uint32_t index;
++   } ts_shared;
+    /* Deferred writes due to being mid render encoder */
+    struct util_dynarray post_render_writes;
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_query_pool.c b/src/kosmickrisp/vulkan/kk_query_pool.c
+index b01a080a591..2e49ea51782 100644
+--- a/src/kosmickrisp/vulkan/kk_query_pool.c
++++ b/src/kosmickrisp/vulkan/kk_query_pool.c
+@@ -490,6 +490,31 @@ kk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
+ 
+    mtl_counter_heap *heap = pool->ts.heaps[query / KK_TS_HEAP_ENTRIES];
+    uint32_t heap_index = query % KK_TS_HEAP_ENTRIES;
++   bool compute_write = false;
++   bool waits = stage != VK_PIPELINE_STAGE_2_NONE &&
++                stage != VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
++
++   /* A timestamp written in a render encoder waits only for the earlier
++    * draws of that encoder. Unless the timestamp waits for nothing, end the
++    * render encoder and write it from a compute encoder, which waits for
++    * `stage` of all earlier commands. The next draw restarts the render
++    * pass. */
++   if (cmd->metal.render && waits)
++      cs_get_compute(cmd);
++
++   if (!waits && cmd->ts_shared.heap) {
++      /* Timestamps at NONE and TOP_OF_PIPE wait for nothing, so one with no
++       * encoder started since the last of them shares that one's sample.
++       * Its encoder has ended and resolved it, and no encoder is open to
++       * resolve it at its end, so resolve it into these queries here. */
++      assert(cmd->metal.render == NULL && cmd->metal.compute == NULL);
++      for (uint32_t i = 0; i < count; i++) {
++         mtl_command_resolve_counter_heap(
++            cmd->metal.cmd_buf, cmd->ts_shared.heap, cmd->ts_shared.index, 1u,
++            kk_query_report_addr(dev, pool, query + i));
++      }
++      return;
++   }
+ 
+    if (cmd->metal.render) {
+       /* If we've already issued a timestamp write for a render stage, reuse it
+@@ -525,6 +550,7 @@ kk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
+                       (uint32_t)LIBKK_QUERY_UNAVAILABLE);
+ 
+       mtl_compute_write_timestamp(cmd->metal.compute, heap, heap_index);
++      compute_write = true;
+    }
+ 
+    /* Resolve the Metal timestamp value to all multiview query indices so that
+@@ -537,6 +563,17 @@ kk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
+       };
+       util_dynarray_append(&cmd->ts_resolves, resolve);
+    }
++
++   /* A compute encoder performs only the first few timestamp writes encoded
++    * in it (mtl_compute_write_timestamp), so each one ends its encoder, which
++    * also resolves it. */
++   if (compute_write) {
++      cs_end(cmd);
++      if (!waits) {
++         cmd->ts_shared.heap = heap;
++         cmd->ts_shared.index = heap_index;
++      }
++   }
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL

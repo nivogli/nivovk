@@ -18,15 +18,17 @@ On top of these come upscaling (**MetalFX** or **FSR 4**), frame generation (**N
 
 > **Status: `v0.5.1`**
 > **What’s new in `v0.5.1`:**
-> - **DOOM: The Dark Ages *(experimental)*:** starts on our Vulkan driver, with ray tracing. Use FEX, not CrossArch: with CrossArch its text flickers. Leave path tracing off.
+> - **DOOM: The Dark Ages *(experimental)*:** starts on our Vulkan driver, with ray tracing. Known problem: black, flickering patches on water. Use FEX, not CrossArch: with CrossArch its text flickers. Leave path tracing off.
 > - **Shaders are kept between starts:** every game has its own shader cache. In Path of Exile 2 (Vulkan), shaders compiled for 3 minutes at the first start and not at all at the next ones. **After this update every game compiles its shaders once more.** *Settings → Shader cache* shows the old shared cache and can delete it.
 > - **Ray tracing switch per game:** off by default, except in DOOM: The Dark Ages. For the Vulkan driver only.
 > - **Tested by NivoVK:** games we tested ourselves show their settings, and one click applies them.
 > - **Control Panel stays out of the way:** it no longer takes the keyboard from the game, and a full-screen game keeps its size after being minimized.
-> - **NivoFG:** no more lines trailing behind a character when the camera turns.
+> - **NivoFG 3x and 4x:** two or three generated frames for each real one, on Vulkan and on DirectX 12. A 40 FPS cap suits 3x and a 30 FPS cap 4x on a 120 Hz screen. There are also no more lines trailing behind a character when the camera turns.
+> - **Control Panel on your phone:** scan a QR code and change the settings from the sofa, over your home network.
+> - **Driver choice:** go back to an older NivoVK driver if a game runs worse with the new one.
 > - **MAKO FG 1.34** *(optional download)* with a half-resolution choice that costs less.
 > - **Path of Exile 2:** HDR on Vulkan has the right brightness. DirectX 12 with D3DMetal 4 is still the faster choice: 58 FPS in town against 46 on Vulkan, on an M5 Pro.
-> - **Driver fixes:** render passes that share an image keep their order, and many smaller fixes.
+> - **Vulkan driver:** now built directly on Mesa's main version. Enshrouded ran about 9% faster than with 0.5.0 on an M5 Pro. Games with many indirect draws need less memory.
 >
 > <details><summary>Older release notes (v0.3.0 – v0.5.0)</summary>
 >

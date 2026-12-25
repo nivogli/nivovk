@@ -1,0 +1,420 @@
+From 2b5fc933f99d14080b0fb4ed86e7b82399d816fe Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 03:29:52 +0300
+Subject: [PATCH 104/108] kk: 64-bit atomics
+
+DOOM: The Dark Ages does not start without shaderBufferInt64Atomics, and
+Metal only has a 64-bit minimum and maximum without a result. Take a 32-bit
+lock that the address selects around each access. The lanes of a SIMD-group
+leave the loop together, otherwise Metal's compiler moves the unlock behind
+the loop and the GPU hangs; the loop also has a limit. Accesses in fragment
+shaders take no lock and are not atomic, so only the idTech engine gets the
+feature, or MESA_KK_PARTIAL_FEATURES=1.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/vulkan/kk_cmd_buffer.c        |   1 +
+ src/kosmickrisp/vulkan/kk_cmd_buffer.h        |   3 +
+ src/kosmickrisp/vulkan/kk_device.c            |  26 ++-
+ src/kosmickrisp/vulkan/kk_device.h            |   4 +
+ .../vulkan/kk_nir_lower_atomic64.c            | 194 ++++++++++++++++++
+ src/kosmickrisp/vulkan/kk_physical_device.c   |   6 +-
+ src/kosmickrisp/vulkan/kk_private.h           |   2 +
+ src/kosmickrisp/vulkan/kk_shader.c            |   5 +
+ src/kosmickrisp/vulkan/kk_shader.h            |   1 +
+ src/kosmickrisp/vulkan/meson.build            |   1 +
+ 10 files changed, 241 insertions(+), 2 deletions(-)
+ create mode 100644 src/kosmickrisp/vulkan/kk_nir_lower_atomic64.c
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index 5dfa513afae..939c500243e 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -1188,6 +1188,7 @@ kk_upload_descriptor_root(struct kk_cmd_buffer *cmd,
+    root->addr = root_ptr.gpu;
+    root->null_textures =
+       dev->null_textures.bo ? dev->null_textures.bo->gpu : 0u;
++   root->atomic64_locks = dev->atomic64_locks ? dev->atomic64_locks->gpu : 0u;
+ 
+    memcpy(root_ptr.cpu, root, sizeof(*root));
+    desc->root_dirty = false;
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+index d212105977c..41b05981e63 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -86,6 +86,9 @@ struct kk_root_descriptor_table {
+ 
+    /* Address of the null-descriptor stand-in resource IDs, or 0 */
+    uint64_t null_textures;
++
++   /* Address of the locks of the 64-bit atomics, or 0 */
++   uint64_t atomic64_locks;
+ };
+ 
+ struct kk_descriptor_state {
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index f8792d74185..2bfb8642844 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -7,6 +7,7 @@
+ 
+ #include "kk_device.h"
+ 
++#include "util/log.h"
+ #include "util/hash_table.h"
+ 
+ #include "kk_acceleration_structure.h"
+@@ -719,9 +720,19 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+          goto fail_sampler_heap;
+    }
+ 
++   if (dev->vk.enabled_features.shaderBufferInt64Atomics) {
++      /* The last one counts the invocations that gave up. */
++      const uint64_t size_B = (KK_ATOMIC64_LOCK_COUNT + 1u) * sizeof(uint32_t);
++      result = kk_alloc_bo(dev, &dev->vk.base, size_B, sizeof(uint32_t),
++                           &dev->atomic64_locks);
++      if (result != VK_SUCCESS)
++         goto fail_null_textures;
++      memset(dev->atomic64_locks->cpu, 0, size_B);
++   }
++
+    result = kk_device_init_lib(dev);
+    if (result != VK_SUCCESS)
+-      goto fail_null_textures;
++      goto fail_atomic64_locks;
+ 
+    kk_device_metalfx_init(dev);
+    kk_device_interp_init(dev);
+@@ -753,6 +764,9 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+ 
+    return VK_SUCCESS;
+ 
++fail_atomic64_locks:
++   if (dev->atomic64_locks)
++      kk_destroy_bo(dev, dev->atomic64_locks);
+ fail_null_textures:
+    kk_device_finish_null_textures(dev);
+ fail_sampler_heap:
+@@ -840,6 +854,16 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+    kk_destroy_ds_cache(dev);
+    kk_destroy_sampler_heap(dev, &dev->samplers);
+    kk_device_finish_null_textures(dev);
++   if (dev->atomic64_locks) {
++      const uint32_t *locks = dev->atomic64_locks->cpu;
++      uint32_t held = 0u;
++      for (uint32_t i = 0u; i < KK_ATOMIC64_LOCK_COUNT; i++)
++         held += locks[i] != 0u;
++      if (held > 0u || locks[KK_ATOMIC64_LOCK_COUNT] > 0u)
++         mesa_logw("64-bit atomics: %u locks still held, gave up %u times",
++                   held, locks[KK_ATOMIC64_LOCK_COUNT]);
++      kk_destroy_bo(dev, dev->atomic64_locks);
++   }
+ 
+    /* Geometry heap */
+    if (dev->heap)
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+index 4159bd13994..6d363067555 100644
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -208,6 +208,10 @@ struct kk_device {
+       bool is_buf[KK_NULL_TEX_COUNT];
+    } null_textures;
+ 
++   /* KK_ATOMIC64_LOCK_COUNT 32-bit locks for kk_nir_lower_atomic64, NULL
++    * unless shaderBufferInt64Atomics is enabled */
++   struct kk_bo *atomic64_locks;
++
+    /* Geomtry heap */
+    struct kk_bo *heap;
+    util_once_flag heap_init_once;
+diff --git a/src/kosmickrisp/vulkan/kk_nir_lower_atomic64.c b/src/kosmickrisp/vulkan/kk_nir_lower_atomic64.c
+new file mode 100644
+index 00000000000..d2caba5c624
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_nir_lower_atomic64.c
+@@ -0,0 +1,194 @@
++/*
++ * Copyright 2026 Sercan Firat, Nivogli
++ * SPDX-License-Identifier: MIT
++ */
++#include "kk_shader.h"
++
++#include "kk_cmd_buffer.h"
++
++#include "compiler/nir/nir.h"
++#include "compiler/nir/nir_builder.h"
++
++#include "util/log.h"
++
++/* Metal's only 64-bit atomics are a minimum and a maximum without a result.
++ * Every 64-bit atomic access to a buffer, loads and stores included, takes one
++ * of the device's 32-bit locks instead, which its address selects.
++ *
++ * A lane that gets a lock gives it back in the same iteration, and the lanes of
++ * a SIMD-group only leave the loop together. If a lane left it alone, Metal's
++ * compiler would move what comes before the break, that is the access and the
++ * unlock, behind the loop. There it waits for the lanes that are still in the
++ * loop, which wait for the lock. */
++
++static bool
++is_atomic64(const nir_intrinsic_instr *intr)
++{
++   switch (intr->intrinsic) {
++   case nir_intrinsic_global_atomic:
++   case nir_intrinsic_global_atomic_swap:
++      return intr->def.bit_size == 64;
++   case nir_intrinsic_load_global:
++      return intr->def.bit_size == 64 &&
++             (nir_intrinsic_access(intr) & ACCESS_ATOMIC);
++   case nir_intrinsic_store_global:
++      return intr->src[0].ssa->bit_size == 64 &&
++             (nir_intrinsic_access(intr) & ACCESS_ATOMIC);
++   default:
++      return false;
++   }
++}
++
++static nir_def *
++lock_table(nir_builder *b)
++{
++   nir_def *root = nir_load_buffer_ptr_kk(b, 1, 64, .binding = 0);
++   return nir_load_global_constant(
++      b, 1, 64,
++      nir_iadd_imm(b, root,
++                   offsetof(struct kk_root_descriptor_table, atomic64_locks)),
++      .align_mul = 8, .access = ACCESS_CAN_SPECULATE);
++}
++
++static nir_def *
++lock_address(nir_builder *b, nir_def *addr)
++{
++   /* Neighbours get different locks. The upper bits keep arrays whose stride
++    * is a multiple of the table's size from sharing one. */
++   nir_def *lo = nir_unpack_64_2x32_split_x(b, addr);
++   nir_def *key =
++      nir_ixor(b, nir_ushr_imm(b, lo, 3), nir_ushr_imm(b, lo, 15));
++   nir_def *index = nir_iand_imm(b, key, KK_ATOMIC64_LOCK_COUNT - 1);
++   return nir_iadd(b, lock_table(b), nir_u2u64(b, nir_ishl_imm(b, index, 2)));
++}
++
++static void
++device_fence(nir_builder *b)
++{
++   nir_barrier(b, .execution_scope = SCOPE_NONE, .memory_scope = SCOPE_DEVICE,
++               .memory_semantics = NIR_MEMORY_ACQ_REL,
++               .memory_modes = nir_var_mem_ssbo | nir_var_mem_global);
++}
++
++/* The access itself */
++static void
++access_memory(nir_builder *b, const nir_intrinsic_instr *intr, nir_def *addr,
++              nir_variable *result)
++{
++   nir_def *value = NULL;
++
++   if (intr->intrinsic == nir_intrinsic_store_global) {
++      value = intr->src[0].ssa;
++   } else {
++      nir_def *old = nir_pack_64_2x32(
++         b, nir_load_global(b, 2, 32, addr, .align_mul = 8,
++                            .access = ACCESS_COHERENT));
++      nir_store_var(b, result, old, 0x1);
++
++      if (intr->intrinsic == nir_intrinsic_global_atomic_swap) {
++         value = nir_bcsel(b, nir_ieq(b, old, intr->src[1].ssa),
++                           intr->src[2].ssa, old);
++      } else if (intr->intrinsic == nir_intrinsic_global_atomic) {
++         const nir_atomic_op op = nir_intrinsic_atomic_op(intr);
++         value = op == nir_atomic_op_xchg
++                    ? intr->src[1].ssa
++                    : nir_build_alu2(b, nir_atomic_op_to_alu(op), old,
++                                     intr->src[1].ssa);
++      }
++   }
++
++   if (value != NULL) {
++      nir_store_global(b, nir_unpack_64_2x32(b, value), addr, .align_mul = 8,
++                       .access = ACCESS_COHERENT);
++   }
++}
++
++static bool
++lower_atomic64(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
++{
++   if (!is_atomic64(intr))
++      return false;
++
++   b->cursor = nir_before_instr(&intr->instr);
++
++   const bool is_store = intr->intrinsic == nir_intrinsic_store_global;
++   nir_def *addr = intr->src[is_store ? 1 : 0].ssa;
++
++   nir_variable *result = nir_local_variable_create(
++      b->impl, glsl_uint64_t_type(), "atomic64_result");
++   nir_store_var(b, result, nir_imm_int64(b, 0), 0x1);
++
++   /* Fragment shaders that compete for a lock wait forever or leave it locked,
++    * for reasons we do not know. Better an access that is not atomic than a GPU
++    * that hangs. */
++   if (b->shader->info.stage == MESA_SHADER_FRAGMENT) {
++      mesa_logw_once("64-bit atomics in fragment shaders are not atomic");
++      nir_push_if(b, nir_inot(b, nir_is_helper_invocation(b, 1)));
++      access_memory(b, intr, addr, result);
++      nir_pop_if(b, NULL);
++      goto done;
++   }
++
++   nir_def *lock = lock_address(b, addr);
++
++   nir_variable *finished =
++      nir_local_variable_create(b->impl, glsl_bool_type(), "atomic64_finished");
++   nir_store_var(b, finished, nir_imm_false(b), 0x1);
++
++   /* A GPU that waits forever takes the whole system down, so go without the
++    * lock at some point and count it after the locks. */
++   nir_variable *tries =
++      nir_local_variable_create(b->impl, glsl_uint_type(), "atomic64_tries");
++   nir_store_var(b, tries, nir_imm_int(b, 0), 0x1);
++
++   nir_push_loop(b);
++   {
++      nir_push_if(b, nir_inot(b, nir_load_var(b, finished)));
++      {
++         nir_def *taken = nir_global_atomic(b, 32, lock, nir_imm_int(b, 1),
++                                            .atomic_op = nir_atomic_op_xchg);
++         nir_push_if(b, nir_ieq_imm(b, taken, 0));
++         {
++            device_fence(b);
++            access_memory(b, intr, addr, result);
++            device_fence(b);
++            nir_global_atomic(b, 32, lock, nir_imm_int(b, 0),
++                              .atomic_op = nir_atomic_op_xchg);
++            nir_store_var(b, finished, nir_imm_true(b), 0x1);
++         }
++         nir_push_else(b, NULL);
++         {
++            nir_def *n = nir_iadd_imm(b, nir_load_var(b, tries), 1);
++            nir_store_var(b, tries, n, 0x1);
++            nir_push_if(b, nir_uge_imm(b, n, KK_ATOMIC64_MAX_TRIES));
++            {
++               nir_global_atomic(
++                  b, 32,
++                  nir_iadd_imm(b, lock_table(b), KK_ATOMIC64_LOCK_COUNT * 4),
++                  nir_imm_int(b, 1), .atomic_op = nir_atomic_op_iadd);
++               access_memory(b, intr, addr, result);
++               nir_store_var(b, finished, nir_imm_true(b), 0x1);
++            }
++            nir_pop_if(b, NULL);
++         }
++         nir_pop_if(b, NULL);
++      }
++      nir_pop_if(b, NULL);
++
++      nir_break_if(b, nir_vote_all(b, 1, nir_load_var(b, finished)));
++   }
++   nir_pop_loop(b, NULL);
++
++done:
++   if (!is_store)
++      nir_def_rewrite_uses(&intr->def, nir_load_var(b, result));
++   nir_instr_remove(&intr->instr);
++   return true;
++}
++
++bool
++kk_nir_lower_atomic64(nir_shader *nir)
++{
++   return nir_shader_intrinsics_pass(nir, lower_atomic64, nir_metadata_none,
++                                     NULL);
++}
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index 687f25779e0..496772ede87 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -49,6 +49,8 @@ kk_get_vk_version()
+  * support them completely, so only its engine gets them:
+  *
+  * - VK_POLYGON_MODE_POINT is not implemented.
++ * - 64-bit atomics in fragment shaders are not atomic, see
++ *   kk_nir_lower_atomic64.
+  * - Metal has no texture views of sparse buffers, so there are no buffer views
+  *   either.
+  */
+@@ -103,7 +105,7 @@ kk_get_device_extensions(const struct kk_instance *instance,
+       .KHR_imageless_framebuffer = true,
+       .KHR_sampler_mirror_clamp_to_edge = true,
+       .KHR_separate_depth_stencil_layouts = true,
+-      .KHR_shader_atomic_int64 = false,
++      .KHR_shader_atomic_int64 = kk_has_partial_features(instance),
+       .KHR_shader_float_controls = true,
+       .KHR_shader_float16_int8 = true,
+       .KHR_shader_subgroup_extended_types = true,
+@@ -345,6 +347,8 @@ kk_get_device_features(
+       .shaderStorageImageArrayNonUniformIndexing = true,
+       .shaderStorageTexelBufferArrayDynamicIndexing = true,
+       .shaderStorageTexelBufferArrayNonUniformIndexing = true,
++      .shaderBufferInt64Atomics =
++         supported_extensions->KHR_shader_atomic_int64,
+       .shaderSubgroupExtendedTypes = true,
+       .shaderUniformBufferArrayNonUniformIndexing = true,
+       .shaderUniformTexelBufferArrayDynamicIndexing = true,
+diff --git a/src/kosmickrisp/vulkan/kk_private.h b/src/kosmickrisp/vulkan/kk_private.h
+index a8585332f59..d91a2da4a1c 100644
+--- a/src/kosmickrisp/vulkan/kk_private.h
++++ b/src/kosmickrisp/vulkan/kk_private.h
+@@ -42,6 +42,8 @@
+ 
+ #define KK_SPARSE_ADDR_SPACE_SIZE (1ull << 39)
+ #define KK_SPARSE_PAGE_SIZE       (64u * 1024u)
++#define KK_ATOMIC64_LOCK_COUNT    4096u
++#define KK_ATOMIC64_MAX_TRIES     (1u << 16)
+ 
+ #define KK_RAY_TRACING_GROUP_HANDLE_SIZE 32
+ #define KK_RAY_HIT_ATTRIBS_SIZE          32
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index 94e945114ac..4a5f528f13c 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -1746,6 +1746,10 @@ kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
+ {
+    NIR_PASS(_, nir, kk_nir_lower_poly);
+ 
++   /* Not before poly_nir_lower_gs, which strips stores and atomics without a
++    * result from its extra shaders and would leave the locks taken. */
++   NIR_PASS(_, nir, kk_nir_lower_atomic64);
++
+    const bool single_sample = nir->info.stage == MESA_SHADER_FRAGMENT &&
+                               state && state->ms &&
+                               state->ms->rasterization_samples == 1u;
+@@ -1868,6 +1872,7 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
+    if (mesa_shader_stage_is_rt(stage)) {
+       /* Ray tracing stages are translated together once the complete pipeline
+        * and shader-group layout are known. */
++      NIR_PASS(_, nir, kk_nir_lower_atomic64);
+       msl_optimize_nir(nir, pdev->settings.disabled_workarounds,
+                        pdev->settings.wa21_widen_form
+                           ? -1
+diff --git a/src/kosmickrisp/vulkan/kk_shader.h b/src/kosmickrisp/vulkan/kk_shader.h
+index 61f31431c17..6e25fd465cd 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.h
++++ b/src/kosmickrisp/vulkan/kk_shader.h
+@@ -244,6 +244,7 @@ bool kk_nir_add_device_barrier_workaround(nir_shader *nir);
+ 
+ bool kk_nir_lower_poly(struct nir_shader *nir);
+ bool kk_nir_lower_null_images(nir_shader *nir);
++bool kk_nir_lower_atomic64(nir_shader *nir);
+ 
+ bool kk_nir_lower_textures(nir_shader *nir);
+ 
+diff --git a/src/kosmickrisp/vulkan/meson.build b/src/kosmickrisp/vulkan/meson.build
+index 3ee5a23f291..79fa96c71d6 100644
+--- a/src/kosmickrisp/vulkan/meson.build
++++ b/src/kosmickrisp/vulkan/meson.build
+@@ -106,6 +106,7 @@ kk_files = files(
+   'kk_nir_lower_descriptors.c',
+   'kk_nir_lower_image_view_min_lod.c',
+   'kk_nir_lower_multiview.c',
++  'kk_nir_lower_atomic64.c',
+   'kk_nir_lower_null_images.c',
+   'kk_nir_lower_sbt.h',
+   'kk_nir_lower_sbt.c',

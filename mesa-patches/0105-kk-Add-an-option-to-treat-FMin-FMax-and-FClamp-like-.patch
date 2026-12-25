@@ -1,0 +1,117 @@
+From 734a7db15f098c0c13c1c6093335d57e16e4a831 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 03:29:52 +0300
+Subject: [PATCH 105/108] kk: Add an option to treat FMin, FMax and FClamp like
+ the NaN variants
+
+DOOM: The Dark Ages expects FClamp(x, 0.0, 1.0) to remove NaNs, which only
+NClamp has to do. Whole floor and wall pieces turn black without this. RADV
+has the same option for the same game.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/vulkan/00-kk-defaults.conf       | 7 +++++++
+ src/kosmickrisp/vulkan/kk_drirc_gen.py           | 3 +++
+ src/kosmickrisp/vulkan/kk_physical_device.c      | 3 +++
+ src/kosmickrisp/vulkan/kk_ray_tracing_pipeline.c | 5 +++++
+ src/kosmickrisp/vulkan/kk_shader.c               | 5 +++++
+ 5 files changed, 23 insertions(+)
+
+diff --git a/src/kosmickrisp/vulkan/00-kk-defaults.conf b/src/kosmickrisp/vulkan/00-kk-defaults.conf
+index 679fa96d4c7..695e4528eed 100644
+--- a/src/kosmickrisp/vulkan/00-kk-defaults.conf
++++ b/src/kosmickrisp/vulkan/00-kk-defaults.conf
+@@ -19,5 +19,12 @@
+            -->
+            <option name="kk_sync_render_passes" value="true" />
+         </application>
++
++        <application name="DOOM: The Dark Ages" application_name_match="DOOMTheDarkAges">
++           <!--
++              Expects FClamp(x, 0.0, 1.0) to remove NaNs, which only NClamp has to do.
++           -->
++           <option name="kk_force_nan_preserve_min_max" value="true" />
++        </application>
+     </device>
+ </driconf>
+diff --git a/src/kosmickrisp/vulkan/kk_drirc_gen.py b/src/kosmickrisp/vulkan/kk_drirc_gen.py
+index f438d6ceed0..eabe95df024 100644
+--- a/src/kosmickrisp/vulkan/kk_drirc_gen.py
++++ b/src/kosmickrisp/vulkan/kk_drirc_gen.py
+@@ -25,6 +25,9 @@ def declare_options():
+         B("kk_sync_render_passes", False,
+           "Prevents overlapping render encoders to work around game bugs",
+           c_name="sync_render_passes"),
++        B("kk_force_nan_preserve_min_max", False,
++          "Treat FMax/FMin/FClamp like NMax/NMin/NClamp",
++          c_name="force_nan_preserve_min_max"),
+     ]
+     debug_options = []
+     features_options = []
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index 496772ede87..59e8e637b9f 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -1093,6 +1093,9 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
+    _mesa_blake3_update(&blake3_ctx,
+                        &instance->drirc.misc.position_always_invariant,
+                        sizeof(instance->drirc.misc.position_always_invariant));
++   _mesa_blake3_update(&blake3_ctx,
++                       &instance->drirc.misc.force_nan_preserve_min_max,
++                       sizeof(instance->drirc.misc.force_nan_preserve_min_max));
+ 
+    /* Cached shaders hold emitter metallibs when MESA_KK_AIR is on, so the
+     * emitter version, AIR switches, effective workaround mask and macOS build
+diff --git a/src/kosmickrisp/vulkan/kk_ray_tracing_pipeline.c b/src/kosmickrisp/vulkan/kk_ray_tracing_pipeline.c
+index d5be0a41b62..709ccaca104 100644
+--- a/src/kosmickrisp/vulkan/kk_ray_tracing_pipeline.c
++++ b/src/kosmickrisp/vulkan/kk_ray_tracing_pipeline.c
+@@ -6,6 +6,7 @@
+ #include "kk_cmd_buffer.h"
+ #include "kk_device.h"
+ #include "kk_entrypoints.h"
++#include "kk_instance.h"
+ #include "kk_physical_device.h"
+ #include "kk_shader.h"
+ #include "vk_alloc.h"
+@@ -53,6 +54,8 @@ compile_spirv(struct kk_device *pdevice,
+               VkPipelineCreateFlags2KHR pipeline_flags,
+               const VkPipelineShaderStageCreateInfo *sinfo, nir_shader **nir)
+ {
++   const struct kk_instance *instance =
++      kk_physical_device_instance(kk_device_physical(pdevice));
+    VkResult result;
+ 
+    const struct spirv_to_nir_options spirv_options = {
+@@ -63,6 +66,8 @@ compile_spirv(struct kk_device *pdevice,
+       .shared_addr_format = nir_address_format_32bit_offset,
+       .min_ssbo_alignment = KK_MIN_SSBO_ALIGNMENT,
+       .min_ubo_alignment = KK_MIN_UBO_ALIGNMENT,
++      .workarounds.force_nan_preserve_min_max =
++         instance->drirc.misc.force_nan_preserve_min_max,
+    };
+ 
+    result = vk_pipeline_shader_stage_to_nir(&pdevice->vk, pipeline_flags, sinfo,
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index 4a5f528f13c..e62fe69129b 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -66,6 +66,9 @@ kk_get_spirv_options(struct vk_physical_device *vk_pdev,
+                      UNUSED mesa_shader_stage stage,
+                      const struct vk_pipeline_robustness_state *rs)
+ {
++   const struct kk_instance *instance =
++      container_of(vk_pdev->instance, struct kk_instance, vk);
++
+    if (KK_DEBUG(FORCE_ROBUSTNESS))
+       rs = &rs_all_supported;
+    return (struct spirv_to_nir_options){
+@@ -76,6 +79,8 @@ kk_get_spirv_options(struct vk_physical_device *vk_pdev,
+       .shared_addr_format = nir_address_format_32bit_offset,
+       .min_ssbo_alignment = KK_MIN_SSBO_ALIGNMENT,
+       .min_ubo_alignment = KK_MIN_UBO_ALIGNMENT,
++      .workarounds.force_nan_preserve_min_max =
++         instance->drirc.misc.force_nan_preserve_min_max,
+    };
+ }
+ 

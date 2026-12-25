@@ -1,0 +1,213 @@
+From 850b5cd82311729a369163bd4530c4337a790505 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 16:16:18 +0300
+Subject: [PATCH 019/108] kk: Keep small ray tracing scratch in thread memory
+
+The payloads and hit attributes of a ray lived in a device buffer, so every
+access was a memory access and each launch had to share a bounded buffer. Use
+a local array of the kernel for up to 512 bytes, which Metal can keep in
+registers. Larger frames stay in the buffer: big thread arrays are slow and
+have crashed the Metal compiler.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/compiler/msl_private.h   | 10 +++++
+ src/kosmickrisp/compiler/nir_to_msl.c    |  7 +++-
+ src/kosmickrisp/compiler/nir_to_msl_rt.c | 52 +++++++++++++++---------
+ src/kosmickrisp/vulkan/kk_shader.c       | 10 ++++-
+ 4 files changed, 57 insertions(+), 22 deletions(-)
+
+diff --git a/src/kosmickrisp/compiler/msl_private.h b/src/kosmickrisp/compiler/msl_private.h
+index 42b36bf73b3..5b8f3438ba1 100644
+--- a/src/kosmickrisp/compiler/msl_private.h
++++ b/src/kosmickrisp/compiler/msl_private.h
+@@ -56,6 +56,10 @@ struct shader_binding_table_info {
+ struct kk_rt_scratch_layout {
+    size_t total_size; // Total scratch size including local vars and payload
+ 
++   /* The frames are a local array of the kernel instead of a device buffer.
++    * Metal can then keep payloads in registers, and launches share nothing. */
++   bool in_thread_memory;
++
+    // Per-shader-type scratch sizes (for stack_ptr management)
+    uint32_t raygen_size;
+    uint32_t ahit_size;
+@@ -85,6 +89,12 @@ struct nir_to_msl_ctx {
+    struct shader_binding_table_info sbt;
+ };
+ 
++static inline const char *
++kk_rt_scratch_space(const struct nir_to_msl_ctx *ctx)
++{
++   return ctx->scratch_layout.in_thread_memory ? "thread" : "device";
++}
++
+ #define P_IND(ctx, ...)                                                        \
+    do {                                                                        \
+       for (unsigned i = 0; i < (ctx)->indentlevel; i++)                        \
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.c b/src/kosmickrisp/compiler/nir_to_msl.c
+index 7c47fc7421b..18f44ef4ae4 100644
+--- a/src/kosmickrisp/compiler/nir_to_msl.c
++++ b/src/kosmickrisp/compiler/nir_to_msl.c
+@@ -1897,7 +1897,8 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
+           * shader's own frame - is already encoded in the offset by
+           * kk_nir_lower_rt(), so nothing is added here beyond stack_ptr. */
+          P(ctx,
+-           "*(device %s*)&((device char*)rt_ctx.scratch_addr)[(int)rt_ctx.stack_ptr + ",
++           "*(%s %s*)&rt_ctx.scratch[(int)rt_ctx.stack_ptr + ",
++           kk_rt_scratch_space(ctx),
+            msl_type_for_def(ctx->types, &instr->def));
+          src_to_msl(ctx, &instr->src[0]);
+          P(ctx, "];\n");
+@@ -1920,8 +1921,10 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
+          ctx->indentlevel++;
+          P_IND(
+             ctx,
+-            "device %s &_kk_scratch_ptr = *(device %s*)&((device char*)rt_ctx.scratch_addr)[(int)rt_ctx.stack_ptr + ",
++            "%s %s &_kk_scratch_ptr = *(%s %s*)&rt_ctx.scratch[(int)rt_ctx.stack_ptr + ",
++            kk_rt_scratch_space(ctx),
+             msl_type_for_src(ctx->types, &instr->src[0]),
++            kk_rt_scratch_space(ctx),
+             msl_type_for_src(ctx->types, &instr->src[0]));
+          src_to_msl(ctx, &instr->src[1]);
+          P(ctx, "];\n");
+diff --git a/src/kosmickrisp/compiler/nir_to_msl_rt.c b/src/kosmickrisp/compiler/nir_to_msl_rt.c
+index b802e50fe68..92bdac9548d 100644
+--- a/src/kosmickrisp/compiler/nir_to_msl_rt.c
++++ b/src/kosmickrisp/compiler/nir_to_msl_rt.c
+@@ -591,9 +591,11 @@ emit_triangle_traversal(struct nir_to_msl_ctx *ctx)
+       /* Metal has opposite winding */
+       P_IND(ctx, "rt_ctx.hit_kind = q.is_candidate_triangle_front_facing() ? "
+                  "0xFFu : 0xFEu;\n");
+-      P_IND(ctx, "*(device float2*)(rt_ctx.scratch_addr + rt_ctx.stack_ptr + "
+-                 "rt_ctx.shader_base_offset) = "
+-                 "q.get_candidate_triangle_barycentric_coord();\n");
++      P_IND(ctx,
++            "*(%s float2*)&rt_ctx.scratch[rt_ctx.stack_ptr + "
++            "rt_ctx.shader_base_offset] = "
++            "q.get_candidate_triangle_barycentric_coord();\n",
++            kk_rt_scratch_space(ctx));
+       P_IND(ctx, "rt_ctx.intersection_ignored = false;\n");
+       P_IND(ctx, "rt_ctx.ray_terminated = false;\n");
+       P_IND(ctx, "run_any_hit(buf0, sampler_table, rt_ctx);\n");
+@@ -845,7 +847,8 @@ emit_procedural_traversal(struct nir_to_msl_ctx *ctx)
+       "// Barycentrics go at scratch[stack_ptr + shader_base_offset + 0] (following lavapipe design)\n");
+    P_IND(
+       ctx,
+-      "*((device float2*)&((device char*)rt_ctx.scratch_addr)[rt_ctx.stack_ptr + rt_ctx.shader_base_offset + 0]) = intersection.triangle_barycentric_coord;\n");
++      "*(%s float2*)&rt_ctx.scratch[rt_ctx.stack_ptr + rt_ctx.shader_base_offset] = intersection.triangle_barycentric_coord;\n",
++      kk_rt_scratch_space(ctx));
+    // Metal has opposite winding
+    P_IND(
+       ctx,
+@@ -1131,7 +1134,8 @@ msl_emit_recursive_trace_function(struct nir_to_msl_ctx *ctx,
+          "// Barycentrics at scratch[stack_ptr + shader_base_offset + 0]\n");
+    P_IND(
+       ctx,
+-      "*((device float2*)&((device char*)rt_ctx.scratch_addr)[rt_ctx.stack_ptr + rt_ctx.shader_base_offset + 0]) = intersection.triangle_barycentric_coord;\n");
++      "*(%s float2*)&rt_ctx.scratch[rt_ctx.stack_ptr + rt_ctx.shader_base_offset] = intersection.triangle_barycentric_coord;\n",
++      kk_rt_scratch_space(ctx));
+    /* Metal has opposite winding */
+    P_IND(
+       ctx,
+@@ -1873,15 +1877,20 @@ emit_raygen_shader(struct nir_to_msl_ctx *ctx, nir_shader *shader,
+    ctx->indentlevel++;
+    P_IND(ctx, "return;\n");
+    ctx->indentlevel--;
+-   P_IND(ctx, "// Read scratch buffer base address from root buffer\n");
+-   P_IND(
+-      ctx,
+-      "uint64_t scratch_buffer_base = *(constant uint64_t*)((constant uint8_t*)&buf0.contents[0] + %u);\n",
+-      ctx->sbt.scratch_buffer_addr_offset);
+-   P_IND(
+-      ctx,
+-      "uint64_t scratch_buffer_stride = *(constant uint64_t*)((constant uint8_t*)&buf0.contents[0] + %u);\n",
+-      ctx->sbt.scratch_buffer_stride_offset);
++   if (ctx->scratch_layout.in_thread_memory) {
++      P_IND(ctx, "alignas(16) uchar _kk_scratch[%u] = {0};\n",
++            (unsigned)ALIGN_POT(ctx->scratch_layout.total_size, 16));
++   } else {
++      P_IND(ctx, "// Read scratch buffer base address from root buffer\n");
++      P_IND(
++         ctx,
++         "uint64_t scratch_buffer_base = *(constant uint64_t*)((constant uint8_t*)&buf0.contents[0] + %u);\n",
++         ctx->sbt.scratch_buffer_addr_offset);
++      P_IND(
++         ctx,
++         "uint64_t scratch_buffer_stride = *(constant uint64_t*)((constant uint8_t*)&buf0.contents[0] + %u);\n",
++         ctx->sbt.scratch_buffer_stride_offset);
++   }
+    if (function_count > 1) {
+       P_IND(ctx,
+             "uint _kk_raygen = **(constant uint* constant*)((constant uint8_t*)"
+@@ -1909,9 +1918,11 @@ emit_raygen_shader(struct nir_to_msl_ctx *ctx, nir_shader *shader,
+    ctx->indentlevel--;
+    P_IND(ctx, "}\n");
+    P_IND(ctx, "// Scratch is reused by sequential logical rays.\n");
+-   P_IND(
+-      ctx,
+-      "uint64_t scratch_buffer_addr = scratch_buffer_base + (uint64_t)_kk_thread_position_in_grid.x * scratch_buffer_stride;\n");
++   if (!ctx->scratch_layout.in_thread_memory) {
++      P_IND(
++         ctx,
++         "uint64_t scratch_buffer_addr = scratch_buffer_base + (uint64_t)_kk_thread_position_in_grid.x * scratch_buffer_stride;\n");
++   }
+    P_IND(ctx, "kk_ray_context rt_ctx {\n");
+    ctx->indentlevel++;
+    P_IND(ctx, ".ray_launch_id = gl_RayLaunchIDEXT,\n");
+@@ -1927,7 +1938,10 @@ emit_raygen_shader(struct nir_to_msl_ctx *ctx, nir_shader *shader,
+       ctx,
+       ".shader_record_ptr = *(constant uint64_t*)((constant uint8_t*)&buf0.contents[0] + %u) + 32,\n",
+       ctx->sbt.raygen_addr_offset);
+-   P_IND(ctx, ".scratch_addr = scratch_buffer_addr,\n");
++   P_IND(ctx, ".scratch = %s,\n",
++         ctx->scratch_layout.in_thread_memory
++            ? "_kk_scratch"
++            : "(device uchar*)scratch_buffer_addr");
+    u_foreach_bit(i, rt_sysvals) {
+       P_IND(ctx, ".%s = %s,\n", rt_context_sysvals[i].name,
+             rt_context_sysvals[i].name);
+@@ -2079,7 +2093,7 @@ rt_nir_to_msl(nir_shader **shaders, uint32_t shader_count,
+    P(&ctx,
+      "    // Hit attributes at scratch[stack_ptr + shader_base_offset + 0], payloads at scratch[stack_ptr + shader_base_offset + shader_call_data_offset]\n");
+    P(&ctx,
+-     "    uint64_t scratch_addr;  // Device buffer address for scratch allocation\n");
++     "    %s uchar *scratch;\n", kk_rt_scratch_space(&ctx));
+    u_foreach_bit(i, rt_sysvals) {
+       P(&ctx, "    uint %s;\n", rt_context_sysvals[i].name);
+    }
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index b87e58d22a4..91669cdfa4a 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -2038,6 +2038,10 @@ kk_forward_gs_primitive_id(nir_shader *gs, nir_shader *fs)
+  * prefix at every callee frame even when the pipeline has no hit group shader
+  * that reads it.
+  */
++/* Larger frames stay in a device buffer: big thread arrays are slow and have
++ * crashed the Metal compiler. */
++#define KK_RT_MAX_THREAD_SCRATCH 512
++
+ static void
+ compute_scratch_layout(struct nir_shader **shaders, uint32_t shader_count,
+                        uint32_t max_recursion_depth,
+@@ -2105,6 +2109,9 @@ compute_scratch_layout(struct nir_shader **shaders, uint32_t shader_count,
+    layout->miss_size = miss_size;
+    layout->isec_size = isec_size;
+    layout->callable_size = callable_size;
++
++   layout->in_thread_memory = layout->total_size > 0 &&
++                              layout->total_size <= KK_RT_MAX_THREAD_SCRATCH;
+ }
+ 
+ VkResult
+@@ -2133,7 +2140,8 @@ kk_compile_ray_tracing_pipeline(struct kk_device *device, uint32_t shader_count,
+ 
+    // Store scratch buffer size for the caller
+    if (scratch_buffer_size_out)
+-      *scratch_buffer_size_out = scratch_layout.total_size;
++      *scratch_buffer_size_out =
++         scratch_layout.in_thread_memory ? 0 : scratch_layout.total_size;
+ 
+    /* Find the raygen shader (not necessarily at index 0 when using pipeline
+     * libraries) */

@@ -1,0 +1,184 @@
+From ed2acdb4c01ecf779cbf115ec80bdbe961922649 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 03:29:52 +0300
+Subject: [PATCH 107/108] [local] Frame logger
+
+With KK_FRAMELOG_DIR set, write one CSV row per shown present, with the
+time it was submitted and shown. Off otherwise.
+
+Assisted-by: LLM
+---
+ src/vulkan/wsi/wsi_common_metal.c       | 79 +++++++++++++++++++++++++
+ src/vulkan/wsi/wsi_common_metal_layer.h |  9 +++
+ src/vulkan/wsi/wsi_common_metal_layer.m | 12 ++++
+ 3 files changed, 100 insertions(+)
+
+diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
+index f7f711d0789..456fdc2832a 100644
+--- a/src/vulkan/wsi/wsi_common_metal.c
++++ b/src/vulkan/wsi/wsi_common_metal.c
+@@ -21,7 +21,72 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <sys/stat.h>
++#include <time.h>
++#include <unistd.h>
+ #include "c11/threads.h"
++#include "util/u_atomic.h"
++
++/* Enshrouded perf-test frame logger. If KK_FRAMELOG_DIR is set, one CSV row
++ * per shown present. Times are mach_absolute_time in ns (CLOCK_UPTIME_RAW),
++ * the clock of presentedTime. Off (one getenv at the first present) otherwise. */
++static FILE *wsi_metal_framelog_file;
++static mtx_t wsi_metal_framelog_mutex;
++static uint64_t wsi_metal_framelog_seq;
++static uint64_t wsi_metal_framelog_unshown;
++static unsigned wsi_metal_framelog_unflushed;
++
++static void
++wsi_metal_framelog_open(void)
++{
++   const char *dir = getenv("KK_FRAMELOG_DIR");
++   mtx_init(&wsi_metal_framelog_mutex, mtx_plain);
++   if (!dir || !*dir)
++      return;
++   char path[1024];
++   snprintf(path, sizeof(path), "%s/frames-%d-%ld.csv", dir, getpid(),
++            (long)time(NULL));
++   FILE *f = fopen(path, "w");
++   if (!f)
++      return;
++   fprintf(f, "present_ns,submit_ns,present_id,latency_ns,refresh_ns,late,unshown_before\n");
++   wsi_metal_framelog_file = f;
++}
++
++/* The next sequence number for a present, or 0 when the logger is off. */
++static uint64_t
++wsi_metal_framelog_next(void)
++{
++   static once_flag once = ONCE_FLAG_INIT;
++   call_once(&once, wsi_metal_framelog_open);
++   if (!wsi_metal_framelog_file)
++      return 0;
++   return p_atomic_inc_return(&wsi_metal_framelog_seq);
++}
++
++void
++wsi_metal_framelog_record(uint64_t seq, uint64_t submit_ns, uint64_t refresh_ns,
++                          double presented_time)
++{
++   mtx_lock(&wsi_metal_framelog_mutex);
++   if (presented_time <= 0.0) {
++      wsi_metal_framelog_unshown++;
++   } else {
++      uint64_t present_ns = (uint64_t)(presented_time * 1e9);
++      uint64_t latency_ns = present_ns > submit_ns ? present_ns - submit_ns : 0;
++      fprintf(wsi_metal_framelog_file, "%llu,%llu,%llu,%llu,%llu,%d,%llu\n",
++              (unsigned long long)present_ns, (unsigned long long)submit_ns,
++              (unsigned long long)seq, (unsigned long long)latency_ns,
++              (unsigned long long)refresh_ns,
++              refresh_ns && latency_ns > refresh_ns,
++              (unsigned long long)wsi_metal_framelog_unshown);
++      wsi_metal_framelog_unshown = 0;
++      if (++wsi_metal_framelog_unflushed >= 120) {
++         fflush(wsi_metal_framelog_file);
++         wsi_metal_framelog_unflushed = 0;
++      }
++   }
++   mtx_unlock(&wsi_metal_framelog_mutex);
++}
+ 
+ #include "vulkan/vulkan_core.h"
+ 
+@@ -1179,6 +1244,8 @@ wsi_metal_present_complete(void *present_info_ptr, uint64_t present_id)
+ struct wsi_metal_mako_cb_ctx {
+    struct wsi_metal_present_info *present_info;
+    uint64_t present_id;
++   uint64_t log_seq;
++   uint64_t submit_ns;
+ };
+ 
+ static void
+@@ -1188,6 +1255,9 @@ wsi_metal_mako_on_real_drawable(void *ctx_ptr, void *drawable)
+    if (!ctx)
+       return;
+    if (drawable) {
++      if (ctx->log_seq)
++         wsi_metal_layer_add_framelog_handler((CAMetalDrawable *)drawable,
++                                              ctx->log_seq, ctx->submit_ns);
+       if (ctx->present_id) {
+          wsi_metal_retain_present_info(ctx->present_info);
+          wsi_metal_layer_add_presented_handler((CAMetalDrawable *)drawable,
+@@ -1216,6 +1286,10 @@ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+ 
+    struct wsi_metal_image *image = &chain->images[image_index];
+ 
++   const uint64_t log_seq = wsi_metal_framelog_next();
++   const uint64_t submit_ns = chain->late_drawable ? chain->present_start_ns
++                                                   : clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++
+    if (chain->mako_enabled && chain->mako &&
+        wsi_chain->wsi->metal.mako_enqueue_present) {
+       const uint64_t now_ns = os_time_get_nano();
+@@ -1238,6 +1312,8 @@ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+          wsi_metal_retain_present_info(chain->present_info);
+          cb_ctx->present_info = chain->present_info;
+          cb_ctx->present_id = pid;
++         cb_ctx->log_seq = log_seq;
++         cb_ctx->submit_ns = submit_ns;
+       } else if (pid) {
+          wsi_metal_retain_present_info(chain->present_info);
+          wsi_metal_present_complete(chain->present_info, pid);
+@@ -1261,6 +1337,9 @@ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+       return is_optimal ? VK_SUCCESS : VK_SUBOPTIMAL_KHR;
+    }
+ 
++   if (log_seq)
++      wsi_metal_layer_add_framelog_handler(image->drawable, log_seq, submit_ns);
++
+    if (present_id && wsi_chain->present_wait_enabled) {
+       wsi_metal_retain_present_info(chain->present_info);
+       wsi_metal_layer_add_presented_handler(
+diff --git a/src/vulkan/wsi/wsi_common_metal_layer.h b/src/vulkan/wsi/wsi_common_metal_layer.h
+index 989fa2c74f5..be599357c0f 100644
+--- a/src/vulkan/wsi/wsi_common_metal_layer.h
++++ b/src/vulkan/wsi/wsi_common_metal_layer.h
+@@ -40,6 +40,15 @@ wsi_metal_layer_acquire_drawable(const CAMetalLayer *metal_layer);
+ void
+ wsi_metal_release_drawable(CAMetalDrawable *drawable_ptr);
+ 
++/* Frame logger (KK_FRAMELOG_DIR), in wsi_common_metal.c. */
++void
++wsi_metal_framelog_record(uint64_t seq, uint64_t submit_ns, uint64_t refresh_ns,
++                          double presented_time);
++
++void
++wsi_metal_layer_add_framelog_handler(CAMetalDrawable *drawable_ptr,
++                                     uint64_t log_seq, uint64_t submit_ns);
++
+ void
+ wsi_metal_layer_add_presented_handler(CAMetalDrawable *drawable_ptr,
+                                       void (*presented_handler)(void *, uint64_t),
+diff --git a/src/vulkan/wsi/wsi_common_metal_layer.m b/src/vulkan/wsi/wsi_common_metal_layer.m
+index c4373fc2cc0..7919389c05e 100644
+--- a/src/vulkan/wsi/wsi_common_metal_layer.m
++++ b/src/vulkan/wsi/wsi_common_metal_layer.m
+@@ -295,6 +295,18 @@ wsi_metal_release_drawable(CAMetalDrawable *drawable_ptr)
+    [(id<CAMetalDrawable>)drawable_ptr release];
+ }
+ 
++void
++wsi_metal_layer_add_framelog_handler(CAMetalDrawable *drawable_ptr,
++                                     uint64_t log_seq, uint64_t submit_ns)
++{
++   @autoreleasepool {
++      id<CAMetalDrawable> drawable = (id<CAMetalDrawable>)drawable_ptr;
++      [drawable addPresentedHandler: ^(id<MTLDrawable> mtlDrwbl) {
++         wsi_metal_framelog_record(log_seq, submit_ns, 0, mtlDrwbl.presentedTime);
++      }];
++   }
++}
++
+ void
+ wsi_metal_layer_add_presented_handler(CAMetalDrawable *drawable_ptr,
+                                       void (*presented_handler)(void *, uint64_t),

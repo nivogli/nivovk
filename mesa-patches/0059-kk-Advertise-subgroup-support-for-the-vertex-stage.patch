@@ -1,0 +1,47 @@
+From 343f0e944a5100c810cd88240b4175ecd8d37ccf Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 03:29:46 +0300
+Subject: [PATCH 059/108] kk: Advertise subgroup support for the vertex stage
+
+Apple GPUs have 32-wide SIMD-groups in all stages, so report the vertex
+stage in subgroupSupportedStages and all stages in
+requiredSubgroupSizeStages. DOOM: The Dark Ages aborts at startup if the
+vertex stage is missing.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/vulkan/kk_physical_device.c | 14 ++++++++++----
+ 1 file changed, 10 insertions(+), 4 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index cea71a9a629..3c1320b7643 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -705,9 +705,10 @@ kk_get_device_properties(
+       .subgroupSize = 32,
+       .subgroupSupportedStages =
+          VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT |
+-         VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_ANY_HIT_BIT_KHR |
+-         VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | VK_SHADER_STAGE_MISS_BIT_KHR |
+-         VK_SHADER_STAGE_INTERSECTION_BIT_KHR | VK_SHADER_STAGE_CALLABLE_BIT_KHR,
++         VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_RAYGEN_BIT_KHR |
++         VK_SHADER_STAGE_ANY_HIT_BIT_KHR | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR |
++         VK_SHADER_STAGE_MISS_BIT_KHR | VK_SHADER_STAGE_INTERSECTION_BIT_KHR |
++         VK_SHADER_STAGE_CALLABLE_BIT_KHR,
+       .subgroupSupportedOperations =
+          VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_VOTE_BIT |
+          VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT |
+@@ -789,7 +790,12 @@ kk_get_device_properties(
+       .minSubgroupSize = 32,
+       .maxSubgroupSize = 32,
+       .maxComputeWorkgroupSubgroups = pdev->info.max_workgroup_invocations / 32,
+-      .requiredSubgroupSizeStages = 0,
++      .requiredSubgroupSizeStages =
++         VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT |
++         VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_RAYGEN_BIT_KHR |
++         VK_SHADER_STAGE_ANY_HIT_BIT_KHR | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR |
++         VK_SHADER_STAGE_MISS_BIT_KHR | VK_SHADER_STAGE_INTERSECTION_BIT_KHR |
++         VK_SHADER_STAGE_CALLABLE_BIT_KHR,
+       .maxInlineUniformBlockSize = KK_MAX_INLINE_UNIFORM_BLOCK_SIZE,
+       .maxPerStageDescriptorInlineUniformBlocks = 32,
+       .maxPerStageDescriptorUpdateAfterBindInlineUniformBlocks = 32,

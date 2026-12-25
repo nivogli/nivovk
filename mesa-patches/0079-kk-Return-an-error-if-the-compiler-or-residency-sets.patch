@@ -1,0 +1,27 @@
+From 3f512d6bbf40f924ff62bfd23b29cb1010157b35 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 03:29:48 +0300
+Subject: [PATCH 079/108] kk: Return an error if the compiler or residency sets
+ fail
+
+vkCreateDevice returned success with a freed device.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/vulkan/kk_device.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index e68977b654e..cccac0632a8 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -601,6 +601,9 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+    dev->vk.command_dispatch_table = &dev->vk.dispatch_table;
+    dev->vk.get_timestamp = kk_get_timestamp;
+ 
++   /* What the next two fail with */
++   result = VK_ERROR_OUT_OF_HOST_MEMORY;
++
+    /* Create a new Metal pipeline compiler for the device */
+    dev->mtl_compiler_handle = kk_acquire_compiler(dev);
+    if (dev->mtl_compiler_handle == NULL)

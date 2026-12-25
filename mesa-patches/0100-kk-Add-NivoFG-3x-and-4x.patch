@@ -1,0 +1,140 @@
+From 81d217b1897c7078f054f9715760fd2d3aea0e3d Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 03:29:51 +0300
+Subject: [PATCH 100/108] kk: Add NivoFG 3x and 4x
+
+Show two or three generated frames for each real one (warp_factor in the
+control file), as long as the screen has refreshes for them. 2x stays the
+default. Also tell the panel how many frames are shown.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/bridge/mtl_mako_fg.m | 51 +++++++++++++++++++++++-----
+ 1 file changed, 43 insertions(+), 8 deletions(-)
+
+diff --git a/src/kosmickrisp/bridge/mtl_mako_fg.m b/src/kosmickrisp/bridge/mtl_mako_fg.m
+index 2002aaa62fe..9b682929cec 100644
+--- a/src/kosmickrisp/bridge/mtl_mako_fg.m
++++ b/src/kosmickrisp/bridge/mtl_mako_fg.m
+@@ -26,6 +26,7 @@
+ #include <string.h>
+ #include <sys/stat.h>
+ #include <time.h>
++#include <unistd.h>
+ 
+ #define MAKO_DEFAULT_SERVICE "io.nivovk.mako-fg"
+ #define MAKO_MAX_OUTPUTS     3
+@@ -313,6 +314,7 @@ struct mtl_mako_session {
+     * (ctrl.txt, 2 to 4), and no more than the screen has refreshes for */
+    int warp_factor;
+    int warp_n, warp_want, warp_agree;
++   uint64_t warp_report_ns;
+    unsigned show_index, show_n; /* for the log: which frame of how many */
+    id<MTLCommandQueue> blit_queue;
+ 
+@@ -785,7 +787,7 @@ warp_frames(struct mtl_mako_session *s, double hz_dt_s)
+ {
+    if (s->warp_factor <= 2 || hz_dt_s <= 0.0 || s->dt_ema_s <= 0.0)
+       return s->warp_n = 2;
+-   const int fit = (int)(s->dt_ema_s / hz_dt_s * 1.1);
++   const int fit = (int)(s->dt_ema_s / hz_dt_s * 1.03);
+    const int want = CLAMP(fit, 2, s->warp_factor);
+    s->warp_agree = want == s->warp_want ? s->warp_agree + 1 : 0;
+    s->warp_want = want;
+@@ -799,6 +801,31 @@ warp_frames(struct mtl_mako_session *s, double hz_dt_s)
+    return s->warp_n;
+ }
+ 
++/* Tells NivoVK's panel how many frames are shown for each real one: fg.txt next
++ * to the control file, every 2 s. */
++static void
++warp_report(struct mtl_mako_session *s, int shown, double hz_dt_s)
++{
++   const uint64_t now = mako_now_ns();
++   const char *slash = strrchr(s->ctrl_path, '/');
++   if (!slash || hz_dt_s <= 0.0 || s->dt_ema_s <= 0.0 ||
++       now - s->warp_report_ns < 2000000000ull)
++      return;
++   s->warp_report_ns = now;
++
++   char path[600], tmp[640];
++   snprintf(path, sizeof(path), "%.*s/fg.txt", (int)(slash - s->ctrl_path),
++            s->ctrl_path);
++   snprintf(tmp, sizeof(tmp), "%s.%d", path, (int)getpid());
++   FILE *fp = fopen(tmp, "w");
++   if (!fp)
++      return;
++   const bool ok = fprintf(fp, "shown=%d real=%.0f hz=%.0f\n", shown,
++                           1.0 / s->dt_ema_s, 1.0 / hz_dt_s) > 0;
++   if (fclose(fp) != 0 || !ok || rename(tmp, path) != 0)
++      unlink(tmp);
++}
++
+ /* MESA_KK_FG_PACE_LOG: when each frame was shown, 0 if never. */
+ static void
+ fg_pace_record(uint64_t seq, unsigned index, unsigned n, double shown_s)
+@@ -1178,6 +1205,8 @@ mako_present_local(struct mtl_mako_session *s, const struct mako_job *j,
+        * queue skips, and counts, a frame without prev_depth. */
+       interp.ui_composited = false;
+       n = warp_frames(s, j->hz_dt_s);
++      if (s->warp_factor > 2)
++         warp_report(s, n, j->hz_dt_s);
+       interp.time = n == 2 ? fg_next_time(s) : 1.0f / n;
+    }
+ 
+@@ -1211,10 +1240,17 @@ mako_present_local(struct mtl_mako_session *s, const struct mako_job *j,
+    /* The game gets its image back without waiting for the generation. */
+    [cmd encodeSignalEvent:s->img_done_event value:img_sig_val];
+    [cmd commit];
++   pthread_mutex_lock(&s->mu);
++   if (s->img_pending[j->image_index] > 0)
++      s->img_pending[j->image_index]--;
++   pthread_mutex_unlock(&s->mu);
+ 
+    /* The frames of the pair one after the other: they share the generation's
+     * output and its work memory. Each is shown as soon as it is there. */
+-   const double hold_s = mako_slice_hold_s(s, j->hz_dt_s, n);
++   /* From 3x on nearly every refresh shows a new frame: less than one refresh
++    * between two of them would put both into the same one. */
++   const double hold_s = n > 2 ? j->hz_dt_s * 0.95
++                               : mako_slice_hold_s(s, j->hz_dt_s, n);
+    for (int g = 1; g < n; g++) {
+       if (g > 1) {
+          /* The last frame has to be copied out of interp.output first. */
+@@ -1275,7 +1311,8 @@ mako_present_local(struct mtl_mako_session *s, const struct mako_job *j,
+       s->show_index = g;
+       s->show_n = n;
+       mako_present_one(s, j->layer, gen_out, s->local_ready, s->ready_val,
+-                       s->out_done, ++s->out_done_val, g == 1 ? 0.0 : hold_s,
++                       s->out_done, ++s->out_done_val,
++                       g == 1 && n == 2 ? 0.0 : hold_s,
+                        j->on_gen_drawable, j->cb_ctx);
+       s->showing_generated = false;
+       out = gen_out;
+@@ -1286,16 +1323,13 @@ mako_present_local(struct mtl_mako_session *s, const struct mako_job *j,
+    cmd = [s->blit_queue commandBuffer];
+    [cmd encodeWaitForEvent:(id<MTLEvent>)mtl_mfxfg_queue_done_event(j->local.queue)
+                      value:generated];
++   if (s->ready_val)
++      [cmd encodeWaitForEvent:s->local_ready value:s->ready_val];
+    [cmd addCompletedHandler:^(id<MTLCommandBuffer> done) {
+       mako_local_release(&local);
+    }];
+    [cmd commit];
+ 
+-   pthread_mutex_lock(&s->mu);
+-   if (s->img_pending[j->image_index] > 0)
+-      s->img_pending[j->image_index]--;
+-   pthread_mutex_unlock(&s->mu);
+-
+    s->stat_real++;
+    s->show_index = n;
+    /* For screenshots: the generated frame in place of the real one too. */
+@@ -1314,6 +1348,7 @@ mako_process_job(struct mtl_mako_session *s, const struct mako_job *j)
+ {
+    @autoreleasepool {
+       s->job_seq++;
++      s->show_index = s->show_n = 1;
+       mako_poll_ctrl(s);
+ 
+       if (j->dt_s > 0.004 && j->dt_s < 0.15)

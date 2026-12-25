@@ -1,0 +1,36 @@
+From 7399dde0798becd579b9f3fb4c9037f17f0dc445 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 03:29:48 +0300
+Subject: [PATCH 075/108] kk: Initialize and reset the number of free pool BOs
+
+The number was never initialized, and not reset when the free BOs were
+destroyed. Allocate the pool zeroed and reset the number with the list.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/vulkan/kk_cmd_pool.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_pool.c b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+index 2014798be30..9605811107c 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_pool.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+@@ -53,6 +53,7 @@ kk_cmd_pool_destroy_bos(struct kk_cmd_pool *pool)
+       kk_cmd_bo_destroy(pool, bo);
+ 
+    list_inithead(&pool->free_bos);
++   pool->num_free_bos = 0u;
+ }
+ 
+ VkResult
+@@ -196,8 +197,8 @@ kk_CreateCommandPool(VkDevice _device,
+    VK_FROM_HANDLE(kk_device, device, _device);
+    struct kk_cmd_pool *pool;
+ 
+-   pool = vk_alloc2(&device->vk.alloc, pAllocator, sizeof(*pool), 8,
+-                    VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++   pool = vk_zalloc2(&device->vk.alloc, pAllocator, sizeof(*pool), 8,
++                     VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+    if (pool == NULL)
+       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 

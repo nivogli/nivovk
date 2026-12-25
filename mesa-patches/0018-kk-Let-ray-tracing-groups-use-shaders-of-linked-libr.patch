@@ -1,0 +1,172 @@
+From d579d8c4219c25608ae49127a6bd70efbf391f70 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 16:16:18 +0300
+Subject: [PATCH 018/108] kk: Let ray tracing groups use shaders of linked
+ libraries
+
+The shader indices of a group count the stages of the create info and then
+those of each linked library, but new groups were set up before the library
+stages were added, so such an index named an empty stage. Pipeline libraries
+that link others also stored the stages in the opposite order.
+
+Fixes dEQP-VK.ray_tracing_pipeline.misc.shaders_from_lib, which aborted.
+
+Assisted-by: LLM
+---
+ .../vulkan/kk_ray_tracing_pipeline.c          | 88 +++++++------------
+ 1 file changed, 34 insertions(+), 54 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_ray_tracing_pipeline.c b/src/kosmickrisp/vulkan/kk_ray_tracing_pipeline.c
+index 1ab327f3c0c..d5be0a41b62 100644
+--- a/src/kosmickrisp/vulkan/kk_ray_tracing_pipeline.c
++++ b/src/kosmickrisp/vulkan/kk_ray_tracing_pipeline.c
+@@ -73,42 +73,41 @@ compile_spirv(struct kk_device *pdevice,
+ 
+ static void
+ kk_rt_group_add_stage(struct kk_rt_group *group,
+-                      const struct vk_shader_compile_info *compile_infos,
+-                      uint32_t shader_index)
++                      const struct kk_rt_stage *stages, uint32_t shader_index)
+ {
+    if (shader_index == VK_SHADER_UNUSED_KHR)
+       return;
+ 
+    /* shader is filled in after compilation. */
+    group->stages[group->stage_count].shader = NULL;
+-   group->stages[group->stage_count].nir = compile_infos[shader_index].nir;
+-   group->stages[group->stage_count].stage = compile_infos[shader_index].stage;
++   group->stages[group->stage_count].nir = stages[shader_index].nir;
++   group->stages[group->stage_count].stage = stages[shader_index].stage;
+    group->stage_count++;
+ }
+ 
+-/* Populates a group from its create info. compile_infos must be indexable by
+- * the shader indices the group references. */
++/* Populates a group from its create info. Its shader indices count the stages
++ * of the create info first, then those of each linked library, so stages must
++ * hold all of them. */
+ static void
+ kk_rt_group_init(struct kk_rt_group *group,
+                  const VkRayTracingShaderGroupCreateInfoKHR *group_info,
+-                 const struct vk_shader_compile_info *compile_infos)
++                 const struct kk_rt_stage *stages)
+ {
+    group->type = group_info->type;
+    group->stage_count = 0;
+ 
+    switch (group_info->type) {
+    case VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR:
+-      kk_rt_group_add_stage(group, compile_infos, group_info->generalShader);
++      kk_rt_group_add_stage(group, stages, group_info->generalShader);
+       break;
+    case VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR:
+-      kk_rt_group_add_stage(group, compile_infos, group_info->closestHitShader);
+-      kk_rt_group_add_stage(group, compile_infos, group_info->anyHitShader);
++      kk_rt_group_add_stage(group, stages, group_info->closestHitShader);
++      kk_rt_group_add_stage(group, stages, group_info->anyHitShader);
+       break;
+    case VK_RAY_TRACING_SHADER_GROUP_TYPE_PROCEDURAL_HIT_GROUP_KHR:
+-      kk_rt_group_add_stage(group, compile_infos,
+-                            group_info->intersectionShader);
+-      kk_rt_group_add_stage(group, compile_infos, group_info->closestHitShader);
+-      kk_rt_group_add_stage(group, compile_infos, group_info->anyHitShader);
++      kk_rt_group_add_stage(group, stages, group_info->intersectionShader);
++      kk_rt_group_add_stage(group, stages, group_info->closestHitShader);
++      kk_rt_group_add_stage(group, stages, group_info->anyHitShader);
+       break;
+    default:
+       UNREACHABLE("Invalid shader group type");
+@@ -258,27 +257,21 @@ kk_rt_pipeline_create(struct kk_device *dev, struct vk_pipeline_cache *cache,
+        * linking */
+    }
+ 
+-   /* Step 2: Set up shader groups with NIR and type info */
+-   /* Note: This populates groups for pipeline libraries and non-final
+-    * pipelines. For final pipelines with library linking, groups will be
+-    * properly indexed later. */
+-   for (uint32_t i = 0; i < pCreateInfo->groupCount; i++) {
+-      const VkRayTracingShaderGroupCreateInfoKHR *group_info =
+-         &pCreateInfo->pGroups[i];
+-      /* Temporarily use index i - we'll move these after library groups later
+-       * if needed */
+-      struct kk_rt_group *group = &pipeline->groups[i];
+-
+-      kk_rt_group_init(group, group_info, compile_infos);
+-   }
+-
+-   // mesa_logi("Set up %u shader groups\n", pCreateInfo->groupCount);
+-
+    /* For pipeline libraries, just store the NIR - don't generate MSL yet */
+    if (flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) {
+       uint32_t stage_idx = 0;
+       uint32_t group_idx = pCreateInfo->groupCount;
+ 
++      /* Store the new NIR stages first, as the shader indices count them */
++      for (uint32_t i = 0; i < pCreateInfo->stageCount; i++) {
++         pipeline->stages[stage_idx].stage = compile_infos[i].stage;
++         pipeline->stages[stage_idx].nir =
++            compile_infos[i].nir;                   // Store NIR for linking
++         pipeline->stages[stage_idx].shader = NULL; // No compiled shader yet
++         stage_idx++;
++      }
++      parsed_nirs_owned_by_pipeline = true;
++
+       /* Clone stages from linked libraries.  NIR is mutable and each pipeline
+        * must own its copy. */
+       if (libs_info) {
+@@ -307,15 +300,9 @@ kk_rt_pipeline_create(struct kk_device *dev, struct vk_pipeline_cache *cache,
+          }
+       }
+ 
+-      /* Then, store new NIR stages */
+-      for (uint32_t i = 0; i < pCreateInfo->stageCount; i++) {
+-         pipeline->stages[stage_idx].stage = compile_infos[i].stage;
+-         pipeline->stages[stage_idx].nir =
+-            compile_infos[i].nir;                   // Store NIR for linking
+-         pipeline->stages[stage_idx].shader = NULL; // No compiled shader yet
+-         stage_idx++;
+-      }
+-      parsed_nirs_owned_by_pipeline = true;
++      for (uint32_t i = 0; i < pCreateInfo->groupCount; i++)
++         kk_rt_group_init(&pipeline->groups[i], &pCreateInfo->pGroups[i],
++                          pipeline->stages);
+ 
+       *pPipeline_out = kk_rt_pipeline_to_handle(pipeline);
+       result = VK_SUCCESS;
+@@ -341,21 +328,9 @@ kk_rt_pipeline_create(struct kk_device *dev, struct vk_pipeline_cache *cache,
+    }
+    parsed_nirs_owned_by_pipeline = true;
+ 
+-   /* Step 2: Add NEW groups (at indices 0..pCreateInfo->groupCount-1) */
+-   /* This ensures group indices match what the application expects for SBT
+-    * setup */
+-   for (uint32_t i = 0; i < pCreateInfo->groupCount; i++) {
+-      const VkRayTracingShaderGroupCreateInfoKHR *group_info =
+-         &pCreateInfo->pGroups[i];
+-      struct kk_rt_group *group = &pipeline->groups[pipeline_group_idx];
+-
+-      /* Shader indices in group_info refer to new stages (already in
+-       * all_compile_infos[0..pCreateInfo->stageCount-1]) */
+-      kk_rt_group_init(group, group_info, all_compile_infos);
+-      pipeline_group_idx++;
+-   }
+-
+-   /* Step 3: Add library stages and groups AFTER new groups */
++   /* Step 2: Add library stages and groups after the new ones, where the
++    * application expects them for its shader binding table. */
++   pipeline_group_idx = pCreateInfo->groupCount;
+    if (libs_info) {
+       for (uint32_t lib_idx = 0; lib_idx < libs_info->libraryCount; lib_idx++) {
+          VK_FROM_HANDLE(kk_rt_pipeline, lib, libs_info->pLibraries[lib_idx]);
+@@ -405,6 +380,11 @@ kk_rt_pipeline_create(struct kk_device *dev, struct vk_pipeline_cache *cache,
+       }
+    }
+ 
++   /* Step 3: Add the new groups, which can also use the library stages */
++   for (uint32_t i = 0; i < pCreateInfo->groupCount; i++)
++      kk_rt_group_init(&pipeline->groups[i], &pCreateInfo->pGroups[i],
++                       pipeline->stages);
++
+    /* Step 4: Compile all shaders together with group information */
+    /* Intersection shaders now run in compute context (trace_ray_recursive)
+     * where intersection_query is legal, so ray queries in pipelines with

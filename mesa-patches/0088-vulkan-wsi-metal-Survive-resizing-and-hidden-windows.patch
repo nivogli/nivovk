@@ -1,0 +1,317 @@
+From 142368bc94e68f504f3e0bed565ee72e45f6c9ee Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 03:29:49 +0300
+Subject: [PATCH 088/108] vulkan/wsi/metal: Survive resizing and hidden windows
+
+Wait for the present blits before a swapchain is destroyed, and count the
+swapchains that share the residency set of a layer. Bound the wait for
+presented handlers, which Metal may hold back while the window is hidden.
+
+Assisted-by: LLM
+---
+ src/vulkan/wsi/wsi_common_metal.c       | 82 ++++++++++++++++++++++---
+ src/vulkan/wsi/wsi_common_metal_layer.h | 10 +--
+ src/vulkan/wsi/wsi_common_metal_layer.m | 78 ++++++++++++++++++++---
+ 3 files changed, 148 insertions(+), 22 deletions(-)
+
+diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
+index 23ae63830a7..a09cdc1e568 100644
+--- a/src/vulkan/wsi/wsi_common_metal.c
++++ b/src/vulkan/wsi/wsi_common_metal.c
+@@ -339,6 +339,16 @@ struct wsi_metal_image {
+    CAMetalDrawable *drawable;
+ };
+ 
++/* A Metal queue takes 32 residency sets, and the driver has its own. */
++#define WSI_METAL_MAX_QUEUE_LAYERS 12
++
++/* How long to wait for a presented handler once the GPU is done. Metal may hold
++ * them back while the window is not visible. */
++#define WSI_METAL_PRESENTED_TIMEOUT_NS (500ull * 1000ull * 1000ull)
++
++/* How long to wait for the GPU before a swapchain is destroyed. */
++#define WSI_METAL_DESTROY_TIMEOUT_NS (5ull * 1000ull * 1000ull * 1000ull)
++
+ struct wsi_metal_present_info {
+    /* Present info is ref-counted so that, if a lingering present handler is
+     * waiting to execute after the swapchain is freed, we can defer freeing it
+@@ -348,6 +358,10 @@ struct wsi_metal_present_info {
+ 
+    struct u_cnd_monotonic present_id_cond;
+    uint64_t present_id;
++
++   /* No presented handler came in time. Do not wait for another one until they
++    * are back. */
++   bool handlers_late;
+ };
+ 
+ struct wsi_metal_swapchain {
+@@ -361,6 +375,9 @@ struct wsi_metal_swapchain {
+    struct wsi_metal_layer_blit_context *blit_context;
+    struct wsi_metal_present_info *present_info;
+ 
++   /* See wsi_metal_layer_make_queue_resident */
++   void *layer_residency;
++
+    uint32_t current_image_index;
+ 
+    /* VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR */
+@@ -683,6 +700,7 @@ wsi_metal_present_complete(void *present_info_ptr, uint64_t present_id)
+    struct wsi_metal_present_info *present_info = present_info_ptr;
+ 
+    mtx_lock(&present_info->mutex);
++   present_info->handlers_late = false;
+    if (present_id > present_info->present_id) {
+       present_info->present_id = present_id;
+       u_cnd_monotonic_broadcast(&present_info->present_id_cond);
+@@ -750,15 +768,26 @@ wsi_metal_swapchain_wait_for_present(struct wsi_swapchain *wsi_chain,
+    if (result != VK_SUCCESS)
+       return result;
+ 
+-   timespec_from_nsec(&abs_timespec, abs_timeout);
++   /* The GPU is done with the present. All that is missing is the time it is
++    * shown, so do not let the application hang for it. */
++   const uint64_t handler_timeout =
++      os_time_get_absolute_timeout(WSI_METAL_PRESENTED_TIMEOUT_NS);
++   const bool bounded = handler_timeout < abs_timeout;
++   timespec_from_nsec(&abs_timespec, bounded ? handler_timeout : abs_timeout);
+ 
+    mtx_lock(&present_info->mutex);
+    while (present_info->present_id < waitValue) {
++      if (bounded && present_info->handlers_late)
++         break;
++
+       int ret = u_cnd_monotonic_timedwait(&present_info->present_id_cond,
+                                           &present_info->mutex,
+                                           &abs_timespec);
+       if (ret == thrd_timedout) {
+-         result = VK_TIMEOUT;
++         if (bounded)
++            present_info->handlers_late = true;
++         else
++            result = VK_TIMEOUT;
+          break;
+       }
+       if (ret != thrd_success) {
+@@ -845,6 +874,31 @@ wsi_metal_create_image(const struct wsi_metal_swapchain *metal_chain,
+    return result;
+ }
+ 
++/* The fences signal once the GPU is done with the blit of a present. An
++ * application can destroy the swapchain earlier, usually to resize it. */
++static bool
++wsi_metal_wait_for_present_blits(struct wsi_swapchain *chain)
++{
++   if (chain->fences == NULL)
++      return true;
++
++   const uint64_t deadline =
++      os_time_get_absolute_timeout(WSI_METAL_DESTROY_TIMEOUT_NS);
++   for (uint32_t i = 0; i < chain->image_count; i++) {
++      if (chain->fences[i] == VK_NULL_HANDLE)
++         continue;
++
++      const uint64_t now = os_time_get_nano();
++      VkResult result = chain->wsi->WaitForFences(
++         chain->device, 1, &chain->fences[i], true,
++         deadline > now ? deadline - now : 0);
++      /* Nothing runs anymore on a lost device. */
++      if (result == VK_TIMEOUT)
++         return false;
++   }
++   return true;
++}
++
+ static VkResult
+ wsi_metal_swapchain_destroy(struct wsi_swapchain *wsi_chain,
+                                const VkAllocationCallbacks *pAllocator)
+@@ -852,6 +906,12 @@ wsi_metal_swapchain_destroy(struct wsi_swapchain *wsi_chain,
+    struct wsi_metal_swapchain *chain =
+       (struct wsi_metal_swapchain *)wsi_chain;
+ 
++   if (!wsi_metal_wait_for_present_blits(wsi_chain)) {
++      /* Leaking it is better than freeing what the GPU still uses. */
++      mesa_loge("The GPU is still presenting, leaking the swapchain");
++      return VK_SUCCESS;
++   }
++
+    for (uint32_t i = 0; i < chain->base.image_count; i++) {
+       struct wsi_metal_image *image = &chain->images[i];
+       if (image->drawable) {
+@@ -868,11 +928,7 @@ wsi_metal_swapchain_destroy(struct wsi_swapchain *wsi_chain,
+ 
+    wsi_metal_release_present_info(chain->present_info);
+ 
+-   if (chain->base.wsi->metal.get_mtl4_command_queue) {
+-      void *mtl4_queue = chain->base.wsi->metal.get_mtl4_command_queue(chain->base.device);
+-      if (mtl4_queue)
+-         wsi_metal_layer_remove_queue_resident(chain->surface->pLayer, mtl4_queue);
+-   }
++   wsi_metal_layer_remove_queue_resident(chain->layer_residency);
+ 
+    wsi_swapchain_finish(&chain->base);
+ 
+@@ -964,13 +1020,18 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+       goto fail_present_info;
+    }
+ 
++   uint32_t created_image_count = 0;
+    if (wsi_device->metal.get_mtl4_command_queue) {
+       void *mtl4_queue = wsi_device->metal.get_mtl4_command_queue(chain->base.device);
+-      if (mtl4_queue)
+-         wsi_metal_layer_make_queue_resident(metal_surface->pLayer, mtl4_queue);
++      if (mtl4_queue &&
++          !wsi_metal_layer_make_queue_resident(
++             metal_surface->pLayer, mtl4_queue, WSI_METAL_MAX_QUEUE_LAYERS,
++             &chain->layer_residency)) {
++         result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++         goto fail_init_images;
++      }
+    }
+ 
+-   uint32_t created_image_count = 0;
+    for (uint32_t i = 0; i < chain->base.image_count; i++) {
+       result = wsi_metal_create_image(chain, &chain->base.image_info,
+                                       &chain->images[i]);
+@@ -992,6 +1053,7 @@ fail_init_images:
+    for (uint32_t i = 0; i < created_image_count; i++)
+       wsi_metal_destroy_image(chain, &chain->images[i]);
+ 
++   wsi_metal_layer_remove_queue_resident(chain->layer_residency);
+    wsi_metal_release_present_info(chain->present_info);
+ 
+ fail_present_info:
+diff --git a/src/vulkan/wsi/wsi_common_metal_layer.h b/src/vulkan/wsi/wsi_common_metal_layer.h
+index f98fd1a1c74..4c933b2fbaa 100644
+--- a/src/vulkan/wsi/wsi_common_metal_layer.h
++++ b/src/vulkan/wsi/wsi_common_metal_layer.h
+@@ -59,12 +59,14 @@ wsi_metal_layer_blit_and_present(struct wsi_metal_layer_blit_context *context,
+ void
+ wsi_metal_layer_present(CAMetalDrawable **drawable_ptr);
+ 
+-void
++/* Makes the drawables of the layer resident on the queue. Returns false if the
++ * queue already has max_layers other layers. residency is for
++ * wsi_metal_layer_remove_queue_resident, once the queue is done with them. */
++bool
+ wsi_metal_layer_make_queue_resident(const CAMetalLayer *metal_layer,
+-   void *mtl4_command_queue);
++   void *mtl4_command_queue, uint32_t max_layers, void **residency);
+ 
+ void
+-wsi_metal_layer_remove_queue_resident(const CAMetalLayer *metal_layer,
+-   void *mtl4_command_queue);
++wsi_metal_layer_remove_queue_resident(void *residency);
+ 
+ #endif // WSI_COMMON_METAL_LAYER_H
+diff --git a/src/vulkan/wsi/wsi_common_metal_layer.m b/src/vulkan/wsi/wsi_common_metal_layer.m
+index 6308d70da11..4a51babeb0d 100644
+--- a/src/vulkan/wsi/wsi_common_metal_layer.m
++++ b/src/vulkan/wsi/wsi_common_metal_layer.m
+@@ -11,6 +11,9 @@
+ #import <QuartzCore/CAMetalLayer.h>
+ #import <Metal/Metal.h>
+ 
++#include <pthread.h>
++#include <stdlib.h>
++
+ void
+ wsi_metal_layer_size(const CAMetalLayer *metal_layer,
+    uint32_t *width, uint32_t *height)
+@@ -369,29 +372,88 @@ wsi_metal_layer_present(CAMetalDrawable **drawable_ptr)
+    }
+ }
+ 
+-void
++#if defined(MAC_OS_VERSION_26_0) && __MAC_OS_X_VERSION_MIN_REQUIRED >= MAC_OS_VERSION_26_0
++/* A command queue holds a residency set once, no matter how often it is added.
++ * During a resize the old and the new swapchain share the set of the layer, so
++ * count the users and only remove it with the last one. */
++struct layer_residency {
++   void *queue;
++   void *set;
++   uint32_t users;
++   struct layer_residency *next;
++};
++static struct layer_residency *layer_residencies;
++static pthread_mutex_t layer_residency_lock = PTHREAD_MUTEX_INITIALIZER;
++#endif
++
++bool
+ wsi_metal_layer_make_queue_resident(const CAMetalLayer *metal_layer,
+-   void *mtl4_command_queue)
++   void *mtl4_command_queue, uint32_t max_layers, void **residency)
+ {
++   *residency = NULL;
+ /* Metal4 was introduced in macOS26 */
+ #if defined(MAC_OS_VERSION_26_0) && __MAC_OS_X_VERSION_MIN_REQUIRED >= MAC_OS_VERSION_26_0
+    @autoreleasepool {
+       id<MTL4CommandQueue> queue = (id<MTL4CommandQueue>)mtl4_command_queue;
+-      [queue addResidencySet:metal_layer.residencySet];
+-      [metal_layer.residencySet requestResidency];
++      id<MTLResidencySet> set = metal_layer.residencySet;
++      if (!set)
++         return true;
++
++      pthread_mutex_lock(&layer_residency_lock);
++      struct layer_residency *entry = NULL;
++      uint32_t layers = 0u;
++      for (struct layer_residency *r = layer_residencies; r; r = r->next) {
++         if (r->queue != mtl4_command_queue)
++            continue;
++         layers++;
++         if (r->set == (void *)set)
++            entry = r;
++      }
++      if (!entry && layers < max_layers) {
++         entry = calloc(1, sizeof(*entry));
++         if (entry) {
++            entry->queue = mtl4_command_queue;
++            entry->set = (void *)[set retain];
++            entry->next = layer_residencies;
++            layer_residencies = entry;
++            [queue addResidencySet:set];
++            [set requestResidency];
++         }
++      }
++      if (entry)
++         entry->users++;
++      pthread_mutex_unlock(&layer_residency_lock);
++
++      *residency = entry;
++      return entry != NULL;
+    }
++#else
++   return true;
+ #endif
+ }
+ 
+ void
+-wsi_metal_layer_remove_queue_resident(const CAMetalLayer *metal_layer,
+-   void *mtl4_command_queue)
++wsi_metal_layer_remove_queue_resident(void *residency)
+ {
+ /* Metal4 was introduced in macOS26 */
+ #if defined(MAC_OS_VERSION_26_0) && __MAC_OS_X_VERSION_MIN_REQUIRED >= MAC_OS_VERSION_26_0
++   struct layer_residency *entry = residency;
++   if (!entry)
++      return;
++
+    @autoreleasepool {
+-      id<MTL4CommandQueue> queue = (id<MTL4CommandQueue>)mtl4_command_queue;
+-      [queue removeResidencySet:metal_layer.residencySet];
++      pthread_mutex_lock(&layer_residency_lock);
++      if (--entry->users == 0u) {
++         struct layer_residency **link = &layer_residencies;
++         while (*link != entry)
++            link = &(*link)->next;
++         *link = entry->next;
++         [(id<MTL4CommandQueue>)entry->queue
++            removeResidencySet:(id<MTLResidencySet>)entry->set];
++         [(id<MTLResidencySet>)entry->set release];
++         free(entry);
++      }
++      pthread_mutex_unlock(&layer_residency_lock);
+    }
+ #endif
+ }

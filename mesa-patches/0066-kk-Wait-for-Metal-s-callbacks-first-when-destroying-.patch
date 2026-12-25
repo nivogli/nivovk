@@ -1,0 +1,58 @@
+From 9f1b7d3914e06b4338fc31f377afa349421c20e5 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 03:29:47 +0300
+Subject: [PATCH 066/108] kk: Wait for Metal's callbacks first when destroying
+ a device
+
+The application has waited for its work, but Metal may still have to call
+back for it. Wait for the callbacks of all queues before anything they use
+is freed.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/vulkan/kk_device.c | 5 +++++
+ src/kosmickrisp/vulkan/kk_queue.c  | 2 +-
+ src/kosmickrisp/vulkan/kk_queue.h  | 3 +++
+ 3 files changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index c53b765f00d..98e1f326eb0 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -640,6 +640,11 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+       mtl_stop_gpu_capture();
+    }
+ 
++   /* The application has waited for its work, but Metal may still have to call
++    * back for it. */
++   for (uint32_t i = 0u; i < dev->queue_count; i++)
++      kk_queue_wait_for_commits(&dev->queues[i]);
++
+    /* Meta first since it may destroy Vulkan objects */
+    kk_device_finish_meta(dev);
+    kk_device_finish_lib(dev);
+diff --git a/src/kosmickrisp/vulkan/kk_queue.c b/src/kosmickrisp/vulkan/kk_queue.c
+index ba3967a47a1..4df62dcd293 100644
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -30,7 +30,7 @@ struct kk_commit_feedback {
+    struct util_dynarray deferred_retired_buffers;
+ };
+ 
+-static void
++void
+ kk_queue_wait_for_commits(struct kk_queue *queue)
+ {
+    mtx_lock(&queue->mutex);
+diff --git a/src/kosmickrisp/vulkan/kk_queue.h b/src/kosmickrisp/vulkan/kk_queue.h
+index 67629e9416b..6918d88a5b5 100644
+--- a/src/kosmickrisp/vulkan/kk_queue.h
++++ b/src/kosmickrisp/vulkan/kk_queue.h
+@@ -50,4 +50,7 @@ VkResult kk_queue_init(struct kk_device *dev, struct kk_queue *queue,
+ 
+ void kk_queue_finish(struct kk_device *dev, struct kk_queue *queue);
+ 
++/* Waits until Metal has called back for everything committed to the queue. */
++void kk_queue_wait_for_commits(struct kk_queue *queue);
++
+ #endif

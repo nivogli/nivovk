@@ -1,0 +1,3215 @@
+From bc4b6026526fb14e36a43f6f7ec13ccdbc415a2d Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 14:39:27 +0300
+Subject: [PATCH 042/108] kk/air: add test and development tools
+
+tools/air/fixtures runs small compute shaders on the GPU twice, with
+MESA_KK_AIR off and on, and compares the outputs: integers bit-exact,
+floats within 4 ulp with the same NaN/inf class, plus a CPU reference
+per fixture and xcrun air-validate on every emitted metallib. fixrun and
+texrun are standalone Vulkan runners (buffers only, and buffers plus a
+fixed texture set); fixrun can also round-trip a VkPipelineCache to test
+the cached AIR path.
+
+gen_air_decls.py generates compiler/air_decls.h from probe .ll files,
+and with --seed extends the existing table. mkll.sh compiles probe MSL
+the way the driver does at run time.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/tools/air/fixtures/.gitignore |   3 +
+ src/kosmickrisp/tools/air/fixtures/fix.py     | 828 ++++++++++++++++++
+ src/kosmickrisp/tools/air/fixtures/fixrun.c   | 137 +++
+ .../tools/air/fixtures/glsl/builtins.comp     |  18 +
+ .../tools/air/fixtures/glsl/cdata.comp        |  20 +
+ .../tools/air/fixtures/glsl/cfg.comp          |  37 +
+ .../tools/air/fixtures/glsl/conv.comp         |  23 +
+ .../tools/air/fixtures/glsl/f32_arith.comp    |  36 +
+ .../tools/air/fixtures/glsl/f32_cmp.comp      |  24 +
+ .../tools/air/fixtures/glsl/f32_math.comp     |  20 +
+ .../tools/air/fixtures/glsl/f32_safe.comp     |  39 +
+ .../tools/air/fixtures/glsl/gatomic.comp      |  28 +
+ .../tools/air/fixtures/glsl/gatomic64.comp    |  16 +
+ .../tools/air/fixtures/glsl/i32_arith.comp    |  39 +
+ .../tools/air/fixtures/glsl/mem.comp          |  21 +
+ .../tools/air/fixtures/glsl/nan_safe.comp     |  19 +
+ .../tools/air/fixtures/glsl/nan_sel.comp      |  29 +
+ .../tools/air/fixtures/glsl/p16.comp          |  33 +
+ .../tools/air/fixtures/glsl/shared.comp       |  57 ++
+ .../tools/air/fixtures/glsl/shift_small.comp  |  27 +
+ .../tools/air/fixtures/glsl/shuffle.comp      |  29 +
+ .../tools/air/fixtures/glsl/subgroup.comp     |  50 ++
+ .../tools/air/fixtures/glsl/sync.comp         |  22 +
+ .../tools/air/fixtures/glsl/tex_atomic.comp   |  38 +
+ .../tools/air/fixtures/glsl/tex_gather.comp   |  34 +
+ .../tools/air/fixtures/glsl/tex_image.comp    |  40 +
+ .../tools/air/fixtures/glsl/tex_sample.comp   |  48 +
+ .../tools/air/fixtures/glsl/ubo.comp          |  17 +
+ .../tools/air/fixtures/glsl/vec.comp          |  16 +
+ .../tools/air/fixtures/glsl/vote.comp         |  22 +
+ src/kosmickrisp/tools/air/fixtures/mkspv.sh   |  26 +
+ src/kosmickrisp/tools/air/fixtures/texrun.c   | 466 ++++++++++
+ .../tools/air/fixtures/vk_compute.h           | 527 +++++++++++
+ src/kosmickrisp/tools/air/gen_air_decls.py    | 100 +++
+ src/kosmickrisp/tools/air/mkll.sh             |  25 +
+ 35 files changed, 2914 insertions(+)
+ create mode 100644 src/kosmickrisp/tools/air/fixtures/.gitignore
+ create mode 100755 src/kosmickrisp/tools/air/fixtures/fix.py
+ create mode 100644 src/kosmickrisp/tools/air/fixtures/fixrun.c
+ create mode 100644 src/kosmickrisp/tools/air/fixtures/glsl/builtins.comp
+ create mode 100644 src/kosmickrisp/tools/air/fixtures/glsl/cdata.comp
+ create mode 100644 src/kosmickrisp/tools/air/fixtures/glsl/cfg.comp
+ create mode 100644 src/kosmickrisp/tools/air/fixtures/glsl/conv.comp
+ create mode 100644 src/kosmickrisp/tools/air/fixtures/glsl/f32_arith.comp
+ create mode 100644 src/kosmickrisp/tools/air/fixtures/glsl/f32_cmp.comp
+ create mode 100644 src/kosmickrisp/tools/air/fixtures/glsl/f32_math.comp
+ create mode 100644 src/kosmickrisp/tools/air/fixtures/glsl/f32_safe.comp
+ create mode 100644 src/kosmickrisp/tools/air/fixtures/glsl/gatomic.comp
+ create mode 100644 src/kosmickrisp/tools/air/fixtures/glsl/gatomic64.comp
+ create mode 100644 src/kosmickrisp/tools/air/fixtures/glsl/i32_arith.comp
+ create mode 100644 src/kosmickrisp/tools/air/fixtures/glsl/mem.comp
+ create mode 100644 src/kosmickrisp/tools/air/fixtures/glsl/nan_safe.comp
+ create mode 100644 src/kosmickrisp/tools/air/fixtures/glsl/nan_sel.comp
+ create mode 100644 src/kosmickrisp/tools/air/fixtures/glsl/p16.comp
+ create mode 100644 src/kosmickrisp/tools/air/fixtures/glsl/shared.comp
+ create mode 100644 src/kosmickrisp/tools/air/fixtures/glsl/shift_small.comp
+ create mode 100644 src/kosmickrisp/tools/air/fixtures/glsl/shuffle.comp
+ create mode 100644 src/kosmickrisp/tools/air/fixtures/glsl/subgroup.comp
+ create mode 100644 src/kosmickrisp/tools/air/fixtures/glsl/sync.comp
+ create mode 100644 src/kosmickrisp/tools/air/fixtures/glsl/tex_atomic.comp
+ create mode 100644 src/kosmickrisp/tools/air/fixtures/glsl/tex_gather.comp
+ create mode 100644 src/kosmickrisp/tools/air/fixtures/glsl/tex_image.comp
+ create mode 100644 src/kosmickrisp/tools/air/fixtures/glsl/tex_sample.comp
+ create mode 100644 src/kosmickrisp/tools/air/fixtures/glsl/ubo.comp
+ create mode 100644 src/kosmickrisp/tools/air/fixtures/glsl/vec.comp
+ create mode 100644 src/kosmickrisp/tools/air/fixtures/glsl/vote.comp
+ create mode 100755 src/kosmickrisp/tools/air/fixtures/mkspv.sh
+ create mode 100644 src/kosmickrisp/tools/air/fixtures/texrun.c
+ create mode 100644 src/kosmickrisp/tools/air/fixtures/vk_compute.h
+ create mode 100755 src/kosmickrisp/tools/air/gen_air_decls.py
+ create mode 100755 src/kosmickrisp/tools/air/mkll.sh
+
+diff --git a/src/kosmickrisp/tools/air/fixtures/.gitignore b/src/kosmickrisp/tools/air/fixtures/.gitignore
+new file mode 100644
+index 00000000000..f40e3655338
+--- /dev/null
++++ b/src/kosmickrisp/tools/air/fixtures/.gitignore
+@@ -0,0 +1,3 @@
++*.spv
++fixrun
++texrun
+diff --git a/src/kosmickrisp/tools/air/fixtures/fix.py b/src/kosmickrisp/tools/air/fixtures/fix.py
+new file mode 100755
+index 00000000000..b300e3129df
+--- /dev/null
++++ b/src/kosmickrisp/tools/air/fixtures/fix.py
+@@ -0,0 +1,828 @@
++#!/usr/bin/env python3
++#
++# Copyright 2026 Sercan Firat, Nivogli
++# SPDX-License-Identifier: MIT
++#
++"""GPU fixtures for the KosmicKrisp AIR emitter.
++
++  fix.py <loader> <icd.json> <out_dir> [fixture ...]
++
++<loader> is a Vulkan loader (libvulkan.1.dylib), <icd.json> the KosmicKrisp ICD
++manifest of the build under test, <out_dir> a new folder for the results.
++
++Build the two runners first, from this folder:
++  for p in fixrun texrun; do cc -O2 -I../../../../../include -o $p $p.c; done
++
++Each fixture is glsl/<name>.comp (run ./mkspv.sh first to build the SPIR-V).
++It runs twice, in separate processes, on the same driver: the MSL arm (AIR off)
++and the AIR arm (MESA_KK_AIR=1, MESA_KK_AIR_EMIT_DUMP=<out_dir>/<name>.emit),
++both with MESA_SHADER_CACHE_DISABLE=1. A fixture passes when:
++  - the AIR arm's stderr has exactly one `KKAIR h=<h> len=<n> from=emitter`
++    line, no `KKAIR fallback` line, and <h> names the one dumped metallib; the
++    MSL arm has no emitter line;
++  - integers are bit-exact against the MSL arm;
++  - floats have the same NaN/inf class as the MSL arm and finite values within
++    4 ulp of it (f16: 4 half ulps);
++  - against the CPU reference (finite cases, per-column tolerance), an integer
++    miss on either arm fails; a float miss counts only where the MSL arm meets
++    the reference (otherwise it is reported as shared);
++  - every emitted metallib passes `xcrun air-validate`.
++Fixtures with their own CPU check (msl_optional) still pass when the MSL arm
++fails to build; the summary says so.
++FIX_AIR_ENV="K=V ..." adds variables to the AIR arm only.
++"""
++import math, os, re, subprocess, sys
++import numpy as np
++
++FIX = os.path.dirname(os.path.abspath(__file__))
++N = 256
++F32 = np.float32
++INT_MIN = 0x80000000
++
++
++# ---------------------------------------------------------------- inputs
++def fspecial():
++    return np.array([0.0, -0.0, 1.0, -1.0, 0.5, -0.5, np.inf, -np.inf, np.nan,
++                     1e-40, -1e-40, 3.4028235e38, -3.4028235e38, 1.1754944e-38,
++                     3.1415927, -2.7182817, 1e10, -1e10, 65504.0, 70000.0, 2.5,
++                     -2.5, 3.5, 1e-8, 0.49999997, 1.5, -1.5, 100.0, 8.0, -8.0,
++                     0.1, 7.0], F32)
++
++
++def floats(seed, scale=None):
++    r = np.random.default_rng(seed)
++    if scale is None:  # wide exponents
++        v = (r.uniform(-1, 1, N) * np.exp2(r.integers(-30, 31, N))).astype(F32)
++    else:
++        v = r.uniform(-scale, scale, N).astype(F32)
++    s = fspecial()
++    v[:len(s)] = np.roll(s, seed % len(s))
++    return v
++
++
++def ints(seed):
++    r = np.random.default_rng(seed)
++    v = r.integers(0, 2**32, N, dtype=np.uint64).astype(np.uint32)
++    v[64:128] = r.integers(0, 64, 64).astype(np.uint32)  # small values
++    sp = [0, 1, 0xFFFFFFFF, INT_MIN, 0x7FFFFFFF, 2, 0xFFFFFFFE, 7, 31, 32,
++          33, 0x80000001, 0xFFFF, 0x10000, 3, 1000]
++    v[:len(sp)] = sp
++    return v
++
++
++def int_pairs():
++    a, b = ints(11), ints(12)
++    # zero divisors, INT_MIN / -1, -x / 1
++    for i, (x, y) in enumerate([(5, 0), (INT_MIN, 0xFFFFFFFF), (0, 0),
++                                (0xFFFFFFFF, 0), (INT_MIN, 1), (7, 0xFFFFFFFF),
++                                (0xFFFFFFF9, 2), (7, 0xFFFFFFFE), (INT_MIN, 0),
++                                (0x7FFFFFFF, 0xFFFFFFFF)]):
++        a[200 + i], b[200 + i] = x, y
++    return a, b
++
++
++# ---------------------------------------------------------------- helpers
++def ordered(bits, nbits):
++    """Map float bit patterns to integers ordered like the floats."""
++    bits = bits.astype(np.int64)
++    sign = 1 << (nbits - 1)
++    return np.where(bits & sign, -(bits & (sign - 1)), bits)
++
++
++def fclass(f):
++    return np.where(np.isnan(f), 3, np.where(np.isposinf(f), 1,
++                    np.where(np.isneginf(f), 2, 0)))
++
++
++def ulp_tol(ref, n):
++    with np.errstate(all='ignore'):
++        return n * np.spacing(np.abs(ref.astype(F32))).astype(np.float64)
++
++
++class Col:
++    """One output column: kind 'i' (u32), 'f' (f32 bits), 'h' (f16 in the low
++    16 bits), ref = array or None, tol = absolute tolerance array, mask = where
++    the reference applies."""
++
++    def __init__(self, kind, ref=None, tol=None, mask=None):
++        self.kind, self.ref, self.tol, self.mask = kind, ref, tol, mask
++
++
++def fcol(ref=None, ulps=4, mask=None, tol=None):
++    if ref is not None:
++        ref = np.asarray(ref, np.float64)
++        if tol is None:
++            tol = ulp_tol(ref, ulps)
++        m = np.isfinite(ref) & (mask if mask is not None else True)
++        return Col('f', ref, tol, m)
++    return Col('f')
++
++
++def icol(ref=None, mask=None):
++    if ref is not None:
++        ref = (np.asarray(ref, np.int64) & 0xFFFFFFFF).astype(np.uint64)
++        return Col('i', ref, None, mask if mask is not None else np.ones(N, bool))
++    return Col('i')
++
++
++# ---------------------------------------------------------------- fixtures
++def fx_f32_arith():
++    x, y = floats(1), floats(2)
++    with np.errstate(all='ignore'):
++        X, Y = x.astype(np.float64), y.astype(np.float64)
++        fin = np.isfinite(x) & np.isfinite(y)
++        i = np.arange(N)
++        cols = [
++            fcol(x + y, mask=fin), fcol(x - y, mask=fin), fcol(x * y, mask=fin),
++            fcol(x / y, mask=fin & (y != 0)), fcol(-x, mask=fin), fcol(np.abs(x), mask=fin),
++            fcol(np.minimum(x, y), mask=fin), fcol(np.maximum(x, y), mask=fin),
++            fcol((X * Y + 1.5).astype(F32), mask=fin), fcol(np.floor(x), mask=fin),
++            fcol(np.ceil(x), mask=fin), fcol((X - np.floor(X)).astype(F32), mask=fin & (np.abs(x) < 1e7)),
++            fcol(np.trunc(x), mask=fin), fcol(np.rint(x), mask=fin), fcol(np.sign(x), mask=fin),
++            fcol(np.clip(x, -1, 1), mask=fin), fcol((X + (Y - X) * 0.25).astype(F32), mask=fin),
++            fcol(np.sqrt(X).astype(F32), mask=fin & (x >= 0)),
++            fcol((1 / np.sqrt(X)).astype(F32), mask=fin & (x > 0)),
++            fcol((1 / X).astype(F32), mask=fin & (x != 0)), fcol(x * F32(0), mask=fin),
++            fcol(np.where(y < x, 0.0, 1.0), mask=fin),
++            fcol((X - Y * np.floor(X / Y)).astype(F32), mask=fin & (y != 0) & (np.abs(X / Y) < 1e4),
++                 tol=np.abs(Y) * 1e-6 + 1e-30),
++            fcol(np.ldexp(X, (i & 7) - 3).astype(F32), mask=fin),
++        ]
++    return dict(inputs=[x, y], cols=cols)
++
++
++def fx_f32_math():
++    x, y = floats(3, scale=10.0), floats(4, scale=3.0)
++    with np.errstate(all='ignore'):
++        X, Y = x.astype(np.float64), y.astype(np.float64)
++        fin = np.isfinite(x) & np.isfinite(y)
++        inpi = fin & (np.abs(x) <= math.pi)
++        e_ulps = 3 + 2 * np.abs(X)
++        lg_in = (x >= 0.5) & (x <= 2.0)
++        lg_tol = lambda r: np.where(lg_in, 2.0**-21, ulp_tol(r, 3))
++        l2, ln = np.log2(X), np.log(X)
++        cols = [
++            fcol(np.sin(X), mask=inpi, tol=np.full(N, 2.0**-11)),
++            fcol(np.cos(X), mask=inpi, tol=np.full(N, 2.0**-11)),
++            fcol(np.exp2(X), mask=fin, tol=ulp_tol(np.exp2(X), 1) * e_ulps),
++            fcol(l2, mask=fin & (x > 0), tol=lg_tol(l2)),
++            fcol(np.power(np.abs(X), Y), mask=fin & (x != 0),
++                 tol=np.abs(np.power(np.abs(X), Y)) * 1e-5 + 1e-37),
++            fcol(np.exp(X), mask=fin, tol=ulp_tol(np.exp(X), 1) * e_ulps),
++            fcol(ln, mask=fin & (x > 0), tol=lg_tol(ln)),
++            fcol(np.sqrt(np.abs(X)) * Y, mask=fin),
++        ]
++    return dict(inputs=[x, y], cols=cols)
++
++
++def fx_f32_cmp():
++    x, y = floats(5), floats(6)
++    y[40:60] = x[40:60]  # equal pairs
++    tiny = np.finfo(F32).tiny  # denormal inputs may be flushed to zero
++    nd = ~((x != 0) & (np.abs(x) < tiny)) & ~((y != 0) & (np.abs(y) < tiny))
++    with np.errstate(all='ignore'):
++        cols = [icol(x < y, nd), icol(x <= y, nd), icol(x > y, nd), icol(x >= y, nd),
++                icol(x == y, nd), icol(x != y, nd), icol(np.isnan(x)), icol(np.isinf(x)), icol(x == x),
++                icol(x != x)]
++        fin = np.isfinite(x) & np.isfinite(y)
++        cols += [fcol(np.where(x < y, x, y * F32(2)), mask=fin),
++                 fcol(np.where((x > 0) & (y > 0), x + y, x - y), mask=fin)]
++    return dict(inputs=[x, y], cols=cols)
++
++
++def nan_inputs():
++    r = np.random.default_rng(41)
++    sp = np.array([np.nan, np.inf, -np.inf, 0.5, 2, 0, -3, np.nan], F32)
++    return r.choice(sp, N), r.choice(sp, N)
++
++
++def fx_nan_sel():
++    """NANs that come out of selects and phis must stay visible to compares."""
++    x, y = nan_inputs()
++    i, n = np.arange(N), np.isnan
++    s, t = np.where(i & 1, x, y), np.where(i & 2, x, F32(0))
++    u = np.where(i & 4, x, F32(1))
++    return dict(inputs=[x, y], cols=[
++        icol(n(s)), icol(n(t)), icol(n(u)), icol(np.isinf(s)), icol(~n(s)), icol(~n(t)),
++        icol(s.view(np.uint32)), icol(n(x)), icol(n(u)),
++        icol(np.where(n(s), F32(7), s).view(np.uint32)), icol(n(np.where(i % 3 == 0, s, t)))])
++
++
++def fx_nan_safe():
++    """NANs that come out of float ops, with SignedZeroInfNanPreserve. Metal's
++    front end flags the math calls and negations "fast" here, so the compares of
++    their results are only checked on the AIR arm."""
++    x, y = nan_inputs()
++    n = np.isnan
++    with np.errstate(all='ignore'):
++        v = [-x, x * 3, x + y, x * y + 2, y / 3 + x, np.abs(x), np.sqrt(x),
++             np.floor(x), np.sin(x), np.exp2(x), x - np.floor(x)]
++    return dict(inputs=[x, y], cols=[icol(n(c)) for c in v] + [icol(~n(c)) if 1 <= i <= 4 else
++                 Col('a', (~n(c)).astype(np.uint64), None, np.ones(N, bool))
++                 for i, c in enumerate(v)])
++
++
++def s32(v):
++    v = np.asarray(v, np.int64) & 0xFFFFFFFF
++    return np.where(v >= 2**31, v - 2**32, v)
++
++
++def fx_i32_arith():
++    a, b = int_pairs()
++    A, B = a.astype(np.int64), b.astype(np.int64)
++    sa, sb = s32(A), s32(B)
++    nz = B != 0
++    ok_s = nz & ~((A == INT_MIN) & (B == 0xFFFFFFFF))
++    Bs = np.where(nz, B, 1)
++    sbs = np.where(ok_s, sb, 1)
++    sh = B & 31
++    q = np.trunc(sa / sbs).astype(np.int64)
++    pos = (sa >= 0) & (sb > 0)
++    cols = [
++        icol(A + B), icol(A - B), icol(A * B), icol(A // Bs, nz), icol(q, ok_s),
++        icol(A % Bs, nz), icol(sa - q * sbs, ok_s & pos), icol(A << sh), icol(A >> sh),
++        icol(sa >> sh), icol(A & B), icol(A | B), icol(A ^ B), icol(~A), icol(-sa),
++        icol(np.abs(sa)), icol(np.minimum(sa, sb)), icol(np.maximum(sa, sb)),
++        icol(np.minimum(A, B)), icol(np.maximum(A, B)),
++        icol([bin(int(v)).count('1') for v in A]),
++        icol([int(v).bit_length() - 1 for v in A]),
++        icol(np.sign(sa)),
++        icol((sa < sb) | ((A < B) << 1) | ((A == B) << 2) | ((sa >= sb) << 3)),
++        icol(A * 7 + (B >> 3)), icol(np.where(sa < 0, sa, sb)),
++    ]
++    return dict(inputs=[a, b], cols=cols)
++
++
++def fx_conv():
++    x, u = floats(7, scale=None), ints(8)
++    x[100:140] = np.random.default_rng(9).uniform(-3e9, 3e9, 40).astype(F32)
++    with np.errstate(all='ignore'):
++        U = u.astype(np.int64)
++        fin = np.isfinite(x)
++        ub = u.view(F32)
++        normal = np.isfinite(ub) & ((np.abs(ub) >= 1.1754944e-38) | (ub == 0))
++        half = lambda v: np.asarray(v, F32).astype(np.float16).view(np.uint16).astype(np.int64)
++        fits16 = fin & (np.abs(x) <= 65504)
++        cols = [
++            fcol(s32(U).astype(F32), ulps=0), fcol(u.astype(F32), ulps=0),
++            icol(np.trunc(np.clip(x, -1e9, 1e9)).astype(np.int64), fin),
++            icol(np.trunc(np.clip(x, 0, 4e9)).astype(np.int64), fin),
++            fcol(ub, ulps=0, mask=normal), fcol((u & 1).astype(F32), ulps=0),
++            icol(x.view(np.uint32).astype(np.int64) ^ U), icol((U & 2) != 0),
++            icol(half(x) | (half(-x) << 16), fits16),
++            icol(np.trunc(x.astype(np.float64) * 0.5).astype(np.int64), fin & (np.abs(x) < 4e9)),
++        ]
++    return dict(inputs=[x, u], cols=cols)
++
++
++def fx_p16():
++    x, u = floats(10, scale=300.0), ints(13)
++    u[128:160] = 0  # zero divisors (guarded in the shader)
++    U = u.astype(np.int64) & 0xFFFF
++    V = np.roll(U, -3)
++    s16 = lambda v: np.where(v >= 2**15, v - 2**16, v)
++    S, T = s16(U), s16(V)
++    sh = V & 15
++    cols = [Col('h') for _ in range(8)] + [
++        icol((U + V) & 0xFFFF), icol((U * V) & 0xFFFF), icol((U << sh) & 0xFFFF),
++        icol(U >> sh), icol((S >> (T & 15)) & 0xFFFF),
++        icol(np.where(V == 0, 0, U // np.where(V == 0, 1, V))),
++        icol(np.minimum(S, T) & 0xFFFF), Col('i')]
++    return dict(inputs=[x, u], cols=cols)
++
++
++def fx_shift_small():
++    a, n = ints(40), ints(41)
++    A, M = a.astype(np.int64), n.astype(np.int64)
++    n16, n8, n32 = M & 15, M & 7, M & 31
++    U, C = A & 0xFFFF, A & 0xFF
++    S = np.where(U >= 2**15, U - 2**16, U)
++    D = np.where(C >= 2**7, C - 2**8, C)
++    cols = [icol((U << n16) & 0xFFFF), icol(U >> n16), icol((S >> n16) & 0xFFFF),
++            icol((C << n8) & 0xFF), icol(C >> n8), icol((D >> n8) & 0xFF),
++            icol((A << n32) & 0xFFFFFFFF), icol((S >> n32) & 0xFFFF)]
++    return dict(inputs=[a, n], cols=cols)
++
++
++def fx_vec():
++    a, b = floats(14, scale=50.0).reshape(64, 4), floats(15, scale=50.0).reshape(64, 4)
++    a, b = np.nan_to_num(a, posinf=7, neginf=-7), np.nan_to_num(b, posinf=3, neginf=-3)
++    a = np.clip(a, -1e6, 1e6).astype(F32)
++    b = np.clip(b, -1e6, 1e6).astype(F32)
++    A, B = np.tile(a, (4, 1)).astype(np.float64), np.tile(b, (4, 1)).astype(np.float64)
++    def dot(p, q):
++        r = (p * q).sum(1)
++        return r, np.abs(p * q).sum(1) * 2.0**-20 + 1e-38
++    d4, t4 = dot(A, B)
++    d3, t3 = dot(A[:, :3], B[:, :3])
++    d2, t2 = dot(A[:, :2], B[:, 2:])
++    rows = [A + B[:, ::-1], A * B - [1, 2, 3, 4],
++            np.stack([d4, d3, d2, np.maximum(A[:, 0], B[:, 1])], 1),
++            A + (B - A) * 0.5 + (A < B)]
++    cols = []
++    for v in range(4):
++        for c in range(4):
++            if v == 2 and c < 3:
++                cols.append(fcol(rows[v][:, c], tol=[t4, t3, t2][c]))
++            else:
++                cols.append(fcol(rows[v][:, c]))
++    return dict(inputs=[a.reshape(-1), b.reshape(-1)], cols=cols)
++
++
++def fx_cfg():
++    a, f = ints(16), floats(17, scale=30.0)
++    steps, accs, g, last = [], [], [], []
++    for i in range(N):
++        n, s = int(a[i]) & 1023, 0
++        while n > 1 and s < 200:
++            n = 3 * n + 1 if n & 1 else n >> 1
++            s += 1
++        acc = 0
++        for j in range(int(a[i]) & 15):
++            if (j ^ i) % 3 == 0:
++                continue
++            acc += j * i
++            if acc > 5000:
++                break
++        x = np.float64(f[i])
++        if x > 0:
++            gg = x * 2
++        elif x < -10:
++            gg = -x
++        else:
++            gg = x * 0 + x * 1 + x * 2 + x * 3
++        steps.append(s); accs.append(acc); g.append(gg)
++        last.append(gg if i > 100 else x)
++    fin = np.isfinite(f)
++    return dict(inputs=[a, f], cols=[icol(steps), icol(accs), fcol(g, mask=fin),
++                                     fcol(last, mask=fin)])
++
++
++def fx_mem():
++    a = ints(18)
++    s = (np.arange(64, dtype=np.uint32) * 3 + 1).astype(np.uint32)
++    tbl = [3, 1, 4, 1, 5, 9, 2, 6]
++    A = a.astype(np.int64)
++    loc = lambda i, j: int(A[(i + j) & 255]) ^ j
++    c0 = [loc(i, int(A[i]) & 15) + loc(i, (int(A[i]) >> 4) & 15) for i in range(N)]
++    c1 = [tbl[int(A[i]) & 7] * 10 + tbl[(int(A[i]) >> 3) & 7] for i in range(N)]
++    get = lambda k: int(s[k]) if k < 64 else 0
++    c2 = [get(i) for i in range(N)]
++    c3 = [get(int(A[i]) & 127) for i in range(N)]
++    return dict(inputs=[a, s], cols=[icol(c0), icol(c1), icol(c2), icol(c3)])
++
++
++def fx_builtins():
++    a = ints(19)
++    rows = []
++    for g in range(4):
++        for li in range(64):
++            lx, ly = li % 8, li // 8
++            rows.append([g * 8 + lx, ly, g, lx | (ly << 8), li, li % 32])
++    r = np.array(rows, np.int64)
++    return dict(inputs=[a], cols=[icol(r[:, c]) for c in range(6)])
++
++
++def fx_sync():
++    a = ints(20)
++    return dict(inputs=[a], zero=True, words=3 + N, custom=check_sync)
++
++
++def check_sync(air, msl, a):
++    errs = []
++    want = {0: N, 1: 0xFFFFFFFF, 2: N // 32}
++    for arm, o in (('air', air), ('msl', msl)):
++        for k, v in want.items():
++            if o[k] != v:
++                errs.append(f'{arm} o[{k}]={o[k]:#x} want {v:#x}')
++        r = o[3:3 + N]
++        bad = np.nonzero(r != (0xFFFFFFFF ^ a))[0]
++        if len(bad):
++            errs.append(f'{arm} subgroupOr wrong at {len(bad)} lanes, first {bad[0]}')
++    if not np.array_equal(air, msl):
++        errs.append('air != msl')
++    return errs
++
++
++TU = [0x9e3779b9, 0x7f4a7c15, 0xf39cc060, 0x5ced1b35, 0x85ebca6b, 0xc2b2ae35,
++      0x27d4eb2f, 0x165667b1, 0xd3a2646c, 0xfd7046c5, 0xb55a4f09, 0x8f1bbcdc, 0x6ed9eba1, 0x5a827999,
++      0xca62c1d6, 0x01000193, 0x811c9dc5, 0x1b873593, 0xcc9e2d51, 0xe6546b64, 0x3c6ef372, 0xa54ff53a,
++      0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19, 0x6a09e667, 0xbb67ae85, 0x428a2f98, 0x71374491,
++      0xb5c0fbcf, 0xe9b5dba5]
++TF = np.array([0.5, -1.25, 3.0, 1e-3, -7.5, 100.0, 0.125, -0.0625, 9.0, 2.5, -3.75, 6.0, 0.2,
++               -0.3, 0.7, 11.0, -13.0, 0.9, 1.1, -1.9, 4.5, 8.25, -16.0, 32.0, 0.01, -0.02, 64.5, 0.33,
++               -0.66, 5.5, 7.0, 1.0], F32)
++
++
++def fx_cdata():
++    a = ints(21)
++    A = a.astype(np.int64)
++    tu = np.array(TU, np.int64)
++    c0 = tu[A & 31] ^ tu[(A >> 5) & 31]
++    c1 = TF[A & 31] * TF[(A >> 10) & 31]
++    c2 = tu[(A >> 15) & 31] + np.trunc(TF[(A >> 20) & 31].astype(np.float64) * 4).astype(np.int64)
++    # uint() of a negative float is undefined: reference only where tf >= 0
++    return dict(inputs=[a], cols=[icol(c0), fcol(c1, ulps=0), icol(c2, TF[(A >> 20) & 31] >= 0)])
++
++
++# ---------------------------------------------------------------- atomics, subgroups, textures
++A5 = 0xA5A5A5A5
++
++
++def fx_shared():
++    a = ints(22)
++    A = a.astype(np.int64)
++    cols = [[] for _ in range(14)]
++    for g in range(N // 64):
++        x = A[g * 64:(g + 1) * 64]
++        sx = s32(x)
++        orx = 0
++        for v in x:
++            orx |= 1 << int(v & 31)
++        xr = 0
++        for v in x:
++            xr ^= int(v)
++        for l in range(64):
++            n = int(x[l ^ 3])
++            vals = [int(x[(l + 1) & 63]), (n + (n ^ 0x55) + (~n & 0xFFFFFFFF)),
++                    None, int((x & 15).sum()), 0xFFFFFFFF, 0xFFFFFFFF & ~orx,
++                    min(0xFFFFFFFF, int((x >> 1).min())), int(x.max()), xr, 1, 1, 2080,
++                    min(0, int(sx.min())), max(0, int(sx.max()))]
++            for c, v in enumerate(vals):
++                if c == 2:
++                    cols[c].append(float(int(x[63 - l]) & 255) + float(l))
++                else:
++                    cols[c].append(v)
++    out = [icol(cols[c]) if c != 2 else fcol(cols[c], ulps=0) for c in range(14)]
++    return dict(inputs=[a], cols=out)
++
++
++def fx_gatomic():
++    a = ints(23)
++    return dict(inputs=[a], words=16 + N, custom=check_gatomic)
++
++
++def check_gatomic(air, msl, a):
++    A = a.astype(np.int64)
++    orx = xr = 0
++    for v in A:
++        orx |= 1 << int(v & 31)
++        xr ^= int(v)
++    sA5 = int(s32(A5))
++    want = {0: min(A5, int(A.min())), 1: max(A5, int(A.max())),
++            2: min(sA5, int(s32(A).min())) & 0xFFFFFFFF, 3: max(sA5, int(s32(A).max())) & 0xFFFFFFFF,
++            4: A5 & ~orx & 0xFFFFFFFF, 5: 0xFFFFFFFF, 6: A5 ^ xr, 8: A5 + 1,
++            11: (A5 + N) & 0xFFFFFFFF, 12: A5, 13: A5, 14: A5, 15: A5}
++    ex = (2 * A5 + N * (N + 1) // 2) & 0xFFFFFFFF
++    perm = (A5 + np.arange(N, dtype=np.int64)) & 0xFFFFFFFF
++    errs = []
++    for arm, o in (('air', air), ('msl', msl)):
++        for k, v in want.items():
++            if int(o[k]) != v:
++                errs.append(f'{arm} o[{k}]={int(o[k]):#x} want {v:#x}')
++        if not 1 <= int(o[7]) <= N:
++            errs.append(f'{arm} compSwap winner value {int(o[7]):#x}')
++        if (int(o[9]) + int(o[10])) & 0xFFFFFFFF != ex:
++            errs.append(f'{arm} exchange final + sum of previous = {(int(o[9]) + int(o[10])) & 0xFFFFFFFF:#x} want {ex:#x}')
++        if not np.array_equal(np.sort(o[16:16 + N].astype(np.int64)), np.sort(perm)):
++            errs.append(f'{arm} returned add values are not a permutation')
++    return errs
++
++
++def fx_gatomic64():
++    a = ints(24)
++    return dict(inputs=[a], words=4, custom=check_gatomic64, msl_optional=True)
++
++
++def check_gatomic64(air, msl, a):
++    A = a.astype(np.uint64)
++    v = (A << np.uint64(32)) | np.roll(A, -7)
++    init = np.uint64(0xA5A5A5A5A5A5A5A5)
++    want = [min(init, v.min()), max(init, v.max())]
++    errs = []
++    for arm, o in (('air', air), ('msl', msl)):
++        if o is None:
++            continue
++        got = o.view(np.uint64)
++        for k in range(2):
++            if got[k] != want[k]:
++                errs.append(f'{arm} o64[{k}]={int(got[k]):#x} want {int(want[k]):#x}')
++    return errs
++
++
++def fx_subgroup():
++    a = ints(25)
++    f = np.random.default_rng(26).uniform(-10, 10, N).astype(F32)
++    A = a.astype(np.int64)
++    G = f.astype(np.float64)
++    c = [[] for _ in range(24)]
++    for sg in range(N // 32):
++        x, g = A[sg * 32:(sg + 1) * 32], G[sg * 32:(sg + 1) * 32]
++        x0, g0 = int(x[0]), f[sg * 32]
++        bal = sum(1 << j for j in range(32) if x[j] & 1)
++        prod = 1
++        for v in x:
++            prod = (prod * (int(v) | 1)) & 0xFFFFFFFF
++        an, orr, xr = 0xFFFFFFFF, 0, 0
++        for v in x:
++            an &= int(v) | 0x10
++            orr |= int(v) & 0xF0F0
++            xr ^= int(v)
++        sx = s32(x)
++        for j in range(32):
++            xi = int(x[j])
++            row = [bal, 0, x0, float(np.float32(g0) * np.float32(2)), x0 ^ ((x0 + 1) & 0xFFFFFFFF) ^ ((x0 * 3) & 0xFFFFFFFF),
++                   float(np.float32(g0) + np.float32(1)), (x0 >> 3) & 0xFFFF, float(g0),
++                   int(x.sum()) & 0xFFFFFFFF, prod, int(x.min()), int(x.max()), int(sx.min()), int(sx.max()),
++                   an, orr, xr, int((x >> 4).min()), int((x >> 4).max()),
++                   int((x >> 8).sum()) & 0xFFFFFFFF, xr ^ 0,
++                   float(xi & 0xFFFF), float(s32(xi >> 16 << 16) >> 16), float((xi >> 5) & 0xFFFF) * 0.5]
++            for k, v in enumerate(row):
++                c[k].append(v)
++    fk = {3, 5, 7, 21, 22, 23}
++    cols = []
++    for k in range(24):
++        if k in fk:
++            cols.append(fcol(c[k], ulps=0))
++        else:
++            cols.append(icol(c[k]))
++    return dict(inputs=[a, f], cols=cols)
++
++
++def fx_vote():
++    a = ints(35)
++    A = a.astype(np.int64)
++    c = [[] for _ in range(5)]
++    for sg in range(N // 32):
++        x = [int(v) for v in A[sg * 32:(sg + 1) * 32]]
++        odd = [v for v in x if v & 1]
++        w = [int(any((v & 63) == 0 for v in x)), int(all((v & 63) != 0 for v in x)),
++             int(any(v > 0xF0000000 for v in x)), int(all(v > 0x01000000 for v in x))]
++        dv = int(all(v < 0x40000000 for v in odd))
++        for v in x:
++            for k in range(4):
++                c[k].append(w[k])
++            c[4].append(dv if v & 1 else 7)
++    return dict(inputs=[a], cols=[icol(c[k]) for k in range(5)])
++
++
++def fx_shuffle():
++    a = ints(27)
++    f = np.random.default_rng(28).uniform(-10, 10, N).astype(F32)
++    A, G = a.astype(np.int64), f.astype(np.float64)
++    c = [[] for _ in range(8)]
++    t4, t5 = [], []
++    for sg in range(N // 32):
++        x, g, ff = A[sg * 32:(sg + 1) * 32], G[sg * 32:(sg + 1) * 32], f[sg * 32:(sg + 1) * 32]
++        fp = np.prod(1.0 + g * 0.01)
++        for j in range(32):
++            ln = (int(x[j]) >> 7) & 31
++            q = int(x[ln])
++            c[0].append(q)
++            c[1].append(float(ff[ln ^ 5]))
++            c[2].append(float(ff[31 - ln] * F32(3)))
++            c[3].append(q ^ (~q & 0xFFFFFFFF) ^ (q >> 3) ^ 7)
++            c[4].append(g.sum()); c[5].append(fp); c[6].append(g.min()); c[7].append(g.max())
++            t4.append(np.abs(g).sum() * 2.0**-20 + 1e-30); t5.append(abs(fp) * 1e-5)
++    cols = [icol(c[0]), fcol(c[1], ulps=0), fcol(c[2], ulps=0), icol(c[3]),
++            fcol(c[4], tol=np.array(t4)), fcol(c[5], tol=np.array(t5)),
++            fcol(c[6], ulps=0), fcol(c[7], ulps=0)]
++    return dict(inputs=[a, f], cols=cols)
++
++
++def tex_exact(air, msl, _):
++    """Texture fixtures: no CPU reference (filtering is the hardware's); the
++    whole output, storage images included, must be bit-identical to the MSL
++    arm, and every invocation must have written its words."""
++    errs = []
++    if air.shape != msl.shape:
++        return [f'size air={air.shape} msl={msl.shape}']
++    bad = np.nonzero(air != msl)[0]
++    if len(bad):
++        i = bad[0]
++        errs.append(f'{len(bad)} word diffs, first w={i} air={air[i]:#x} msl={msl[i]:#x}')
++    return errs
++
++
++def fx_tex_sample():
++    r = np.random.default_rng(31)
++    pa = r.uniform(-0.25, 1.25, (N, 8)).astype(F32)
++    pa[:, 2] = r.uniform(-0.3, 1.0, N)          # 3D w, layer * 5
++    pa[:, 3] = r.uniform(-1.0, 4.5, N)          # lod
++    pa[:, 4] = r.uniform(0.0, 2.0, N)           # lod 2
++    pa[:, 5] = r.uniform(-1.0, 4.9, N)          # float layer
++    pa[:, 6] = r.uniform(-0.3, 0.3, N)          # grads, refs
++    pa[:, 7] = r.uniform(-0.3, 1.0, N)
++    pa[:8, 5] = [-0.5, 0.5, 1.5, 2.5, 3.49, 3.5, 7.0, -3.0]   # rint ties, clamps
++    pa[:4, 3] = [0.0, 1.0, 2.5, 9.0]
++    q = r.integers(-2, 10, (N, 4)).astype(np.int32)
++    return dict(inputs=[pa, q], words=N * 48, custom=tex_exact, runner='texrun')
++
++
++def fx_tex_image():
++    q = np.random.default_rng(32).integers(0, 2**32, (N, 4), dtype=np.uint64).astype(np.uint32)
++    return dict(inputs=[q], words=N * 16, custom=tex_exact, runner='texrun')
++
++
++def fx_tex_gather():
++    r = np.random.default_rng(33)
++    pa = r.uniform(-0.25, 1.25, (N, 8)).astype(F32)
++    pa[:, 2] = r.uniform(-0.3, 1.0, N)          # layer * 5
++    pa[:, 5] = r.uniform(-1.0, 4.9, N)          # float layer
++    pa[:, 6] = r.uniform(0.0, 1.0, N)           # compare refs
++    pa[:, 7] = r.uniform(0.0, 1.0, N)
++    pa[:8, 5] = [-0.5, 0.5, 1.5, 2.5, 3.49, 3.5, 7.0, -3.0]   # rint ties, clamps
++    return dict(inputs=[pa], words=N * 48, custom=tex_exact, runner='texrun')
++
++
++def fx_tex_atomic():
++    q = np.random.default_rng(34).integers(0, 2**32, (N, 4), dtype=np.uint64).astype(np.uint32)
++    return dict(inputs=[q], words=N * 16, custom=tex_exact, runner='texrun')
++
++
++def fx_ubo():
++    """Constant-offset uniform reads plus one dynamic read."""
++    a = ints(36)
++    U = (np.arange(64, dtype=np.uint64) * 0x9E3779B1 + 7).astype(np.uint32)
++    A = a.astype(np.uint64)
++    c0 = (U[3 * 4 + 1].astype(np.uint64) * A + U[0]) & 0xffffffff
++    c1 = U[15 * 4 + 3] ^ a
++    c2 = U[(a & 15).astype(np.int64) * 4 + 2]
++    return dict(inputs=[U, a], cols=[icol(c0), icol(c1), icol(c2)], env={'FIXRUN_UBO': '2'})
++
++
++
++FIXTURES = {
++    'f32_arith': fx_f32_arith, 'f32_math': fx_f32_math, 'f32_cmp': fx_f32_cmp,
++    'i32_arith': fx_i32_arith, 'conv': fx_conv, 'p16': fx_p16, 'vec': fx_vec,
++    'shift_small': fx_shift_small, 'nan_sel': fx_nan_sel, 'nan_safe': fx_nan_safe,
++    'cfg': fx_cfg, 'mem': fx_mem, 'builtins': fx_builtins, 'sync': fx_sync,
++    'f32_safe': fx_f32_arith, 'cdata': fx_cdata,
++    'shared': fx_shared, 'gatomic': fx_gatomic, 'gatomic64': fx_gatomic64,
++    'subgroup': fx_subgroup, 'shuffle': fx_shuffle, 'vote': fx_vote,
++    'tex_sample': fx_tex_sample, 'tex_image': fx_tex_image,
++    'tex_gather': fx_tex_gather, 'tex_atomic': fx_tex_atomic, 'ubo': fx_ubo,
++}
++
++
++# ---------------------------------------------------------------- run
++def run_arm(drv, name, spv, words, inputs, out_dir, air, zero, runner='fixrun', extra=None):
++    tag = 'air' if air else 'msl'
++    env = {k: v for k, v in os.environ.items()
++           if not k.startswith(('MESA_', 'FIXRUN_', 'VK_ICD_', 'VK_DRIVER_'))}
++    env['MESA_SHADER_CACHE_DISABLE'] = '1'
++    if air:
++        env.update(kv.split('=', 1) for kv in os.environ.get('FIX_AIR_ENV', '').split())
++        dump = f'{out_dir}/{name}.emit'
++        os.makedirs(dump, exist_ok=True)
++        env.update(MESA_KK_AIR='1', MESA_KK_AIR_EMIT_DUMP=dump)
++    if zero:
++        env['FIXRUN_ZERO'] = '1'
++    env.update(extra or {})
++    out = f'{out_dir}/{name}.{tag}.bin'
++    loader, icd = drv
++    cmd = [f'{FIX}/{runner}', loader, icd, spv, str(N // 64), str(words * 4), out] + inputs
++    p = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120)
++    open(f'{out_dir}/{name}.{tag}.err', 'w').write(p.stderr)
++    if p.returncode or not os.path.exists(out):
++        return None, p.stderr + f'\nexit {p.returncode}'
++    return np.fromfile(out, np.uint32), p.stderr
++
++
++def compare(cols, air, msl, k):
++    errs, shared = [], []
++    air, msl = air.reshape(N, k), msl.reshape(N, k)
++    for c, col in enumerate(cols):
++        ga, gm = air[:, c], msl[:, c]
++        if col.kind == 'a':  # AIR only
++            bad = np.nonzero(col.mask & (ga != col.ref))[0]
++            if len(bad):
++                errs.append(f'col {c}: {len(bad)} CPU-reference misses, i={bad[0]}')
++            continue
++        if col.kind == 'i':
++            bad = np.nonzero(ga != gm)[0]
++            if len(bad):
++                i = bad[0]
++                errs.append(f'col {c}: {len(bad)} int diffs, i={i} air={ga[i]:#x} msl={gm[i]:#x}')
++        else:
++            if col.kind == 'h':
++                hi = np.nonzero((ga >> 16) != (gm >> 16))[0]
++                if len(hi):
++                    errs.append(f'col {c}: {len(hi)} high-half diffs, i={hi[0]}')
++                fa = (ga & 0xFFFF).astype(np.uint16).view(np.float16).astype(np.float64)
++                fm = (gm & 0xFFFF).astype(np.uint16).view(np.float16).astype(np.float64)
++                oa, om = ordered(ga & 0xFFFF, 16), ordered(gm & 0xFFFF, 16)
++            else:
++                fa, fm = ga.view(F32).astype(np.float64), gm.view(F32).astype(np.float64)
++                oa, om = ordered(ga, 32), ordered(gm, 32)
++            cls = np.nonzero(fclass(fa) != fclass(fm))[0]
++            if len(cls):
++                i = cls[0]
++                errs.append(f'col {c}: {len(cls)} NaN/inf class diffs, i={i} air={fa[i]!r} msl={fm[i]!r}')
++            fin = (fclass(fa) == 0) & (fclass(fm) == 0)
++            far = np.nonzero(fin & (np.abs(oa - om) > 4))[0]
++            if len(far):
++                i = far[0]
++                errs.append(f'col {c}: {len(far)} beyond 4 ulp of msl, i={i} air={fa[i]!r} msl={fm[i]!r}')
++        if col.ref is None:
++            continue
++        m = col.mask
++        if col.kind == 'i':
++            ra = m & (ga.astype(np.uint64) != col.ref)
++            rm = m & (gm.astype(np.uint64) != col.ref)
++            fmt = lambda v: f'{int(v):#x}'
++        else:
++            if col.kind == 'h':
++                va, vm = fa, fm
++            else:
++                va, vm = ga.view(F32).astype(np.float64), gm.view(F32).astype(np.float64)
++            with np.errstate(invalid='ignore'):
++                ra = m & ~(np.abs(va - col.ref) <= col.tol)
++                rm = m & ~(np.abs(vm - col.ref) <= col.tol)
++            fmt = repr
++        gate = np.nonzero(ra & ~rm)[0]
++        if len(gate):
++            i = gate[0]
++            errs.append(f'col {c}: {len(gate)} CPU-reference misses (msl meets it), i={i} air={fmt(va[i] if col.kind != "i" else ga[i])} ref={fmt(col.ref[i])}')
++        both = np.nonzero(ra & rm)[0]
++        if len(both) and col.kind == 'i':
++            errs.append(f'col {c}: {len(both)} CPU-reference misses on both arms, i={both[0]}')
++        elif len(both):
++            shared.append(f'col {c}: {len(both)} (i={both[0]})')
++    return errs, shared
++
++
++def main():
++    if len(sys.argv) < 4:
++        sys.exit(__doc__)
++    drv = (os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2]))
++    out_dir = os.path.abspath(sys.argv[3])
++    names = sys.argv[4:] or list(FIXTURES)
++    for n in names:
++        if n not in FIXTURES:
++            sys.exit(f'unknown fixture {n}')
++    if os.path.exists(out_dir):
++        sys.exit(f'{out_dir} exists')
++    kkenv = [k for k in os.environ if k.startswith('MESA_KK_')]
++    if kkenv:
++        sys.exit(f'unset these first: {kkenv}')
++    os.makedirs(out_dir)
++    fails = 0
++    log = open(f'{out_dir}/summary.txt', 'w')
++    def say(s):
++        print(s); log.write(s + '\n'); log.flush()
++    say(f'driver {drv[1]}')
++    for name in names:
++        fx = FIXTURES[name]()
++        ins = []
++        for j, arr in enumerate(fx['inputs']):
++            p = f'{out_dir}/{name}.in{j}.bin'
++            np.ascontiguousarray(arr).tofile(p)
++            ins.append(p)
++        k = len(fx['cols']) if 'cols' in fx else None
++        words = fx.get('words', N * (k or 0))
++        spv = f'{FIX}/glsl/{name}.spv'
++        zero = fx.get('zero', False)
++        rn = fx.get('runner', 'fixrun')
++        ex = fx.get('env')
++        msl, emsl = run_arm(drv, name, spv, words, ins, out_dir, False, zero, rn, ex)
++        air, eair = run_arm(drv, name, spv, words, ins, out_dir, True, zero, rn, ex)
++        errs, shared, notes = [], [], []
++        if msl is None and air is not None and fx.get('msl_optional'):
++            notes.append('MSL arm failed (see .msl.err), AIR checked against the CPU only')
++        elif msl is None or air is None:
++            errs.append(f'run failed: msl={msl is not None} air={air is not None}')
++        emitted = re.findall(r'^KKAIR h=([0-9a-f]{16}) len=\d+ from=emitter$', eair, re.M)
++        fb = re.findall(r'^KKAIR fallback reason=.*$', eair, re.M)
++        if len(emitted) != 1 or fb:
++            errs.append(f'{len(emitted)} KKAIR from=emitter line(s), want 1'
++                        + (f'; {len(fb)} fallback(s), first: {fb[0]}' if fb else ''))
++        if 'from=emitter' in emsl or 'KKAIR' in emsl:
++            errs.append('MSL arm printed a KKAIR line')
++        if not errs:
++            if 'custom' in fx:
++                errs += fx['custom'](air, msl, fx['inputs'][0])
++            else:
++                e, shared = compare(fx['cols'], air, msl, k)
++                errs += e
++        libs = sorted(f for f in os.listdir(f'{out_dir}/{name}.emit') if f.endswith('.metallib')) \
++            if os.path.isdir(f'{out_dir}/{name}.emit') else []
++        for f in libs:
++            v = subprocess.run(['xcrun', 'air-validate', f'{out_dir}/{name}.emit/{f}'],
++                               capture_output=True, text=True)
++            if v.returncode:
++                errs.append(f'air-validate {f}: exit {v.returncode} {v.stdout.strip()[:200]} {v.stderr.strip()[:200]}')
++        if not errs and libs != sorted(f'air-{h}.metallib' for h in emitted):
++            errs.append(f'dumped {libs}, emitter line says {emitted}')
++        verdict = 'FAIL' if errs else 'PASS'
++        fails += bool(errs)
++        say(f'{verdict} {name}: {len(libs)} metallib(s)' + (f'; CPU-ref misses shared with MSL: {", ".join(shared)}' if shared else '')
++            + ''.join(f'; {n}' for n in notes))
++        for e in errs:
++            say(f'    {e}')
++    say(f'{len(names) - fails}/{len(names)} PASS')
++    sys.exit(1 if fails else 0)
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/src/kosmickrisp/tools/air/fixtures/fixrun.c b/src/kosmickrisp/tools/air/fixtures/fixrun.c
+new file mode 100644
+index 00000000000..bd46d2577a7
+--- /dev/null
++++ b/src/kosmickrisp/tools/air/fixtures/fixrun.c
+@@ -0,0 +1,137 @@
++/*
++ * Copyright 2026 Sercan Firat, Nivogli
++ * SPDX-License-Identifier: MIT
++ *
++ * Runs one compute SPIR-V module once and writes its output buffer.
++ *
++ *   fixrun loader icd spv groups_x out_bytes out_file [in_file ...]
++ *
++ * Set 0: binding 0 = output (out_bytes, filled with 0xA5 before the dispatch,
++ * or 0 with FIXRUN_ZERO=1), bindings 1.. = one buffer per input file at its
++ * exact size, so robustBufferAccess2 bounds are the file size.
++ * FIXRUN_UBO=<mask>: bit i makes binding i a uniform buffer.
++ * FIXRUN_CACHE_SAVE=<file>: create the pipeline through an empty
++ * VkPipelineCache and write its data to <file>.
++ * FIXRUN_CACHE_LOAD=<file>: create it through a cache made from <file>.
++ * Run the two cache modes as separate processes, so the second one only sees
++ * the serialized data (this is how the AIR pipeline-cache path is tested).
++ * The caller's environment decides MESA_KK_AIR and friends. Exit 0 only if
++ * every Vulkan call succeeded and the output was written.
++ */
++
++#include "vk_compute.h"
++
++#define MAX_IN 6
++
++int
++main(int argc, char **argv)
++{
++   if (argc < 7 || argc - 7 > MAX_IN) {
++      fprintf(stderr, "usage: fixrun loader icd spv groups_x out_bytes "
++                      "out_file [in ...]\n");
++      return 2;
++   }
++   setvbuf(stderr, NULL, _IONBF, 0);
++   const uint32_t groups = (uint32_t)strtoul(argv[4], NULL, 0);
++   const size_t out_bytes = strtoull(argv[5], NULL, 0);
++   const unsigned nin = argc - 7;
++   if (!groups || !out_bytes || out_bytes % 4)
++      return 2;
++
++   size_t spv_size;
++   uint32_t *spv = read_file(argv[3], &spv_size);
++   if (!spv || spv_size % 4) {
++      fprintf(stderr, "FIXRUN: bad spv %s\n", argv[3]);
++      return 1;
++   }
++   if (!load_vulkan_symbols(argv[1]))
++      return 1;
++   struct vk_context ctx = {0};
++   if (!init_vulkan_context(&ctx, argv[2]))
++      return 1;
++
++   g_ubo_mask = getenv("FIXRUN_UBO")
++                   ? (uint32_t)strtoul(getenv("FIXRUN_UBO"), NULL, 0)
++                   : 0;
++   struct vk_buffer bufs[1 + MAX_IN] = {0};
++   struct vk_buffer *bp[1 + MAX_IN];
++   if (!create_buffer(&ctx, out_bytes, &bufs[0]))
++      return 1;
++   memset(bufs[0].mapped, getenv("FIXRUN_ZERO") ? 0 : 0xA5, out_bytes);
++   bp[0] = &bufs[0];
++   for (unsigned i = 0; i < nin; i++) {
++      size_t n;
++      void *data = read_file(argv[7 + i], &n);
++      if (!data || !create_buffer(&ctx, n, &bufs[1 + i])) {
++         fprintf(stderr, "FIXRUN: bad input %s\n", argv[7 + i]);
++         return 1;
++      }
++      memcpy(bufs[1 + i].mapped, data, n);
++      free(data);
++      bp[1 + i] = &bufs[1 + i];
++   }
++
++   const char *csave = getenv("FIXRUN_CACHE_SAVE");
++   const char *cload = getenv("FIXRUN_CACHE_LOAD");
++   if (csave || cload) {
++      size_t n = 0;
++      void *init = cload ? read_file(cload, &n) : NULL;
++      if (cload && !init) {
++         fprintf(stderr, "FIXRUN: bad cache file %s\n", cload);
++         return 1;
++      }
++      VkPipelineCacheCreateInfo ci = {
++         .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
++         .initialDataSize = n,
++         .pInitialData = init,
++      };
++      if (pvkCreatePipelineCache(ctx.device, &ci, NULL, &g_pipeline_cache) !=
++          VK_SUCCESS) {
++         fprintf(stderr, "FIXRUN: vkCreatePipelineCache failed\n");
++         return 1;
++      }
++      free(init);
++      fprintf(stderr, "FIXRUN cache %s %zu bytes\n",
++              cload ? "loaded" : "empty", n);
++   }
++
++   struct pipeline_fixture fix = {0};
++   if (!create_compute_pipeline(&ctx, spv, spv_size, 1 + nin, &fix))
++      return 1;
++   if (csave) {
++      size_t n = 0;
++      void *d = NULL;
++      FILE *cf = NULL;
++      if (pvkGetPipelineCacheData(ctx.device, g_pipeline_cache, &n, NULL) !=
++             VK_SUCCESS ||
++          !(d = malloc(n)) ||
++          pvkGetPipelineCacheData(ctx.device, g_pipeline_cache, &n, d) !=
++             VK_SUCCESS ||
++          !(cf = fopen(csave, "wb")) || fwrite(d, 1, n, cf) != n ||
++          fclose(cf)) {
++         fprintf(stderr, "FIXRUN: cannot save cache %s\n", csave);
++         return 1;
++      }
++      free(d);
++      fprintf(stderr, "FIXRUN cache saved %zu bytes\n", n);
++   }
++   if (g_pipeline_cache != VK_NULL_HANDLE)
++      pvkDestroyPipelineCache(ctx.device, g_pipeline_cache, NULL);
++
++   bind_buffers(&ctx, &fix, bp, 1 + nin);
++   if (!dispatch_compute(&ctx, &fix, groups))
++      return 1;
++
++   FILE *o = fopen(argv[6], "wb");
++   if (!o || fwrite(bufs[0].mapped, 1, out_bytes, o) != out_bytes ||
++       fclose(o)) {
++      fprintf(stderr, "FIXRUN: cannot write %s\n", argv[6]);
++      return 1;
++   }
++   destroy_pipeline_fixture(&ctx, &fix);
++   for (unsigned i = 0; i < 1 + nin; i++)
++      destroy_buffer(&ctx, &bufs[i]);
++   cleanup_vulkan_context(&ctx);
++   free(spv);
++   return g_failures ? 1 : 0;
++}
+diff --git a/src/kosmickrisp/tools/air/fixtures/glsl/builtins.comp b/src/kosmickrisp/tools/air/fixtures/glsl/builtins.comp
+new file mode 100644
+index 00000000000..ad2a49b1658
+--- /dev/null
++++ b/src/kosmickrisp/tools/air/fixtures/glsl/builtins.comp
+@@ -0,0 +1,18 @@
++#version 450
++// Copyright 2026 Sercan Firat, Nivogli
++// SPDX-License-Identifier: MIT
++#extension GL_KHR_shader_subgroup_basic : require
++// AIR emitter fixture: compute built-ins, 8x8 workgroups (K=6 uint)
++layout(local_size_x = 8, local_size_y = 8) in;
++layout(std430, binding = 0) writeonly buffer O { uint o[]; };
++layout(std430, binding = 1) readonly buffer A { uint a[]; };
++void main() {
++   uint i = gl_GlobalInvocationID.x * 8u + gl_GlobalInvocationID.y % 8u;
++   uint k = (gl_WorkGroupID.x * 64u + gl_LocalInvocationIndex) * 6u;
++   o[k + 0] = gl_GlobalInvocationID.x;
++   o[k + 1] = gl_GlobalInvocationID.y;
++   o[k + 2] = gl_WorkGroupID.x;
++   o[k + 3] = gl_LocalInvocationID.x | (gl_LocalInvocationID.y << 8);
++   o[k + 4] = gl_LocalInvocationIndex;
++   o[k + 5] = gl_SubgroupInvocationID + a[i & 255u] * 0u;
++}
+diff --git a/src/kosmickrisp/tools/air/fixtures/glsl/cdata.comp b/src/kosmickrisp/tools/air/fixtures/glsl/cdata.comp
+new file mode 100644
+index 00000000000..456441cb0ae
+--- /dev/null
++++ b/src/kosmickrisp/tools/air/fixtures/glsl/cdata.comp
+@@ -0,0 +1,20 @@
++#version 450
++// Copyright 2026 Sercan Firat, Nivogli
++// SPDX-License-Identifier: MIT
++// AIR emitter fixture: constant data (32-entry tables, dynamic index -> load_constant) (K=3)
++layout(local_size_x = 64) in;
++layout(std430, binding = 0) writeonly buffer O { uint o[]; };
++layout(std430, binding = 1) readonly buffer A { uint a[]; };
++const uint tu[32] = uint[](0x9e3779b9u, 0x7f4a7c15u, 0xf39cc060u, 0x5ced1b35u, 0x85ebca6bu, 0xc2b2ae35u,
++   0x27d4eb2fu, 0x165667b1u, 0xd3a2646cu, 0xfd7046c5u, 0xb55a4f09u, 0x8f1bbcdcu, 0x6ed9eba1u, 0x5a827999u,
++   0xca62c1d6u, 0x01000193u, 0x811c9dc5u, 0x1b873593u, 0xcc9e2d51u, 0xe6546b64u, 0x3c6ef372u, 0xa54ff53au,
++   0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u, 0x6a09e667u, 0xbb67ae85u, 0x428a2f98u, 0x71374491u,
++   0xb5c0fbcfu, 0xe9b5dba5u);
++const float tf[32] = float[](0.5, -1.25, 3.0, 1e-3, -7.5, 100.0, 0.125, -0.0625, 9.0, 2.5, -3.75, 6.0, 0.2,
++   -0.3, 0.7, 11.0, -13.0, 0.9, 1.1, -1.9, 4.5, 8.25, -16.0, 32.0, 0.01, -0.02, 64.5, 0.33, -0.66, 5.5, 7.0, 1.0);
++void main() {
++   uint i = gl_GlobalInvocationID.x, x = a[i];
++   o[i * 3u + 0u] = tu[x & 31u] ^ tu[(x >> 5) & 31u];
++   o[i * 3u + 1u] = floatBitsToUint(tf[x & 31u] * tf[(x >> 10) & 31u]);
++   o[i * 3u + 2u] = tu[(x >> 15) & 31u] + uint(tf[(x >> 20) & 31u] * 4.0);
++}
+diff --git a/src/kosmickrisp/tools/air/fixtures/glsl/cfg.comp b/src/kosmickrisp/tools/air/fixtures/glsl/cfg.comp
+new file mode 100644
+index 00000000000..b4481c23cea
+--- /dev/null
++++ b/src/kosmickrisp/tools/air/fixtures/glsl/cfg.comp
+@@ -0,0 +1,37 @@
++#version 450
++// Copyright 2026 Sercan Firat, Nivogli
++// SPDX-License-Identifier: MIT
++// AIR emitter fixture: branches, loops, phis, break (K=4 words: 0,1 uint; 2,3 float bits)
++layout(local_size_x = 64) in;
++layout(std430, binding = 0) writeonly buffer O { uint o[]; };
++layout(std430, binding = 1) readonly buffer A { uint a[]; };
++layout(std430, binding = 2) readonly buffer B { float b[]; };
++void main() {
++   uint i = gl_GlobalInvocationID.x;
++   uint n = a[i] & 1023u, steps = 0u;
++   while (n > 1u && steps < 200u) {
++      n = (n & 1u) != 0u ? 3u * n + 1u : n >> 1;
++      steps++;
++   }
++   uint acc = 0u;
++   for (uint j = 0u; j < (a[i] & 15u); j++) {
++      if ((j ^ i) % 3u == 0u)
++         continue;
++      acc += j * i;
++      if (acc > 5000u)
++         break;
++   }
++   float f = b[i], g = 0.0;
++   if (f > 0.0) {
++      g = f * 2.0;
++   } else if (f < -10.0) {
++      g = -f;
++   } else {
++      for (int j = 0; j < 4; j++)
++         g += f * float(j);
++   }
++   o[i * 4u + 0u] = steps;
++   o[i * 4u + 1u] = acc;
++   o[i * 4u + 2u] = floatBitsToUint(g);
++   o[i * 4u + 3u] = floatBitsToUint(i > 100u ? g : f);
++}
+diff --git a/src/kosmickrisp/tools/air/fixtures/glsl/conv.comp b/src/kosmickrisp/tools/air/fixtures/glsl/conv.comp
+new file mode 100644
+index 00000000000..c8ae2fd7669
+--- /dev/null
++++ b/src/kosmickrisp/tools/air/fixtures/glsl/conv.comp
+@@ -0,0 +1,23 @@
++#version 450
++// Copyright 2026 Sercan Firat, Nivogli
++// SPDX-License-Identifier: MIT
++// AIR emitter fixture: conversions and bitcasts (K=10; 0,1,4,5 float bits)
++layout(local_size_x = 64) in;
++layout(std430, binding = 0) writeonly buffer O { uint o[]; };
++layout(std430, binding = 1) readonly buffer A { float a[]; };
++layout(std430, binding = 2) readonly buffer B { uint b[]; };
++void main() {
++   uint i = gl_GlobalInvocationID.x, k = i * 10u;
++   float x = a[i];
++   uint u = b[i];
++   o[k + 0] = floatBitsToUint(float(int(u)));
++   o[k + 1] = floatBitsToUint(float(u));
++   o[k + 2] = uint(int(clamp(x, -1e9, 1e9)));
++   o[k + 3] = uint(clamp(x, 0.0, 4e9));
++   o[k + 4] = floatBitsToUint(uintBitsToFloat(u) * 1.0);
++   o[k + 5] = floatBitsToUint(float(bool(u & 1u)));
++   o[k + 6] = floatBitsToUint(x) ^ u;
++   o[k + 7] = uint(bool(u & 2u));
++   o[k + 8] = packHalf2x16(vec2(x, -x));
++   o[k + 9] = uint(int(x * 0.5));
++}
+diff --git a/src/kosmickrisp/tools/air/fixtures/glsl/f32_arith.comp b/src/kosmickrisp/tools/air/fixtures/glsl/f32_arith.comp
+new file mode 100644
+index 00000000000..704cfe861f0
+--- /dev/null
++++ b/src/kosmickrisp/tools/air/fixtures/glsl/f32_arith.comp
+@@ -0,0 +1,36 @@
++#version 450
++// Copyright 2026 Sercan Firat, Nivogli
++// SPDX-License-Identifier: MIT
++// AIR emitter fixture: float32 arithmetic (K=24 floats per invocation)
++layout(local_size_x = 64) in;
++layout(std430, binding = 0) writeonly buffer O { float o[]; };
++layout(std430, binding = 1) readonly buffer A { float a[]; };
++layout(std430, binding = 2) readonly buffer B { float b[]; };
++void main() {
++   uint i = gl_GlobalInvocationID.x, k = i * 24u;
++   float x = a[i], y = b[i];
++   o[k + 0] = x + y;
++   o[k + 1] = x - y;
++   o[k + 2] = x * y;
++   o[k + 3] = x / y;
++   o[k + 4] = -x;
++   o[k + 5] = abs(x);
++   o[k + 6] = min(x, y);
++   o[k + 7] = max(x, y);
++   o[k + 8] = fma(x, y, 1.5);
++   o[k + 9] = floor(x);
++   o[k + 10] = ceil(x);
++   o[k + 11] = fract(x);
++   o[k + 12] = trunc(x);
++   o[k + 13] = roundEven(x);
++   o[k + 14] = sign(x);
++   o[k + 15] = clamp(x, -1.0, 1.0);
++   o[k + 16] = mix(x, y, 0.25);
++   o[k + 17] = sqrt(x);
++   o[k + 18] = inversesqrt(x);
++   o[k + 19] = 1.0 / x;
++   o[k + 20] = x * 0.0;
++   o[k + 21] = step(x, y);
++   o[k + 22] = mod(x, y);
++   o[k + 23] = ldexp(x, int(i & 7u) - 3);
++}
+diff --git a/src/kosmickrisp/tools/air/fixtures/glsl/f32_cmp.comp b/src/kosmickrisp/tools/air/fixtures/glsl/f32_cmp.comp
+new file mode 100644
+index 00000000000..f49ffb7bf51
+--- /dev/null
++++ b/src/kosmickrisp/tools/air/fixtures/glsl/f32_cmp.comp
+@@ -0,0 +1,24 @@
++#version 450
++// Copyright 2026 Sercan Firat, Nivogli
++// SPDX-License-Identifier: MIT
++// AIR emitter fixture: float compares and selects (K=12 words; 0-9 int, 10-11 float)
++layout(local_size_x = 64) in;
++layout(std430, binding = 0) writeonly buffer O { uint o[]; };
++layout(std430, binding = 1) readonly buffer A { float a[]; };
++layout(std430, binding = 2) readonly buffer B { float b[]; };
++void main() {
++   uint i = gl_GlobalInvocationID.x, k = i * 12u;
++   float x = a[i], y = b[i];
++   o[k + 0] = uint(x < y);
++   o[k + 1] = uint(x <= y);
++   o[k + 2] = uint(x > y);
++   o[k + 3] = uint(x >= y);
++   o[k + 4] = uint(x == y);
++   o[k + 5] = uint(x != y);
++   o[k + 6] = uint(isnan(x));
++   o[k + 7] = uint(isinf(x));
++   o[k + 8] = uint(x == x);
++   o[k + 9] = uint(x != x);
++   o[k + 10] = floatBitsToUint(x < y ? x : y * 2.0);
++   o[k + 11] = floatBitsToUint((x > 0.0 && y > 0.0) ? x + y : x - y);
++}
+diff --git a/src/kosmickrisp/tools/air/fixtures/glsl/f32_math.comp b/src/kosmickrisp/tools/air/fixtures/glsl/f32_math.comp
+new file mode 100644
+index 00000000000..50c4b31b429
+--- /dev/null
++++ b/src/kosmickrisp/tools/air/fixtures/glsl/f32_math.comp
+@@ -0,0 +1,20 @@
++#version 450
++// Copyright 2026 Sercan Firat, Nivogli
++// SPDX-License-Identifier: MIT
++// AIR emitter fixture: float32 math calls (K=8)
++layout(local_size_x = 64) in;
++layout(std430, binding = 0) writeonly buffer O { float o[]; };
++layout(std430, binding = 1) readonly buffer A { float a[]; };
++layout(std430, binding = 2) readonly buffer B { float b[]; };
++void main() {
++   uint i = gl_GlobalInvocationID.x, k = i * 8u;
++   float x = a[i], y = b[i];
++   o[k + 0] = sin(x);
++   o[k + 1] = cos(x);
++   o[k + 2] = exp2(x);
++   o[k + 3] = log2(x);
++   o[k + 4] = pow(abs(x), y);
++   o[k + 5] = exp(x);
++   o[k + 6] = log(x);
++   o[k + 7] = sqrt(abs(x)) * y;
++}
+diff --git a/src/kosmickrisp/tools/air/fixtures/glsl/f32_safe.comp b/src/kosmickrisp/tools/air/fixtures/glsl/f32_safe.comp
+new file mode 100644
+index 00000000000..6de9d417a76
+--- /dev/null
++++ b/src/kosmickrisp/tools/air/fixtures/glsl/f32_safe.comp
+@@ -0,0 +1,39 @@
++#version 450
++// Copyright 2026 Sercan Firat, Nivogli
++// SPDX-License-Identifier: MIT
++// AIR emitter fixture: f32_arith under SignedZeroInfNanPreserve (fp mode SAFE, WA14 guard).
++// x * 0.0 is kept by NIR here (inf/NaN preserved), so the WA14 fmul guard is emitted.
++// Built from this file by mkspv.sh: glslang, then OpCapability SignedZeroInfNanPreserve,
++// OpExtension SPV_KHR_float_controls, OpExecutionMode SignedZeroInfNanPreserve 32 added.
++layout(local_size_x = 64) in;
++layout(std430, binding = 0) writeonly buffer O { float o[]; };
++layout(std430, binding = 1) readonly buffer A { float a[]; };
++layout(std430, binding = 2) readonly buffer B { float b[]; };
++void main() {
++   uint i = gl_GlobalInvocationID.x, k = i * 24u;
++   float x = a[i], y = b[i];
++   o[k + 0] = x + y;
++   o[k + 1] = x - y;
++   o[k + 2] = x * y;
++   o[k + 3] = x / y;
++   o[k + 4] = -x;
++   o[k + 5] = abs(x);
++   o[k + 6] = min(x, y);
++   o[k + 7] = max(x, y);
++   o[k + 8] = fma(x, y, 1.5);
++   o[k + 9] = floor(x);
++   o[k + 10] = ceil(x);
++   o[k + 11] = fract(x);
++   o[k + 12] = trunc(x);
++   o[k + 13] = roundEven(x);
++   o[k + 14] = sign(x);
++   o[k + 15] = clamp(x, -1.0, 1.0);
++   o[k + 16] = mix(x, y, 0.25);
++   o[k + 17] = sqrt(x);
++   o[k + 18] = inversesqrt(x);
++   o[k + 19] = 1.0 / x;
++   o[k + 20] = x * 0.0;
++   o[k + 21] = step(x, y);
++   o[k + 22] = mod(x, y);
++   o[k + 23] = ldexp(x, int(i & 7u) - 3);
++}
+diff --git a/src/kosmickrisp/tools/air/fixtures/glsl/gatomic.comp b/src/kosmickrisp/tools/air/fixtures/glsl/gatomic.comp
+new file mode 100644
+index 00000000000..53409f59c74
+--- /dev/null
++++ b/src/kosmickrisp/tools/air/fixtures/glsl/gatomic.comp
+@@ -0,0 +1,28 @@
++#version 450
++// Copyright 2026 Sercan Firat, Nivogli
++// SPDX-License-Identifier: MIT
++// AIR emitter fixture: device atomics on o[] (filled with 0xA5 bytes before the
++// dispatch): umin/umax/smin/smax/and/or/xor/add, compSwap with one winner,
++// exchange (final + sum of previous values), and returned add values
++// (a permutation, checked sorted). o[0..15] totals, o[16 + i] per invocation.
++layout(local_size_x = 64) in;
++layout(std430, binding = 0) buffer O { uint o[]; };
++layout(std430, binding = 1) readonly buffer A { uint a[]; };
++layout(std430, binding = 0) buffer OI { int oi[]; };
++void main() {
++   uint i = gl_GlobalInvocationID.x;
++   uint x = a[i];
++   atomicMin(o[0], x);
++   atomicMax(o[1], x);
++   atomicMin(oi[2], int(x));
++   atomicMax(oi[3], int(x));
++   atomicAnd(o[4], ~(1u << (x & 31u)));
++   atomicOr(o[5], 1u << (i & 31u));
++   atomicXor(o[6], x);
++   uint old = atomicCompSwap(o[7], 0xA5A5A5A5u, i + 1u);
++   if (old == 0xA5A5A5A5u)
++      atomicAdd(o[8], 1u);
++   uint prev = atomicExchange(o[9], i + 1u);
++   atomicAdd(o[10], prev);
++   o[16u + i] = atomicAdd(o[11], 1u);
++}
+diff --git a/src/kosmickrisp/tools/air/fixtures/glsl/gatomic64.comp b/src/kosmickrisp/tools/air/fixtures/glsl/gatomic64.comp
+new file mode 100644
+index 00000000000..bb5cb25a09b
+--- /dev/null
++++ b/src/kosmickrisp/tools/air/fixtures/glsl/gatomic64.comp
+@@ -0,0 +1,16 @@
++#version 450
++// Copyright 2026 Sercan Firat, Nivogli
++// SPDX-License-Identifier: MIT
++#extension GL_EXT_shader_atomic_int64 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
++// AIR emitter fixture: 64-bit device umin/umax with unused results (MSL's
++// atomic_min/max_explicit on atomic_ulong). o[] starts as 0xA5 bytes.
++layout(local_size_x = 64) in;
++layout(std430, binding = 0) buffer O { uint64_t o[]; };
++layout(std430, binding = 1) readonly buffer A { uint a[]; };
++void main() {
++   uint i = gl_GlobalInvocationID.x;
++   uint64_t v = (uint64_t(a[i]) << 32) | uint64_t(a[(i + 7u) & 255u]);
++   atomicMin(o[0], v);
++   atomicMax(o[1], v);
++}
+diff --git a/src/kosmickrisp/tools/air/fixtures/glsl/i32_arith.comp b/src/kosmickrisp/tools/air/fixtures/glsl/i32_arith.comp
+new file mode 100644
+index 00000000000..dfbc6051e96
+--- /dev/null
++++ b/src/kosmickrisp/tools/air/fixtures/glsl/i32_arith.comp
+@@ -0,0 +1,39 @@
++#version 450
++// Copyright 2026 Sercan Firat, Nivogli
++// SPDX-License-Identifier: MIT
++// AIR emitter fixture: 32-bit integer ops incl. zero divisors and INT_MIN / -1 (K=26)
++layout(local_size_x = 64) in;
++layout(std430, binding = 0) writeonly buffer O { uint o[]; };
++layout(std430, binding = 1) readonly buffer A { uint a[]; };
++layout(std430, binding = 2) readonly buffer B { uint b[]; };
++void main() {
++   uint i = gl_GlobalInvocationID.x, k = i * 26u;
++   uint x = a[i], y = b[i];
++   int sx = int(x), sy = int(y);
++   o[k + 0] = x + y;
++   o[k + 1] = x - y;
++   o[k + 2] = x * y;
++   o[k + 3] = x / y;
++   o[k + 4] = uint(sx / sy);
++   o[k + 5] = x % y;
++   o[k + 6] = uint(sx % sy);
++   o[k + 7] = x << (y & 31u);
++   o[k + 8] = x >> (y & 31u);
++   o[k + 9] = uint(sx >> (y & 31u));
++   o[k + 10] = x & y;
++   o[k + 11] = x | y;
++   o[k + 12] = x ^ y;
++   o[k + 13] = ~x;
++   o[k + 14] = uint(-sx);
++   o[k + 15] = uint(abs(sx));
++   o[k + 16] = uint(min(sx, sy));
++   o[k + 17] = uint(max(sx, sy));
++   o[k + 18] = min(x, y);
++   o[k + 19] = max(x, y);
++   o[k + 20] = uint(bitCount(x));
++   o[k + 21] = uint(findMSB(x));
++   o[k + 22] = uint(sign(sx));
++   o[k + 23] = uint(sx < sy) | (uint(x < y) << 1) | (uint(x == y) << 2) | (uint(sx >= sy) << 3);
++   o[k + 24] = x * 7u + (y >> 3);
++   o[k + 25] = uint(sx < 0 ? sx : sy);
++}
+diff --git a/src/kosmickrisp/tools/air/fixtures/glsl/mem.comp b/src/kosmickrisp/tools/air/fixtures/glsl/mem.comp
+new file mode 100644
+index 00000000000..632694c8b21
+--- /dev/null
++++ b/src/kosmickrisp/tools/air/fixtures/glsl/mem.comp
+@@ -0,0 +1,21 @@
++#version 450
++// Copyright 2026 Sercan Firat, Nivogli
++// SPDX-License-Identifier: MIT
++// AIR emitter fixture: scratch array, constant table, robust out-of-bounds load (K=4 uint)
++// Binding 2 holds 64 words only: indices >= 64 read 0 under robustBufferAccess2.
++layout(local_size_x = 64) in;
++layout(std430, binding = 0) writeonly buffer O { uint o[]; };
++layout(std430, binding = 1) readonly buffer A { uint a[]; };
++layout(std430, binding = 2) readonly buffer S { uint s[]; };
++const uint tbl[8] = uint[](3u, 1u, 4u, 1u, 5u, 9u, 2u, 6u);
++void main() {
++   uint i = gl_GlobalInvocationID.x;
++   uint loc[16];
++   for (uint j = 0u; j < 16u; j++)
++      loc[j] = a[(i + j) & 255u] ^ j;
++   uint x = a[i];
++   o[i * 4u + 0u] = loc[x & 15u] + loc[(x >> 4) & 15u];
++   o[i * 4u + 1u] = tbl[x & 7u] * 10u + tbl[(x >> 3) & 7u];
++   o[i * 4u + 2u] = s[i];
++   o[i * 4u + 3u] = s[x & 127u];
++}
+diff --git a/src/kosmickrisp/tools/air/fixtures/glsl/nan_safe.comp b/src/kosmickrisp/tools/air/fixtures/glsl/nan_safe.comp
+new file mode 100644
+index 00000000000..dfdae1c911d
+--- /dev/null
++++ b/src/kosmickrisp/tools/air/fixtures/glsl/nan_safe.comp
+@@ -0,0 +1,19 @@
++#version 450
++// Copyright 2026 Sercan Firat, Nivogli
++// SPDX-License-Identifier: MIT
++// AIR emitter fixture: NANs through float ops with SignedZeroInfNanPreserve (K=22 words)
++layout(local_size_x = 64) in;
++layout(std430, binding = 0) writeonly buffer O { uint o[]; };
++layout(std430, binding = 1) readonly buffer A { float a[]; };
++layout(std430, binding = 2) readonly buffer B { float b[]; };
++
++void main() {
++   uint i = gl_GlobalInvocationID.x, k = i * 22u;
++   float x = a[i], y = b[i];
++   float v[11] = float[11](-x, x * 3.0, x + y, x * y + 2.0, y / 3.0 + x, abs(x), sqrt(x),
++                           floor(x), sin(x), exp2(x), fract(x));
++   for (uint j = 0u; j < 11u; j++) {
++      o[k + j] = uint(isnan(v[j]));
++      o[k + 11u + j] = uint(v[j] < 1.0 || v[j] >= 1.0);
++   }
++}
+diff --git a/src/kosmickrisp/tools/air/fixtures/glsl/nan_sel.comp b/src/kosmickrisp/tools/air/fixtures/glsl/nan_sel.comp
+new file mode 100644
+index 00000000000..32dc322d22e
+--- /dev/null
++++ b/src/kosmickrisp/tools/air/fixtures/glsl/nan_sel.comp
+@@ -0,0 +1,29 @@
++#version 450
++// Copyright 2026 Sercan Firat, Nivogli
++// SPDX-License-Identifier: MIT
++// AIR emitter fixture: NANs through selects and phis (K=11 words)
++layout(local_size_x = 64) in;
++layout(std430, binding = 0) writeonly buffer O { uint o[]; };
++layout(std430, binding = 1) readonly buffer A { float a[]; };
++layout(std430, binding = 2) readonly buffer B { float b[]; };
++
++void main() {
++   uint i = gl_GlobalInvocationID.x, k = i * 11u;
++   float x = a[i], y = b[i];
++   float s = (i & 1u) != 0u ? x : y;
++   float t = (i & 2u) != 0u ? x : 0.0;
++   float u = 1.0;
++   if ((i & 4u) != 0u)
++      u = x;
++   o[k + 0] = uint(isnan(s));
++   o[k + 1] = uint(isnan(t));
++   o[k + 2] = uint(isnan(u));
++   o[k + 3] = uint(isinf(s));
++   o[k + 4] = uint(s < 1.0 || s >= 1.0);
++   o[k + 5] = uint(t < 1.0 || t >= 1.0);
++   o[k + 6] = floatBitsToUint(s);
++   o[k + 7] = uint(isnan(x));
++   o[k + 8] = uint(u != u);
++   o[k + 9] = floatBitsToUint(isnan(s) ? 7.0 : s);
++   o[k + 10] = uint(isnan(i % 3u == 0u ? s : t));
++}
+diff --git a/src/kosmickrisp/tools/air/fixtures/glsl/p16.comp b/src/kosmickrisp/tools/air/fixtures/glsl/p16.comp
+new file mode 100644
+index 00000000000..8716bd6e893
+--- /dev/null
++++ b/src/kosmickrisp/tools/air/fixtures/glsl/p16.comp
+@@ -0,0 +1,33 @@
++#version 450
++// Copyright 2026 Sercan Firat, Nivogli
++// SPDX-License-Identifier: MIT
++#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
++// AIR emitter fixture: 16-bit float and int ops from 32-bit loads (K=16; 0-7 f16 in low half, 8-15 u16)
++layout(local_size_x = 64) in;
++layout(std430, binding = 0) writeonly buffer O { uint o[]; };
++layout(std430, binding = 1) readonly buffer A { float a[]; };
++layout(std430, binding = 2) readonly buffer B { uint b[]; };
++uint h(float16_t v) { return uint(float16BitsToUint16(v)); }
++void main() {
++   uint i = gl_GlobalInvocationID.x, k = i * 16u;
++   float16_t x = float16_t(a[i]), y = float16_t(a[(i + 1u) & 255u]);
++   uint16_t u = uint16_t(b[i]), v = uint16_t(b[(i + 3u) & 255u]);
++   int16_t s = int16_t(u), t = int16_t(v);
++   o[k + 0] = h(x + y);
++   o[k + 1] = h(x * y);
++   o[k + 2] = h(x / y);
++   o[k + 3] = h(fma(x, y, float16_t(0.5)));
++   o[k + 4] = h(min(x, y));
++   o[k + 5] = h(sqrt(abs(x)));
++   o[k + 6] = h(-x);
++   o[k + 7] = h(floor(x));
++   o[k + 8] = uint(u + v);
++   o[k + 9] = uint(u * v);
++   o[k + 10] = uint(u << (v & uint16_t(15)));
++   o[k + 11] = uint(u >> (v & uint16_t(15)));
++   o[k + 12] = uint(uint16_t(s >> (t & int16_t(15))));
++   o[k + 13] = uint(v == uint16_t(0) ? uint16_t(0) : u / v);
++   o[k + 14] = uint(uint16_t(min(s, t)));
++   o[k + 15] = uint(x < y) | (uint(s < t) << 1);
++}
+diff --git a/src/kosmickrisp/tools/air/fixtures/glsl/shared.comp b/src/kosmickrisp/tools/air/fixtures/glsl/shared.comp
+new file mode 100644
+index 00000000000..9f364012f0f
+--- /dev/null
++++ b/src/kosmickrisp/tools/air/fixtures/glsl/shared.comp
+@@ -0,0 +1,57 @@
++#version 450
++// Copyright 2026 Sercan Firat, Nivogli
++// SPDX-License-Identifier: MIT
++// AIR emitter fixture: shared memory loads/stores (scalar, uvec4, vec3, partial
++// store), shared atomics (add/or/and/umin/umax/xor/smin/smax/compSwap/exchange)
++// and barriers. Every output is order-independent. K=14 uint per invocation.
++layout(local_size_x = 64) in;
++layout(std430, binding = 0) writeonly buffer O { uint o[]; };
++layout(std430, binding = 1) readonly buffer A { uint a[]; };
++shared uint s1[64];
++shared uvec4 s4[64];
++shared vec3 s3[64];
++shared uint cnt[10];
++shared int si[2];
++void main() {
++   uint i = gl_GlobalInvocationID.x, l = gl_LocalInvocationIndex;
++   uint x = a[i];
++   if (l < 10u)
++      cnt[l] = l == 2u ? 0xFFFFFFFFu : l == 3u ? 0xFFFFFFFFu : 0u;
++   if (l < 2u)
++      si[l] = 0;
++   s1[l] = x;
++   s4[l] = uvec4(x, x + 1u, x ^ 0x55u, ~x);
++   s3[l] = vec3(float(l), float(x & 255u), 0.5);
++   barrier();
++   s4[l].y = s1[(l + 1u) & 63u]; /* partial store to the lane's own element */
++   atomicAdd(cnt[0], x & 15u);
++   atomicOr(cnt[1], 1u << (l & 31u));
++   atomicAnd(cnt[2], ~(1u << (x & 31u)));
++   atomicMin(cnt[3], x >> 1);
++   atomicMax(cnt[4], x);
++   atomicXor(cnt[5], x);
++   uint old = atomicCompSwap(cnt[6], 0u, l + 1u);
++   if (old == 0u)
++      atomicAdd(cnt[7], 1u);
++   uint prev = atomicExchange(cnt[8], l + 1u);
++   atomicAdd(cnt[9], prev);
++   atomicMin(si[0], int(x));
++   atomicMax(si[1], int(x));
++   barrier();
++   uvec4 n = s4[l ^ 3u];
++   uint k = i * 14u;
++   o[k + 0u] = s4[l].y;
++   o[k + 1u] = n.x + n.z + n.w;
++   o[k + 2u] = floatBitsToUint(s3[63u - l].y + s3[l].x);
++   o[k + 3u] = cnt[0];
++   o[k + 4u] = cnt[1];
++   o[k + 5u] = cnt[2];
++   o[k + 6u] = cnt[3];
++   o[k + 7u] = cnt[4];
++   o[k + 8u] = cnt[5];
++   o[k + 9u] = cnt[7];
++   o[k + 10u] = uint(cnt[6] != 0u);
++   o[k + 11u] = cnt[8] + cnt[9];
++   o[k + 12u] = uint(si[0]);
++   o[k + 13u] = uint(si[1]);
++}
+diff --git a/src/kosmickrisp/tools/air/fixtures/glsl/shift_small.comp b/src/kosmickrisp/tools/air/fixtures/glsl/shift_small.comp
+new file mode 100644
+index 00000000000..69e020c4a25
+--- /dev/null
++++ b/src/kosmickrisp/tools/air/fixtures/glsl/shift_small.comp
+@@ -0,0 +1,27 @@
++#version 450
++// Copyright 2026 Sercan Firat, Nivogli
++// SPDX-License-Identifier: MIT
++#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
++// 8/16-bit shifts with a masked 32-bit count. nir_opt_algebraic drops the mask
++// (NIR shifts use the low log2(bit size) bits), so the backend must mask.
++layout(local_size_x = 64) in;
++layout(std430, binding = 0) writeonly buffer O { uint o[]; };
++layout(std430, binding = 1) readonly buffer A { uint a[]; };
++layout(std430, binding = 2) readonly buffer B { uint b[]; };
++void main() {
++   uint i = gl_GlobalInvocationID.x, k = i * 8u;
++   uint n = b[i];
++   uint16_t u = uint16_t(a[i]);
++   int16_t s = int16_t(u);
++   uint8_t c = uint8_t(a[i]);
++   int8_t d = int8_t(c);
++   o[k + 0] = uint(u << (n & 15u));
++   o[k + 1] = uint(u >> (n & 15u));
++   o[k + 2] = uint(uint16_t(s >> (n & 15u)));
++   o[k + 3] = uint(c << (n & 7u));
++   o[k + 4] = uint(c >> (n & 7u));
++   o[k + 5] = uint(uint8_t(d >> (n & 7u)));
++   o[k + 6] = a[i] << (n & 31u);
++   o[k + 7] = uint(uint16_t(int(s) >> (n & 31u)));
++}
+diff --git a/src/kosmickrisp/tools/air/fixtures/glsl/shuffle.comp b/src/kosmickrisp/tools/air/fixtures/glsl/shuffle.comp
+new file mode 100644
+index 00000000000..59895dfe4c8
+--- /dev/null
++++ b/src/kosmickrisp/tools/air/fixtures/glsl/shuffle.comp
+@@ -0,0 +1,29 @@
++#version 450
++// Copyright 2026 Sercan Firat, Nivogli
++// SPDX-License-Identifier: MIT
++#extension GL_KHR_shader_subgroup_basic : require
++#extension GL_KHR_shader_subgroup_shuffle : require
++#extension GL_KHR_shader_subgroup_arithmetic : require
++// AIR emitter fixture: subgroupShuffle (u32, f32, vec2, uvec4) and the float
++// reductions, which NIR lowers to shuffle loops. K=8 uint per invocation.
++layout(local_size_x = 64) in;
++layout(std430, binding = 0) writeonly buffer O { uint o[]; };
++layout(std430, binding = 1) readonly buffer A { uint a[]; };
++layout(std430, binding = 2) readonly buffer F { float f[]; };
++void main() {
++   uint i = gl_GlobalInvocationID.x;
++   uint x = a[i];
++   float g = f[i];
++   uint lane = (x >> 7) & 31u;
++   uint k = i * 8u;
++   o[k + 0u] = subgroupShuffle(x, lane);
++   o[k + 1u] = floatBitsToUint(subgroupShuffle(g, lane ^ 5u));
++   vec2 v2 = subgroupShuffle(vec2(g, g * 3.0), 31u - lane);
++   o[k + 2u] = floatBitsToUint(v2.y);
++   uvec4 u4 = subgroupShuffle(uvec4(x, ~x, x >> 3, 7u), lane);
++   o[k + 3u] = u4.x ^ u4.y ^ u4.z ^ u4.w;
++   o[k + 4u] = floatBitsToUint(subgroupAdd(g));
++   o[k + 5u] = floatBitsToUint(subgroupMul(1.0 + g * 0.01));
++   o[k + 6u] = floatBitsToUint(subgroupMin(g));
++   o[k + 7u] = floatBitsToUint(subgroupMax(g));
++}
+diff --git a/src/kosmickrisp/tools/air/fixtures/glsl/subgroup.comp b/src/kosmickrisp/tools/air/fixtures/glsl/subgroup.comp
+new file mode 100644
+index 00000000000..ce458912569
+--- /dev/null
++++ b/src/kosmickrisp/tools/air/fixtures/glsl/subgroup.comp
+@@ -0,0 +1,50 @@
++#version 450
++// Copyright 2026 Sercan Firat, Nivogli
++// SPDX-License-Identifier: MIT
++#extension GL_KHR_shader_subgroup_basic : require
++#extension GL_KHR_shader_subgroup_ballot : require
++#extension GL_KHR_shader_subgroup_arithmetic : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
++#extension GL_EXT_shader_subgroup_extended_types_int16 : require
++// AIR emitter fixture: ballot, broadcastFirst (u32, vec2, uvec3, vec4, u16,
++// f32), integer reductions (add, mul, min, max, and/or/xor) and
++// 16-bit int -> float conversions. K=24 uint per invocation.
++layout(local_size_x = 64) in;
++layout(std430, binding = 0) writeonly buffer O { uint o[]; };
++layout(std430, binding = 1) readonly buffer A { uint a[]; };
++layout(std430, binding = 2) readonly buffer F { float f[]; };
++void main() {
++   uint i = gl_GlobalInvocationID.x;
++   uint x = a[i];
++   float g = f[i];
++   uint k = i * 24u;
++   uvec4 b = subgroupBallot((x & 1u) != 0u);
++   o[k + 0u] = b.x;
++   o[k + 1u] = b.y;
++   o[k + 2u] = subgroupBroadcastFirst(x);
++   vec2 v2 = subgroupBroadcastFirst(vec2(g, g * 2.0));
++   o[k + 3u] = floatBitsToUint(v2.y);
++   uvec3 u3 = subgroupBroadcastFirst(uvec3(x, x + 1u, x * 3u));
++   o[k + 4u] = u3.x ^ u3.y ^ u3.z;
++   vec4 v4 = subgroupBroadcastFirst(vec4(g, -g, g + 1.0, 0.25));
++   o[k + 5u] = floatBitsToUint(v4.z);
++   o[k + 6u] = uint(subgroupBroadcastFirst(uint16_t(x >> 3)));
++   o[k + 7u] = floatBitsToUint(subgroupBroadcastFirst(g));
++   o[k + 8u] = subgroupAdd(x);
++   o[k + 9u] = subgroupMul(x | 1u);
++   o[k + 10u] = subgroupMin(x);
++   o[k + 11u] = subgroupMax(x);
++   o[k + 12u] = uint(subgroupMin(int(x)));
++   o[k + 13u] = uint(subgroupMax(int(x)));
++   o[k + 14u] = subgroupAnd(x | 0x10u);
++   o[k + 15u] = subgroupOr(x & 0xF0F0u);
++   o[k + 16u] = subgroupXor(x);
++   /* float reductions are lowered to shuffles in NIR (MSL path too) */
++   o[k + 17u] = subgroupMin(x >> 4);
++   o[k + 18u] = subgroupMax(x >> 4);
++   o[k + 19u] = subgroupAdd(x >> 8);
++   o[k + 20u] = subgroupXor(~x);
++   o[k + 21u] = floatBitsToUint(float(uint16_t(x)));
++   o[k + 22u] = floatBitsToUint(float(int16_t(x >> 16)));
++   o[k + 23u] = floatBitsToUint(float(uint16_t(x >> 5)) * 0.5);
++}
+diff --git a/src/kosmickrisp/tools/air/fixtures/glsl/sync.comp b/src/kosmickrisp/tools/air/fixtures/glsl/sync.comp
+new file mode 100644
+index 00000000000..d1428178879
+--- /dev/null
++++ b/src/kosmickrisp/tools/air/fixtures/glsl/sync.comp
+@@ -0,0 +1,22 @@
++#version 450
++// Copyright 2026 Sercan Firat, Nivogli
++// SPDX-License-Identifier: MIT
++#extension GL_KHR_shader_subgroup_basic : require
++#extension GL_KHR_shader_subgroup_arithmetic : require
++// AIR emitter fixture: atomics, barrier, elect, subgroup or (order-independent results)
++// o[0] = atomic add count, o[1] = atomic or mask, o[2] = elect count,
++// o[3..] per invocation: subgroupOr of (1 << (lane & 31)), then written after a barrier
++layout(local_size_x = 64) in;
++layout(std430, binding = 0) buffer O { uint o[]; };
++layout(std430, binding = 1) readonly buffer A { uint a[]; };
++void main() {
++   uint i = gl_GlobalInvocationID.x;
++   atomicAdd(o[0], 1u);
++   atomicOr(o[1], 1u << (i & 31u));
++   if (subgroupElect())
++      atomicAdd(o[2], 1u);
++   uint r = subgroupOr(1u << (gl_SubgroupInvocationID & 31u)) ^ a[i];
++   memoryBarrierBuffer();
++   barrier();
++   o[3u + i] = r;
++}
+diff --git a/src/kosmickrisp/tools/air/fixtures/glsl/tex_atomic.comp b/src/kosmickrisp/tools/air/fixtures/glsl/tex_atomic.comp
+new file mode 100644
+index 00000000000..b8c7701def6
+--- /dev/null
++++ b/src/kosmickrisp/tools/air/fixtures/glsl/tex_atomic.comp
+@@ -0,0 +1,38 @@
++#version 450
++// Copyright 2026 Sercan Firat, Nivogli
++// SPDX-License-Identifier: MIT
++// AIR emitter fixture (texrun bindings 11..13, set 1). Every op's
++// return value depends on invocation order, so returns go only to the output
++// for ops on texels one invocation owns; shared texels get only
++// order-independent ops (add, min, max, and, or, xor) and are read back.
++layout(local_size_x = 64) in;
++layout(set = 0, binding = 0) buffer O { uint o[]; };
++layout(set = 0, binding = 1) readonly buffer Q { uvec4 q[]; };
++layout(set = 1, binding = 11, r32ui) uniform coherent uimage2D a2;
++layout(set = 1, binding = 12, r32i) uniform iimage2DArray a2a;
++layout(set = 1, binding = 13, r32ui) uniform uimage3D a3;
++const uint K = 16;
++void main() {
++  uint i = gl_GlobalInvocationID.x;
++  ivec2 t = ivec2(i & 15u, i >> 4);         // owned texel (256 invocations, 16x16)
++  uvec4 r = q[i];
++  uint b = i * K;
++  // owned: returns are deterministic
++  o[b]   = imageAtomicAdd(a2, t, r.x);
++  o[b+1] = imageAtomicMax(a2, t, r.y);
++  o[b+2] = imageAtomicExchange(a2, t, r.z ^ i);
++  o[b+3] = uint(imageAtomicMin(a2a, ivec3(t, 1), int(r.w)));
++  o[b+4] = uint(imageAtomicXor(a2a, ivec3(t, 2), int(r.x)));
++  o[b+5] = imageAtomicOr(a3, ivec3(i & 7u, (i >> 3) & 7u, i >> 6), r.y);
++  o[b+6] = imageAtomicAnd(a3, ivec3(i & 7u, (i >> 3) & 7u, i >> 6), r.z | 0xF0F0F0F0u);
++  o[b+7] = uint(imageAtomicMax(a2a, ivec3(t, 3), int(r.w)));
++  // shared texels, results discarded: commutative ops only
++  imageAtomicAdd(a3, ivec3(r.x & 3u, 0, 5), 1u);   // z 4..7 and a2a layer 0 are not owned
++  imageAtomicMin(a2a, ivec3(r.y & 7u, 15, 0), int(r.z));
++  imageAtomicMax(a3, ivec3(r.w & 7u, 7, 7), r.x);
++  imageAtomicXor(a3, ivec3(r.z & 7u, 6, 7), r.y);
++  memoryBarrierImage();
++  o[b+8] = imageLoad(a2, t).x;
++  o[b+9] = imageAtomicAdd(a2, t, 0u);       // fetch through the atomic path
++  o[b+10] = 0; o[b+11] = 0; o[b+12] = 0; o[b+13] = 0; o[b+14] = 0; o[b+15] = r.x;
++}
+diff --git a/src/kosmickrisp/tools/air/fixtures/glsl/tex_gather.comp b/src/kosmickrisp/tools/air/fixtures/glsl/tex_gather.comp
+new file mode 100644
+index 00000000000..0efd0c89432
+--- /dev/null
++++ b/src/kosmickrisp/tools/air/fixtures/glsl/tex_gather.comp
+@@ -0,0 +1,34 @@
++#version 450
++// Copyright 2026 Sercan Firat, Nivogli
++// SPDX-License-Identifier: MIT
++// AIR emitter fixture: textureGather / textureGatherOffset / shadow gather
++// (texrun bindings, set 1). Forms from the game: 2D and 2D array float with
++// constant offsets and components x/y/z; plus w, uint, cube and compare.
++layout(local_size_x = 64) in;
++layout(set = 0, binding = 0) buffer O { uint o[]; };
++layout(set = 0, binding = 1) readonly buffer P { vec4 p[]; };   // 2 per invocation
++layout(set = 1, binding = 0) uniform sampler2D s2;
++layout(set = 1, binding = 2) uniform sampler2DArray s2a;
++layout(set = 1, binding = 3) uniform samplerCube sc;
++layout(set = 1, binding = 4) uniform usampler2D u2;
++layout(set = 1, binding = 5) uniform sampler2DArrayShadow d2a;
++const uint K = 48;
++void put(inout uint k, vec4 v) { uint b = gl_GlobalInvocationID.x * K + k; o[b] = floatBitsToUint(v.x); o[b+1] = floatBitsToUint(v.y); o[b+2] = floatBitsToUint(v.z); o[b+3] = floatBitsToUint(v.w); k += 4; }
++void putu(inout uint k, uvec4 v) { uint b = gl_GlobalInvocationID.x * K + k; o[b] = v.x; o[b+1] = v.y; o[b+2] = v.z; o[b+3] = v.w; k += 4; }
++void main() {
++  uint i = gl_GlobalInvocationID.x;
++  vec4 a = p[2 * i], b = p[2 * i + 1];
++  uint k = 0;
++  put(k, textureGather(s2, a.xy));                                       // 0  x, no offset
++  put(k, textureGatherOffset(s2, a.xy, ivec2(-2, -2)));                  // 4  game form
++  put(k, textureGatherOffset(s2, a.yx, ivec2(1, 0), 1));                 // 8  y
++  put(k, textureGatherOffset(s2, a.xy, ivec2(0, 1), 2));                 // 12 z
++  put(k, textureGather(s2, b.zw, 3));                                    // 16 w
++  put(k, textureGather(s2a, vec3(a.xy, a.z * 5.0)));                     // 20 layer rounding, clamps
++  put(k, textureGatherOffset(s2a, vec3(a.yx, b.y), ivec2(-1, 1), 2));    // 24
++  put(k, textureGatherOffset(s2a, vec3(a.xy, b.y), ivec2(2, -3), 1));    // 28
++  put(k, textureGather(sc, vec3(a.x - 0.5, b.z, a.y - 0.5), 1));         // 32 cube
++  putu(k, textureGatherOffset(u2, a.xy, ivec2(1, 1), 3));                // 36 uint
++  put(k, textureGather(d2a, vec3(a.xy, b.y), b.w));                      // 40 compare
++  put(k, textureGatherOffset(d2a, vec3(a.yx, a.z * 5.0), b.z, ivec2(-1, 0))); // 44
++}
+diff --git a/src/kosmickrisp/tools/air/fixtures/glsl/tex_image.comp b/src/kosmickrisp/tools/air/fixtures/glsl/tex_image.comp
+new file mode 100644
+index 00000000000..e7a88a6dca1
+--- /dev/null
++++ b/src/kosmickrisp/tools/air/fixtures/glsl/tex_image.comp
+@@ -0,0 +1,40 @@
++#version 450
++// Copyright 2026 Sercan Firat, Nivogli
++// SPDX-License-Identifier: MIT
++// AIR emitter fixture: storage image load/store/fence (texrun bindings, set 1).
++// Invocation i owns texel i of every 2D image (16x16) and of each layer/slice
++// it writes, so the result does not depend on invocation order.
++layout(local_size_x = 64) in;
++layout(set = 0, binding = 0) buffer O { uint o[]; };
++layout(set = 0, binding = 1) readonly buffer Q { uvec4 q[]; };
++layout(set = 1, binding = 6, rgba32f) uniform coherent image2D fi;
++layout(set = 1, binding = 7, rgba32ui) uniform uimage2D ui;
++layout(set = 1, binding = 8, rgba32i) uniform readonly iimage2D ii;
++layout(set = 1, binding = 9, rgba32f) uniform writeonly image3D f3;
++layout(set = 1, binding = 10, rgba32ui) uniform uimage2DArray ua;
++const uint K = 16;
++void main() {
++  uint i = gl_GlobalInvocationID.x;
++  ivec2 t = ivec2(i & 15u, i >> 4);
++  uvec4 r = q[i];
++  uint b = i * K;
++  vec4 a = imageLoad(fi, t);
++  uvec4 u = imageLoad(ui, t);
++  ivec4 s = imageLoad(ii, ivec2(r.x & 15u, r.y & 15u));   // read-only: any texel
++  uvec4 l = imageLoad(ua, ivec3(t, int(r.z & 3u)));
++  o[b] = floatBitsToUint(a.x); o[b+1] = floatBitsToUint(a.w);
++  o[b+2] = u.y; o[b+3] = uint(s.z); o[b+4] = l.x ^ l.w;
++  imageStore(fi, t, a.wzyx * 2.0 - vec4(s.xyzw & 255));
++  imageStore(ui, t, u + uvec4(i, r.x, s.y, 7u));
++  imageStore(ua, ivec3(t, int(r.z & 3u)), l ^ r);
++  imageStore(f3, ivec3(i & 7u, (i >> 3) & 7u, (i >> 6) * 2u + (r.w & 1u)), vec4(a.xy, float(i), float(s.x)));
++  memoryBarrierImage();
++  vec4 a2 = imageLoad(fi, t);
++  uvec4 u2 = imageLoad(ui, t);
++  uvec4 l2 = imageLoad(ua, ivec3(t, int(r.z & 3u)));
++  o[b+5] = floatBitsToUint(a2.x); o[b+6] = floatBitsToUint(a2.y);
++  o[b+7] = u2.x; o[b+8] = u2.w; o[b+9] = l2.y;
++  ivec2 sz = imageSize(fi);
++  o[b+10] = uint(sz.x * 100 + sz.y);
++  o[b+11] = r.x; o[b+12] = 0; o[b+13] = 0; o[b+14] = 0; o[b+15] = 0;
++}
+diff --git a/src/kosmickrisp/tools/air/fixtures/glsl/tex_sample.comp b/src/kosmickrisp/tools/air/fixtures/glsl/tex_sample.comp
+new file mode 100644
+index 00000000000..cdbb0a89971
+--- /dev/null
++++ b/src/kosmickrisp/tools/air/fixtures/glsl/tex_sample.comp
+@@ -0,0 +1,48 @@
++#version 450
++// Copyright 2026 Sercan Firat, Nivogli
++// SPDX-License-Identifier: MIT
++#extension GL_EXT_texture_shadow_lod : require
++// AIR emitter fixture: sampling, fetch and size queries (texrun bindings, set 1).
++layout(local_size_x = 64) in;
++layout(set = 0, binding = 0) buffer O { uint o[]; };
++layout(set = 0, binding = 1) readonly buffer P { vec4 p[]; };   // 2 per invocation
++layout(set = 0, binding = 2) readonly buffer Q { ivec4 q[]; };  // 1 per invocation
++layout(set = 1, binding = 0) uniform sampler2D s2;
++layout(set = 1, binding = 1) uniform sampler3D s3;
++layout(set = 1, binding = 2) uniform sampler2DArray s2a;
++layout(set = 1, binding = 3) uniform samplerCube sc;
++layout(set = 1, binding = 4) uniform usampler2D u2;
++layout(set = 1, binding = 5) uniform sampler2DArrayShadow d2a;
++const uint K = 48;
++void put(inout uint k, vec4 v) { uint b = gl_GlobalInvocationID.x * K + k; o[b] = floatBitsToUint(v.x); o[b+1] = floatBitsToUint(v.y); o[b+2] = floatBitsToUint(v.z); o[b+3] = floatBitsToUint(v.w); k += 4; }
++void putu(inout uint k, uvec4 v) { uint b = gl_GlobalInvocationID.x * K + k; o[b] = v.x; o[b+1] = v.y; o[b+2] = v.z; o[b+3] = v.w; k += 4; }
++void main() {
++  uint i = gl_GlobalInvocationID.x;
++  vec4 a = p[2 * i], b = p[2 * i + 1];
++  ivec4 c = q[i];
++  uint k = 0;
++  put(k, textureLod(s2, a.xy, a.w));                                     // 0
++  put(k, textureLodOffset(s2, a.xy, b.x, ivec2(1, -2)));                 // 4
++  put(k, textureLod(s3, a.xyz, a.w * 0.25));                             // 8
++  put(k, textureLod(s2a, vec3(a.xy, a.z * 5.0), a.w));                   // 12 layer rounding, clamps
++  put(k, textureLodOffset(s2a, vec3(a.yx, b.y), b.x, ivec2(-3, 2)));     // 16
++  put(k, textureLod(sc, vec3(a.x - 0.5, b.z, a.y - 0.5), a.w));          // 20
++  putu(k, textureLod(u2, a.xy, 0.0));                                    // 24
++  put(k, textureGrad(s2, a.xy, b.zw, b.wz * 0.5));                       // 28
++  put(k, vec4(textureGrad(s2a, vec3(a.xy, b.y), b.zw, b.zz).xy,
++              textureGrad(s3, a.xyz, b.zww, b.wzw).x,
++              textureGrad(sc, vec3(a.x - 0.5, 1.0, a.y), b.zww, b.wwz).y)); // 32
++  put(k, vec4(textureLod(d2a, vec4(a.xy, b.y, b.w), 0.0),
++              textureLod(d2a, vec4(a.yx, a.z * 5.0, b.z), 0.0),
++              textureLodOffset(d2a, vec4(a.xy, b.y, b.w), 0.0, ivec2(1, 1)), 0.0)); // 36
++  put(k, texelFetch(s2, c.xy, c.z & 3));                                 // 40
++  uint b0 = i * K + 44;
++  ivec3 s3s = textureSize(s3, 0); ivec3 sas = textureSize(s2a, 1); ivec2 scs = textureSize(sc, 0);
++  ivec2 s2s = textureSize(s2, c.z & 3);
++  o[b0] = uint(s2s.x | (s2s.y << 8) | (textureQueryLevels(s2) << 16) | (textureQueryLevels(s2a) << 24));
++  o[b0 + 1] = uint(s3s.x | (s3s.y << 8) | (s3s.z << 16) | (scs.x << 24));
++  o[b0 + 2] = uint(sas.x | (sas.y << 8) | (sas.z << 16) | (scs.y << 24));
++  uvec4 f = texelFetch(u2, c.yx & 7, 0);
++  vec4 g = texelFetch(s2a, ivec3(c.xy & 7, c.w), 0) + texelFetch(s3, c.xyz & 3, 0);
++  o[b0 + 3] = f.x ^ f.w ^ floatBitsToUint(g.x + g.y * 3.0 + g.z * 5.0 + g.w * 7.0);
++}
+diff --git a/src/kosmickrisp/tools/air/fixtures/glsl/ubo.comp b/src/kosmickrisp/tools/air/fixtures/glsl/ubo.comp
+new file mode 100644
+index 00000000000..1afeddf571e
+--- /dev/null
++++ b/src/kosmickrisp/tools/air/fixtures/glsl/ubo.comp
+@@ -0,0 +1,17 @@
++#version 450
++// Copyright 2026 Sercan Firat, Nivogli
++// SPDX-License-Identifier: MIT
++// AIR emitter fixture: uniform-buffer reads at constant offsets plus one dynamic
++// read that keeps its robustness bounds check. K=3 uint.
++// Binding 1 is a uniform buffer (fixrun FIXRUN_UBO=2), 16 uvec4 = 256 bytes.
++layout(local_size_x = 64) in;
++layout(std430, binding = 0) writeonly buffer O { uint o[]; };
++layout(std140, binding = 1) uniform U { uvec4 v[16]; } u;
++layout(std430, binding = 2) readonly buffer A { uint a[]; };
++void main() {
++   uint i = gl_GlobalInvocationID.x;
++   uint x = a[i];
++   o[i * 3u + 0u] = u.v[3].y * x + u.v[0].x;
++   o[i * 3u + 1u] = u.v[15].w ^ x;
++   o[i * 3u + 2u] = u.v[x & 15u].z;
++}
+diff --git a/src/kosmickrisp/tools/air/fixtures/glsl/vec.comp b/src/kosmickrisp/tools/air/fixtures/glsl/vec.comp
+new file mode 100644
+index 00000000000..54daf298128
+--- /dev/null
++++ b/src/kosmickrisp/tools/air/fixtures/glsl/vec.comp
+@@ -0,0 +1,16 @@
++#version 450
++// Copyright 2026 Sercan Firat, Nivogli
++// SPDX-License-Identifier: MIT
++// AIR emitter fixture: vec4 ops, swizzles, dot (K=16 floats)
++layout(local_size_x = 64) in;
++layout(std430, binding = 0) writeonly buffer O { vec4 o[]; };
++layout(std430, binding = 1) readonly buffer A { vec4 a[]; };
++layout(std430, binding = 2) readonly buffer B { vec4 b[]; };
++void main() {
++   uint i = gl_GlobalInvocationID.x;
++   vec4 x = a[i & 63u], y = b[i & 63u];
++   o[i * 4u + 0u] = x + y.wzyx;
++   o[i * 4u + 1u] = x * y - vec4(1.0, 2.0, 3.0, 4.0);
++   o[i * 4u + 2u] = vec4(dot(x, y), dot(x.xyz, y.xyz), dot(x.xy, y.zw), max(x.x, y.y));
++   o[i * 4u + 3u] = mix(x, y, vec4(0.5)) + vec4(lessThan(x, y));
++}
+diff --git a/src/kosmickrisp/tools/air/fixtures/glsl/vote.comp b/src/kosmickrisp/tools/air/fixtures/glsl/vote.comp
+new file mode 100644
+index 00000000000..e14fdc92c6c
+--- /dev/null
++++ b/src/kosmickrisp/tools/air/fixtures/glsl/vote.comp
+@@ -0,0 +1,22 @@
++#version 450
++// Copyright 2026 Sercan Firat, Nivogli
++// SPDX-License-Identifier: MIT
++#extension GL_KHR_shader_subgroup_vote : require
++// AIR emitter fixture: subgroupAny / subgroupAll, uniform and in divergent
++// control flow (only the active lanes vote). K=5 uint per invocation.
++layout(local_size_x = 64) in;
++layout(std430, binding = 0) writeonly buffer O { uint o[]; };
++layout(std430, binding = 1) readonly buffer A { uint a[]; };
++void main() {
++   uint i = gl_GlobalInvocationID.x;
++   uint x = a[i];
++   uint k = i * 5u;
++   o[k + 0u] = subgroupAny((x & 63u) == 0u) ? 1u : 0u;
++   o[k + 1u] = subgroupAll((x & 63u) != 0u) ? 1u : 0u;
++   o[k + 2u] = subgroupAny(x > 0xF0000000u) ? 1u : 0u;
++   o[k + 3u] = subgroupAll(x > 0x01000000u) ? 1u : 0u;
++   uint d = 7u;
++   if ((x & 1u) != 0u)
++      d = subgroupAll(x < 0x40000000u) ? 1u : 0u;
++   o[k + 4u] = d;
++}
+diff --git a/src/kosmickrisp/tools/air/fixtures/mkspv.sh b/src/kosmickrisp/tools/air/fixtures/mkspv.sh
+new file mode 100755
+index 00000000000..e10f0d35cff
+--- /dev/null
++++ b/src/kosmickrisp/tools/air/fixtures/mkspv.sh
+@@ -0,0 +1,26 @@
++#!/bin/zsh
++#
++# Copyright 2026 Sercan Firat, Nivogli
++# SPDX-License-Identifier: MIT
++#
++# GLSL -> SPIR-V for every glsl/*.comp (needs glslangValidator and SPIRV-Tools).
++# The *_safe ones get the SignedZeroInfNanPreserve float-controls mode added, since
++# GLSL has no syntax for it.
++cd ${0:A:h}/glsl || exit 1
++for f in *.comp; do
++	glslangValidator -V --target-env vulkan1.2 -o ${f:r}.spv $f > /dev/null || { echo "FAIL $f"; exit 1; }
++done
++for f in *_safe.comp; do
++f=${f:r}
++spirv-dis --raw-id $f.spv -o $f.spvasm || exit 1
++python3 -I - $f.spvasm <<'PY' || exit 1
++import re, sys
++p = sys.argv[1]; s = open(p).read()
++s = s.replace('OpCapability Shader\n', 'OpCapability Shader\nOpCapability SignedZeroInfNanPreserve\nOpExtension "SPV_KHR_float_controls"\n', 1)
++m = re.search(r'OpEntryPoint GLCompute (%\d+) "main"[^\n]*\n', s)
++s = s[:m.end()] + f'OpExecutionMode {m.group(1)} SignedZeroInfNanPreserve 32\n' + s[m.end():]
++open(p, 'w').write(s)
++PY
++spirv-as --target-env vulkan1.2 $f.spvasm -o $f.spv && spirv-val --target-env vulkan1.2 $f.spv && rm $f.spvasm || exit 1
++done
++echo "spv ok"
+diff --git a/src/kosmickrisp/tools/air/fixtures/texrun.c b/src/kosmickrisp/tools/air/fixtures/texrun.c
+new file mode 100644
+index 00000000000..c29c9036941
+--- /dev/null
++++ b/src/kosmickrisp/tools/air/fixtures/texrun.c
+@@ -0,0 +1,466 @@
++/*
++ * Copyright 2026 Sercan Firat, Nivogli
++ * SPDX-License-Identifier: MIT
++ *
++ * Texture variant of fixrun: runs one compute SPIR-V module once with a fixed
++ * set of textures and writes the output buffer followed by the contents of
++ * every storage image.
++ *
++ *   texrun loader icd spv groups_x out_bytes out_file [in_file ...]
++ *
++ * Set 0: binding 0 = output (0xA5 filled), 1.. = one storage buffer per input.
++ * Set 1 (fixed, every texel from a fixed LCG; see TEX[] below):
++ *   0 sampler2D        RGBA8_UNORM 8x8, 4 mips          (linear, mip linear, repeat)
++ *   1 sampler3D        RGBA8_UNORM 4x4x4               (linear, repeat)
++ *   2 sampler2DArray   RGBA8_UNORM 8x8, 4 layers, 2 mips (linear, mip linear, repeat)
++ *   3 samplerCube      RGBA8_UNORM 8x8                 (linear, clamp)
++ *   4 usampler2D       RGBA32_UINT 8x8                 (nearest, clamp)
++ *   5 sampler2DArrayShadow D32_SFLOAT 8x8, 4 layers    (linear, compare LESS_OR_EQUAL, clamp)
++ *   6 image2D          RGBA32_SFLOAT 16x16             storage
++ *   7 uimage2D         RGBA32_UINT 16x16               storage
++ *   8 iimage2D         RGBA32_SINT 16x16               storage
++ *   9 image3D          RGBA32_SFLOAT 8x8x8             storage
++ *  10 uimage2DArray    RGBA32_UINT 16x16, 4 layers     storage
++ *  11 uimage2D         R32_UINT 16x16                  storage (atomics)
++ *  12 iimage2DArray    R32_SINT 16x16, 4 layers        storage (atomics)
++ *  13 uimage3D         R32_UINT 8x8x8                  storage (atomics)
++ * Output file = output buffer, then bindings 6..13 read back (tightly packed,
++ * layer/slice major). The caller's environment decides MESA_KK_AIR and friends.
++ */
++
++#include "vk_compute.h"
++
++#define MAX_IN 4
++#define NTEX 14
++
++static PFN_vkCreateImage pvkCreateImage;
++static PFN_vkDestroyImage pvkDestroyImage;
++static PFN_vkGetImageMemoryRequirements pvkGetImageMemoryRequirements;
++static PFN_vkBindImageMemory pvkBindImageMemory;
++static PFN_vkCreateImageView pvkCreateImageView;
++static PFN_vkDestroyImageView pvkDestroyImageView;
++static PFN_vkCreateSampler pvkCreateSampler;
++static PFN_vkDestroySampler pvkDestroySampler;
++static PFN_vkCmdPipelineBarrier pvkCmdPipelineBarrier;
++static PFN_vkCmdCopyBufferToImage pvkCmdCopyBufferToImage;
++static PFN_vkCmdCopyImageToBuffer pvkCmdCopyImageToBuffer;
++
++struct tex_desc {
++   VkImageType type;
++   VkImageViewType view;
++   VkFormat format;
++   uint32_t w, h, d, layers, mips, bpp; /* bytes per texel */
++   bool storage, depth, cube;
++   int sampler; /* 0 linear repeat, 1 linear clamp, 2 nearest clamp, 3 compare; -1 none */
++};
++
++static const struct tex_desc TEX[NTEX] = {
++   { VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, 8, 8, 1, 1, 4, 4, false, false, false, 0 },
++   { VK_IMAGE_TYPE_3D, VK_IMAGE_VIEW_TYPE_3D, VK_FORMAT_R8G8B8A8_UNORM, 4, 4, 4, 1, 1, 4, false, false, false, 0 },
++   { VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_FORMAT_R8G8B8A8_UNORM, 8, 8, 1, 4, 2, 4, false, false, false, 0 },
++   { VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_CUBE, VK_FORMAT_R8G8B8A8_UNORM, 8, 8, 1, 6, 1, 4, false, false, true, 1 },
++   { VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R32G32B32A32_UINT, 8, 8, 1, 1, 1, 16, false, false, false, 2 },
++   { VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_FORMAT_D32_SFLOAT, 8, 8, 1, 4, 1, 4, false, true, false, 3 },
++   { VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R32G32B32A32_SFLOAT, 16, 16, 1, 1, 1, 16, true, false, false, -1 },
++   { VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R32G32B32A32_UINT, 16, 16, 1, 1, 1, 16, true, false, false, -1 },
++   { VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R32G32B32A32_SINT, 16, 16, 1, 1, 1, 16, true, false, false, -1 },
++   { VK_IMAGE_TYPE_3D, VK_IMAGE_VIEW_TYPE_3D, VK_FORMAT_R32G32B32A32_SFLOAT, 8, 8, 8, 1, 1, 16, true, false, false, -1 },
++   { VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_FORMAT_R32G32B32A32_UINT, 16, 16, 1, 4, 1, 16, true, false, false, -1 },
++   /* atomics */
++   { VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R32_UINT, 16, 16, 1, 1, 1, 4, true, false, false, -1 },
++   { VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_FORMAT_R32_SINT, 16, 16, 1, 4, 1, 4, true, false, false, -1 },
++   { VK_IMAGE_TYPE_3D, VK_IMAGE_VIEW_TYPE_3D, VK_FORMAT_R32_UINT, 8, 8, 8, 1, 1, 4, true, false, false, -1 },
++};
++
++struct tex {
++   VkImage image;
++   VkDeviceMemory mem;
++   VkImageView view;
++   size_t bytes; /* all mips and layers */
++   size_t off;   /* in the staging buffer */
++};
++
++static uint32_t g_lcg = 12345;
++static uint32_t lcg(void)
++{
++   g_lcg = g_lcg * 1664525u + 1013904223u;
++   return g_lcg >> 8;
++}
++
++static size_t mip_bytes(const struct tex_desc *t, uint32_t m)
++{
++   uint32_t w = t->w >> m, h = t->h >> m, d = t->d >> m;
++   return (size_t)(w ? w : 1) * (h ? h : 1) * (d ? d : 1) * t->layers * t->bpp;
++}
++
++static void fill(const struct tex_desc *t, uint8_t *p, size_t n)
++{
++   if (t->depth) {
++      for (size_t i = 0; i < n / 4; i++)
++         ((float *)p)[i] = (float)(lcg() % 257) / 256.0f;
++   } else if (t->format == VK_FORMAT_R32G32B32A32_SFLOAT) {
++      for (size_t i = 0; i < n / 4; i++)
++         ((float *)p)[i] = ((float)(lcg() % 2049) - 1024.0f) / 64.0f;
++   } else if (t->bpp == 16) {
++      for (size_t i = 0; i < n / 4; i++)
++         ((uint32_t *)p)[i] = lcg() ^ (lcg() << 24);
++   } else {
++      for (size_t i = 0; i < n; i++)
++         p[i] = (uint8_t)lcg();
++   }
++}
++
++static bool mk_buf(struct vk_context *ctx, size_t size, VkBufferUsageFlags usage, struct vk_buffer *buf)
++{
++   buf->size = size;
++   VkBufferCreateInfo bi = {
++      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
++      .size = size,
++      .usage = usage,
++   };
++   if (pvkCreateBuffer(ctx->device, &bi, NULL, &buf->buffer) != VK_SUCCESS)
++      return false;
++   VkMemoryRequirements mr;
++   pvkGetBufferMemoryRequirements(ctx->device, buf->buffer, &mr);
++   VkMemoryAllocateInfo ai = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++      .allocationSize = mr.size,
++      .memoryTypeIndex = find_memory_type(ctx, mr.memoryTypeBits,
++                                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++                                             VK_MEMORY_PROPERTY_HOST_COHERENT_BIT),
++   };
++   if (pvkAllocateMemory(ctx->device, &ai, NULL, &buf->memory) != VK_SUCCESS)
++      return false;
++   if (pvkBindBufferMemory(ctx->device, buf->buffer, buf->memory, 0) != VK_SUCCESS)
++      return false;
++   return pvkMapMemory(ctx->device, buf->memory, 0, size, 0, &buf->mapped) == VK_SUCCESS;
++}
++
++static bool mk_tex(struct vk_context *ctx, const struct tex_desc *t, struct tex *x)
++{
++   VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT |
++                             (t->storage ? VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
++                                         : VK_IMAGE_USAGE_SAMPLED_BIT);
++   VkImageCreateInfo ii = {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
++      .flags = t->cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0,
++      .imageType = t->type,
++      .format = t->format,
++      .extent = { t->w, t->h, t->d },
++      .mipLevels = t->mips,
++      .arrayLayers = t->layers,
++      .samples = VK_SAMPLE_COUNT_1_BIT,
++      .tiling = VK_IMAGE_TILING_OPTIMAL,
++      .usage = usage,
++      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
++   };
++   if (pvkCreateImage(ctx->device, &ii, NULL, &x->image) != VK_SUCCESS)
++      return false;
++   VkMemoryRequirements mr;
++   pvkGetImageMemoryRequirements(ctx->device, x->image, &mr);
++   VkMemoryAllocateInfo ai = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++      .allocationSize = mr.size,
++      .memoryTypeIndex = find_memory_type(ctx, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
++   };
++   if (pvkAllocateMemory(ctx->device, &ai, NULL, &x->mem) != VK_SUCCESS ||
++       pvkBindImageMemory(ctx->device, x->image, x->mem, 0) != VK_SUCCESS)
++      return false;
++   VkImageViewCreateInfo vi = {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
++      .image = x->image,
++      .viewType = t->view,
++      .format = t->format,
++      .subresourceRange = {
++         .aspectMask = t->depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT,
++         .levelCount = t->mips,
++         .layerCount = t->layers,
++      },
++   };
++   if (pvkCreateImageView(ctx->device, &vi, NULL, &x->view) != VK_SUCCESS)
++      return false;
++   x->bytes = 0;
++   for (uint32_t m = 0; m < t->mips; m++)
++      x->bytes += mip_bytes(t, m);
++   return true;
++}
++
++static void barrier(VkCommandBuffer cmd, VkImage img, const struct tex_desc *t,
++                    VkImageLayout from, VkImageLayout to, VkAccessFlags sa, VkAccessFlags da,
++                    VkPipelineStageFlags ss, VkPipelineStageFlags ds)
++{
++   VkImageMemoryBarrier b = {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++      .srcAccessMask = sa,
++      .dstAccessMask = da,
++      .oldLayout = from,
++      .newLayout = to,
++      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++      .image = img,
++      .subresourceRange = {
++         .aspectMask = t->depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT,
++         .levelCount = t->mips,
++         .layerCount = t->layers,
++      },
++   };
++   pvkCmdPipelineBarrier(cmd, ss, ds, 0, 0, NULL, 0, NULL, 1, &b);
++}
++
++/* one region per mip, all layers; buffer rows tightly packed */
++static void copy_regions(const struct tex_desc *t, size_t off, VkBufferImageCopy *r)
++{
++   for (uint32_t m = 0; m < t->mips; m++) {
++      uint32_t w = t->w >> m, h = t->h >> m, d = t->d >> m;
++      r[m] = (VkBufferImageCopy) {
++         .bufferOffset = off,
++         .imageSubresource = {
++            .aspectMask = t->depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT,
++            .mipLevel = m,
++            .layerCount = t->layers,
++         },
++         .imageExtent = { w ? w : 1, h ? h : 1, d ? d : 1 },
++      };
++      off += mip_bytes(t, m);
++   }
++}
++
++int main(int argc, char **argv)
++{
++   if (argc < 7 || argc - 7 > MAX_IN) {
++      fprintf(stderr, "usage: texrun loader icd spv groups_x out_bytes out_file [in ...]\n");
++      return 2;
++   }
++   setvbuf(stderr, NULL, _IONBF, 0);
++   const uint32_t groups = (uint32_t)strtoul(argv[4], NULL, 0);
++   const size_t out_bytes = strtoull(argv[5], NULL, 0);
++   const unsigned nin = argc - 7;
++   if (!groups || !out_bytes || out_bytes % 4)
++      return 2;
++   size_t spv_size;
++   uint32_t *spv = read_file(argv[3], &spv_size);
++   if (!spv || spv_size % 4) {
++      fprintf(stderr, "TEXRUN: bad spv %s\n", argv[3]);
++      return 1;
++   }
++   if (!load_vulkan_symbols(argv[1]))
++      return 1;
++#define LD(sym)                                                  \
++   do {                                                          \
++      p##sym = (PFN_##sym)dlsym(g_vk_lib, #sym);                 \
++      if (!p##sym) {                                             \
++         fprintf(stderr, "TEXRUN: missing %s\n", #sym);          \
++         return 1;                                               \
++      }                                                          \
++   } while (0)
++   LD(vkCreateImage);
++   LD(vkDestroyImage);
++   LD(vkGetImageMemoryRequirements);
++   LD(vkBindImageMemory);
++   LD(vkCreateImageView);
++   LD(vkDestroyImageView);
++   LD(vkCreateSampler);
++   LD(vkDestroySampler);
++   LD(vkCmdPipelineBarrier);
++   LD(vkCmdCopyBufferToImage);
++   LD(vkCmdCopyImageToBuffer);
++#undef LD
++   struct vk_context ctx = {0};
++   if (!init_vulkan_context(&ctx, argv[2]))
++      return 1;
++   VkDevice dev = ctx.device;
++
++   /* set 0 buffers */
++   struct vk_buffer bufs[1 + MAX_IN] = {0};
++   if (!mk_buf(&ctx, out_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &bufs[0]))
++      return 1;
++   memset(bufs[0].mapped, 0xA5, out_bytes);
++   for (unsigned i = 0; i < nin; i++) {
++      size_t n;
++      void *data = read_file(argv[7 + i], &n);
++      if (!data || !mk_buf(&ctx, n, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &bufs[1 + i])) {
++         fprintf(stderr, "TEXRUN: bad input %s\n", argv[7 + i]);
++         return 1;
++      }
++      memcpy(bufs[1 + i].mapped, data, n);
++      free(data);
++   }
++
++   /* textures, staging (upload) and readback buffers */
++   struct tex tx[NTEX] = {0};
++   size_t up = 0, down = 0;
++   for (unsigned i = 0; i < NTEX; i++) {
++      if (!mk_tex(&ctx, &TEX[i], &tx[i])) {
++         fprintf(stderr, "TEXRUN: texture %u failed\n", i);
++         return 1;
++      }
++      tx[i].off = up;
++      up += tx[i].bytes;
++      if (TEX[i].storage)
++         down += tx[i].bytes;
++   }
++   struct vk_buffer stage = {0}, back = {0};
++   if (!mk_buf(&ctx, up, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &stage) ||
++       !mk_buf(&ctx, down, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &back))
++      return 1;
++   for (unsigned i = 0; i < NTEX; i++)
++      fill(&TEX[i], (uint8_t *)stage.mapped + tx[i].off, tx[i].bytes);
++
++   VkSampler smp[4];
++   for (unsigned s = 0; s < 4; s++) {
++      VkSamplerAddressMode am = s == 0 ? VK_SAMPLER_ADDRESS_MODE_REPEAT : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
++      VkSamplerCreateInfo si = {
++         .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
++         .magFilter = s == 2 ? VK_FILTER_NEAREST : VK_FILTER_LINEAR,
++         .minFilter = s == 2 ? VK_FILTER_NEAREST : VK_FILTER_LINEAR,
++         .mipmapMode = s == 2 ? VK_SAMPLER_MIPMAP_MODE_NEAREST : VK_SAMPLER_MIPMAP_MODE_LINEAR,
++         .addressModeU = am,
++         .addressModeV = am,
++         .addressModeW = am,
++         .compareEnable = s == 3,
++         .compareOp = VK_COMPARE_OP_LESS_OR_EQUAL,
++         .maxLod = 16.0f,
++      };
++      if (pvkCreateSampler(dev, &si, NULL, &smp[s]) != VK_SUCCESS)
++         return 1;
++   }
++
++   /* layouts and sets */
++   VkDescriptorSetLayoutBinding b0[1 + MAX_IN], b1[NTEX];
++   for (unsigned i = 0; i < 1 + nin; i++)
++      b0[i] = (VkDescriptorSetLayoutBinding) { i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL };
++   for (unsigned i = 0; i < NTEX; i++)
++      b1[i] = (VkDescriptorSetLayoutBinding) {
++         i, TEX[i].storage ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
++         1, VK_SHADER_STAGE_COMPUTE_BIT, NULL };
++   VkDescriptorSetLayout dsl[2];
++   VkDescriptorSetLayoutCreateInfo li0 = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, 1 + nin, b0 };
++   VkDescriptorSetLayoutCreateInfo li1 = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, NTEX, b1 };
++   if (pvkCreateDescriptorSetLayout(dev, &li0, NULL, &dsl[0]) != VK_SUCCESS ||
++       pvkCreateDescriptorSetLayout(dev, &li1, NULL, &dsl[1]) != VK_SUCCESS)
++      return 1;
++   VkDescriptorPoolSize ps[3] = {
++      { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1 + MAX_IN },
++      { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, NTEX },
++      { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, NTEX },
++   };
++   VkDescriptorPoolCreateInfo pi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL, 0, 2, 3, ps };
++   VkDescriptorPool pool;
++   VkDescriptorSet sets[2];
++   if (pvkCreateDescriptorPool(dev, &pi, NULL, &pool) != VK_SUCCESS)
++      return 1;
++   VkDescriptorSetAllocateInfo dai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, pool, 2, dsl };
++   if (pvkAllocateDescriptorSets(dev, &dai, sets) != VK_SUCCESS)
++      return 1;
++   VkWriteDescriptorSet w[1 + MAX_IN + NTEX];
++   VkDescriptorBufferInfo bi[1 + MAX_IN];
++   VkDescriptorImageInfo ii[NTEX];
++   unsigned nw = 0;
++   for (unsigned i = 0; i < 1 + nin; i++) {
++      bi[i] = (VkDescriptorBufferInfo) { bufs[i].buffer, 0, VK_WHOLE_SIZE };
++      w[nw++] = (VkWriteDescriptorSet) {
++         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sets[0], .dstBinding = i,
++         .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi[i] };
++   }
++   for (unsigned i = 0; i < NTEX; i++) {
++      ii[i] = (VkDescriptorImageInfo) { TEX[i].sampler >= 0 ? smp[TEX[i].sampler] : VK_NULL_HANDLE,
++                                        tx[i].view, VK_IMAGE_LAYOUT_GENERAL };
++      w[nw++] = (VkWriteDescriptorSet) {
++         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sets[1], .dstBinding = i,
++         .descriptorCount = 1, .descriptorType = b1[i].descriptorType, .pImageInfo = &ii[i] };
++   }
++   pvkUpdateDescriptorSets(dev, nw, w, 0, NULL);
++
++   VkPipelineLayoutCreateInfo pli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 2, dsl, 0, NULL };
++   VkPipelineLayout pl;
++   if (pvkCreatePipelineLayout(dev, &pli, NULL, &pl) != VK_SUCCESS)
++      return 1;
++   VkShaderModuleCreateInfo smi = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, spv_size, spv };
++   VkShaderModule sm;
++   if (pvkCreateShaderModule(dev, &smi, NULL, &sm) != VK_SUCCESS)
++      return 1;
++   VkComputePipelineCreateInfo cpi = {
++      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
++      .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
++                 .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = sm, .pName = "main" },
++      .layout = pl,
++   };
++   VkPipeline pipe;
++   VkResult r = pvkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpi, NULL, &pipe);
++   if (r != VK_SUCCESS) {
++      fprintf(stderr, "TEXRUN: vkCreateComputePipelines %d\n", r);
++      return 1;
++   }
++
++   /* upload, dispatch, read back: one command buffer */
++   VkCommandBuffer cmd;
++   VkCommandBufferAllocateInfo cai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, ctx.cmd_pool,
++                                       VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1 };
++   if (pvkAllocateCommandBuffers(dev, &cai, &cmd) != VK_SUCCESS)
++      return 1;
++   VkCommandBufferBeginInfo cbi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
++   pvkBeginCommandBuffer(cmd, &cbi);
++   VkBufferImageCopy reg[8];
++   for (unsigned i = 0; i < NTEX; i++) {
++      barrier(cmd, tx[i].image, &TEX[i], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++              0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
++      copy_regions(&TEX[i], tx[i].off, reg);
++      pvkCmdCopyBufferToImage(cmd, stage.buffer, tx[i].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, TEX[i].mips, reg);
++      barrier(cmd, tx[i].image, &TEX[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
++              VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
++              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
++   }
++   pvkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
++   pvkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 2, sets, 0, NULL);
++   pvkCmdDispatch(cmd, groups, 1, 1);
++   size_t boff = 0;
++   for (unsigned i = 0; i < NTEX; i++) {
++      if (!TEX[i].storage)
++         continue;
++      barrier(cmd, tx[i].image, &TEX[i], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++              VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
++              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
++      copy_regions(&TEX[i], boff, reg);
++      pvkCmdCopyImageToBuffer(cmd, tx[i].image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, back.buffer, TEX[i].mips, reg);
++      boff += tx[i].bytes;
++   }
++   VkMemoryBarrier hb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
++                          VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT };
++   pvkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
++                         VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hb, 0, NULL, 0, NULL);
++   if (pvkEndCommandBuffer(cmd) != VK_SUCCESS)
++      return 1;
++   VkSubmitInfo sub = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd };
++   if (pvkQueueSubmit(ctx.queue, 1, &sub, VK_NULL_HANDLE) != VK_SUCCESS ||
++       pvkQueueWaitIdle(ctx.queue) != VK_SUCCESS) {
++      fprintf(stderr, "TEXRUN: submit failed\n");
++      return 1;
++   }
++
++   FILE *o = fopen(argv[6], "wb");
++   if (!o || fwrite(bufs[0].mapped, 1, out_bytes, o) != out_bytes ||
++       fwrite(back.mapped, 1, down, o) != down || fclose(o)) {
++      fprintf(stderr, "TEXRUN: cannot write %s\n", argv[6]);
++      return 1;
++   }
++   pvkDestroyPipeline(dev, pipe, NULL);
++   pvkDestroyShaderModule(dev, sm, NULL);
++   pvkDestroyPipelineLayout(dev, pl, NULL);
++   pvkDestroyDescriptorPool(dev, pool, NULL);
++   pvkDestroyDescriptorSetLayout(dev, dsl[0], NULL);
++   pvkDestroyDescriptorSetLayout(dev, dsl[1], NULL);
++   for (unsigned s = 0; s < 4; s++)
++      pvkDestroySampler(dev, smp[s], NULL);
++   for (unsigned i = 0; i < NTEX; i++) {
++      pvkDestroyImageView(dev, tx[i].view, NULL);
++      pvkDestroyImage(dev, tx[i].image, NULL);
++      pvkFreeMemory(dev, tx[i].mem, NULL);
++   }
++   destroy_buffer(&ctx, &stage);
++   destroy_buffer(&ctx, &back);
++   for (unsigned i = 0; i < 1 + nin; i++)
++      destroy_buffer(&ctx, &bufs[i]);
++   cleanup_vulkan_context(&ctx);
++   free(spv);
++   return g_failures ? 1 : 0;
++}
+diff --git a/src/kosmickrisp/tools/air/fixtures/vk_compute.h b/src/kosmickrisp/tools/air/fixtures/vk_compute.h
+new file mode 100644
+index 00000000000..59ebb955f90
+--- /dev/null
++++ b/src/kosmickrisp/tools/air/fixtures/vk_compute.h
+@@ -0,0 +1,527 @@
++/*
++ * Copyright 2026 Sercan Firat, Nivogli
++ * SPDX-License-Identifier: MIT
++ *
++ * Minimal Vulkan compute harness for the AIR fixture runners (fixrun.c,
++ * texrun.c). It dlopens a Vulkan loader, points it at one ICD through
++ * VK_ICD_FILENAMES, creates a device with VK_EXT_robustness2 enabled (as
++ * games running through DXVK/vkd3d do, so bounds-check lowering matches real
++ * pipelines), and runs one compute dispatch. Header-only, one user per binary.
++ */
++
++#ifndef VK_COMPUTE_H
++#define VK_COMPUTE_H
++
++#include <dlfcn.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <vulkan/vulkan.h>
++
++static int g_failures = 0;
++static void *g_vk_lib = NULL;
++/* Pipeline cache for create_compute_pipeline; VK_NULL_HANDLE means none */
++static VkPipelineCache g_pipeline_cache = VK_NULL_HANDLE;
++/* Bit i makes set 0 binding i a uniform buffer; 0 = all storage buffers */
++static uint32_t g_ubo_mask = 0;
++#define VKC_DESC_TYPE(i)                                                       \
++   (((g_ubo_mask >> (i)) & 1) ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER              \
++                              : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
++
++#define VKC_FUNCS(X)                                                           \
++   X(vkCreateInstance)                                                         \
++   X(vkDestroyInstance)                                                        \
++   X(vkEnumeratePhysicalDevices)                                               \
++   X(vkGetPhysicalDeviceProperties)                                            \
++   X(vkGetPhysicalDeviceQueueFamilyProperties)                                 \
++   X(vkGetPhysicalDeviceMemoryProperties)                                      \
++   X(vkCreateDevice)                                                           \
++   X(vkDestroyDevice)                                                          \
++   X(vkGetDeviceQueue)                                                         \
++   X(vkCreateBuffer)                                                           \
++   X(vkDestroyBuffer)                                                          \
++   X(vkGetBufferMemoryRequirements)                                            \
++   X(vkAllocateMemory)                                                         \
++   X(vkFreeMemory)                                                             \
++   X(vkBindBufferMemory)                                                       \
++   X(vkMapMemory)                                                              \
++   X(vkUnmapMemory)                                                            \
++   X(vkCreateShaderModule)                                                     \
++   X(vkDestroyShaderModule)                                                    \
++   X(vkCreateDescriptorSetLayout)                                              \
++   X(vkDestroyDescriptorSetLayout)                                             \
++   X(vkCreateDescriptorPool)                                                   \
++   X(vkDestroyDescriptorPool)                                                  \
++   X(vkAllocateDescriptorSets)                                                 \
++   X(vkUpdateDescriptorSets)                                                   \
++   X(vkCreatePipelineLayout)                                                   \
++   X(vkDestroyPipelineLayout)                                                  \
++   X(vkCreateComputePipelines)                                                 \
++   X(vkDestroyPipeline)                                                        \
++   X(vkCreatePipelineCache)                                                    \
++   X(vkGetPipelineCacheData)                                                   \
++   X(vkDestroyPipelineCache)                                                   \
++   X(vkCreateCommandPool)                                                      \
++   X(vkDestroyCommandPool)                                                     \
++   X(vkAllocateCommandBuffers)                                                 \
++   X(vkFreeCommandBuffers)                                                     \
++   X(vkBeginCommandBuffer)                                                     \
++   X(vkEndCommandBuffer)                                                       \
++   X(vkCmdBindPipeline)                                                        \
++   X(vkCmdBindDescriptorSets)                                                  \
++   X(vkCmdDispatch)                                                            \
++   X(vkQueueSubmit)                                                            \
++   X(vkQueueWaitIdle)
++
++#define VKC_DECLARE(sym) static PFN_##sym p##sym;
++VKC_FUNCS(VKC_DECLARE)
++#undef VKC_DECLARE
++
++static inline void *
++read_file(const char *path, size_t *size)
++{
++   FILE *f = fopen(path, "rb");
++   if (!f)
++      return NULL;
++   fseek(f, 0, SEEK_END);
++   long n = ftell(f);
++   fseek(f, 0, SEEK_SET);
++   void *p = n > 0 ? malloc(n) : NULL;
++   if (p && fread(p, 1, n, f) != (size_t)n) {
++      free(p);
++      p = NULL;
++   }
++   fclose(f);
++   *size = p ? (size_t)n : 0;
++   return p;
++}
++
++static inline bool
++load_vulkan_symbols(const char *lib_path)
++{
++   g_vk_lib = dlopen(lib_path, RTLD_NOW);
++   if (!g_vk_lib) {
++      fprintf(stderr, "ERROR: dlopen failed on '%s': %s\n", lib_path,
++              dlerror());
++      g_failures++;
++      return false;
++   }
++#define VKC_LOAD(sym)                                                          \
++   p##sym = (PFN_##sym)dlsym(g_vk_lib, #sym);                                  \
++   if (!p##sym) {                                                              \
++      fprintf(stderr, "ERROR: missing symbol %s\n", #sym);                     \
++      g_failures++;                                                            \
++      return false;                                                            \
++   }
++   VKC_FUNCS(VKC_LOAD)
++#undef VKC_LOAD
++   return true;
++}
++
++struct vk_context {
++   VkInstance instance;
++   VkPhysicalDevice phys_dev;
++   VkDevice device;
++   VkQueue queue;
++   uint32_t queue_family;
++   VkPhysicalDeviceMemoryProperties mem_props;
++   VkCommandPool cmd_pool;
++};
++
++static inline uint32_t
++find_memory_type(struct vk_context *ctx, uint32_t type_filter,
++                 VkMemoryPropertyFlags properties)
++{
++   for (uint32_t i = 0; i < ctx->mem_props.memoryTypeCount; i++) {
++      if ((type_filter & (1u << i)) &&
++          (ctx->mem_props.memoryTypes[i].propertyFlags & properties) ==
++             properties)
++         return i;
++   }
++   return 0;
++}
++
++static inline bool
++init_vulkan_context(struct vk_context *ctx, const char *icd_json)
++{
++   if (icd_json)
++      setenv("VK_ICD_FILENAMES", icd_json, 1);
++
++   VkApplicationInfo app = {
++      .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
++      .pApplicationName = "kk-air-fixture",
++      .apiVersion = VK_API_VERSION_1_3,
++   };
++   VkInstanceCreateInfo inst = {
++      .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
++      .pApplicationInfo = &app,
++   };
++   VkResult res = pvkCreateInstance(&inst, NULL, &ctx->instance);
++   if (res != VK_SUCCESS) {
++      fprintf(stderr, "ERROR: vkCreateInstance failed: %d\n", res);
++      g_failures++;
++      return false;
++   }
++
++   /* The first device: VK_ICD_FILENAMES leaves only the one driver */
++   uint32_t dev_count = 1;
++   res = pvkEnumeratePhysicalDevices(ctx->instance, &dev_count, &ctx->phys_dev);
++   if ((res != VK_SUCCESS && res != VK_INCOMPLETE) || dev_count == 0) {
++      fprintf(stderr, "ERROR: no Vulkan physical device\n");
++      g_failures++;
++      return false;
++   }
++   pvkGetPhysicalDeviceMemoryProperties(ctx->phys_dev, &ctx->mem_props);
++
++   VkPhysicalDeviceProperties props;
++   pvkGetPhysicalDeviceProperties(ctx->phys_dev, &props);
++   if (strstr(props.deviceName, "Apple") == NULL) {
++      fprintf(stderr, "ERROR: device is not an Apple GPU: %s\n",
++              props.deviceName);
++      g_failures++;
++      return false;
++   }
++
++   uint32_t qf_count = 0;
++   pvkGetPhysicalDeviceQueueFamilyProperties(ctx->phys_dev, &qf_count, NULL);
++   VkQueueFamilyProperties *qf = calloc(qf_count, sizeof(*qf));
++   pvkGetPhysicalDeviceQueueFamilyProperties(ctx->phys_dev, &qf_count, qf);
++   ctx->queue_family = 0;
++   for (uint32_t i = 0; i < qf_count; i++) {
++      if (qf[i].queueFlags & VK_QUEUE_COMPUTE_BIT) {
++         ctx->queue_family = i;
++         break;
++      }
++   }
++   free(qf);
++
++   float priority = 1.0f;
++   VkDeviceQueueCreateInfo queue = {
++      .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
++      .queueFamilyIndex = ctx->queue_family,
++      .queueCount = 1,
++      .pQueuePriorities = &priority,
++   };
++   VkPhysicalDeviceRobustness2FeaturesEXT rob2 = {
++      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT,
++      .robustBufferAccess2 = VK_TRUE,
++      .robustImageAccess2 = VK_TRUE,
++      .nullDescriptor = VK_TRUE,
++   };
++   static const char *rob2_ext[] = {"VK_EXT_robustness2"};
++   VkDeviceCreateInfo dev = {
++      .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
++      .pNext = &rob2,
++      .queueCreateInfoCount = 1,
++      .pQueueCreateInfos = &queue,
++      .enabledExtensionCount = 1,
++      .ppEnabledExtensionNames = rob2_ext,
++   };
++   res = pvkCreateDevice(ctx->phys_dev, &dev, NULL, &ctx->device);
++   if (res != VK_SUCCESS) {
++      fprintf(stderr, "ERROR: vkCreateDevice failed: %d\n", res);
++      g_failures++;
++      return false;
++   }
++   pvkGetDeviceQueue(ctx->device, ctx->queue_family, 0, &ctx->queue);
++
++   VkCommandPoolCreateInfo pool = {
++      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
++      .queueFamilyIndex = ctx->queue_family,
++      .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
++   };
++   res = pvkCreateCommandPool(ctx->device, &pool, NULL, &ctx->cmd_pool);
++   if (res != VK_SUCCESS) {
++      fprintf(stderr, "ERROR: vkCreateCommandPool failed: %d\n", res);
++      g_failures++;
++      return false;
++   }
++   return true;
++}
++
++static inline void
++cleanup_vulkan_context(struct vk_context *ctx)
++{
++   if (ctx->cmd_pool)
++      pvkDestroyCommandPool(ctx->device, ctx->cmd_pool, NULL);
++   if (ctx->device)
++      pvkDestroyDevice(ctx->device, NULL);
++   if (ctx->instance)
++      pvkDestroyInstance(ctx->instance, NULL);
++}
++
++struct vk_buffer {
++   VkBuffer buffer;
++   VkDeviceMemory memory;
++   void *mapped;
++   size_t size;
++};
++
++/* Host-visible, coherent and mapped */
++static inline bool
++create_buffer_usage(struct vk_context *ctx, size_t size,
++                    VkBufferUsageFlags usage, struct vk_buffer *buf)
++{
++   buf->size = size;
++   VkBufferCreateInfo info = {
++      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
++      .size = size,
++      .usage = usage,
++      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++   };
++   VkResult res = pvkCreateBuffer(ctx->device, &info, NULL, &buf->buffer);
++   if (res != VK_SUCCESS) {
++      fprintf(stderr, "ERROR: vkCreateBuffer failed: %d\n", res);
++      g_failures++;
++      return false;
++   }
++
++   VkMemoryRequirements req;
++   pvkGetBufferMemoryRequirements(ctx->device, buf->buffer, &req);
++   VkMemoryAllocateInfo alloc = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++      .allocationSize = req.size,
++      .memoryTypeIndex =
++         find_memory_type(ctx, req.memoryTypeBits,
++                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++                             VK_MEMORY_PROPERTY_HOST_COHERENT_BIT),
++   };
++   res = pvkAllocateMemory(ctx->device, &alloc, NULL, &buf->memory);
++   if (res != VK_SUCCESS) {
++      fprintf(stderr, "ERROR: vkAllocateMemory failed: %d\n", res);
++      g_failures++;
++      return false;
++   }
++   pvkBindBufferMemory(ctx->device, buf->buffer, buf->memory, 0);
++   pvkMapMemory(ctx->device, buf->memory, 0, size, 0, &buf->mapped);
++   return true;
++}
++
++static inline bool
++create_buffer(struct vk_context *ctx, size_t size, struct vk_buffer *buf)
++{
++   return create_buffer_usage(ctx, size,
++                              VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
++                                 VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
++                              buf);
++}
++
++static inline void
++destroy_buffer(struct vk_context *ctx, struct vk_buffer *buf)
++{
++   if (buf->mapped)
++      pvkUnmapMemory(ctx->device, buf->memory);
++   if (buf->buffer)
++      pvkDestroyBuffer(ctx->device, buf->buffer, NULL);
++   if (buf->memory)
++      pvkFreeMemory(ctx->device, buf->memory, NULL);
++}
++
++struct pipeline_fixture {
++   VkShaderModule shader_module;
++   VkDescriptorSetLayout desc_layout;
++   VkDescriptorPool desc_pool;
++   VkDescriptorSet desc_set;
++   VkPipelineLayout pipe_layout;
++   VkPipeline pipeline;
++};
++
++/* Set 0 = binding_count buffers (VKC_DESC_TYPE), plus extra_set (set 1) when
++ * it is not VK_NULL_HANDLE. Entry point "main". */
++static inline bool
++create_compute_pipeline_sets(struct vk_context *ctx, const uint32_t *spv,
++                             size_t spv_size, uint32_t binding_count,
++                             VkDescriptorSetLayout extra_set,
++                             struct pipeline_fixture *fix)
++{
++   VkShaderModuleCreateInfo sm = {
++      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
++      .codeSize = spv_size,
++      .pCode = spv,
++   };
++   VkResult res =
++      pvkCreateShaderModule(ctx->device, &sm, NULL, &fix->shader_module);
++   if (res != VK_SUCCESS) {
++      fprintf(stderr, "ERROR: vkCreateShaderModule failed: %d\n", res);
++      g_failures++;
++      return false;
++   }
++
++   VkDescriptorSetLayoutBinding *bindings =
++      calloc(binding_count, sizeof(*bindings));
++   for (uint32_t i = 0; i < binding_count; i++) {
++      bindings[i].binding = i;
++      bindings[i].descriptorType = VKC_DESC_TYPE(i);
++      bindings[i].descriptorCount = 1;
++      bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
++   }
++   VkDescriptorSetLayoutCreateInfo dsl = {
++      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
++      .bindingCount = binding_count,
++      .pBindings = bindings,
++   };
++   res = pvkCreateDescriptorSetLayout(ctx->device, &dsl, NULL,
++                                      &fix->desc_layout);
++   free(bindings);
++   if (res != VK_SUCCESS) {
++      fprintf(stderr, "ERROR: vkCreateDescriptorSetLayout failed: %d\n", res);
++      g_failures++;
++      return false;
++   }
++
++   VkDescriptorSetLayout layouts[2] = {fix->desc_layout, extra_set};
++   VkPipelineLayoutCreateInfo pl = {
++      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
++      .setLayoutCount = extra_set != VK_NULL_HANDLE ? 2 : 1,
++      .pSetLayouts = layouts,
++   };
++   res = pvkCreatePipelineLayout(ctx->device, &pl, NULL, &fix->pipe_layout);
++   if (res != VK_SUCCESS) {
++      fprintf(stderr, "ERROR: vkCreatePipelineLayout failed: %d\n", res);
++      g_failures++;
++      return false;
++   }
++
++   VkComputePipelineCreateInfo cp = {
++      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
++      .stage =
++         {
++            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
++            .stage = VK_SHADER_STAGE_COMPUTE_BIT,
++            .module = fix->shader_module,
++            .pName = "main",
++         },
++      .layout = fix->pipe_layout,
++   };
++   res = pvkCreateComputePipelines(ctx->device, g_pipeline_cache, 1, &cp,
++                                   NULL, &fix->pipeline);
++   if (res != VK_SUCCESS) {
++      fprintf(stderr, "ERROR: vkCreateComputePipelines failed: %d\n", res);
++      g_failures++;
++      return false;
++   }
++
++   VkDescriptorPoolSize sizes[2] = {
++      {.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
++       .descriptorCount = binding_count},
++      {.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
++       .descriptorCount = binding_count},
++   };
++   VkDescriptorPoolCreateInfo dp = {
++      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
++      .maxSets = 1,
++      .poolSizeCount = 2,
++      .pPoolSizes = sizes,
++   };
++   res = pvkCreateDescriptorPool(ctx->device, &dp, NULL, &fix->desc_pool);
++   if (res != VK_SUCCESS) {
++      fprintf(stderr, "ERROR: vkCreateDescriptorPool failed: %d\n", res);
++      g_failures++;
++      return false;
++   }
++   VkDescriptorSetAllocateInfo ds = {
++      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
++      .descriptorPool = fix->desc_pool,
++      .descriptorSetCount = 1,
++      .pSetLayouts = &fix->desc_layout,
++   };
++   res = pvkAllocateDescriptorSets(ctx->device, &ds, &fix->desc_set);
++   if (res != VK_SUCCESS) {
++      fprintf(stderr, "ERROR: vkAllocateDescriptorSets failed: %d\n", res);
++      g_failures++;
++      return false;
++   }
++   return true;
++}
++
++static inline bool
++create_compute_pipeline(struct vk_context *ctx, const uint32_t *spv,
++                        size_t spv_size, uint32_t binding_count,
++                        struct pipeline_fixture *fix)
++{
++   return create_compute_pipeline_sets(ctx, spv, spv_size, binding_count,
++                                       VK_NULL_HANDLE, fix);
++}
++
++static inline void
++destroy_pipeline_fixture(struct vk_context *ctx, struct pipeline_fixture *fix)
++{
++   if (fix->pipeline)
++      pvkDestroyPipeline(ctx->device, fix->pipeline, NULL);
++   if (fix->pipe_layout)
++      pvkDestroyPipelineLayout(ctx->device, fix->pipe_layout, NULL);
++   if (fix->desc_pool)
++      pvkDestroyDescriptorPool(ctx->device, fix->desc_pool, NULL);
++   if (fix->desc_layout)
++      pvkDestroyDescriptorSetLayout(ctx->device, fix->desc_layout, NULL);
++   if (fix->shader_module)
++      pvkDestroyShaderModule(ctx->device, fix->shader_module, NULL);
++   memset(fix, 0, sizeof(*fix));
++}
++
++static inline void
++bind_buffers(struct vk_context *ctx, struct pipeline_fixture *fix,
++             struct vk_buffer **buffers, uint32_t count)
++{
++   VkWriteDescriptorSet *writes = calloc(count, sizeof(*writes));
++   VkDescriptorBufferInfo *infos = calloc(count, sizeof(*infos));
++   for (uint32_t i = 0; i < count; i++) {
++      infos[i].buffer = buffers[i]->buffer;
++      infos[i].range = buffers[i]->size;
++      writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
++      writes[i].dstSet = fix->desc_set;
++      writes[i].dstBinding = i;
++      writes[i].descriptorCount = 1;
++      writes[i].descriptorType = VKC_DESC_TYPE(i);
++      writes[i].pBufferInfo = &infos[i];
++   }
++   pvkUpdateDescriptorSets(ctx->device, count, writes, 0, NULL);
++   free(writes);
++   free(infos);
++}
++
++/* One vkCmdDispatch(groups_x, 1, 1), submitted and waited for */
++static inline bool
++dispatch_compute(struct vk_context *ctx, struct pipeline_fixture *fix,
++                 uint32_t groups_x)
++{
++   VkCommandBuffer cmd;
++   VkCommandBufferAllocateInfo alloc = {
++      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
++      .commandPool = ctx->cmd_pool,
++      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
++      .commandBufferCount = 1,
++   };
++   if (pvkAllocateCommandBuffers(ctx->device, &alloc, &cmd) != VK_SUCCESS) {
++      g_failures++;
++      return false;
++   }
++   VkCommandBufferBeginInfo begin = {
++      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
++   };
++   pvkBeginCommandBuffer(cmd, &begin);
++   pvkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fix->pipeline);
++   pvkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
++                            fix->pipe_layout, 0, 1, &fix->desc_set, 0, NULL);
++   pvkCmdDispatch(cmd, groups_x, 1, 1);
++   pvkEndCommandBuffer(cmd);
++
++   VkSubmitInfo submit = {
++      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
++      .commandBufferCount = 1,
++      .pCommandBuffers = &cmd,
++   };
++   VkResult res = pvkQueueSubmit(ctx->queue, 1, &submit, VK_NULL_HANDLE);
++   if (res == VK_SUCCESS)
++      pvkQueueWaitIdle(ctx->queue);
++   else
++      fprintf(stderr, "ERROR: vkQueueSubmit failed: %d\n", res);
++   pvkFreeCommandBuffers(ctx->device, ctx->cmd_pool, 1, &cmd);
++   if (res != VK_SUCCESS)
++      g_failures++;
++   return res == VK_SUCCESS;
++}
++
++#endif /* VK_COMPUTE_H */
+diff --git a/src/kosmickrisp/tools/air/gen_air_decls.py b/src/kosmickrisp/tools/air/gen_air_decls.py
+new file mode 100755
+index 00000000000..48c867bbb11
+--- /dev/null
++++ b/src/kosmickrisp/tools/air/gen_air_decls.py
+@@ -0,0 +1,100 @@
++#!/usr/bin/env python3
++#
++# Copyright 2026 Sercan Firat, Nivogli
++# SPDX-License-Identifier: MIT
++#
++# Generates src/kosmickrisp/compiler/air_decls.h: the AIR intrinsic declares the
++# emitter may call, each with Apple's return type, parameter types, parameter
++# attributes and function attribute group exactly as Apple's Metal front end
++# prints them.
++#
++# Usage: gen_air_decls.py [--seed air_decls.h] <out.h> <probe .ll files...>
++#
++# Probe .ll files come from MSL kernels that call the functions you need,
++# compiled the way the driver compiles at run time, then sroa (mkll.sh does
++# this). --seed keeps every entry of an existing air_decls.h, so the table can
++# grow from new probes without the original probe sources.
++import re, sys
++
++KEEP = re.compile(r"^@(air\.(fast_)?(ceil|cos|exp2|fabs|floor|fmax|fmin|fmod|fract|ldexp|log2|pow|rint|rsqrt|"
++                  r"saturate|sin|sqrt|trunc|fma|mix|sign|dot)\.|air\.convert\.|air\.(min|max)\.[su]\.|"
++                  r"air\.(add_sat|sub_sat|mul_hi|insert_bits|extract_bits)\.[su]\.|air\.reverse_bits\.|"
++                  r"air\.(pack|unpack)\.(s|u)norm(2x16|4x8)\.|"
++                  r"air\.abs\.s\.|air\.clz\.|air\.popcount\.|air\.(load|store)\.device_coherent\.|"
++                  r"air\.atomic\.(global|local)\.|air\.atomic_[a-z_]+_explicit_texture_|air\.atomic\.fence$|air\.simdgroup\.barrier$|air\.simd_is_first$|air\.simd_(any|all)$|"
++                  r"air\.simd_(ballot|broadcast_first|broadcast|shuffle|shuffle_rotate_down|shuffle_up|shuffle_down|shuffle_xor|sum|product|min|max|and|or|xor|active_threads_mask)\.|"
++                  r"air\.quad_(broadcast|shuffle_xor)\.|air\.quad_(any|all)$|"
++                  r"air\.wg\.barrier$|llvm\.fmuladd\.|llvm\.memset\.|"
++                  r"air\.(sample|sample_compare|gather|gather_compare|read|write|fence)_(texture|depth)_|"
++                  r"air\.get_(width|height|depth|array_size|num_mip_levels|num_samples)_(texture|depth)_|air\.get_read_sampler$)")
++DECL = re.compile(r"^declare (.+?) @([\w.]+)\((.*)\)( #(\d+))?\s*$")
++PATTR = ("nocapture", "noundef", "readonly", "writeonly", "noalias", "immarg")
++
++
++def split_params(s):
++    out, depth, cur = [], 0, ""
++    for ch in s:
++        if ch in "(<[{":
++            depth += 1
++        elif ch in ")>]}":
++            depth -= 1
++        if ch == "," and depth == 0:
++            out.append(cur.strip())
++            cur = ""
++        else:
++            cur += ch
++    if cur.strip():
++        out.append(cur.strip())
++    return out
++
++
++SEED = re.compile(r'^   \{"([\w.]+)", "(.*?)", "(.*?)", "(.*?)",\n    "(.*?)"\},$', re.M)
++
++
++def main():
++    args = sys.argv[1:]
++    decls = {}
++    if args[:1] == ["--seed"]:
++        for m in SEED.finditer(open(args[1]).read()):
++            decls[m.group(1)] = m.groups()[1:]
++        args = args[2:]
++    if not args:
++        sys.exit(__doc__ or "usage: gen_air_decls.py [--seed air_decls.h] <out.h> <probe .ll files...>")
++    outp, files = args[0], args[1:]
++    for fn in files:
++        text = open(fn).read()
++        groups = dict(re.findall(r"^attributes #(\d+) = \{ (.*) \}$", text, re.M))
++        for line in text.splitlines():
++            m = DECL.match(line)
++            if not m or not KEEP.match("@" + m.group(2)):
++                continue
++            ret, name, params, grp = m.group(1), m.group(2), m.group(3), m.group(5)
++            ptypes, pattrs = [], []
++            for p in split_params(params):
++                words = p.split()
++                attrs = [w for w in words if w in PATTR]
++                ptypes.append(" ".join(w for w in words if w not in PATTR))
++                pattrs.append(" ".join(attrs))
++            fattrs = groups.get(grp, "") if grp else ""
++            ent = (ret, ",".join(ptypes), ";".join(pattrs) if any(pattrs) else "", fattrs)
++            if name in decls and decls[name] != ent:
++                sys.exit(f"conflicting declare {name}: {decls[name]} vs {ent} ({fn})")
++            decls[name] = ent
++    with open(outp, "w") as f:
++        f.write("/*\n * Copyright 2026 Sercan Firat, Nivogli\n * SPDX-License-Identifier: MIT\n *\n"
++                " * GENERATED by src/kosmickrisp/tools/air/gen_air_decls.py from probe .ll files\n"
++                " * (Apple's Metal front end, -O0 with the driver's runtime flags, then sroa).\n"
++                " * Do not edit by hand. Each entry: name, return type, parameter types\n"
++                " * (comma separated), parameter attributes (';' between parameters, empty\n"
++                " * when none), function attributes. Types and attributes use LLVM's text.\n */\n\n"
++                "#pragma once\n\nstruct air_decl_info {\n   const char *name;\n   const char *ret;\n"
++                "   const char *params;\n   const char *param_attrs;\n   const char *fn_attrs;\n};\n\n"
++                "static const struct air_decl_info air_decl_table[] = {\n")
++        for name in sorted(decls):
++            r, p, pa, fa = decls[name]
++            f.write(f'   {{"{name}", "{r}", "{p}", "{pa}",\n    "{fa}"}},\n')
++        f.write("};\n\n#define AIR_DECL_COUNT (sizeof(air_decl_table) / sizeof(air_decl_table[0]))\n")
++    print(f"{len(decls)} declares -> {outp}")
++
++
++main()
+diff --git a/src/kosmickrisp/tools/air/mkll.sh b/src/kosmickrisp/tools/air/mkll.sh
+new file mode 100755
+index 00000000000..51c0b653d70
+--- /dev/null
++++ b/src/kosmickrisp/tools/air/mkll.sh
+@@ -0,0 +1,25 @@
++#!/bin/zsh
++#
++# Copyright 2026 Sercan Firat, Nivogli
++# SPDX-License-Identifier: MIT
++#
++# Compiles MSL probe kernels to LLVM text the way gen_air_decls.py expects:
++# Apple's Metal front end at -O0 with the math flags KosmicKrisp passes at run
++# time, then sroa so the declares are what a real compile would reference.
++#
++# Usage: mkll.sh <out_dir> <probe.metal ...>   -> <out_dir>/<probe>.ll
++set -u
++O=${1:?out_dir}; shift
++mkdir -p $O
++F=(-mmacosx-version-min=26.0 -std=metal4.0 -fmetal-math-mode=fast -fmetal-math-fp32-functions=fast -O0 -Xclang -disable-O0-optnone)
++rc=0
++for src in "$@"; do
++	b=${src:t:r}
++	if xcrun metal $F -S -emit-llvm $src -o $O/$b.0.ll && xcrun air-opt -S -passes=sroa $O/$b.0.ll -o $O/$b.ll; then
++		echo "$b ok"
++	else
++		echo "$b FAIL"; rc=1
++	fi
++	rm -f $O/$b.0.ll
++done
++exit $rc

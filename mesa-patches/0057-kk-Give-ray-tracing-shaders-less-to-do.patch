@@ -1,0 +1,229 @@
+From 7a553e5baddfc038e3a47ec94f03ea8c1b867530 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 03:29:46 +0300
+Subject: [PATCH 057/108] kk: Give ray tracing shaders less to do
+
+Leave out the ray context members that no shader reads: the Metal compiler
+kept about 300 bytes in memory for every trace. Emit the helpers for
+procedural geometry only for pipelines that have some, and mark only
+functions with more than one call site noinline.
+MESA_KK_DISABLE_WORKAROUNDS now also works for KK_WORKAROUND_24.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/compiler/nir_to_msl_rt.c | 181 ++++++++++++++++++++++-
+ 1 file changed, 176 insertions(+), 5 deletions(-)
+
+diff --git a/src/kosmickrisp/compiler/nir_to_msl_rt.c b/src/kosmickrisp/compiler/nir_to_msl_rt.c
+index fcc8ccaabc7..8eb200b39e6 100644
+--- a/src/kosmickrisp/compiler/nir_to_msl_rt.c
++++ b/src/kosmickrisp/compiler/nir_to_msl_rt.c
+@@ -489,6 +489,12 @@ emit_traversal_params(struct nir_to_msl_ctx *ctx, const char *obj)
+ static void
+ emit_any_hit_dispatch_function(struct nir_to_msl_ctx *ctx)
+ {
++   bool has_any_hit = false;
++   for (uint32_t i = 0; i < ctx->group_count; i++)
++      has_any_hit |= has_group_stage(ctx, i, MESA_SHADER_ANY_HIT);
++   if (!has_any_hit)
++      return;
++
+    /* KK_WORKAROUND_24 */
+    P(ctx, "__attribute__((noinline))\n");
+    P(ctx, "static void run_any_hit(constant Buffer &buf0, constant "
+@@ -1981,6 +1987,162 @@ emit_raygen_shader(struct nir_to_msl_ctx *ctx, nir_shader *shader,
+    P(ctx, "}\n");
+ }
+ 
++/* Members of kk_ray_context that many pipelines never read. Every write to them
++ * is a statement on a line of its own whose right side has no side effects.
++ * Members that an initializer names must not be listed. */
++static const char *const optional_context_fields[] = {
++   "current_tmin",
++   "hit_distance",
++   "barycentrics",
++   "primitive_id",
++   "geometry_id",
++   "instance_id",
++   "instance_custom_index",
++   "world_ray_origin",
++   "world_ray_direction",
++   "object_ray_origin",
++   "object_ray_direction",
++   "world_to_object",
++   "object_to_world",
++   "buf0_addr",
++   "sampler_table_addr",
++   "as_header",
++   "sbt_hit_base_addr",
++   "sbt_record_offset",
++   "sbt_record_stride",
++   "sbt_hit_stride",
++   "hit_kind",
++   "ray_flags",
++   "cull_mask",
++   "aabb_target",
++};
++
++static bool
++is_identifier_char(char c)
++{
++   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
++          (c >= '0' && c <= '9') || c == '_';
++}
++
++/* Whether the line is "rt_ctx.<field> = <value>;" */
++static bool
++is_context_write(const char *line, const char *access, size_t access_len)
++{
++   line += strspn(line, " \t");
++   return !strncmp(line, access, access_len) &&
++          !strncmp(line + access_len, " = ", 3);
++}
++
++/* How often the text names the function, its definition included */
++static unsigned
++count_function_uses(const char *text, const char *name, size_t len)
++{
++   unsigned count = 0;
++   for (const char *c = text; (c = memmem(c, strlen(c), name, len)); c += len) {
++      if ((c == text || !is_identifier_char(c[-1])) && c[len] == '(')
++         count++;
++   }
++   return count;
++}
++
++/* KK_WORKAROUND_24 keeps the Metal compiler from inlining the generated
++ * functions. A function with a single call can't grow the kernel, so leave that
++ * decision to the compiler, which can then keep the ray context in registers
++ * across the call. With the workaround disabled this applies to all of them. */
++static void
++relax_noinline(char *text, bool all)
++{
++   static const char attribute[] = "__attribute__((noinline))\n";
++   const size_t attribute_len = strlen(attribute);
++
++   for (char *c = text; (c = strstr(c, attribute)); c += attribute_len) {
++      /* "[static] <type> <name>(" follows on the next line */
++      const char *name_end = strchr(c + attribute_len, '(');
++      if (!name_end)
++         break;
++      const char *name = name_end;
++      while (is_identifier_char(name[-1]))
++         name--;
++
++      if (all || count_function_uses(text, name, name_end - name) == 2)
++         memset(c, ' ', attribute_len - 1);
++   }
++}
++
++/* Removes the members that no shader of the pipeline reads, and the writes to
++ * them. The context is passed by reference to functions that are not inlined
++ * (KK_WORKAROUND_24), so the Metal compiler has to keep every member in memory
++ * and cannot see that a write is dead. Works on the text because the reads
++ * come from the translated shaders. */
++static void
++remove_unread_context_fields(char *text)
++{
++   bool removed[ARRAY_SIZE(optional_context_fields)] = {false};
++   bool progress;
++
++   do {
++      progress = false;
++      for (unsigned f = 0; f < ARRAY_SIZE(optional_context_fields); f++) {
++         if (removed[f])
++            continue;
++
++         char access[64];
++         const size_t len = snprintf(access, sizeof(access), "rt_ctx.%s",
++                                     optional_context_fields[f]);
++
++         bool read = false;
++         for (char *c = strstr(text, access); c && !read;
++              c = strstr(c + len, access)) {
++            if (is_identifier_char(c[len]))
++               continue; /* a longer name */
++            char *line = c;
++            while (line > text && line[-1] != '\n')
++               line--;
++            read = !is_context_write(line, access, len) ||
++                   line + strspn(line, " \t") != c;
++         }
++         if (read)
++            continue;
++
++         /* Drop the writes. Reads of other members go with them, so look at
++          * those again. */
++         char *dst = text;
++         for (char *line = text; *line;) {
++            char *end = strchr(line, '\n');
++            end = end ? end + 1 : line + strlen(line);
++            if (!is_context_write(line, access, len)) {
++               memmove(dst, line, end - line);
++               dst += end - line;
++            }
++            line = end;
++         }
++         *dst = '\0';
++         removed[f] = true;
++         progress = true;
++      }
++   } while (progress);
++
++   /* Drop the declarations. */
++   char *decl = strstr(text, "struct kk_ray_context {\n");
++   assert(decl);
++   char *line = strchr(decl, '\n') + 1;
++   while (strncmp(line, "};", 2)) {
++      char *end = strchr(line, '\n') + 1;
++      const char *semicolon = memchr(line, ';', end - line);
++      bool drop = false;
++      for (unsigned f = 0; semicolon && f < ARRAY_SIZE(removed); f++) {
++         const size_t len = strlen(optional_context_fields[f]);
++         drop |= removed[f] && (size_t)(semicolon - line) > len &&
++                 !strncmp(semicolon - len, optional_context_fields[f], len) &&
++                 semicolon[-(ptrdiff_t)len - 1] == ' ';
++      }
++      if (drop)
++         memmove(line, end, strlen(end) + 1);
++      else
++         line = end;
++   }
++}
++
+ char *
+ rt_nir_to_msl(nir_shader **shaders, uint32_t shader_count,
+               struct kk_rt_scratch_layout *scratch_layout,
+@@ -2146,11 +2308,18 @@ rt_nir_to_msl(nir_shader **shaders, uint32_t shader_count,
+ 
+    emit_any_hit_dispatch_function(&ctx);
+ 
+-   emit_msl_aabb_intersection_handler(&ctx, shaders, shader_count);
+-
+-   emit_msl_triangle_intersection_handler(&ctx, shaders, shader_count);
+-
+-   emit_report_ray_intersection_function(&ctx);
++   /* Only emit_procedural_traversal() and intersection shaders call these, and
++    * they read most of the context. */
++   bool has_procedural_group = false;
++   for (uint32_t i = 0; i < group_count; i++)
++      has_procedural_group |=
++         groups[i].type ==
++         VK_RAY_TRACING_SHADER_GROUP_TYPE_PROCEDURAL_HIT_GROUP_KHR;
++   if (has_procedural_group) {
++      emit_msl_aabb_intersection_handler(&ctx, shaders, shader_count);
++      emit_msl_triangle_intersection_handler(&ctx, shaders, shader_count);
++      emit_report_ray_intersection_function(&ctx);
++   }
+ 
+    emit_intersection_shaders(&ctx, shaders, shader_count);
+ 
+@@ -2166,6 +2335,8 @@ rt_nir_to_msl(nir_shader **shaders, uint32_t shader_count,
+ 
+    char *ret = ctx.text->buf;
+    ralloc_steal(mem_ctx, ctx.text->buf);
++   remove_unread_context_fields(ret);
++   relax_noinline(ret, disabled_workarounds & BITFIELD64_BIT(24));
+    ralloc_free(ctx.text);
+    _mesa_hash_table_destroy(ctx.types, NULL);
+    _mesa_hash_table_destroy(ctx.ray_query_vars, NULL);

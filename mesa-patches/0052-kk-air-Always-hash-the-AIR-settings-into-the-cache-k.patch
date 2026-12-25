@@ -1,0 +1,67 @@
+From 9cd21f724af63dbc2afe21f9dc45239e014655ad Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 03:29:45 +0300
+Subject: [PATCH 052/108] kk/air: Always hash the AIR settings into the cache
+ key
+
+The merge request only hashes them when the emitter is on. Ours always
+does, so turning the emitter on or off changes the key as well.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/vulkan/kk_physical_device.c | 41 +++++++++------------
+ 1 file changed, 18 insertions(+), 23 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index 965632b260a..cea71a9a629 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -1040,30 +1040,25 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
+                        &instance->drirc.misc.position_always_invariant,
+                        sizeof(instance->drirc.misc.position_always_invariant));
+ 
+-   /* With MESA_KK_AIR, cached shaders hold emitter metallibs. The emitter
+-    * version, the AIR switches, the workaround mask and the macOS build
+-    * (Metal's AIR reader) are then part of the cache key. */
+-   if (pdev->settings.air) {
+-      const struct {
+-         uint32_t version;
+-         uint32_t stages;
+-         uint32_t keep_msl;
+-         uint32_t pad;
+-         uint64_t disabled_workarounds;
+-      } air_key = {
+-         .version = KK_AIR_EMITTER_VERSION,
+-         .stages = pdev->settings.air_stages,
+-         .keep_msl = pdev->settings.air_keep_msl,
+-         .disabled_workarounds = pdev->settings.disabled_workarounds,
+-      };
+-      _mesa_blake3_update(&blake3_ctx, &air_key, sizeof(air_key));
++   /* Cached shaders hold emitter metallibs when MESA_KK_AIR is on, so the
++    * emitter version, AIR switches, effective workaround mask and macOS build
++    * (Metal's AIR reader) are all part of the cache key. */
++   const uint32_t air_version = KK_AIR_EMITTER_VERSION;
++   const uint8_t air_on = pdev->settings.air;
++   const uint8_t air_keep_msl = pdev->settings.air_keep_msl;
++   const uint32_t air_stages = pdev->settings.air_stages;
++   const uint64_t dwa = pdev->settings.disabled_workarounds;
++   _mesa_blake3_update(&blake3_ctx, &air_version, sizeof(air_version));
++   _mesa_blake3_update(&blake3_ctx, &air_on, sizeof(air_on));
++   _mesa_blake3_update(&blake3_ctx, &air_keep_msl, sizeof(air_keep_msl));
++   _mesa_blake3_update(&blake3_ctx, &air_stages, sizeof(air_stages));
++   _mesa_blake3_update(&blake3_ctx, &dwa, sizeof(dwa));
++   char os_build[64] = "";
++   size_t os_build_len = sizeof(os_build) - 1;
++   if (sysctlbyname("kern.osversion", os_build, &os_build_len, NULL, 0) != 0)
++      os_build[0] = '\0';
++   _mesa_blake3_update(&blake3_ctx, os_build, strlen(os_build));
+ 
+-      char os_build[64] = "";
+-      size_t os_build_len = sizeof(os_build) - 1;
+-      if (sysctlbyname("kern.osversion", os_build, &os_build_len, NULL, 0) != 0)
+-         os_build[0] = '\0';
+-      _mesa_blake3_update(&blake3_ctx, os_build, strlen(os_build));
+-   }
+ 
+    unsigned char blake3[BLAKE3_KEY_LEN];
+    _mesa_blake3_final(&blake3_ctx, blake3);

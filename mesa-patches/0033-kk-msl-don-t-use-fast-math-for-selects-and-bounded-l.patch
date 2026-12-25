@@ -1,0 +1,65 @@
+From 3fa76ddd56492368ec6d8e034d6b0458cfdd3397 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 09:57:11 +0300
+Subject: [PATCH 033/108] kk/msl: don't use fast math for selects and bounded
+ loads
+
+With fast math, Metal's front end puts nnan and ninf on "c ? a : b". The
+compiler then assumes that the result is never NAN and folds later
+compares: for a NAN coming out of a bcsel, "x < 1.0 || x >= 1.0" was
+true, also in shaders with SignedZeroInfNanPreserve. The NIR instruction
+only moves bits, so use the safe math mode for it. The same goes for
+bounded constant loads, which are printed as a select.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/compiler/nir_to_msl.c | 28 +++++++++++++++------------
+ 1 file changed, 16 insertions(+), 12 deletions(-)
+
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.c b/src/kosmickrisp/compiler/nir_to_msl.c
+index 1e0fe29a04a..1345d52316c 100644
+--- a/src/kosmickrisp/compiler/nir_to_msl.c
++++ b/src/kosmickrisp/compiler/nir_to_msl.c
+@@ -3151,16 +3151,10 @@ alu_fp_math_mode_pragma(struct nir_to_msl_ctx *ctx, const nir_alu_instr *alu)
+ {
+    unsigned fp_math_ctrl = alu->fp_math_ctrl;
+ 
+-   /* TODO_KOSMICKRISP Investigate why bcsel do not have inf nan preserve */
+-   if (alu->op == nir_op_bcsel) {
+-      for (unsigned i = 0; i < 3; i++) {
+-         const nir_instr *parent = nir_def_instr(alu->src[i].src.ssa);
+-         if (parent->type == nir_instr_type_alu) {
+-            const nir_alu_instr *src_alu = nir_instr_as_alu(parent);
+-            fp_math_ctrl |= src_alu->fp_math_ctrl;
+-         }
+-      }
+-   }
++   /* A select only moves bits, but Metal puts the fast math flags on it and
++    * then assumes that the result is never NAN. */
++   if (alu->op == nir_op_bcsel)
++      return "safe";
+ 
+    /* KK_WORKAROUND_14 Since comparison operations must always preserve NANs,
+     * this is always applied */
+@@ -3247,9 +3241,19 @@ instr_to_msl(struct nir_to_msl_ctx *ctx, nir_instr *instr)
+    case nir_instr_type_tex:
+       tex_to_msl(ctx, nir_instr_as_tex(instr));
+       break;
+-   case nir_instr_type_intrinsic:
+-      intrinsic_to_msl(ctx, nir_instr_as_intrinsic(instr));
++   case nir_instr_type_intrinsic: {
++      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++      /* Printed as "bound check ? load : 0". Under fast math Metal would
++       * assume that the result is never NAN. */
++      const bool select =
++         intr->intrinsic == nir_intrinsic_load_global_constant_bounded;
++      if (select)
++         P_IND(ctx, "{\n#pragma METAL fp math_mode(safe)\n");
++      intrinsic_to_msl(ctx, intr);
++      if (select)
++         P_IND(ctx, "}\n");
+       break;
++   }
+    case nir_instr_type_load_const:
+       // consts get inlined into their uses
+       break;

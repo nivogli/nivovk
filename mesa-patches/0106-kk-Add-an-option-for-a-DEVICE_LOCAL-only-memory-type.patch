@@ -1,0 +1,87 @@
+From 0e53123fce42e0d6c8abee98eee1b8355c80d75a Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 03:29:52 +0300
+Subject: [PATCH 106/108] kk: Add an option for a DEVICE_LOCAL-only memory type
+ and use it for idTech
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+With only one memory type, which is host visible, DOOM: The Dark Ages
+allocates 12.0 GB instead of 5.3 GB in the same place. That is more than
+Metal recommends on a Mac with 24 GB, and the game drops from about 65 to
+25 FPS. The option works like tu_expose_device_local_only_memory_type.
+
+Alexander Theißen found that idTech games need this type and wrote a
+similar change.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/vulkan/00-kk-defaults.conf  |  4 ++++
+ src/kosmickrisp/vulkan/kk_drirc_gen.py      |  3 +++
+ src/kosmickrisp/vulkan/kk_physical_device.c | 16 ++++++++++++++--
+ 3 files changed, 21 insertions(+), 2 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/00-kk-defaults.conf b/src/kosmickrisp/vulkan/00-kk-defaults.conf
+index 695e4528eed..0dbe11d731d 100644
+--- a/src/kosmickrisp/vulkan/00-kk-defaults.conf
++++ b/src/kosmickrisp/vulkan/00-kk-defaults.conf
+@@ -10,6 +10,10 @@
+               It only uses it as an optimization and renders correctly without it.
+            -->
+            <option name="kk_fake_depth_bounds" value="true" />
++           <!--
++              DOOM: The Dark Ages allocates several GB more when all memory is host visible.
++           -->
++           <option name="kk_expose_device_local_only_memory_type" value="true" />
+        </engine>
+ 
+         <application name="DOOM (2016)" application_name_match="DOOM$">
+diff --git a/src/kosmickrisp/vulkan/kk_drirc_gen.py b/src/kosmickrisp/vulkan/kk_drirc_gen.py
+index eabe95df024..a5907c4cdd7 100644
+--- a/src/kosmickrisp/vulkan/kk_drirc_gen.py
++++ b/src/kosmickrisp/vulkan/kk_drirc_gen.py
+@@ -28,6 +28,9 @@ def declare_options():
+         B("kk_force_nan_preserve_min_max", False,
+           "Treat FMax/FMin/FClamp like NMax/NMin/NClamp",
+           c_name="force_nan_preserve_min_max"),
++        B("kk_expose_device_local_only_memory_type", False,
++          "Expose an extra DEVICE_LOCAL-only memory type. Its presence makes vkd3d-proton treat the device as non-UMA",
++          c_name="expose_device_local_only_memory_type"),
+     ]
+     debug_options = []
+     features_options = []
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index 59e8e637b9f..dbfd37a36f1 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -1048,8 +1048,10 @@ kk_get_device_properties(
+    memcpy(properties->optimalTilingLayoutUUID, instance->driver_build_sha,
+           VK_UUID_SIZE);
+ 
+-   /* We're a UMR so we can always map every kind of memory */
+-   properties->identicalMemoryTypeRequirements = true;
++   /* We're a UMR so we can always map every kind of memory. Images with host
++    * transfer usage do not support the DEVICE_LOCAL-only type though. */
++   properties->identicalMemoryTypeRequirements =
++      !instance->drirc.misc.expose_device_local_only_memory_type;
+ 
+    /* VK_EXT_shader_module_identifier */
+    STATIC_ASSERT(sizeof(vk_shaderModuleIdentifierAlgorithmUUID) ==
+@@ -1428,6 +1430,16 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
+       .used = kk_get_sysmem_heap_used,
+    };
+ 
++   /* Off by default, since vkd3d-proton only considers a device UMA when all
++    * its memory types are HOST_VISIBLE. The memory itself is the same. A type
++    * has to come before the ones that have all its flags and more. */
++   if (instance->drirc.misc.expose_device_local_only_memory_type) {
++      pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
++         .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
++         .heapIndex = sysmem_heap_idx,
++      };
++   }
++
+    pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
+       .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |

@@ -1,0 +1,183 @@
+From 010c67b449c6a1b48d0a93aee0c9b8c48b7d2ebf Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 15:43:05 +0300
+Subject: [PATCH 043/108] kk: fix the size of indirect tessellation dispatches
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+libkk_tess_setup_indirect writes the VS and TCS grids in threads, but
+kk_launch_tess uses them with
+dispatchThreadgroupsWithIndirectBuffer, which takes threadgroups. An
+indirect draw with tessellation therefore runs the VS 64 times and the
+TCS tcs_vertices_out times too often. The extra invocations write past
+the end of the buffers allocated for the draw, which can hang the GPU.
+
+Dispatch the VS with its exact thread count, like the geometry shader
+path does, and the TCS with one threadgroup per patch. The VS can now hit
+the bug behind KK_WORKAROUND_19, so apply the workaround to it.
+
+Based on a patch by Alexander Theißen, which is based on patches from the
+Hadron project (https://github.com/Broyojo/hadron).
+
+Fixes: 68048759f0a ("kk: Implement tessellation")
+Assisted-by: LLM
+---
+ src/kosmickrisp/libkk/kk_tessellation.cl | 25 ++++++++++++++----------
+ src/kosmickrisp/vulkan/kk_cmd_draw.c     | 23 +++++++++++++---------
+ src/kosmickrisp/vulkan/kk_shader.c       | 14 +++++++------
+ 3 files changed, 37 insertions(+), 25 deletions(-)
+
+diff --git a/src/kosmickrisp/libkk/kk_tessellation.cl b/src/kosmickrisp/libkk/kk_tessellation.cl
+index c4a9cae2cd0..7d1ac4dea48 100644
+--- a/src/kosmickrisp/libkk/kk_tessellation.cl
++++ b/src/kosmickrisp/libkk/kk_tessellation.cl
+@@ -11,13 +11,14 @@
+ KERNEL(1)
+ libkk_tess_setup_indirect(
+    global struct poly_tess_params *p,
+-   global uint32_t *grids /* output: VS then TCS then tess */,
++   global uint32_t *grids /* output: VS threads, VS threadgroup size, TCS
++                             threadgroups, tess threadgroups */,
+    global struct poly_vertex_params *vp /* output */, global uint32_t *indirect,
+    uint64_t in_index_buffer, uint32_t in_index_buffer_range_el,
+    uint32_t in_index_size_B, uint64_t vertex_outputs /* bitfield */,
+ 
+    /* Tess control invocation counter if active, else zero */
+-   global uint32_t *tcs_statistic)
++   global uint32_t *tcs_statistic, uint32_t vs_wg_size)
+ {
+    uint count = indirect[0], instance_count = indirect[1];
+    unsigned in_patches = count / p->input_patch_size;
+@@ -76,18 +77,22 @@ libkk_tess_setup_indirect(
+          poly_index_buffer_range_el(in_index_buffer_range_el, indirect[2]);
+    }
+ 
+-   /* VS grid size */
++   /* VS grid, in threads since the vertex count may not be a multiple of the
++    * threadgroup size, followed by the threadgroup size */
+    grids[0] = count;
+    grids[1] = instance_count;
+    grids[2] = 1;
+-
+-   /* TCS grid size */
+-   grids[3] = in_patches * p->output_patch_size;
+-   grids[4] = instance_count;
++   grids[3] = vs_wg_size;
++   grids[4] = 1;
+    grids[5] = 1;
+ 
+-   /* Tess grid size */
+-   grids[6] = unrolled_patches;
+-   grids[7] = 1;
++   /* TCS grid, one threadgroup per patch */
++   grids[6] = in_patches;
++   grids[7] = instance_count;
+    grids[8] = 1;
++
++   /* Tess grid, the threadgroup size is 1 */
++   grids[9] = unrolled_patches;
++   grids[10] = 1;
++   grids[11] = 1;
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index d2f57077442..ef13ce07e68 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -1320,9 +1320,9 @@ kk_upload_tess_params(struct kk_cmd_buffer *cmd, struct poly_tess_params *out,
+       args.out_draws = addr + draw_offs;
+       args.counts = addr + count_offs;
+    } else {
+-      /* Allocate 3x indirect global+local grids for VS/TCS/tess */
+-      uint32_t grid_stride = sizeof(uint32_t) * 3;
+-      gfx->tess.indirect_ptr = kk_pool_alloc(cmd, grid_stride * 3, 4);
++      /* Allocate the indirect grids: threads and threadgroup size for the VS,
++       * threadgroups for TCS and tess */
++      gfx->tess.indirect_ptr = kk_pool_alloc(cmd, sizeof(uint32_t) * 12, 4);
+ 
+       struct kk_ptr ptr = kk_pool_alloc(cmd, draw_stride_B, 4);
+       gfx->tess.out_draws_addr = ptr.gpu;
+@@ -2173,6 +2173,8 @@ kk_dispatch_compute(mtl_compute_encoder *enc, struct kk_grid grid,
+ static struct kk_draw_data
+ kk_launch_tess(struct kk_cmd_buffer *cmd, struct kk_draw_data draw)
+ {
++   struct kk_physical_device *pdev =
++      kk_device_physical(kk_cmd_buffer_device(cmd));
+    struct kk_graphics_state *gfx = &cmd->state.gfx;
+    struct kk_grid grid_vs, grid_tcs, grid_tess;
+ 
+@@ -2195,6 +2197,7 @@ kk_launch_tess(struct kk_cmd_buffer *cmd, struct kk_draw_data draw)
+          .vp = gfx->per_draw_data.vertex_params,
+          .vertex_outputs = vs->info.outputs_written,
+          .tcs_statistic = 0,
++         .vs_wg_size = KK_POLY_WG_SIZE,
+       };
+ 
+       if (draw.index.el_size_B) {
+@@ -2209,12 +2212,10 @@ kk_launch_tess(struct kk_cmd_buffer *cmd, struct kk_draw_data draw)
+                                        MTL_STAGE_DISPATCH,
+                                        MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+ 
+-      uint32_t grid_stride = sizeof(uint32_t) * 3;
+-      grid_vs = kk_grid_indirect(gfx->tess.indirect_ptr.gpu + 0u * grid_stride);
+-      grid_tcs =
+-         kk_grid_indirect(gfx->tess.indirect_ptr.gpu + 1u * grid_stride);
+-      grid_tess =
+-         kk_grid_indirect(gfx->tess.indirect_ptr.gpu + 2u * grid_stride);
++      uint64_t grids = gfx->tess.indirect_ptr.gpu;
++      grid_vs = kk_grid_indirect_local(grids);
++      grid_tcs = kk_grid_indirect(grids + 6u * sizeof(uint32_t));
++      grid_tess = kk_grid_indirect(grids + 9u * sizeof(uint32_t));
+    } else {
+       uint32_t patches = draw.grid.size.x / input_patch_size;
+       grid_vs = grid_tcs = kk_grid_2d(draw.grid.size.x, draw.grid.size.y);
+@@ -2223,6 +2224,10 @@ kk_launch_tess(struct kk_cmd_buffer *cmd, struct kk_draw_data draw)
+       grid_tess = kk_grid_1d(patches * draw.grid.size.y);
+    }
+ 
++   /* KK_WORKAROUND_19 */
++   if (!(pdev->settings.disabled_workarounds & BITFIELD64_BIT(19)))
++      mtl_set_threadgroup_memory_length(enc, 16u, 0u);
++
+    /* First launch the VS and TCS */
+    {
+       mtl_compute_pipeline_state *pipeline = vs->pipeline.gfx.pre_render[0];
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index c38cb0045ed..b69a6721360 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -1819,9 +1819,10 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
+       NIR_PASS(_, nir, kk_nir_lower_descriptors, robustness, 0, NULL);
+    }
+ 
+-   /* KK_WORKAROUND_19 Only the stage that feeds geometry will be dispatched
+-    * through the buggy Metal entry point. */
+-   apply_wa19 &= next_stage == MESA_SHADER_GEOMETRY;
++   /* KK_WORKAROUND_19 Only the stages that feed tessellation control or
++    * geometry will be dispatched through the buggy Metal entry point. */
++   apply_wa19 &= next_stage == MESA_SHADER_TESS_CTRL ||
++                 next_stage == MESA_SHADER_GEOMETRY;
+    kk_compile_msl(pdev, nir, state, &shader->msl_data[stage], apply_wa19,
+                   stage == MESA_SHADER_FRAGMENT ? &shader->info.fs.icb_support
+                                                 : NULL);
+@@ -2726,8 +2727,10 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+       total_shaders += 1u;
+    }
+ 
+-   /* KK_WORKAROUND_19 */
+-   bool apply_wa19 = false;
++   /* KK_WORKAROUND_19 kk_compile_shader narrows this down to the stages that
++    * need it */
++   const bool apply_wa19 =
++      !(pdev->settings.disabled_workarounds & BITFIELD64_BIT(19));
+ 
+    /* nir_opt_varyings_bulk removes a GS primitive ID output that the FS does
+     * not read as an input. The FS is last and a GS right before it. */
+@@ -2735,7 +2738,6 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+        nir_shaders[total_shaders - 2u]->info.stage == MESA_SHADER_GEOMETRY) {
+       kk_forward_gs_primitive_id(nir_shaders[total_shaders - 2u],
+                                  nir_shaders[total_shaders - 1u]);
+-      apply_wa19 = !(pdev->settings.disabled_workarounds & BITFIELD64_BIT(19));
+    }
+ 
+    /* Inter-shader varying optimization - only for graphics pipelines.

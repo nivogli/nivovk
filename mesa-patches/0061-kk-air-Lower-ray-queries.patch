@@ -1,0 +1,764 @@
+From 3176ee9ab2515e2986169b2a45050f45c0b6aea6 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 03:29:46 +0300
+Subject: [PATCH 061/108] kk/air: Lower ray queries
+
+Shaders with ray queries had to use the MSL backend. Emit Metal's
+intersection query functions for them, with the operands that Metal has no
+accessor for kept in variables. Arrays of ray queries still fall back to
+MSL.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/compiler/air_builder.c |  13 +-
+ src/kosmickrisp/compiler/air_decls.h   |  64 ++++
+ src/kosmickrisp/compiler/air_emit.c    | 466 +++++++++++++++++++++++++
+ src/kosmickrisp/compiler/nir_to_air.h  |   2 +-
+ 4 files changed, 539 insertions(+), 6 deletions(-)
+
+diff --git a/src/kosmickrisp/compiler/air_builder.c b/src/kosmickrisp/compiler/air_builder.c
+index cf6f825118e..5d3961ad7a1 100644
+--- a/src/kosmickrisp/compiler/air_builder.c
++++ b/src/kosmickrisp/compiler/air_builder.c
+@@ -1442,6 +1442,9 @@ decl_info_cmp(const void *key, const void *ent)
+    return strcmp((const char *)key, ((const struct air_decl_info *)ent)->name);
+ }
+ 
++/* Most parameters a declare can have (reset_intersection_query has 18). */
++#define AIR_MAX_PARAMS 20
++
+ air_value
+ air_declare(struct air_module *m, const char *name)
+ {
+@@ -1459,8 +1462,8 @@ air_declare(struct air_module *m, const char *name)
+       return 0; /* caller falls back */
+ 
+    unsigned np = count_fields(d->params, ',');
+-   air_type ptypes[16];
+-   if (np > 16) {
++   air_type ptypes[AIR_MAX_PARAMS];
++   if (np > AIR_MAX_PARAMS) {
+       air_fail(m, "declare %s: too many parameters", name);
+       return 0;
+    }
+@@ -2068,7 +2071,7 @@ air_call(struct air_module *m, air_value fn, unsigned nargs,
+    }
+    const struct air_func *f = &m->funcs.data[AIR_VALUE_INDEX(fn)];
+    const struct air_type_info *ft = tinfo(m, f->fntype);
+-   if (nargs != ft->nops || nargs > 16) {
++   if (nargs != ft->nops || nargs > AIR_MAX_PARAMS) {
+       air_fail(m, "call to %s: %u arguments, %u expected", f->name, nargs,
+                ft->nops);
+       return 0;
+@@ -2089,7 +2092,7 @@ air_call(struct air_module *m, air_value fn, unsigned nargs,
+    if (ptr_deref && f->deref_bytes == ptr_deref) {
+       list = f->deref_list; /* cached: depends only on (declare, N) */
+    } else if (ptr_deref) {
+-      char *params[16] = { 0 };
++      char *params[AIR_MAX_PARAMS] = { 0 };
+       char extra[64];
+       snprintf(extra, sizeof(extra), "nonnull align %u dereferenceable(%u)",
+                ptr_deref, ptr_deref);
+@@ -2109,7 +2112,7 @@ air_call(struct air_module *m, air_value fn, unsigned nargs,
+       fw->deref_list = list;
+    }
+ 
+-   air_value ops[17];
++   air_value ops[AIR_MAX_PARAMS + 1];
+    ops[0] = fn;
+    for (unsigned i = 0; i < nargs; i++)
+       ops[i + 1] = args[i];
+diff --git a/src/kosmickrisp/compiler/air_decls.h b/src/kosmickrisp/compiler/air_decls.h
+index 3b7df2d6970..fe823da7f8a 100644
+--- a/src/kosmickrisp/compiler/air_decls.h
++++ b/src/kosmickrisp/compiler/air_decls.h
+@@ -20,6 +20,8 @@ struct air_decl_info {
+ };
+ 
+ static const struct air_decl_info air_decl_table[] = {
++   {"air.abort_intersection_query.instancing.triangle_data", "void", "%struct._intersection_query_t*", "",
++    "nounwind willreturn"},
+    {"air.abs.s.i16", "i16", "i16", "",
+     "nounwind readnone willreturn"},
+    {"air.abs.s.i32", "i32", "i32", "",
+@@ -44,6 +46,8 @@ static const struct air_decl_info air_decl_table[] = {
+     "nounwind readnone willreturn"},
+    {"air.add_sat.u.i8", "i8", "i8,i8", "",
+     "nounwind readnone willreturn"},
++   {"air.allocate_intersection_query.instancing.triangle_data", "%struct._intersection_query_t*", "", "",
++    "nounwind willreturn"},
+    {"air.atomic.fence", "void", "i32,i32,i32", "",
+     "nounwind willreturn"},
+    {"air.atomic.global.add.f32", "float", "float addrspace(1)*,float,i32,i32,i1", "nocapture;;;;",
+@@ -306,6 +310,10 @@ static const struct air_decl_info air_decl_table[] = {
+     "nounwind readnone willreturn"},
+    {"air.clz.i8", "i8", "i8,i1", "",
+     "nounwind readnone willreturn"},
++   {"air.commit_bounding_box_intersection_intersection_query.instancing.triangle_data", "void", "%struct._intersection_query_t*,float", "",
++    "nounwind willreturn"},
++   {"air.commit_triangle_intersection_intersection_query.instancing.triangle_data", "void", "%struct._intersection_query_t*", "",
++    "nounwind willreturn"},
+    {"air.convert.f.f16.s.i16", "half", "i16", "",
+     "nounwind readnone willreturn"},
+    {"air.convert.f.f16.s.i32", "half", "i32", "",
+@@ -386,6 +394,8 @@ static const struct air_decl_info air_decl_table[] = {
+     "nounwind readnone willreturn"},
+    {"air.cos.f32", "float", "float", "",
+     "nounwind readnone willreturn"},
++   {"air.deallocate_intersection_query.instancing.triangle_data", "void", "%struct._intersection_query_t*", "",
++    "nounwind willreturn"},
+    {"air.dfdx.f16", "half", "half", "",
+     "convergent nounwind willreturn"},
+    {"air.dfdx.f32", "float", "float", "",
+@@ -548,6 +558,50 @@ static const struct air_decl_info air_decl_table[] = {
+     "argmemonly nounwind readonly willreturn"},
+    {"air.get_array_size_texture_cube_array", "i32", "%struct._texture_cube_array_t addrspace(1)*", "nocapture readonly",
+     "argmemonly nounwind readonly willreturn"},
++   {"air.get_candidate_geometry_id_intersection_query.instancing.triangle_data", "i32", "%struct._intersection_query_t*", "nocapture readonly",
++    "argmemonly nounwind readonly willreturn"},
++   {"air.get_candidate_instance_id_intersection_query.instancing.triangle_data", "i32", "%struct._intersection_query_t*", "nocapture readonly",
++    "argmemonly nounwind readonly willreturn"},
++   {"air.get_candidate_intersection_type_intersection_query.instancing.triangle_data", "i32", "%struct._intersection_query_t*", "nocapture readonly",
++    "argmemonly nounwind readonly willreturn"},
++   {"air.get_candidate_object_to_world_transform_intersection_query.instancing.triangle_data", "{ <3 x float>, <3 x float>, <3 x float>, <3 x float> }", "%struct._intersection_query_t*", "nocapture readonly",
++    "argmemonly nounwind readonly willreturn"},
++   {"air.get_candidate_primitive_id_intersection_query.instancing.triangle_data", "i32", "%struct._intersection_query_t*", "nocapture readonly",
++    "argmemonly nounwind readonly willreturn"},
++   {"air.get_candidate_ray_direction_intersection_query.instancing.triangle_data", "<3 x float>", "%struct._intersection_query_t*", "nocapture readonly",
++    "argmemonly nounwind readonly willreturn"},
++   {"air.get_candidate_ray_origin_intersection_query.instancing.triangle_data", "<3 x float>", "%struct._intersection_query_t*", "nocapture readonly",
++    "argmemonly nounwind readonly willreturn"},
++   {"air.get_candidate_triangle_barycentric_coord_intersection_query.instancing.triangle_data", "<2 x float>", "%struct._intersection_query_t*", "nocapture readonly",
++    "argmemonly nounwind readonly willreturn"},
++   {"air.get_candidate_triangle_distance_intersection_query.instancing.triangle_data", "float", "%struct._intersection_query_t*", "nocapture readonly",
++    "argmemonly nounwind readonly willreturn"},
++   {"air.get_candidate_user_instance_id_intersection_query.instancing.triangle_data", "i32", "%struct._intersection_query_t*", "nocapture readonly",
++    "argmemonly nounwind readonly willreturn"},
++   {"air.get_candidate_world_to_object_transform_intersection_query.instancing.triangle_data", "{ <3 x float>, <3 x float>, <3 x float>, <3 x float> }", "%struct._intersection_query_t*", "nocapture readonly",
++    "argmemonly nounwind readonly willreturn"},
++   {"air.get_committed_distance_intersection_query.instancing.triangle_data", "float", "%struct._intersection_query_t*", "nocapture readonly",
++    "argmemonly nounwind readonly willreturn"},
++   {"air.get_committed_geometry_id_intersection_query.instancing.triangle_data", "i32", "%struct._intersection_query_t*", "nocapture readonly",
++    "argmemonly nounwind readonly willreturn"},
++   {"air.get_committed_instance_id_intersection_query.instancing.triangle_data", "i32", "%struct._intersection_query_t*", "nocapture readonly",
++    "argmemonly nounwind readonly willreturn"},
++   {"air.get_committed_intersection_type_intersection_query.instancing.triangle_data", "i32", "%struct._intersection_query_t*", "nocapture readonly",
++    "argmemonly nounwind readonly willreturn"},
++   {"air.get_committed_object_to_world_transform_intersection_query.instancing.triangle_data", "{ <3 x float>, <3 x float>, <3 x float>, <3 x float> }", "%struct._intersection_query_t*", "nocapture readonly",
++    "argmemonly nounwind readonly willreturn"},
++   {"air.get_committed_primitive_id_intersection_query.instancing.triangle_data", "i32", "%struct._intersection_query_t*", "nocapture readonly",
++    "argmemonly nounwind readonly willreturn"},
++   {"air.get_committed_ray_direction_intersection_query.instancing.triangle_data", "<3 x float>", "%struct._intersection_query_t*", "nocapture readonly",
++    "argmemonly nounwind readonly willreturn"},
++   {"air.get_committed_ray_origin_intersection_query.instancing.triangle_data", "<3 x float>", "%struct._intersection_query_t*", "nocapture readonly",
++    "argmemonly nounwind readonly willreturn"},
++   {"air.get_committed_triangle_barycentric_coord_intersection_query.instancing.triangle_data", "<2 x float>", "%struct._intersection_query_t*", "nocapture readonly",
++    "argmemonly nounwind readonly willreturn"},
++   {"air.get_committed_user_instance_id_intersection_query.instancing.triangle_data", "i32", "%struct._intersection_query_t*", "nocapture readonly",
++    "argmemonly nounwind readonly willreturn"},
++   {"air.get_committed_world_to_object_transform_intersection_query.instancing.triangle_data", "{ <3 x float>, <3 x float>, <3 x float>, <3 x float> }", "%struct._intersection_query_t*", "nocapture readonly",
++    "argmemonly nounwind readonly willreturn"},
+    {"air.get_depth_texture_3d", "i32", "%struct._texture_3d_t addrspace(1)*,i32", "nocapture readonly;",
+     "argmemonly nounwind readonly willreturn"},
+    {"air.get_height_depth_2d", "i32", "%struct._depth_2d_t addrspace(1)*,i32", "nocapture readonly;",
+@@ -750,6 +804,12 @@ static const struct air_decl_info air_decl_table[] = {
+     "argmemonly nounwind readonly willreturn"},
+    {"air.interpolate_sample_perspective.v4f32", "<4 x float>", "%struct._interpolant_t addrspace(1)*,i32", "nocapture readonly;",
+     "argmemonly nounwind readonly willreturn"},
++   {"air.is_candidate_non_opaque_bounding_box_intersection_query.instancing.triangle_data", "i1", "%struct._intersection_query_t*", "nocapture readonly",
++    "argmemonly nounwind readonly willreturn"},
++   {"air.is_candidate_triangle_front_facing_intersection_query.instancing.triangle_data", "i1", "%struct._intersection_query_t*", "nocapture readonly",
++    "argmemonly nounwind readonly willreturn"},
++   {"air.is_committed_triangle_front_facing_intersection_query.instancing.triangle_data", "i1", "%struct._intersection_query_t*", "nocapture readonly",
++    "argmemonly nounwind readonly willreturn"},
+    {"air.ldexp.f16", "half", "half,i32", "",
+     "nounwind readnone willreturn"},
+    {"air.ldexp.f32", "float", "float,i32", "",
+@@ -820,6 +880,8 @@ static const struct air_decl_info air_decl_table[] = {
+     "nounwind readnone willreturn"},
+    {"air.mul_hi.u.i8", "i8", "i8,i8", "",
+     "nounwind readnone willreturn"},
++   {"air.next_intersection_query.instancing.triangle_data", "i1", "%struct._intersection_query_t*", "",
++    "nounwind willreturn"},
+    {"air.pack.snorm2x16.v2f32", "i32", "<2 x float>", "",
+     "nounwind readnone willreturn"},
+    {"air.pack.snorm4x8.v4f32", "i32", "<4 x float>", "",
+@@ -1064,6 +1126,8 @@ static const struct air_decl_info air_decl_table[] = {
+     "argmemonly nounwind readonly willreturn"},
+    {"air.read_texture_buffer_1d.v4f32", "{ <4 x float>, i8 }", "%struct._texture_buffer_1d_t addrspace(1)*,%struct._sampler_t addrspace(2)*,i32,i32", "nocapture readonly;;;",
+     "argmemonly nounwind readonly willreturn"},
++   {"air.reset_intersection_query.instancing.triangle_data", "void", "%struct._intersection_query_t*,<3 x float>,<3 x float>,float,float,%struct._instance_acceleration_structure_t addrspace(1)*,i32,i32,i32,i32,i32,i32,i32,i32,i32,i32,i1,i1", ";;;;;readonly;;;;;;;;;;;;",
++    "nounwind willreturn"},
+    {"air.reverse_bits.i16", "i16", "i16", "",
+     "nounwind readnone willreturn"},
+    {"air.reverse_bits.i32", "i32", "i32", "",
+diff --git a/src/kosmickrisp/compiler/air_emit.c b/src/kosmickrisp/compiler/air_emit.c
+index 85127009bb2..43a103145b4 100644
+--- a/src/kosmickrisp/compiler/air_emit.c
++++ b/src/kosmickrisp/compiler/air_emit.c
+@@ -1169,9 +1169,129 @@ scan_image(const nir_intrinsic_instr *intr)
+    return NULL;
+ }
+ 
++/* The variable of a ray query operand, given as its deref or as a load of it;
++ * NULL for an element of an array of queries. */
++static const nir_variable *
++rq_var(const nir_src *src)
++{
++   const nir_instr *pi = nir_def_instr(src->ssa);
++   if (pi->type == nir_instr_type_intrinsic &&
++       nir_instr_as_intrinsic(pi)->intrinsic == nir_intrinsic_load_deref)
++      pi = nir_def_instr(nir_instr_as_intrinsic(pi)->src[0].ssa);
++   if (pi->type != nir_instr_type_deref)
++      return NULL;
++   const nir_deref_instr *deref = nir_instr_as_deref(pi);
++   if (deref->deref_type != nir_deref_type_var || !deref->var->data.ray_query ||
++       glsl_type_is_array(deref->var->type))
++      return NULL;
++   return deref->var;
++}
++
++/* Metal's accessor for a ray query value ("%s" is candidate/committed), or
++ * NULL when emit_rq_load() does more than one call. */
++static const char *
++rq_value_accessor(nir_ray_query_value value)
++{
++   switch (value) {
++   case nir_ray_query_value_intersection_instance_custom_index:
++      return "get_%s_user_instance_id";
++   case nir_ray_query_value_intersection_instance_id:
++      return "get_%s_instance_id";
++   case nir_ray_query_value_intersection_geometry_index:
++      return "get_%s_geometry_id";
++   case nir_ray_query_value_intersection_primitive_index:
++      return "get_%s_primitive_id";
++   case nir_ray_query_value_intersection_barycentrics:
++      return "get_%s_triangle_barycentric_coord";
++   case nir_ray_query_value_intersection_object_ray_direction:
++      return "get_%s_ray_direction";
++   case nir_ray_query_value_intersection_object_ray_origin:
++      return "get_%s_ray_origin";
++   default:
++      return NULL;
++   }
++}
++
++static const char *
++scan_ray_query(const nir_intrinsic_instr *intr)
++{
++   if (!rq_var(&intr->src[0]))
++      return "ray query operand";
++   switch (intr->intrinsic) {
++   case nir_intrinsic_rq_initialize:
++      if (intr->src[1].ssa->bit_size != 64 ||
++          intr->src[1].ssa->num_components != 1)
++         return "acceleration structure address shape";
++      for (unsigned i = 2; i < 8; i++) {
++         if (!src_is_32(&intr->src[i], i == 4 || i == 6 ? 3 : 1))
++            return "ray query operand shape";
++      }
++      return NULL;
++   case nir_intrinsic_rq_generate_intersection:
++      return src_is_32(&intr->src[1], 1) ? NULL : "ray query operand shape";
++   case nir_intrinsic_rq_load: {
++      unsigned bits = 32, comps = 1;
++      switch (nir_intrinsic_ray_query_value(intr)) {
++      case nir_ray_query_value_intersection_type:
++      case nir_ray_query_value_intersection_t:
++      case nir_ray_query_value_intersection_instance_custom_index:
++      case nir_ray_query_value_intersection_instance_id:
++      case nir_ray_query_value_intersection_instance_sbt_index:
++      case nir_ray_query_value_intersection_geometry_index:
++      case nir_ray_query_value_intersection_primitive_index:
++      case nir_ray_query_value_flags:
++      case nir_ray_query_value_tmin:
++         break;
++      case nir_ray_query_value_intersection_barycentrics:
++         comps = 2;
++         break;
++      case nir_ray_query_value_intersection_front_face:
++      case nir_ray_query_value_intersection_candidate_aabb_opaque:
++         bits = 1;
++         break;
++      case nir_ray_query_value_intersection_object_ray_direction:
++      case nir_ray_query_value_intersection_object_ray_origin:
++      case nir_ray_query_value_world_ray_direction:
++      case nir_ray_query_value_world_ray_origin:
++      case nir_ray_query_value_intersection_object_to_world:
++      case nir_ray_query_value_intersection_world_to_object:
++         comps = 3;
++         break;
++      default:
++         return "ray query value";
++      }
++      if (intr->def.bit_size != bits || intr->def.num_components != comps)
++         return "ray query value shape";
++      return NULL;
++   }
++   default:
++      return NULL;
++   }
++}
++
+ static const char *
+ scan_intrinsic(const nir_intrinsic_instr *intr, uint64_t dwa)
+ {
++   switch (intr->intrinsic) {
++   case nir_intrinsic_rq_initialize:
++   case nir_intrinsic_rq_proceed:
++   case nir_intrinsic_rq_load:
++   case nir_intrinsic_rq_confirm_intersection:
++   case nir_intrinsic_rq_generate_intersection:
++   case nir_intrinsic_rq_terminate:
++      return scan_ray_query(intr);
++   case nir_intrinsic_load_deref: {
++      /* Only as a ray query operand, which rq_var() looks through. */
++      const nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
++      return deref && deref->deref_type == nir_deref_type_var &&
++                   deref->var->data.ray_query
++                ? NULL
++                : "deref";
++   }
++   default:
++      break;
++   }
++
+    const bool has_def = nir_intrinsic_infos[intr->intrinsic].has_dest;
+    if (has_def && (!int_bits_ok(intr->def.bit_size) ||
+                    intr->def.num_components > AIR_MAX_COMPS)) {
+@@ -1563,6 +1683,14 @@ kk_nir_is_air_supported(const nir_shader *nir,
+             }
+             break;
+          }
++         case nir_instr_type_deref: {
++            const nir_deref_instr *deref = nir_instr_as_deref(instr);
++            if (deref->deref_type != nir_deref_type_var ||
++                !deref->var->data.ray_query ||
++                glsl_type_is_array(deref->var->type))
++               r = "deref";
++            break;
++         }
+          default:
+             r = "instruction type";
+             break;
+@@ -1628,6 +1756,16 @@ struct air_out_field {
+    char arg_name[32];
+ };
+ 
++/* One ray query variable: Metal's query object and the initialize operands
++ * that Metal has no accessor for, in allocas. */
++struct rq_state {
++   const nir_variable *var;
++   air_value query;
++   air_value tmin, generated_t; /* float* */
++   air_value accel;             /* i64*, address of the header */
++   air_value flags;             /* i32* */
++};
++
+ struct ectx {
+    nir_shader *nir;
+    nir_function_impl *impl;
+@@ -1657,6 +1795,7 @@ struct ectx {
+    struct util_dynarray pend; /* struct epend */
+    struct util_dynarray wa2_loops; /* struct wa2_loop */
+    struct util_dynarray wa2_pend; /* struct wa2_pend */
++   struct util_dynarray rqs;      /* struct rq_state */
+ 
+    air_value root, root_int, root_nonnull;
+    air_value per_draw, per_draw_int;
+@@ -1917,6 +2056,7 @@ kind_follows_inference(const nir_instr *instr)
+    case nir_intrinsic_load_shared:
+    case nir_intrinsic_read_first_invocation:
+    case nir_intrinsic_shuffle:
++   case nir_intrinsic_rq_load:
+       return true;
+    default:
+       return false;
+@@ -3705,6 +3845,316 @@ emit_image(struct ectx *e, nir_intrinsic_instr *intr)
+ static air_type
+ alu_scalar_type(struct air_module *m, nir_alu_type type);
+ 
++static const struct rq_state *
++rq_state_of(struct ectx *e, const nir_src *src)
++{
++   const nir_variable *var = rq_var(src);
++   util_dynarray_foreach(&e->rqs, struct rq_state, rq) {
++      if (rq->var == var)
++         return rq;
++   }
++   return NULL;
++}
++
++/* air.<op>_intersection_query.instancing.triangle_data(query, args...) */
++static air_value
++rq_call(struct ectx *e, const struct rq_state *rq, const char *op,
++        unsigned nargs, const air_value *args)
++{
++   char name[128];
++   air_value a[18] = { rq->query };
++   assert(nargs < ARRAY_SIZE(a));
++   snprintf(name, sizeof(name),
++            "air.%s_intersection_query.instancing.triangle_data", op);
++   for (unsigned i = 0; i < nargs; i++)
++      a[i + 1] = args[i];
++   return call(e, name, nargs + 1, a, 0, 0);
++}
++
++/* An accessor named by a format with one "%s" for candidate/committed. */
++static air_value
++rq_get(struct ectx *e, const struct rq_state *rq, const char *fmt,
++       bool committed)
++{
++   char op[64];
++   snprintf(op, sizeof(op), fmt, committed ? "committed" : "candidate");
++   return rq_call(e, rq, op, 0, NULL);
++}
++
++/* The query objects and their variables, in the entry block. */
++static bool
++emit_rq_allocas(struct ectx *e)
++{
++   struct air_module *m = e->m;
++   nir_foreach_block(block, e->impl) {
++      nir_foreach_instr(instr, block) {
++         if (instr->type != nir_instr_type_deref)
++            continue;
++         const nir_variable *var = nir_instr_as_deref(instr)->var;
++         bool known = false;
++         util_dynarray_foreach(&e->rqs, struct rq_state, rq)
++            known |= rq->var == var;
++         if (known)
++            continue;
++         const struct rq_state rq = {
++            .var = var,
++            .query = call(
++               e, "air.allocate_intersection_query.instancing.triangle_data",
++               0, NULL, 0, 0),
++            .tmin = air_alloca(m, air_t_float(m), 4),
++            .generated_t = air_alloca(m, air_t_float(m), 4),
++            .accel = air_alloca(m, air_t_int(m, 64), 8),
++            .flags = air_alloca(m, air_t_int(m, 32), 4),
++         };
++         air_store(m, c_f0(e), rq.tmin, 4, false);
++         air_store(m, c_f0(e), rq.generated_t, 4, false);
++         air_store(m, air_c_int(m, air_t_int(m, 64), 0), rq.accel, 8, false);
++         air_store(m, c_i32(e, 0), rq.flags, 4, false);
++         util_dynarray_append(&e->rqs, rq);
++      }
++   }
++   return !e->fail && !air_module_failed(m);
++}
++
++/* flags & bit ? a : b */
++static air_value
++rq_flag_select(struct ectx *e, air_value flags, uint32_t bit, air_value a,
++               air_value b)
++{
++   const air_value set =
++      air_cmp(e->m, KK_LLVM_ICMP_NE,
++              air_binop(e->m, AIR_AND, flags, c_i32(e, bit), 0), c_i32(e, 0),
++              0);
++   return air_select(e->m, set, a, b, 0);
++}
++
++static bool
++emit_rq_initialize(struct ectx *e, nir_intrinsic_instr *intr,
++                   const struct rq_state *rq)
++{
++   struct air_module *m = e->m;
++   const air_type f32 = air_t_float(m);
++   const air_value accel = src_comp(e, &intr->src[1], 0, EK_INT);
++   const air_value flags = src_comp(e, &intr->src[2], 0, EK_INT);
++   const air_value mask = src_comp(e, &intr->src[3], 0, EK_INT);
++   const air_value origin = src_vec(e, &intr->src[4], NULL, 3, EK_FLOAT);
++   const air_value tmin = src_comp(e, &intr->src[5], 0, EK_FLOAT);
++   const air_value dir = src_vec(e, &intr->src[6], NULL, 3, EK_FLOAT);
++   air_value tmax = src_comp(e, &intr->src[7], 0, EK_FLOAT);
++
++   air_store(m, tmin, rq->tmin, 4, false);
++   air_store(m, c_f0(e), rq->generated_t, 4, false);
++   air_store(m, accel, rq->accel, 8, false);
++   air_store(m, flags, rq->flags, 4, false);
++
++   /* Vulkan allows hits on a ray of length 0, Metal doesn't (nir_to_msl) */
++   const air_value min_tmax =
++      air_binop(m, AIR_FADD, tmin, air_c_fp(m, f32, fui(1e-7f)), 0);
++   tmax = air_select(m, air_cmp(m, KK_LLVM_FCMP_OGT, tmax, min_tmax, 0), tmax,
++                     min_tmax, 0);
++
++   /* *(constant instance_acceleration_structure *)accel */
++   const air_type as_ptr = air_t_ptr(
++      m, air_t_opaque(m, "struct._instance_acceleration_structure_t"), 1);
++   const air_value as = air_load(
++      m, as_ptr, air_cast(m, AIR_INTTOPTR, accel, air_t_ptr(m, as_ptr, 2)), 8,
++      false);
++
++   /* The ray flags as intersection_params. Metal's winding is the opposite of
++    * Vulkan's, so culling back faces is triangle_cull_mode::front. */
++   const air_value zero = c_i32(e, 0), one = c_i32(e, 1), two = c_i32(e, 2);
++   const air_value triangle_cull = rq_flag_select(
++      e, flags, 0x20, two, rq_flag_select(e, flags, 0x10, one, zero));
++   const air_value geometry_cull = rq_flag_select(
++      e, flags, 0x200, two, rq_flag_select(e, flags, 0x100, one, zero));
++   const air_value opacity_cull = rq_flag_select(
++      e, flags, 0x80, two, rq_flag_select(e, flags, 0x40, one, zero));
++   const air_value forced_opacity = rq_flag_select(
++      e, flags, 0x02, two, rq_flag_select(e, flags, 0x01, one, zero));
++   const air_type i1 = air_t_int(m, 1);
++   const air_value accept_any =
++      air_cmp(m, KK_LLVM_ICMP_NE, air_binop(m, AIR_AND, flags, c_i32(e, 4), 0),
++              zero, 0);
++
++   const air_value args[] = {
++      origin, dir, tmin, tmax, as, mask,
++      zero,
++      triangle_cull, geometry_cull, opacity_cull, forced_opacity,
++      c_i32(e, 3),           /* geometry_type: triangle | bounding_box */
++      c_i32(e, UINT32_MAX), c_i32(e, UINT32_MAX), zero,
++      air_c_int(m, i1, 0),   /* assume_identity_transforms */
++      accept_any,
++   };
++   rq_call(e, rq, "reset", ARRAY_SIZE(args), args);
++   return !e->fail && !air_module_failed(m);
++}
++
++static bool
++emit_rq_load(struct ectx *e, nir_intrinsic_instr *intr,
++             const struct rq_state *rq)
++{
++   struct air_module *m = e->m;
++   const air_type i32 = air_t_int(m, 32), i64 = air_t_int(m, 64);
++   const bool committed = nir_intrinsic_committed(intr);
++   const nir_ray_query_value value = nir_intrinsic_ray_query_value(intr);
++   const char *accessor = rq_value_accessor(value);
++   if (accessor) {
++      set_def_vec(e, &intr->def, rq_get(e, rq, accessor, committed));
++      return !e->fail && !air_module_failed(m);
++   }
++
++   air_value v = 0;
++   switch (value) {
++   case nir_ray_query_value_intersection_type:
++      /* Metal: none 0, triangle 1, bounding box 2. Vulkan's committed types
++       * are the same, its candidate types start with triangle 0. */
++      v = rq_get(e, rq, "get_%s_intersection_type", committed);
++      if (!committed)
++         v = air_binop(m, AIR_SUB, v, c_i32(e, 1), 0);
++      break;
++   case nir_ray_query_value_intersection_t:
++      if (committed) {
++         const air_value type =
++            rq_get(e, rq, "get_%s_intersection_type", true);
++         v = air_select(
++            m, air_cmp(m, KK_LLVM_ICMP_EQ, type, c_i32(e, 2), 0),
++            air_load(m, air_t_float(m), rq->generated_t, 4, false),
++            rq_get(e, rq, "get_%s_distance", true), 0);
++      } else {
++         v = rq_get(e, rq, "get_%s_triangle_distance", false);
++      }
++      break;
++   case nir_ray_query_value_tmin:
++      v = air_load(m, air_t_float(m), rq->tmin, 4, false);
++      break;
++   case nir_ray_query_value_flags:
++      v = air_load(m, i32, rq->flags, 4, false);
++      break;
++   case nir_ray_query_value_intersection_front_face:
++      /* Metal has opposite winding */
++      v = air_binop(m, AIR_XOR,
++                    rq_get(e, rq, "is_%s_triangle_front_facing", committed),
++                    air_c_int(m, air_t_int(m, 1), 1), 0);
++      break;
++   case nir_ray_query_value_intersection_candidate_aabb_opaque:
++      v = air_binop(m, AIR_XOR,
++                    rq_call(e, rq, "is_candidate_non_opaque_bounding_box", 0,
++                            NULL),
++                    air_c_int(m, air_t_int(m, 1), 1), 0);
++      break;
++   case nir_ray_query_value_intersection_object_to_world:
++      v = air_extractvalue(
++         m, rq_get(e, rq, "get_%s_object_to_world_transform", committed),
++         nir_intrinsic_column(intr));
++      break;
++   case nir_ray_query_value_intersection_world_to_object:
++      v = air_extractvalue(
++         m, rq_get(e, rq, "get_%s_world_to_object_transform", committed),
++         nir_intrinsic_column(intr));
++      break;
++   case nir_ray_query_value_world_ray_direction:
++   case nir_ray_query_value_world_ray_origin: {
++      /* Metal only has the object space ray */
++      const bool origin = value == nir_ray_query_value_world_ray_origin;
++      const air_value xform =
++         rq_get(e, rq, "get_%s_object_to_world_transform", committed);
++      const air_value ray =
++         rq_get(e, rq, origin ? "get_%s_ray_origin" : "get_%s_ray_direction",
++                committed);
++      const air_type v3 = air_t_vec(m, 3, air_t_float(m));
++      for (unsigned i = 0; i < 3; i++) {
++         const air_value s = air_extract(m, ray, i);
++         const air_value splat[3] = { s, s, s };
++         const air_value term =
++            air_binop(m, AIR_FMUL, air_extractvalue(m, xform, i),
++                      build_vec(e, v3, 3, splat), 0);
++         v = i ? air_binop(m, AIR_FADD, v, term, 0) : term;
++      }
++      if (origin)
++         v = air_binop(m, AIR_FADD, v, air_extractvalue(m, xform, 3), 0);
++      break;
++   }
++   case nir_ray_query_value_intersection_instance_sbt_index: {
++      /* The header's sbt_offsets buffer, indexed by the instance; the offset
++       * is in the low 24 bits (nir_to_msl). */
++      const air_value header = air_load(m, i64, rq->accel, 8, false);
++      const air_value field =
++         air_binop(m, AIR_ADD, header, air_c_int(m, i64, 64), 0);
++      const air_value table = air_load(
++         m, i64, air_cast(m, AIR_INTTOPTR, field, air_t_ptr(m, i64, 1)), 8,
++         false);
++      const air_value id =
++         zext64(e, rq_get(e, rq, "get_%s_instance_id", committed));
++      const air_value entry = air_binop(
++         m, AIR_ADD, table,
++         air_binop(m, AIR_SHL, id, air_c_int(m, i64, 2), 0), 0);
++      v = air_binop(
++         m, AIR_AND,
++         air_load(m, i32,
++                  air_cast(m, AIR_INTTOPTR, entry, air_t_ptr(m, i32, 1)), 4,
++                  false),
++         c_i32(e, 0x00FFFFFF), 0);
++      break;
++   }
++   default:
++      return emit_fail(e, "ray query value passed the scan");
++   }
++   set_def_vec(e, &intr->def, v);
++   return !e->fail && !air_module_failed(m);
++}
++
++/* if (candidate is a triangle) commit it; generated intersections are
++ * committed by rq_generate_intersection. */
++static bool
++emit_rq_confirm(struct ectx *e, const struct rq_state *rq)
++{
++   struct air_module *m = e->m;
++   const air_value is_triangle =
++      air_cmp(m, KK_LLVM_ICMP_EQ,
++              rq_get(e, rq, "get_%s_intersection_type", false), c_i32(e, 1),
++              0);
++   const air_block commit = air_block_new(m), done = air_block_new(m);
++   air_condbr(m, is_triangle, commit, done);
++   air_block_begin(m, commit);
++   rq_call(e, rq, "commit_triangle_intersection", 0, NULL);
++   air_br(m, done);
++   air_block_begin(m, done);
++   return !e->fail && !air_module_failed(m);
++}
++
++static bool
++emit_ray_query(struct ectx *e, nir_intrinsic_instr *intr)
++{
++   struct air_module *m = e->m;
++   const struct rq_state *rq = rq_state_of(e, &intr->src[0]);
++   if (!rq)
++      return emit_fail(e, "ray query without a variable");
++   switch (intr->intrinsic) {
++   case nir_intrinsic_rq_initialize:
++      return emit_rq_initialize(e, intr, rq);
++   case nir_intrinsic_rq_proceed:
++      /* next() commits opaque triangles and returns for other candidates */
++      set_def_vec(e, &intr->def, rq_call(e, rq, "next", 0, NULL));
++      break;
++   case nir_intrinsic_rq_load:
++      return emit_rq_load(e, intr, rq);
++   case nir_intrinsic_rq_confirm_intersection:
++      return emit_rq_confirm(e, rq);
++   case nir_intrinsic_rq_generate_intersection: {
++      const air_value t = src_comp(e, &intr->src[1], 0, EK_FLOAT);
++      air_store(m, t, rq->generated_t, 4, false);
++      rq_call(e, rq, "commit_bounding_box_intersection", 1, &t);
++      break;
++   }
++   case nir_intrinsic_rq_terminate:
++      rq_call(e, rq, "abort", 0, NULL);
++      break;
++   default:
++      return emit_fail(e, "ray query intrinsic passed the scan");
++   }
++   return !e->fail && !air_module_failed(m);
++}
++
+ static bool
+ emit_intrinsic(struct ectx *e, nir_intrinsic_instr *intr)
+ {
+@@ -3718,6 +4168,15 @@ emit_intrinsic(struct ectx *e, nir_intrinsic_instr *intr)
+    }
+ 
+    switch (intr->intrinsic) {
++   case nir_intrinsic_rq_initialize:
++   case nir_intrinsic_rq_proceed:
++   case nir_intrinsic_rq_load:
++   case nir_intrinsic_rq_confirm_intersection:
++   case nir_intrinsic_rq_generate_intersection:
++   case nir_intrinsic_rq_terminate:
++      return emit_ray_query(e, intr);
++   case nir_intrinsic_load_deref: /* a ray query operand, see rq_var() */
++      return true;
+    case nir_intrinsic_load_buffer_ptr_kk:
+       set_def_vec(e, &intr->def, e->root_int);
+       return true;
+@@ -4433,6 +4892,7 @@ emit_block(struct ectx *e, nir_block *block)
+       case nir_instr_type_phi:
+       case nir_instr_type_load_const: /* built at each use */
+       case nir_instr_type_undef:
++      case nir_instr_type_deref: /* ray queries, looked up at each use */
+       case nir_instr_type_jump: /* the successors say where to go */
+          break;
+       case nir_instr_type_alu:
+@@ -5115,6 +5575,8 @@ emit_module(struct ectx *e, const char *entry)
+       e->cas_slot_v4 = air_alloca(m, air_t_vec(m, 4, air_t_int(m, 32)), 16);
+    if (e->nouts)
+       emit_out_allocas(e);
++   if (!emit_rq_allocas(e))
++      return false;
+ 
+    if (e->wa19_tg) {
+       /* KK_WORKAROUND_19: if (buf0.contents[0] == ~0ULL) {
+@@ -5167,6 +5629,8 @@ emit_module(struct ectx *e, const char *entry)
+    }
+ 
+    air_block_begin(m, e->first[e->impl->end_block->index]);
++   util_dynarray_foreach(&e->rqs, struct rq_state, rq)
++      rq_call(e, rq, "deallocate", 0, NULL);
+    emit_return_outputs(e);
+ 
+    util_dynarray_foreach(&e->pend, struct epend, p)
+@@ -5226,6 +5690,7 @@ kk_nir_to_air(nir_shader *nir, const char *entrypoint_name,
+    util_dynarray_init(&e.pend, NULL);
+    util_dynarray_init(&e.wa2_loops, NULL);
+    util_dynarray_init(&e.wa2_pend, NULL);
++   util_dynarray_init(&e.rqs, NULL);
+ 
+    bool ok = false;
+    uint8_t *lib = NULL;
+@@ -5262,6 +5727,7 @@ kk_nir_to_air(nir_shader *nir, const char *entrypoint_name,
+    util_dynarray_fini(&e.pend);
+    util_dynarray_fini(&e.wa2_loops);
+    util_dynarray_fini(&e.wa2_pend);
++   util_dynarray_fini(&e.rqs);
+    free(e.first);
+    free(e.elide);
+    free(e.path);
+diff --git a/src/kosmickrisp/compiler/nir_to_air.h b/src/kosmickrisp/compiler/nir_to_air.h
+index 77fb646ad47..9a309d40750 100644
+--- a/src/kosmickrisp/compiler/nir_to_air.h
++++ b/src/kosmickrisp/compiler/nir_to_air.h
+@@ -18,7 +18,7 @@ struct kk_air_binary {
+ /* Bump whenever the emitter's output for the same NIR changes: it is part of
+  * the pipeline cache key (kk_physical_device_init_pipeline_cache), so cached
+  * AIR blobs from an older emitter are not used. */
+-#define KK_AIR_EMITTER_VERSION 24
++#define KK_AIR_EMITTER_VERSION 25
+ 
+ /* Size of the fallback reason buffers below. */
+ #define KK_AIR_WHY_SIZE 128

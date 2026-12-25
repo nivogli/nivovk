@@ -1,0 +1,2192 @@
+From a1982b5e98e7b48d25696a15b06206296d25510c Mon Sep 17 00:00:00 2001
+From: Jarrett Johnson <jarrett.johnson@schrodinger.com>
+Date: Wed, 29 Jul 2026 08:56:33 -0700
+Subject: [PATCH 006/108] kosmickrisp: add ray query and shared ray tracing
+ lowering
+
+[Rebased on Mesa main: KK_WORKAROUND_17 is taken there, so the scratch store workaround is KK_WORKAROUND_23.]
+---
+ src/compiler/nir/nir_intrinsics.py            |   11 +
+ src/kosmickrisp/compiler/msl_iomap.c          |   21 +
+ src/kosmickrisp/compiler/msl_private.h        |   55 +
+ src/kosmickrisp/compiler/msl_type_inference.c |  172 +-
+ src/kosmickrisp/compiler/nir_to_msl.c         | 1438 ++++++++++++++++-
+ src/kosmickrisp/compiler/nir_to_msl.h         |   38 +
+ src/kosmickrisp/kk_ray_tracing_common.h       |   24 +
+ 7 files changed, 1717 insertions(+), 42 deletions(-)
+ create mode 100644 src/kosmickrisp/kk_ray_tracing_common.h
+
+diff --git a/src/compiler/nir/nir_intrinsics.py b/src/compiler/nir/nir_intrinsics.py
+index ebdadd1bd99..55a161d63ae 100644
+--- a/src/compiler/nir/nir_intrinsics.py
++++ b/src/compiler/nir/nir_intrinsics.py
+@@ -1076,6 +1076,17 @@ system_value("view_index", 1)
+ system_value("subgroup_size", 1)
+ system_value("subgroup_invocation", 1)
+ system_value("amplification_id_kk", 1)
++# KosmicKrisp: Runtime offset for shader_call_data (ray payloads/callable data)
++# Formula: shader_call_data_offset = payload_location - stack_size
++# (See lavapipe lvp_ray_tracing_pipeline.c:746, 459)
++system_value("shader_call_data_offset_kk", 1)
++
++# KosmicKrisp: Base offset of the current ray tracing shader's own scratch
++# frame, relative to the recursion level's stack pointer. Non-zero for any-hit
++# shaders, which share a stack level with the intersection shader that
++# dispatched them. Baked into local-variable scratch offsets at lowering time
++# so payload and hit attribute accesses are never shifted by it.
++system_value("shader_base_offset_kk", 1)
+ 
+ # These intrinsics provide a bitmask for all invocations, with one bit per
+ # invocation starting with the least significant bit, according to the
+diff --git a/src/kosmickrisp/compiler/msl_iomap.c b/src/kosmickrisp/compiler/msl_iomap.c
+index 669e655f109..18ad35e2e8d 100644
+--- a/src/kosmickrisp/compiler/msl_iomap.c
++++ b/src/kosmickrisp/compiler/msl_iomap.c
+@@ -316,6 +316,19 @@ fs_output_block(nir_shader *shader, struct nir_to_msl_ctx *ctx)
+    P_IND(ctx, "};\n")
+ }
+ 
++static void
++rayintersection_input_block(nir_shader *shader, struct nir_to_msl_ctx *ctx)
++{
++   P(ctx, "struct BoundingBoxIntersection {\n");
++   ctx->indentlevel++;
++   P_IND(ctx, "float hit_t [[distance]];\n");
++   P_IND(ctx, "/* uint kind; */\n");
++   P_IND(ctx, "bool accept [[accept_intersection]];\n");
++   P_IND(ctx, "/* bool continue_search [[continue_search]]; */\n");
++   ctx->indentlevel--;
++   P(ctx, "};\n");
++}
++
+ struct gather_ctx {
+    struct io_slot_info *input;
+    struct io_slot_info *output;
+@@ -441,6 +454,14 @@ msl_emit_io_blocks(struct nir_to_msl_ctx *ctx, nir_shader *shader)
+    case MESA_SHADER_COMPUTE:
+    case MESA_SHADER_TESS_CTRL:
+       break;
++   case MESA_SHADER_RAYGEN:
++   case MESA_SHADER_ANY_HIT:
++   case MESA_SHADER_INTERSECTION:
++   case MESA_SHADER_CLOSEST_HIT:
++   case MESA_SHADER_MISS:
++   case MESA_SHADER_CALLABLE:
++      rayintersection_input_block(shader, ctx);
++      break;
+    default:
+       assert(0);
+    }
+diff --git a/src/kosmickrisp/compiler/msl_private.h b/src/kosmickrisp/compiler/msl_private.h
+index 9143440c19c..42b36bf73b3 100644
+--- a/src/kosmickrisp/compiler/msl_private.h
++++ b/src/kosmickrisp/compiler/msl_private.h
+@@ -6,6 +6,7 @@
+ 
+ #pragma once
+ 
++#include "kosmickrisp/kk_ray_tracing_common.h"
+ #include "util/string_buffer.h"
+ #include "nir.h"
+ 
+@@ -18,6 +19,52 @@ struct io_slot_info {
+    bool uses_interpolant;
+ };
+ 
++struct shader_binding_table_info {
++   /* Buffer binding where SBT info is stored */
++   uint32_t sbt_buffer_binding;
++
++   /* Offsets within the SBT buffer to find base addresses */
++   uint32_t raygen_addr_offset;
++   uint32_t miss_addr_offset;
++   uint32_t hit_addr_offset;
++   uint32_t callable_addr_offset;
++
++   /* Offsets to find stride values */
++   uint32_t raygen_stride_offset;
++   uint32_t miss_stride_offset;
++   uint32_t hit_stride_offset;
++   uint32_t callable_stride_offset;
++
++   /* Offset to ray_launch_size_addr (pointer to a four word buffer: the three
++    * launch dimensions followed by the worker count the raygen grid-stride
++    * loop strides by) */
++   uint32_t ray_launch_size_addr_offset;
++
++   /* Offsets to the first logical ray and ray count handled by the current
++    * direct-dispatch chunk.  A zero count selects the full-launch grid-stride
++    * path used by indirect dispatches. */
++   uint32_t ray_launch_base_offset;
++   uint32_t ray_launch_count_offset;
++
++   /* Offset to scratch_buffer_addr (pointer to device scratch buffer) */
++   uint32_t scratch_buffer_addr_offset;
++
++   /* Offset to the per-worker scratch stride */
++   uint32_t scratch_buffer_stride_offset;
++};
++
++struct kk_rt_scratch_layout {
++   size_t total_size; // Total scratch size including local vars and payload
++
++   // Per-shader-type scratch sizes (for stack_ptr management)
++   uint32_t raygen_size;
++   uint32_t ahit_size;
++   uint32_t chit_size;
++   uint32_t miss_size;
++   uint32_t isec_size;
++   uint32_t callable_size;
++};
++
+ struct nir_to_msl_ctx {
+    FILE *output;
+    struct hash_table *types;
+@@ -28,6 +75,14 @@ struct nir_to_msl_ctx {
+    unsigned short indentlevel;
+    struct io_slot_info inputs_info[NUM_TOTAL_VARYING_SLOTS];
+    struct io_slot_info outputs_info[NUM_TOTAL_VARYING_SLOTS];
++   struct hash_table *ray_query_vars; // Maps nir_variable* -> unique ID
++   unsigned ray_query_counter;
++   struct kk_rt_scratch_layout scratch_layout; // For ray tracing payload offsets
++   struct kk_rt_group *groups;                 // Ray tracing shader groups
++   uint32_t group_count;                       // Number of groups
++   uint64_t rt_pipeline_flags;
++
++   struct shader_binding_table_info sbt;
+ };
+ 
+ #define P_IND(ctx, ...)                                                        \
+diff --git a/src/kosmickrisp/compiler/msl_type_inference.c b/src/kosmickrisp/compiler/msl_type_inference.c
+index 783ae1426d2..72a95638559 100644
+--- a/src/kosmickrisp/compiler/msl_type_inference.c
++++ b/src/kosmickrisp/compiler/msl_type_inference.c
+@@ -24,6 +24,7 @@ typedef enum ti_type {
+    TYPE_FLOAT,
+    TYPE_SAMPLER,
+    TYPE_TEXTURE,
++   TYPE_MATRIX_FLOAT4X3, /* Ray query transform matrices */
+ } ti_type;
+ 
+ static ti_type
+@@ -272,8 +273,17 @@ infer_types_from_alu(struct hash_table *types, nir_alu_instr *alu)
+ }
+ 
+ static void
+-infer_types_from_intrinsic(struct hash_table *types, nir_intrinsic_instr *instr)
++infer_types_from_intrinsic(struct hash_table *types, nir_shader *shader,
++                           nir_intrinsic_instr *instr)
+ {
++   /* Only ray tracing stages rebase scratch accesses by a runtime
++    * shader_call_data_offset / shader_base_offset, which the RT lowering can
++    * make negative.  Everywhere else scratch offsets are plain byte counts and
++    * must stay unsigned so the backward propagation through iadd/ishl/... does
++    * not turn ordinary spill address math signed. */
++   const ti_type scratch_offset_type =
++      mesa_shader_stage_is_rt(shader->info.stage) ? TYPE_INT : TYPE_UINT;
++
+    switch (instr->intrinsic) {
+    case nir_intrinsic_load_input:
+    case nir_intrinsic_load_interpolated_input:
+@@ -342,17 +352,23 @@ infer_types_from_intrinsic(struct hash_table *types, nir_intrinsic_instr *instr)
+       set_type(types, &instr->src[0], TYPE_NONE);
+       set_type(types, &instr->def, TYPE_NONE);
+       break;
+-   case nir_intrinsic_load_scratch:
+    case nir_intrinsic_load_shared:
+    case nir_intrinsic_load_constant:
+       set_type(types, &instr->def, TYPE_UINT);
+       set_type(types, &instr->src[0], TYPE_UINT);
+       break;
+-   case nir_intrinsic_store_scratch:
+    case nir_intrinsic_store_shared:
+       set_type(types, &instr->src[0], TYPE_UINT);
+       set_type(types, &instr->src[1], TYPE_UINT);
+       break;
++   case nir_intrinsic_load_scratch:
++      set_type(types, &instr->def, TYPE_UINT);
++      set_type(types, &instr->src[0], scratch_offset_type);
++      break;
++   case nir_intrinsic_store_scratch:
++      set_type(types, &instr->src[0], TYPE_UINT);
++      set_type(types, &instr->src[1], scratch_offset_type);
++      break;
+    case nir_intrinsic_load_first_vertex:
+    case nir_intrinsic_load_base_instance:
+    case nir_intrinsic_load_vertex_id:
+@@ -373,6 +389,10 @@ infer_types_from_intrinsic(struct hash_table *types, nir_intrinsic_instr *instr)
+    case nir_intrinsic_load_amplification_id_kk:
+       set_type(types, &instr->def, TYPE_UINT);
+       break;
++   case nir_intrinsic_load_shader_call_data_offset_kk:
++   case nir_intrinsic_load_shader_base_offset_kk:
++      set_type(types, &instr->def, TYPE_INT);
++      break;
+    case nir_intrinsic_load_vulkan_descriptor:
+    case nir_intrinsic_load_barycentric_at_sample:
+       set_type(types, &instr->src[0], TYPE_UINT);
+@@ -511,6 +531,143 @@ infer_types_from_intrinsic(struct hash_table *types, nir_intrinsic_instr *instr)
+          break;
+       }
+       break;
++   case nir_intrinsic_rq_initialize:
++      /* src 0: ray query (pass) */
++      /* src 1: acceleration structure (pass) */
++      set_type(types, &instr->src[2], TYPE_UINT);  /* ray flags */
++      set_type(types, &instr->src[3], TYPE_UINT);  /* cull mask */
++      set_type(types, &instr->src[4], TYPE_FLOAT); /* origin */
++      set_type(types, &instr->src[5], TYPE_FLOAT); /* tmin */
++      set_type(types, &instr->src[6], TYPE_FLOAT); /* direction */
++      set_type(types, &instr->src[7], TYPE_FLOAT); /* tmax */
++      break;
++   case nir_intrinsic_rq_proceed:
++      set_type(types, &instr->def, TYPE_BOOL);
++      break;
++   case nir_intrinsic_rq_generate_intersection:
++      set_type(types, &instr->src[1], TYPE_FLOAT); /* t */
++      break;
++   case nir_intrinsic_rq_load:
++      /* src 0: ray query (pass) */
++      if (nir_intrinsic_has_ray_query_value(instr)) {
++         nir_ray_query_value value = nir_intrinsic_ray_query_value(instr);
++         switch (value) {
++         /* Float vector types (float3) */
++         case nir_ray_query_value_intersection_object_ray_direction:
++         case nir_ray_query_value_intersection_object_ray_origin:
++         case nir_ray_query_value_world_ray_direction:
++         case nir_ray_query_value_world_ray_origin:
++            set_type(types, &instr->def, TYPE_FLOAT);
++            break;
++         /* Float scalar types */
++         case nir_ray_query_value_intersection_t:
++         case nir_ray_query_value_tmin:
++            set_type(types, &instr->def, TYPE_FLOAT);
++            break;
++         /* Float2 types (barycentrics) */
++         case nir_ray_query_value_intersection_barycentrics:
++            set_type(types, &instr->def, TYPE_FLOAT);
++            break;
++         /* Matrix types (float4x3) or their columns (float3) */
++         case nir_ray_query_value_intersection_object_to_world:
++         case nir_ray_query_value_intersection_world_to_object:
++            if (nir_intrinsic_has_column(instr)) {
++               /* Accessing a column of the matrix - returns float3 */
++               set_type(types, &instr->def, TYPE_FLOAT);
++            } else {
++               /* Returning the entire matrix - returns float4x3 */
++               set_type(types, &instr->def, TYPE_MATRIX_FLOAT4X3);
++            }
++            break;
++         /* Bool types */
++         case nir_ray_query_value_intersection_front_face:
++         case nir_ray_query_value_intersection_candidate_aabb_opaque:
++            set_type(types, &instr->def, TYPE_BOOL);
++            break;
++         /* Everything else is uint (intersection type, IDs, indices, etc.) */
++         default:
++            set_type(types, &instr->def, TYPE_UINT);
++            break;
++         }
++      } else if (nir_intrinsic_has_column(instr)) {
++         /* Accessing a column of a transform matrix - returns float3 */
++         set_type(types, &instr->def, TYPE_FLOAT);
++      } else if (nir_intrinsic_has_committed(instr)) {
++         set_type(types, &instr->def, TYPE_UINT);
++      }
++      break;
++   case nir_intrinsic_load_ray_launch_id:
++   case nir_intrinsic_load_ray_launch_size:
++      set_type(types, &instr->def, TYPE_UINT);
++      break;
++   case nir_intrinsic_trace_ray:
++      /* src 0: acceleration structure (pass) */
++      set_type(types, &instr->src[1], TYPE_UINT);          /* ray flags */
++      set_type(types, &instr->src[2], TYPE_UINT);          /* cull mask */
++      set_type(types, &instr->src[3], TYPE_UINT);          /* sbt offset */
++      set_type(types, &instr->src[4], TYPE_UINT);          /* sbt stride */
++      set_type(types, &instr->src[5], TYPE_UINT);          /* miss shader idx */
++      set_type(types, &instr->src[6], TYPE_FLOAT);         /* ray origin */
++      set_type(types, &instr->src[7], TYPE_FLOAT);         /* ray tmin */
++      set_type(types, &instr->src[8], TYPE_FLOAT);         /* ray direction */
++      set_type(types, &instr->src[9], TYPE_FLOAT);         /* ray tmax */
++      set_type(types, &instr->src[10], TYPE_GENERIC_DATA); /* payload */
++      break;
++   case nir_intrinsic_report_ray_intersection:
++      set_type(types, &instr->src[0], TYPE_FLOAT); /* hit_t */
++      set_type(types, &instr->src[1], TYPE_UINT);  /* hit_kind */
++      set_type(types, &instr->def, TYPE_BOOL);
++      break;
++   case nir_intrinsic_load_ray_t_min:
++      set_type(types, &instr->def, TYPE_FLOAT);
++      break;
++   case nir_intrinsic_load_ray_t_max:
++      set_type(types, &instr->def, TYPE_FLOAT);
++      break;
++   case nir_intrinsic_load_ray_instance_custom_index:
++      set_type(types, &instr->def, TYPE_UINT);
++      break;
++   case nir_intrinsic_load_ray_world_direction:
++      set_type(types, &instr->def, TYPE_FLOAT);
++      break;
++   case nir_intrinsic_load_ray_world_origin:
++      set_type(types, &instr->def, TYPE_FLOAT);
++      break;
++   case nir_intrinsic_load_ray_object_direction:
++      set_type(types, &instr->def, TYPE_FLOAT);
++      break;
++   case nir_intrinsic_load_ray_object_origin:
++      set_type(types, &instr->def, TYPE_FLOAT);
++      break;
++   case nir_intrinsic_load_ray_world_to_object:
++      if (nir_intrinsic_has_column(instr)) {
++         /* Accessing a column of the matrix - returns float3 */
++         set_type(types, &instr->def, TYPE_FLOAT);
++      } else {
++         /* Returning the entire matrix - returns float4x3 */
++         set_type(types, &instr->def, TYPE_MATRIX_FLOAT4X3);
++      }
++      break;
++   case nir_intrinsic_load_ray_object_to_world:
++      if (nir_intrinsic_has_column(instr)) {
++         /* Accessing a column of the matrix - returns float3 */
++         set_type(types, &instr->def, TYPE_FLOAT);
++      } else {
++         /* Returning the entire matrix - returns float4x3 */
++         set_type(types, &instr->def, TYPE_MATRIX_FLOAT4X3);
++      }
++      break;
++   case nir_intrinsic_load_ray_flags:
++      set_type(types, &instr->def, TYPE_UINT);
++      break;
++   case nir_intrinsic_load_ray_hit_kind:
++      set_type(types, &instr->def, TYPE_UINT);
++      break;
++   case nir_intrinsic_execute_callable:
++      set_type(types, &instr->src[0], TYPE_UINT); /* sbt offset */
++      set_type(types, &instr->src[1],
++               TYPE_UINT); /* scratch offset (after deref lowering) */
++      break;
+    default:
+       break;
+    }
+@@ -562,14 +719,15 @@ infer_types_from_tex(struct hash_table *types, nir_tex_instr *tex)
+ }
+ 
+ static void
+-infer_types_from_instr(struct hash_table *types, nir_instr *instr)
++infer_types_from_instr(struct hash_table *types, nir_shader *shader,
++                       nir_instr *instr)
+ {
+    switch (instr->type) {
+    case nir_instr_type_alu:
+       infer_types_from_alu(types, nir_instr_as_alu(instr));
+       return;
+    case nir_instr_type_intrinsic:
+-      infer_types_from_intrinsic(types, nir_instr_as_intrinsic(instr));
++      infer_types_from_intrinsic(types, shader, nir_instr_as_intrinsic(instr));
+       return;
+    case nir_instr_type_tex:
+       infer_types_from_tex(types, nir_instr_as_tex(instr));
+@@ -702,6 +860,8 @@ ti_type_to_msl_type(ti_type type, uint8_t bit_width, uint8_t num_components)
+       break;
+    case TYPE_SAMPLER:
+       return "sampler";
++   case TYPE_MATRIX_FLOAT4X3:
++      return "float4x3";
+    default:
+       return NULL;
+    }
+@@ -864,7 +1024,7 @@ msl_infer_types(nir_shader *shader)
+    nir_foreach_function_impl(impl, shader) {
+       nir_foreach_block(block, impl) {
+          nir_foreach_instr(instr, block) {
+-            infer_types_from_instr(types, instr);
++            infer_types_from_instr(types, shader, instr);
+          }
+       }
+    }
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.c b/src/kosmickrisp/compiler/nir_to_msl.c
+index 07533391790..befe41b6ec7 100644
+--- a/src/kosmickrisp/compiler/nir_to_msl.c
++++ b/src/kosmickrisp/compiler/nir_to_msl.c
+@@ -5,11 +5,12 @@
+  */
+ 
+ #include "nir_to_msl.h"
++#include "vulkan/vulkan_core.h"
+ #include "msl_private.h"
+ #include "nir.h"
+ #include "nir_builder.h"
+ 
+-static const char *
++const char *
+ get_stage_string(mesa_shader_stage stage)
+ {
+    switch (stage) {
+@@ -19,6 +20,12 @@ get_stage_string(mesa_shader_stage stage)
+       return "fragment";
+    case MESA_SHADER_COMPUTE:
+    case MESA_SHADER_TESS_CTRL:
++   case MESA_SHADER_RAYGEN:
++   case MESA_SHADER_ANY_HIT:
++   case MESA_SHADER_INTERSECTION:
++   case MESA_SHADER_CLOSEST_HIT:
++   case MESA_SHADER_MISS:
++   case MESA_SHADER_CALLABLE:
+       return "kernel";
+    default:
+       assert(0);
+@@ -26,7 +33,7 @@ get_stage_string(mesa_shader_stage stage)
+    }
+ }
+ 
+-static const char *
++const char *
+ get_entrypoint_name(nir_shader *shader)
+ {
+    return nir_shader_get_entrypoint(shader)->function->name;
+@@ -66,6 +73,35 @@ static const char *sysval_table[SYSTEM_VALUE_MAX] = {
+    [SYSTEM_VALUE_AMPLIFICATION_ID_KK] =
+       "uint mtl_AmplificationID [[amplification_id]]",
+    [SYSTEM_VALUE_FIRST_VERTEX] = "uint gl_FirstVertex [[base_vertex]]",
++   [SYSTEM_VALUE_RAY_LAUNCH_ID] =
++      "uint3 gl_RayLaunchIDEXT [[thread_position_in_grid]]",
++   [SYSTEM_VALUE_RAY_LAUNCH_SIZE] =
++      "uint3 gl_RayLaunchSizeEXT [[threads_per_grid]]",
++   [SYSTEM_VALUE_RAY_WORLD_ORIGIN] =
++      "float3 gl_RayWorldOriginEXT [[ray_origin]]",
++   [SYSTEM_VALUE_RAY_WORLD_DIRECTION] =
++      "float3 gl_RayWorldDirectionEXT [[ray_direction]]",
++   [SYSTEM_VALUE_RAY_OBJECT_ORIGIN] =
++      "float3 gl_RayObjectOriginEXT [[ray_object_origin]]",
++   [SYSTEM_VALUE_RAY_OBJECT_DIRECTION] =
++      "float3 gl_RayObjectDirectionEXT [[ray_object_direction]]",
++   [SYSTEM_VALUE_RAY_T_MIN] = "float gl_RayTminEXT [[min_distance]]",
++   [SYSTEM_VALUE_RAY_T_MAX] = "float gl_RayTmaxEXT [[max_distance]]",
++   [SYSTEM_VALUE_RAY_OBJECT_TO_WORLD] =
++      "float4x4 gl_RayObjectToWorldEXT [[ray_object_to_world]]",
++   [SYSTEM_VALUE_RAY_WORLD_TO_OBJECT] =
++      "float4x4 gl_RayWorldToObjectEXT [[ray_world_to_object]]",
++   [SYSTEM_VALUE_RAY_HIT_KIND] = "uint gl_RayHitKindEXT [[ray_hit_kind]]",
++   [SYSTEM_VALUE_RAY_FLAGS] = "uint gl_RayFlagsEXT [[ray_flags]]",
++   [SYSTEM_VALUE_RAY_GEOMETRY_INDEX] =
++      "uint gl_RayGeometryIndexEXT [[ray_geometry_index]]",
++   [SYSTEM_VALUE_RAY_INSTANCE_CUSTOM_INDEX] =
++      "uint gl_RayInstanceCustomIndexEXT [[ray_instance_custom_index]]",
++   [SYSTEM_VALUE_CULL_MASK] = "uint gl_CullMaskEXT [[cull_mask]]",
++   [SYSTEM_VALUE_RAY_TRIANGLE_VERTEX_POSITIONS] =
++      "float3 gl_RayTriangleVertexPositionsEXT [[ray_triangle_vertex_positions]]",
++   /* These are functions and not shader input variables */
++   [SYSTEM_VALUE_HELPER_INVOCATION] = "",
+ };
+ static const char *sysval_sample_mask_in_post_depth_coverage =
+    "uint gl_SampleMask [[sample_mask, post_depth_coverage]]";
+@@ -90,13 +126,70 @@ emit_sysvals(struct nir_to_msl_ctx *ctx, nir_shader *shader)
+    }
+ }
+ 
++static const char *sysval_table_no_attr[SYSTEM_VALUE_MAX] = {
++   [SYSTEM_VALUE_SUBGROUP_SIZE] = "uint gl_SubGroupSize",
++   [SYSTEM_VALUE_SUBGROUP_INVOCATION] = "uint gl_SubGroupInvocation",
++   [SYSTEM_VALUE_NUM_SUBGROUPS] = "uint gl_NumSubGroups",
++   [SYSTEM_VALUE_SUBGROUP_ID] = "uint gl_SubGroupID",
++   [SYSTEM_VALUE_WORKGROUP_ID] = "uint3 gl_WorkGroupID",
++   [SYSTEM_VALUE_LOCAL_INVOCATION_ID] = "uint3 gl_LocalInvocationID",
++   [SYSTEM_VALUE_GLOBAL_INVOCATION_ID] = "uint3 gl_GlobalInvocationID",
++   [SYSTEM_VALUE_NUM_WORKGROUPS] = "uint3 gl_NumWorkGroups",
++   [SYSTEM_VALUE_LOCAL_INVOCATION_INDEX] = "uint gl_LocalInvocationIndex",
++   [SYSTEM_VALUE_VERTEX_ID] = "uint gl_VertexID",
++   [SYSTEM_VALUE_INSTANCE_ID] = "uint gl_InstanceID",
++   [SYSTEM_VALUE_BASE_INSTANCE] = "uint gl_BaseInstance",
++   [SYSTEM_VALUE_FRAG_COORD] = "float4 gl_FragCoord",
++   [SYSTEM_VALUE_POINT_COORD] = "float2 gl_PointCoord",
++   [SYSTEM_VALUE_FRONT_FACE] = "bool gl_FrontFacing",
++   [SYSTEM_VALUE_LAYER_ID] = "uint gl_Layer",
++   [SYSTEM_VALUE_SAMPLE_ID] = "uint gl_SampleID",
++   [SYSTEM_VALUE_SAMPLE_MASK_IN] = "uint gl_SampleMask",
++   [SYSTEM_VALUE_AMPLIFICATION_ID_KK] = "uint mtl_AmplificationID",
++   [SYSTEM_VALUE_RAY_LAUNCH_ID] = "uint3 gl_RayLaunchIDEXT",
++   [SYSTEM_VALUE_RAY_LAUNCH_SIZE] = "uint3 gl_RayLaunchSizeEXT",
++   [SYSTEM_VALUE_RAY_WORLD_ORIGIN] = "float3 gl_RayWorldOriginEXT",
++   [SYSTEM_VALUE_RAY_WORLD_DIRECTION] = "float3 gl_RayWorldDirectionEXT",
++   [SYSTEM_VALUE_RAY_OBJECT_ORIGIN] = "float3 gl_RayObjectOriginEXT",
++   [SYSTEM_VALUE_RAY_OBJECT_DIRECTION] = "float3 gl_RayObjectDirectionEXT",
++   [SYSTEM_VALUE_RAY_T_MIN] = "float gl_RayTminEXT",
++   [SYSTEM_VALUE_RAY_T_MAX] = "float gl_RayTmaxEXT",
++   [SYSTEM_VALUE_RAY_OBJECT_TO_WORLD] = "float4x4 gl_RayObjectToWorldEXT",
++   [SYSTEM_VALUE_RAY_WORLD_TO_OBJECT] = "float4x4 gl_RayWorldToObjectEXT",
++   [SYSTEM_VALUE_RAY_HIT_KIND] = "uint gl_RayHitKindEXT",
++   [SYSTEM_VALUE_RAY_FLAGS] = "uint gl_RayFlagsEXT",
++   [SYSTEM_VALUE_RAY_GEOMETRY_INDEX] = "uint gl_RayGeometryIndexEXT",
++   [SYSTEM_VALUE_RAY_INSTANCE_CUSTOM_INDEX] =
++      "uint gl_RayInstanceCustomIndexEXT",
++   [SYSTEM_VALUE_CULL_MASK] = "uint gl_CullMaskEXT",
++   [SYSTEM_VALUE_RAY_TRIANGLE_VERTEX_POSITIONS] =
++      "float3 gl_RayTriangleVertexPositionsEXT",
++   /* These are functions and not shader input variables */
++   [SYSTEM_VALUE_HELPER_INVOCATION] = "",
++};
++
+ static void
++emit_sysvals_no_attributes(struct nir_to_msl_ctx *ctx, nir_shader *shader)
++{
++   unsigned i;
++   BITSET_FOREACH_SET(i, shader->info.system_values_read, SYSTEM_VALUE_MAX) {
++      assert(sysval_table_no_attr[i]);
++      if (sysval_table_no_attr[i] && sysval_table_no_attr[i][0])
++         P_IND(ctx, "%s,\n", sysval_table_no_attr[i]);
++   }
++}
++
++void
+ emit_inputs(struct nir_to_msl_ctx *ctx, nir_shader *shader)
+ {
+    switch (shader->info.stage) {
+    case MESA_SHADER_FRAGMENT:
+       P_IND(ctx, "FragmentIn in [[stage_in]],\n");
+       break;
++   case MESA_SHADER_INTERSECTION: // ?
++   case MESA_SHADER_ANY_HIT:      // ?
++      P_IND(ctx, "thread kk_ray_context &rt_ctx [[payload]],\n");
++      break;
+    default:
+       break;
+    }
+@@ -104,16 +197,26 @@ emit_inputs(struct nir_to_msl_ctx *ctx, nir_shader *shader)
+       P_IND(ctx, "threadgroup uint32_t *kk_wa19_tg [[threadgroup(0)]],\n");
+    }
+    P_IND(ctx, "constant Buffer &buf0 [[buffer(0)]],\n");
+-   P_IND(ctx, "constant SamplerTable &sampler_table [[buffer(1)]]");
+-   if (ctx->uses_per_draw_data) {
+-      P(ctx, ",\n");
++   /* Add IFT for ray tracing shaders */
++   if (shader->info.stage == MESA_SHADER_RAYGEN ||
++       shader->info.stage == MESA_SHADER_CLOSEST_HIT ||
++       shader->info.stage == MESA_SHADER_MISS ||
++       shader->info.stage == MESA_SHADER_INTERSECTION ||
++       shader->info.stage == MESA_SHADER_CALLABLE ||
++       shader->info.stage == MESA_SHADER_ANY_HIT) {
++      P_IND(ctx, "constant SamplerTable &sampler_table [[buffer(1)]],\n");
++      P_IND(
++         ctx,
++         "intersection_function_table<triangle_data, instancing, world_space_data> _kk_ift [[buffer(2)]]\n");
++   } else if (ctx->uses_per_draw_data) {
++      P_IND(ctx, "constant SamplerTable &sampler_table [[buffer(1)]],\n");
+       P_IND(ctx, "constant Buffer &per_draw [[buffer(2)]]\n");
+    } else {
+-      P(ctx, "\n");
++      P_IND(ctx, "constant SamplerTable &sampler_table [[buffer(1)]]\n");
+    }
+ }
+ 
+-static const char *
++const char *
+ output_type(nir_shader *shader)
+ {
+    switch (shader->info.stage) {
+@@ -121,14 +224,20 @@ output_type(nir_shader *shader)
+       return "VertexOut";
+    case MESA_SHADER_FRAGMENT:
+       return "FragmentOut";
++   case MESA_SHADER_INTERSECTION:
++      return "BoundingBoxIntersection";
+    default:
+       return "void";
+    }
+ }
+ 
+-static void
++void
+ emit_local_vars(struct nir_to_msl_ctx *ctx, nir_shader *shader)
+ {
++   if (mesa_shader_stage_is_rt(shader->info.stage)) {
++      // we'll use context scratch
++      return;
++   }
+    if (shader->info.shared_size) {
+       P_IND(ctx, "threadgroup char shared_data[%d];\n",
+             shader->info.shared_size);
+@@ -1008,6 +1117,220 @@ memory_modes_to_msl(struct nir_to_msl_ctx *ctx, nir_variable_mode modes)
+       P(ctx, "mem_flags::mem_none");
+ }
+ 
++enum {
++   RQ_INITIALIZE_RAY_QUERY = 0,
++   RQ_INITIALIZE_ACCEL_STRUCT = 1,
++   RQ_INITIALIZE_RAY_FLAGS = 2,
++   RQ_INITIALIZE_CULL_MASK = 3,
++   RQ_INITIALIZE_RAY_ORIGIN = 4,
++   RQ_INITIALIZE_RAY_TMIN = 5,
++   RQ_INITIALIZE_RAY_DIRECTION = 6,
++   RQ_INITIALIZE_RAY_TMAX = 7,
++} ray_initialize_src_index;
++
++enum {
++   RT_TRACE_RAY_ACCEL_STRUCT = 0,
++   RT_TRACE_RAY_RAY_FLAGS = 1,
++   RT_TRACE_RAY_CULL_MASK = 2,
++   RT_TRACE_RAY_SBT_RECORD_OFFSET = 3,
++   RT_TRACE_RAY_SBT_RECORD_STRIDE = 4,
++   RT_TRACE_RAY_MISS_INDEX = 5,
++   RT_TRACE_RAY_RAY_ORIGIN = 6,
++   RT_TRACE_RAY_RAY_TMIN = 7,
++   RT_TRACE_RAY_RAY_DIRECTION = 8,
++   RT_TRACE_RAY_RAY_TMAX = 9,
++   RT_TRACE_RAY_PAYLOAD = 10,
++} trace_ray_src_index;
++
++enum {
++   RT_REPORT_INTERSECTION_RAY_T = 0,
++   RT_REPORT_INTERSECTION_HIT_KIND = 1,
++} report_intersection_src_index;
++
++static const char *
++get_ray_query_name(struct nir_to_msl_ctx *ctx, nir_variable *var)
++{
++   struct hash_entry *entry = _mesa_hash_table_search(ctx->ray_query_vars, var);
++   if (entry) {
++      return (const char *)entry->data;
++   }
++
++   /* NIR does not guarantee unique variable names (nir_inline_functions clones
++    * callee locals verbatim), and SPIR-V OpName strings are not necessarily
++    * valid MSL identifiers, so always derive the name from our own counter. */
++   char *name = ralloc_asprintf(ctx->ray_query_vars, "rayQuery%u",
++                                ctx->ray_query_counter++);
++
++   _mesa_hash_table_insert(ctx->ray_query_vars, var, name);
++   return name;
++}
++
++/* Extract the deref instruction for a ray query source.
++ * The source can be either a direct deref or a load_deref intrinsic
++ * (see nir_opt_ray_queries.c:42-55 for the same pattern). */
++static nir_deref_instr *
++rq_deref_from_src(nir_src *src)
++{
++   nir_instr *parent = nir_def_instr(src->ssa);
++
++   /* Trace through MOV/copies inserted by nir_convert_from_ssa /
++    * nir_trivialize_registers */
++   while (parent->type == nir_instr_type_alu) {
++      nir_alu_instr *alu = nir_instr_as_alu(parent);
++      assert(alu->op == nir_op_mov);
++      parent = nir_def_instr(alu->src[0].src.ssa);
++   }
++
++   if (parent->type == nir_instr_type_deref) {
++      return nir_instr_as_deref(parent);
++   }
++
++   /* load_deref case: extract deref from load_deref's source */
++   if (parent->type != nir_instr_type_intrinsic) {
++      mesa_loge("rq_deref_from_src: unexpected instr type %d", parent->type);
++      nir_print_instr(parent, stderr);
++      fprintf(stderr, "\n");
++   }
++   assert(parent->type == nir_instr_type_intrinsic);
++   nir_intrinsic_instr *load = nir_instr_as_intrinsic(parent);
++   assert(load->intrinsic == nir_intrinsic_load_deref);
++   return rq_deref_from_src(&load->src[0]);
++}
++
++/* Helper macros to emit ray query array access
++ * P_RQ(ctx, rq_deref) => rayQuery0[index]
++ */
++#define P_RQ(ctx, deref)                                                       \
++   do {                                                                        \
++      nir_variable *__var = nir_deref_instr_get_variable(deref);               \
++      const char *__base = get_ray_query_name(ctx, __var);                     \
++      P(ctx, "%s", __base);                                                    \
++      if ((deref)->deref_type == nir_deref_type_array) {                       \
++         P(ctx, "[");                                                          \
++         src_to_msl(ctx, &(deref)->arr.index);                                 \
++         P(ctx, "]");                                                          \
++      }                                                                        \
++   } while (0)
++
++/* Emit a ray query helper variable access
++ * P_RQ_HELPER(ctx, rq_deref, "_kk_ray_") => _kk_ray_rayQuery0[index]
++ */
++#define P_RQ_HELPER(ctx, deref, prefix)                                        \
++   do {                                                                        \
++      nir_variable *__var = nir_deref_instr_get_variable(deref);               \
++      const char *__base = get_ray_query_name(ctx, __var);                     \
++      P(ctx, "%s%s", prefix, __base);                                          \
++      if ((deref)->deref_type == nir_deref_type_array) {                       \
++         P(ctx, "[");                                                          \
++         src_to_msl(ctx, &(deref)->arr.index);                                 \
++         P(ctx, "]");                                                          \
++      }                                                                        \
++   } while (0)
++
++/* Convenience macro for most common pattern */
++#define P_RQ_BEGIN P_RQ
++
++/*
++ * Checks if the intrinsic src is a payload
++ * This is done to distinguish between payload
++ * and global memory.
++ */
++static bool
++is_payload_access(nir_intrinsic_instr *instr)
++{
++   /* Get the address source */
++   nir_src *addr_src;
++   if (instr->intrinsic == nir_intrinsic_load_global) {
++      addr_src = &instr->src[0];
++   } else if (instr->intrinsic == nir_intrinsic_store_global) {
++      addr_src = &instr->src[1];
++   } else {
++      return false;
++   }
++
++   /* Walk back through the alu instructions to find base pointer */
++   /* to find load_scratch_base_ptr */
++   /* TODO: Make into helper func? */
++   nir_def *addr = addr_src->ssa;
++   while (addr && nir_def_instr(addr)->type == nir_instr_type_alu) {
++      nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(addr));
++      if (alu->op == nir_op_iadd) {
++         /* Follow the non-constant source */
++         addr = alu->src[0].src.ssa;
++         if (nir_def_instr(addr)->type == nir_instr_type_load_const)
++            addr = alu->src[1].src.ssa;
++      } else {
++         break;
++      }
++   }
++
++   if (!addr || nir_def_instr(addr)->type != nir_instr_type_intrinsic)
++      return false;
++
++   nir_intrinsic_instr *addr_intrin =
++      nir_instr_as_intrinsic(nir_def_instr(addr));
++   return addr_intrin->intrinsic == nir_intrinsic_load_scratch_base_ptr;
++}
++
++static bool
++is_hit_attrib_access(nir_intrinsic_instr *instr)
++{
++   /* Get the address source */
++   nir_src *addr_src;
++   if (instr->intrinsic == nir_intrinsic_load_global) {
++      addr_src = &instr->src[0];
++   } else if (instr->intrinsic == nir_intrinsic_store_global) {
++      addr_src = &instr->src[1];
++   } else {
++      return false;
++   }
++
++   /* Walk back through the alu instructions to find load_scratch_base_ptr with
++    * base=2 */
++   nir_def *addr = addr_src->ssa;
++   while (addr && nir_def_instr(addr)->type == nir_instr_type_alu) {
++      nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(addr));
++      if (alu->op == nir_op_iadd) {
++         /* Follow the non-constant source */
++         addr = alu->src[0].src.ssa;
++         if (nir_def_instr(addr)->type == nir_instr_type_load_const)
++            addr = alu->src[1].src.ssa;
++      } else {
++         break;
++      }
++   }
++
++   if (!addr || nir_def_instr(addr)->type != nir_instr_type_intrinsic)
++      return false;
++
++   nir_intrinsic_instr *addr_intrin =
++      nir_instr_as_intrinsic(nir_def_instr(addr));
++   if (addr_intrin->intrinsic == nir_intrinsic_load_scratch_base_ptr) {
++      uint32_t base = nir_intrinsic_base(addr_intrin);
++      return base == 2; // base=2 is hit_attrib_data
++   }
++   return false;
++}
++
++static const char *
++get_load_store_addressing(nir_intrinsic_instr *instr,
++                          enum mesa_shader_stage shader_stage)
++{
++   if (mesa_shader_stage_is_rt(shader_stage)) {
++      if (is_hit_attrib_access(instr)) {
++         // Hit attribute access: ray_data for intersection, thread for others
++         if (shader_stage == MESA_SHADER_INTERSECTION) {
++            return "ray_data";
++         } else {
++            return "thread";
++         }
++      } else if (is_payload_access(instr)) {
++         return "thread";
++      }
++   }
++   return "device";
++}
++
+ static void
+ msl_interpolant_method(struct nir_to_msl_ctx *ctx, nir_src *src)
+ {
+@@ -1186,7 +1509,11 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
+       P(ctx, "gl_VertexID;\n");
+       break;
+    case nir_intrinsic_load_instance_id:
+-      P(ctx, "gl_InstanceID;\n");
++      if (mesa_shader_stage_is_rt(ctx->shader->info.stage)) {
++         P(ctx, "rt_ctx.instance_id;\n");
++      } else {
++         P(ctx, "gl_InstanceID;\n");
++      }
+       break;
+    case nir_intrinsic_load_base_instance:
+       P(ctx, "gl_BaseInstance;\n");
+@@ -1224,7 +1551,11 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
+       P(ctx, "gl_SampleMask;\n");
+       break;
+    case nir_intrinsic_load_primitive_id:
+-      P(ctx, "gl_PrimitiveID;\n");
++      if (mesa_shader_stage_is_rt(ctx->shader->info.stage)) {
++         P(ctx, "rt_ctx.primitive_id;\n");
++      } else {
++         P(ctx, "gl_PrimitiveID;\n");
++      }
+       break;
+    case nir_intrinsic_load_barycentric_coord_pixel:
+       P(ctx, "gl_BaryCoord;\n");
+@@ -1235,6 +1566,20 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
+    case nir_intrinsic_load_amplification_id_kk:
+       P(ctx, "mtl_AmplificationID;\n");
+       break;
++   case nir_intrinsic_load_shader_call_data_offset_kk:
++      /* Runtime offset for shader_call_data (payloads/callable data).
++       * Set by trace_ray_recursive() / execute_callable() before calling each
++       * shader.
++       * Formula: shader_call_data_offset = payload_location - stack_size
++       * (See lavapipe lvp_ray_tracing_pipeline.c:746, 459) */
++      P(ctx, "rt_ctx.shader_call_data_offset;\n");
++      break;
++   case nir_intrinsic_load_shader_base_offset_kk:
++      /* Base of the current shader's own scratch frame within the recursion
++       * level. Non-zero only for any-hit shaders, which share a level with
++       * the intersection shader that dispatched them. */
++      P(ctx, "(int)rt_ctx.shader_base_offset;\n");
++      break;
+    case nir_intrinsic_load_interpolated_input: {
+       unsigned idx = nir_src_as_uint(instr->src[1u]);
+       nir_io_semantics io = nir_intrinsic_io_semantics(instr);
+@@ -1349,7 +1694,11 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
+    case nir_intrinsic_load_global: {
+       enum gl_access_qualifier access = nir_intrinsic_access(instr);
+       const char *type = msl_type_for_def(ctx->types, &instr->def);
+-      const char *qualifier = global_access_qualifier(ctx, access);
++      const char *addr_space =
++         get_load_store_addressing(instr, ctx->shader->info.stage);
++      const char *qualifier = strcmp(addr_space, "device") == 0
++                                 ? global_access_qualifier(ctx, access)
++                                 : addr_space;
+       if (access & ACCESS_ATOMIC) {
+          assert(instr->num_components == 1u &&
+                 "We can only do single component with atomics");
+@@ -1403,7 +1752,11 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
+    case nir_intrinsic_store_global: {
+       enum gl_access_qualifier access = nir_intrinsic_access(instr);
+       const char *type = msl_type_for_src(ctx->types, &instr->src[0]);
+-      const char *qualifier = global_access_qualifier(ctx, access);
++      const char *addr_space =
++         get_load_store_addressing(instr, ctx->shader->info.stage);
++      const char *qualifier = strcmp(addr_space, "device") == 0
++                                 ? global_access_qualifier(ctx, access)
++                                 : addr_space;
+       if (access & ACCESS_ATOMIC) {
+          assert(instr->num_components == 1u &&
+                 "We can only do single component with atomics");
+@@ -1462,6 +1815,7 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
+             }
+ 
+             break;
++         case SCOPE_SHADER_CALL:
+          case SCOPE_QUEUE_FAMILY:
+          case SCOPE_DEVICE:
+             P(ctx, "thread_scope::thread_scope_device");
+@@ -1536,24 +1890,66 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
+       P(ctx, ");\n");
+       break;
+    case nir_intrinsic_load_scratch:
+-      P(ctx, "*(thread %s*)&scratch[",
+-        msl_type_for_def(ctx->types, &instr->def));
+-      src_to_msl(ctx, &instr->src[0]);
+-      P(ctx, "];\n");
++      if (mesa_shader_stage_is_rt(ctx->shader->info.stage)) {
++         /* load_scratch uses 32-bit offset addressing relative to the
++          * recursion level's stack pointer.  Which region of the level the
++          * offset addresses - hit attributes, incoming call data or the
++          * shader's own frame - is already encoded in the offset by
++          * kk_nir_lower_rt(), so nothing is added here beyond stack_ptr. */
++         P(ctx,
++           "*(device %s*)&((device char*)rt_ctx.scratch_addr)[(int)rt_ctx.stack_ptr + ",
++           msl_type_for_def(ctx->types, &instr->def));
++         src_to_msl(ctx, &instr->src[0]);
++         P(ctx, "];\n");
++      } else {
++         P(ctx, "*(thread %s*)&scratch[",
++           msl_type_for_def(ctx->types, &instr->def));
++         src_to_msl(ctx, &instr->src[0]);
++         P(ctx, "];\n");
++      }
+       break;
+    case nir_intrinsic_store_scratch:
+-      P_IND(ctx, "(*(thread %s*)&scratch[",
++      if (mesa_shader_stage_is_rt(ctx->shader->info.stage)) {
++         /* store_scratch uses 32-bit offset addressing relative to the
++          * recursion level's stack pointer.  As for load_scratch, the region
++          * within the level is already encoded in the offset by
++          * kk_nir_lower_rt().
++          */
++         /* KK_WORKAROUND_23 */
++         P_IND(ctx, "{\n");
++         ctx->indentlevel++;
++         P_IND(
++            ctx,
++            "device %s &_kk_scratch_ptr = *(device %s*)&((device char*)rt_ctx.scratch_addr)[(int)rt_ctx.stack_ptr + ",
++            msl_type_for_src(ctx->types, &instr->src[0]),
+             msl_type_for_src(ctx->types, &instr->src[0]));
+-      src_to_msl(ctx, &instr->src[1]);
+-      P(ctx, "])");
+-      writemask_to_msl(ctx, nir_intrinsic_write_mask(instr),
+-                       instr->num_components);
+-      P(ctx, " = ");
+-      src_to_msl(ctx, &instr->src[0]);
+-      if (instr->src[0].ssa->num_components > 1)
++         src_to_msl(ctx, &instr->src[1]);
++         P(ctx, "];\n");
++         P_IND(ctx, "_kk_scratch_ptr");
+          writemask_to_msl(ctx, nir_intrinsic_write_mask(instr),
+                           instr->num_components);
+-      P(ctx, ";\n");
++         P(ctx, " = ");
++         src_to_msl(ctx, &instr->src[0]);
++         if (instr->src[0].ssa->num_components > 1)
++            writemask_to_msl(ctx, nir_intrinsic_write_mask(instr),
++                             instr->num_components);
++         P(ctx, ";\n");
++         ctx->indentlevel--;
++         P_IND(ctx, "}\n");
++      } else {
++         P_IND(ctx, "(*(thread %s*)&scratch[",
++               msl_type_for_src(ctx->types, &instr->src[0]));
++         src_to_msl(ctx, &instr->src[1]);
++         P(ctx, "])");
++         writemask_to_msl(ctx, nir_intrinsic_write_mask(instr),
++                          instr->num_components);
++         P(ctx, " = ");
++         src_to_msl(ctx, &instr->src[0]);
++         if (instr->src[0].ssa->num_components > 1)
++            writemask_to_msl(ctx, nir_intrinsic_write_mask(instr),
++                             instr->num_components);
++         P(ctx, ";\n");
++      }
+       break;
+    case nir_intrinsic_load_texture_handle_kk:
+    case nir_intrinsic_load_depth_texture_kk:
+@@ -1616,6 +2012,12 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
+          src_to_msl(ctx, &instr->src[4]);
+       }
+       P(ctx, ");\n");
++      /* Metal's texture cache doesn't guarantee that a texture write is
++       * visible to a subsequent texture read within the same thread without
++       * an explicit fence. Vulkan guarantees this within a single invocation,
++       * so we insert the fence here to bridge the gap. */
++      P_IND(ctx, "atomic_thread_fence(mem_flags::mem_texture, "
++                 "memory_order_seq_cst, thread_scope::thread_scope_device);\n");
+       break;
+    case nir_intrinsic_bindless_image_atomic:
+       src_to_msl(ctx, &instr->src[0]);
+@@ -1790,6 +2192,825 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
+       /* Point to NULL, not really used currently */
+       P(ctx, "0x0;\n");
+       break;
++   case nir_intrinsic_rq_initialize: {
++      nir_deref_instr *rq_deref =
++         rq_deref_from_src(&instr->src[RQ_INITIALIZE_RAY_QUERY]);
++      /*
++         src 0 num components: 1, bit_size: 32 // Ray query--fine?
++         src 1 num components: 4, bit_size: 32 // Accel struct -- why <32, 4>
++         src 2 num components: 1, bit_size: 32 // flags, 32 bit flag? idk
++         src 3 num components: 1, bit_size: 32 // cull mask, 32 bit mask?
++         src 4 num components: 3, bit_size: 32 // origin, vec3
++         src 5 num components: 1, bit_size: 32 // tmin, float
++         src 6 num components: 3, bit_size: 32 // direction, vec3
++         src 7 num components: 1, bit_size: 32 // tmax, float
++      */
++      P_IND(ctx, "");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_ray_");
++      P(ctx, ".origin = ");
++      src_to_msl(ctx, &instr->src[RQ_INITIALIZE_RAY_ORIGIN]);
++      P(ctx, ";\n");
++
++      P_IND(ctx, "");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_ray_");
++      P(ctx, ".direction = ");
++      src_to_msl(ctx, &instr->src[RQ_INITIALIZE_RAY_DIRECTION]);
++      P(ctx, ";\n");
++
++      P_IND(ctx, "");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_ray_");
++      P(ctx, ".min_distance = ");
++      src_to_msl(ctx, &instr->src[RQ_INITIALIZE_RAY_TMIN]);
++      P(ctx, ";\n");
++
++      /* Spec allows hits when ray len is 0, metal doesn't.
++       * so nudge the max by a small amount. */
++      P_IND(ctx, "");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_ray_");
++      P(ctx, ".max_distance = max(");
++      src_to_msl(ctx, &instr->src[RQ_INITIALIZE_RAY_TMAX]);
++      P(ctx, ", ");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_ray_");
++      P(ctx, ".min_distance + 1e-7f);\n");
++
++      P_IND(ctx, "");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_as_");
++      P(ctx, " = *(constant instance_acceleration_structure*)(");
++      src_to_msl(ctx, &instr->src[RQ_INITIALIZE_ACCEL_STRUCT]);
++      P(ctx, ");\n");
++
++      // Store AS header address for SBT offset lookups
++      P_IND(ctx, "");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_as_header_");
++      P(ctx, " = ");
++      src_to_msl(ctx, &instr->src[RQ_INITIALIZE_ACCEL_STRUCT]);
++      P(ctx, ";\n");
++
++      // Store ray flags in a temp variable for checking
++      P_IND(ctx, "");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_rq_flags_");
++      P(ctx, " = ");
++      src_to_msl(ctx, &instr->src[RQ_INITIALIZE_RAY_FLAGS]);
++      P(ctx, ";\n");
++
++      // Store cull mask for later intersection filtering
++      P_IND(ctx, "");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_rq_mask_");
++      P(ctx, " = ");
++      src_to_msl(ctx, &instr->src[RQ_INITIALIZE_CULL_MASK]);
++      P(ctx, ";\n");
++
++      // Initialize intersection_params with defaults
++      P_IND(ctx, "");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_rq_params_");
++      P(ctx, " = raytracing::intersection_params();\n");
++
++      /* BLAS triangles are built with is_opaque=true (needed for RT pipeline
++       * IFT). For ray queries this causes Metal to auto-commit triangle
++       * intersections without presenting them as candidates. Default to
++       * non_opaque so the shader always sees candidates; ray-flag overrides
++       * below still take effect. */
++      P_IND(ctx, "");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_rq_params_");
++      P(ctx, ".force_opacity(raytracing::forced_opacity::non_opaque);\n");
++
++      // Initialize tracking variables
++      P_IND(ctx, "");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_rq_generated_t_");
++      P(ctx, " = 0.0f;\n");
++
++      P_IND(ctx, "");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_rq_candidate_type_");
++      P(ctx, " = 0;\n");
++
++      // Handle ray flags
++      // VK_RAY_FLAGS_OPAQUE_KHR = 0x01
++      // VK_RAY_FLAGS_OPAQUE_KHR = 0x01
++      // VK_RAY_FLAGS_NO_OPAQUE_KHR = 0x02
++      // VK_RAY_FLAGS_TERMINATE_ON_FIRST_HIT_KHR = 0x04
++      // VK_RAY_FLAGS_SKIP_CLOSEST_HIT_SHADER_KHR = 0x08
++      // VK_RAY_FLAGS_CULL_BACK_FACING_TRIANGLES_KHR = 0x10
++      // VK_RAY_FLAGS_CULL_FRONT_FACING_TRIANGLES_KHR = 0x20
++      // VK_RAY_FLAGS_CULL_OPAQUE_KHR = 0x40
++      // VK_RAY_FLAGS_CULL_NO_OPAQUE_KHR = 0x80
++      // VK_RAY_FLAGS_SKIP_TRIANGLES_KHR = 0x100
++      // VK_RAY_FLAGS_SKIP_AABBS_KHR = 0x200
++
++      // 0x01/0x02 (force opacity) - handled in software in rq_proceed
++      // 0x04 (terminate on first hit) - handled in software in rq_proceed
++
++      // 0x8 (skip closest hit shader) - no direct MSL equivalent, handled by
++      // shader execution
++
++      // 0x10 => Cull back facing triangles
++      P_IND(ctx, "if (");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_rq_flags_");
++      P(ctx, " & 0x10u) {\n");
++      P_IND(ctx, "  ");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_rq_params_");
++      P(ctx,
++        ".set_triangle_cull_mode(raytracing::triangle_cull_mode::front);\n");
++      P_IND(ctx, "}\n");
++
++      // 0x20 => Cull front facing triangles
++      P_IND(ctx, "if (");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_rq_flags_");
++      P(ctx, " & 0x20u) {\n");
++      P_IND(ctx, "  ");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_rq_params_");
++      P(ctx,
++        ".set_triangle_cull_mode(raytracing::triangle_cull_mode::back);\n");
++      P_IND(ctx, "}\n");
++
++      // 0x40/0x80 (opacity cull mode) - handled in software in rq_proceed
++
++      // 0x100 => Skip triangles
++      P_IND(ctx, "if (");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_rq_flags_");
++      P(ctx, " & 0x100u) {\n");
++      P_IND(ctx, "  ");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_rq_params_");
++      P(ctx,
++        ".set_geometry_cull_mode(raytracing::geometry_cull_mode::triangle);\n");
++      P_IND(ctx, "}\n");
++
++      // 0x200 => Skip AABBs
++      P_IND(ctx, "if (");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_rq_flags_");
++      P(ctx, " & 0x200u) {\n");
++      P_IND(ctx, "  ");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_rq_params_");
++      P(ctx,
++        ".set_geometry_cull_mode(raytracing::geometry_cull_mode::bounding_box);\n");
++      P_IND(ctx, "}\n");
++
++      // 0x400 (force opacity micromap ext) - Metal doesn't support opacity
++      // micromaps
++
++      P_IND(ctx, "");
++      P_RQ_BEGIN(ctx, rq_deref);
++      P(ctx, ".reset(");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_ray_");
++      P(ctx, ", ");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_as_");
++      P(ctx, ", ");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_rq_mask_");
++      P(ctx, ", ");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_rq_params_");
++      P(ctx, ");\n");
++      /* Reset watertightness tracking for new ray query */
++      P_IND(ctx, "");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_rq_has_committed_");
++      P(ctx, " = false;\n");
++   } break;
++   case nir_intrinsic_rq_proceed: {
++      nir_deref_instr *rq_deref =
++         rq_deref_from_src(&instr->src[RQ_INITIALIZE_RAY_QUERY]);
++      /* rayQueryProceedEXT advances to the next intersection.
++       * Metal's force_opacity() setting determines whether triangle hits
++       * are auto-committed (opaque) or remain as candidates (non-opaque).
++       */
++
++      /* Full software opacity resolution in the proceed loop.
++       * We read per-geometry opacity from the BLAS side buffer (TLAS header
++       * +88) and per-instance flags (TLAS header +96), then apply Vulkan
++       * precedence: ray flags > instance flags > geometry flags.
++       *
++       * This is needed because we force all BLAS triangles to non_opaque in
++       * Metal so that all candidates are presented to us for software
++       * filtering.
++       */
++      P(ctx, "([&]() -> bool {\n");
++      P_IND(ctx, "  while (");
++      P_RQ_BEGIN(ctx, rq_deref);
++      P(ctx, ".next()) {\n");
++
++      /* 1. Early-out: terminate_on_first_hit after any commit */
++      P_IND(ctx, "    if (");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_rq_has_committed_");
++      P(ctx, " && (");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_rq_flags_");
++      P(ctx, " & 0x04u)) {\n");
++      P_IND(ctx, "      ");
++      P_RQ_BEGIN(ctx, rq_deref);
++      P(ctx, ".abort();\n");
++      P_IND(ctx, "      return false;\n");
++      P_IND(ctx, "    }\n");
++
++      /* Read candidate type, instance ID, geometry ID */
++      P_IND(ctx, "    uint _kk_cand_type = (uint)");
++      P_RQ_BEGIN(ctx, rq_deref);
++      P(ctx, ".get_candidate_intersection_type();\n");
++      P_IND(ctx, "    uint _kk_inst_id = ");
++      P_RQ_BEGIN(ctx, rq_deref);
++      P(ctx, ".get_candidate_instance_id();\n");
++      P_IND(ctx, "    uint _kk_geom_id = ");
++      P_RQ_BEGIN(ctx, rq_deref);
++      P(ctx, ".get_candidate_geometry_id();\n");
++
++      /* 2. Read geometry opacity from BLAS via TLAS header offset 88 */
++      P_IND(ctx, "    uint64_t _kk_igf_addr = *((device uint64_t*)");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_as_header_");
++      P(ctx, " + 11);\n");
++      P_IND(ctx, "    bool _kk_geom_opaque = false;\n");
++      P_IND(ctx, "    if (_kk_igf_addr != 0) {\n");
++      P_IND(
++         ctx,
++         "      uint64_t _kk_gfb = *((device uint64_t*)(_kk_igf_addr + _kk_inst_id * 8));\n");
++      P_IND(ctx, "      if (_kk_gfb != 0) {\n");
++      P_IND(
++         ctx,
++         "        _kk_geom_opaque = (*((device uint8_t*)(_kk_gfb + _kk_geom_id)) & 0x1) != 0;\n");
++      P_IND(ctx, "      }\n");
++      P_IND(ctx, "    }\n");
++
++      /* 3. Read instance flags from TLAS header offset 96 */
++      P_IND(ctx, "    uint64_t _kk_if_addr = *((device uint64_t*)");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_as_header_");
++      P(ctx, " + 12);\n");
++      P_IND(ctx, "    uint8_t _kk_iflags = 0;\n");
++      P_IND(ctx, "    if (_kk_if_addr != 0) {\n");
++      P_IND(
++         ctx,
++         "      _kk_iflags = *((device uint8_t*)(_kk_if_addr + _kk_inst_id));\n");
++      P_IND(ctx, "    }\n");
++
++      /* 4. Determine final opacity (precedence: ray > instance > geometry) */
++      P_IND(ctx, "    bool _kk_is_opaque;\n");
++      P_IND(ctx, "    if (");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_rq_flags_");
++      P(ctx, " & 0x01u) _kk_is_opaque = true;\n");
++      P_IND(ctx, "    else if (");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_rq_flags_");
++      P(ctx, " & 0x02u) _kk_is_opaque = false;\n");
++      P_IND(ctx, "    else if (_kk_iflags & 0x04) _kk_is_opaque = true;\n");
++      P_IND(ctx, "    else if (_kk_iflags & 0x08) _kk_is_opaque = false;\n");
++      P_IND(ctx, "    else _kk_is_opaque = _kk_geom_opaque;\n");
++
++      /* 5. Opacity culling */
++      P_IND(ctx, "    if ((");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_rq_flags_");
++      P(ctx, " & 0x40u) && _kk_is_opaque) continue;\n");
++      P_IND(ctx, "    if ((");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_rq_flags_");
++      P(ctx, " & 0x80u) && !_kk_is_opaque) continue;\n");
++
++      /* Store resolved opacity for getIntersectionCandidateAABBOpaque */
++      P_IND(ctx, "    ");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_rq_candidate_opaque_");
++      P(ctx, " = _kk_is_opaque;\n");
++
++      /* 6. Opaque triangle: auto-commit per Vulkan spec.  The committed
++       * intersection is the closest hit, so an already committed candidate is
++       * only replaced by a strictly closer one. */
++      P_IND(ctx, "    if (_kk_cand_type == 1u && _kk_is_opaque) {\n");
++      P_IND(ctx, "      float _kk_tri_t = ");
++      P_RQ_BEGIN(ctx, rq_deref);
++      P(ctx, ".get_candidate_triangle_distance();\n");
++      P_IND(ctx, "      if (!");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_rq_has_committed_");
++      P(ctx, " || _kk_tri_t < ");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_rq_committed_t_");
++      P(ctx, ") {\n");
++      P_IND(ctx, "        ");
++      P_RQ_BEGIN(ctx, rq_deref);
++      P(ctx, ".commit_triangle_intersection();\n");
++      P_IND(ctx, "        ");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_rq_has_committed_");
++      P(ctx, " = true;\n");
++      P_IND(ctx, "        ");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_rq_committed_t_");
++      P(ctx, " = _kk_tri_t;\n");
++      P_IND(ctx, "      }\n");
++      P_IND(ctx, "      continue;\n");
++      P_IND(ctx, "    }\n");
++
++      /* 7. Present candidate (non-opaque triangle or AABB).  Every candidate
++       * has to be presented: rayQueryProceedEXT is specified to hand each one
++       * to the application, which may run any-hit logic or count them. */
++      P_IND(ctx, "    ");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_rq_candidate_type_");
++      P(ctx, " = _kk_cand_type;\n");
++      P_IND(ctx, "    return true;\n");
++      P_IND(ctx, "  }\n");
++      P_IND(ctx, "  return false;\n");
++      P(ctx, "})();\n");
++   } break;
++   case nir_intrinsic_rq_load: {
++      nir_deref_instr *rq_deref = rq_deref_from_src(&instr->src[0]);
++      bool committed = nir_intrinsic_committed(instr);
++      const char *committed_prefix = committed ? "committed" : "candidate";
++      nir_ray_query_value value = nir_intrinsic_ray_query_value(instr);
++
++      switch (value) {
++      case nir_ray_query_value_intersection_type:
++         /* Metal's intersection_type enum: none=0, triangle=1, bounding_box=2 */
++         /* Vulkan candidate types: triangle=0, AABB=1 */
++         /* Vulkan committed types: none=0, triangle=1, generated=2 */
++         /* For candidates, we need to subtract 1 to convert Metal->Vulkan */
++         if (committed) {
++            P(ctx, "(uint)");
++            P_RQ(ctx, rq_deref);
++            P(ctx, ".get_committed_intersection_type();\n");
++         } else {
++            /* Store the Metal intersection type for later use in confirm, then
++             * convert to Vulkan */
++            P(ctx, "(");
++            P_RQ_HELPER(ctx, rq_deref, "_kk_rq_candidate_type_");
++            P(ctx, " = (uint)");
++            P_RQ(ctx, rq_deref);
++            P(ctx, ".get_candidate_intersection_type(), ");
++            P_RQ_HELPER(ctx, rq_deref, "_kk_rq_candidate_type_");
++            P(ctx, " - 1u);\n");
++         }
++         break;
++      case nir_ray_query_value_intersection_t:
++         if (committed) {
++            /* For committed intersections, check if it's generated (AABB) */
++            /* If the intersection type is bounding_box, use stored generated_t */
++            P(ctx, "(");
++            P_RQ(ctx, rq_deref);
++            P(ctx,
++              ".get_committed_intersection_type() == raytracing::intersection_type::bounding_box ? ");
++            P_RQ_HELPER(ctx, rq_deref, "_kk_rq_generated_t_");
++            P(ctx, " : ");
++            P_RQ(ctx, rq_deref);
++            P(ctx, ".get_committed_distance());\n");
++         } else {
++            /* For candidate intersections, use Metal's triangle distance */
++            P_RQ(ctx, rq_deref);
++            P(ctx, ".get_candidate_triangle_distance();\n");
++         }
++         break;
++      case nir_ray_query_value_intersection_instance_custom_index:
++         P_RQ(ctx, rq_deref);
++         P(ctx, ".get_%s_user_instance_id();\n", committed_prefix);
++         break;
++      case nir_ray_query_value_intersection_instance_id:
++         P_RQ(ctx, rq_deref);
++         P(ctx, ".get_%s_instance_id();\n", committed_prefix);
++         break;
++      case nir_ray_query_value_intersection_geometry_index:
++         P_RQ(ctx, rq_deref);
++         P(ctx, ".get_%s_geometry_id();\n", committed_prefix);
++         break;
++      case nir_ray_query_value_intersection_primitive_index:
++         P_RQ(ctx, rq_deref);
++         P(ctx, ".get_%s_primitive_id();\n", committed_prefix);
++         break;
++      case nir_ray_query_value_intersection_barycentrics:
++         P_RQ(ctx, rq_deref);
++         P(ctx, ".get_%s_triangle_barycentric_coord();\n", committed_prefix);
++         break;
++      case nir_ray_query_value_intersection_front_face:
++         /* Opposite winding order btwn Metal and Vulkan */
++         P_RQ(ctx, rq_deref);
++         P(ctx, ".is_%s_triangle_front_facing() == false;\n", committed_prefix);
++         break;
++      case nir_ray_query_value_intersection_object_ray_direction:
++         /* Metal provides object-space ray direction directly */
++         P_RQ(ctx, rq_deref);
++         P(ctx, ".get_%s_ray_direction();\n", committed_prefix);
++         break;
++      case nir_ray_query_value_intersection_object_ray_origin:
++         /* Metal provides object-space ray origin directly */
++         P_RQ(ctx, rq_deref);
++         P(ctx, ".get_%s_ray_origin();\n", committed_prefix);
++         break;
++      case nir_ray_query_value_tmin:
++         /* Metal doesn't provide tmin via ray query, use stored value from
++          * initialize */
++         P_RQ_HELPER(ctx, rq_deref, "_kk_ray_");
++         P(ctx, ".min_distance;\n");
++         break;
++      case nir_ray_query_value_world_ray_direction:
++         /* Metal only provides object-space, transform to world-space */
++         /* For direction vectors (w=0), only rotation/scale applies */
++         {
++            P(ctx, "(");
++            P_RQ(ctx, rq_deref);
++            P(ctx, ".get_%s_object_to_world_transform() * float4(",
++              committed_prefix);
++            P_RQ(ctx, rq_deref);
++            P(ctx, ".get_%s_ray_direction(), 0.0)).xyz;\n", committed_prefix);
++         }
++         break;
++      case nir_ray_query_value_world_ray_origin:
++         /* Metal only provides object-space, transform to world-space */
++         /* For origin points (w=1), translation applies */
++         {
++            P(ctx, "(");
++            P_RQ(ctx, rq_deref);
++            P(ctx, ".get_%s_object_to_world_transform() * float4(",
++              committed_prefix);
++            P_RQ(ctx, rq_deref);
++            P(ctx, ".get_%s_ray_origin(), 1.0)).xyz;\n", committed_prefix);
++         }
++         break;
++      case nir_ray_query_value_intersection_object_to_world:
++         if (nir_intrinsic_has_column(instr)) {
++            /* Accessing a specific column of the matrix */
++            P_RQ(ctx, rq_deref);
++            P(ctx, ".get_%s_object_to_world_transform()[%u];\n",
++              committed_prefix, nir_intrinsic_column(instr));
++         } else {
++            /* Returning the entire matrix */
++            P_RQ(ctx, rq_deref);
++            P(ctx, ".get_%s_object_to_world_transform();\n", committed_prefix);
++         }
++         break;
++      case nir_ray_query_value_intersection_world_to_object:
++         if (nir_intrinsic_has_column(instr)) {
++            /* Accessing a specific column of the matrix */
++            P_RQ(ctx, rq_deref);
++            P(ctx, ".get_%s_world_to_object_transform()[%u];\n",
++              committed_prefix, nir_intrinsic_column(instr));
++         } else {
++            /* Returning the entire matrix */
++            P_RQ(ctx, rq_deref);
++            P(ctx, ".get_%s_world_to_object_transform();\n", committed_prefix);
++         }
++         break;
++      case nir_ray_query_value_intersection_candidate_aabb_opaque:
++         /* Use software-resolved opacity from rq_proceed instead of Metal's
++          * is_candidate_non_opaque_bounding_box() which is incorrect due to
++          * force_opacity(non_opaque) default */
++         P_RQ_HELPER(ctx, rq_deref, "_kk_rq_candidate_opaque_");
++         P(ctx, ";\n");
++         break;
++      case nir_ray_query_value_intersection_instance_sbt_index: {
++         /* SBT offset is stored in a buffer whose address is in the AS header.
++          * AS header layout (extended):
++          * - offset 64 bytes (= 8 uint64_t): uint64_t
++          *   sbt_offsets_buffer_address
++          * - offset 72 bytes: uint32_t instance_count
++          *
++          * The AS header address is stored in _kk_as_header_<rayquery>
++          * variable (uint64_t). We need to: read sbt buffer addr from AS
++          * header, index by instance_id */
++
++         // Stored in bottom 24 bits of the side-buffer integer
++         P(ctx, "(((device uint32_t*)*((device uint64_t*)");
++         P_RQ_HELPER(ctx, rq_deref,
++                     "_kk_as_header_"); /* _kk_as_header_rayQuery0 */
++         P(ctx, " + 8))[");
++         P_RQ(ctx, rq_deref);
++         P(ctx, ".get_%s_instance_id()]) & 0x00FFFFFF;\n", committed_prefix);
++         break;
++      }
++      case nir_ray_query_value_flags:
++         P_RQ_HELPER(ctx, rq_deref, "_kk_rq_flags_");
++         P(ctx, ";\n");
++         break;
++      default:
++         UNREACHABLE("Unimplemented ray query value");
++         P(ctx, "/* Unimplemented ray query value %d */ 0;\n", value);
++         break;
++      }
++   } break;
++   case nir_intrinsic_rq_confirm_intersection: {
++      nir_deref_instr *rq_deref = rq_deref_from_src(&instr->src[0]);
++      /* Use stored candidate type to determine how to commit */
++      /* Metal intersection_type: triangle=1, bounding_box=2 */
++      P_IND(ctx, "if (");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_rq_candidate_type_");
++      P(ctx, " == 1u) {\n");
++      /* rayQueryConfirmIntersectionEXT commits the current candidate
++       * unconditionally.  Record what was committed so the proceed loop can
++       * honour terminate-on-first-hit and keep the closest opaque hit. */
++      P_IND(ctx, "  float _kk_candidate_t = ");
++      P_RQ(ctx, rq_deref);
++      P(ctx, ".get_candidate_triangle_distance();\n");
++      P_IND(ctx, "  ");
++      P_RQ(ctx, rq_deref);
++      P(ctx, ".commit_triangle_intersection();\n");
++      P_IND(ctx, "  ");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_rq_has_committed_");
++      P(ctx, " = true;\n");
++      P_IND(ctx, "  ");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_rq_committed_t_");
++      P(ctx, " = _kk_candidate_t;\n");
++      P_IND(ctx, "} else if (");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_rq_candidate_type_");
++      P(ctx, " == 2u) {\n");
++      P_IND(ctx, "  ");
++      P_RQ(ctx, rq_deref);
++      P(ctx, ".commit_bounding_box_intersection(");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_rq_generated_t_");
++      P(ctx, ");\n");
++      P_IND(ctx, "  ");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_rq_has_committed_");
++      P(ctx, " = true;\n");
++      P_IND(ctx, "  ");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_rq_committed_t_");
++      P(ctx, " = ");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_rq_generated_t_");
++      P(ctx, ";\n");
++      P_IND(ctx, "}\n");
++   } break;
++   case nir_intrinsic_rq_terminate: {
++      nir_deref_instr *rq_deref = rq_deref_from_src(&instr->src[0]);
++      P_IND(ctx, "");
++      P_RQ(ctx, rq_deref);
++      P(ctx, ".abort();\n");
++   } break;
++   case nir_intrinsic_rq_generate_intersection: {
++      nir_deref_instr *rq_deref = rq_deref_from_src(&instr->src[0]);
++      /* Store the generated t value */
++      P_IND(ctx, "");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_rq_generated_t_");
++      P(ctx, " = ");
++      src_to_msl(ctx, &instr->src[1]); /* t value */
++      P(ctx, ";\n");
++      /* In Vulkan, generate makes this the candidate intersection.
++       * In Metal, we need to commit it immediately for ray queries.
++       * This matches Vulkan semantics where the generated intersection
++       * becomes available for querying. */
++      P_IND(ctx, "");
++      P_RQ(ctx, rq_deref);
++      P(ctx, ".commit_bounding_box_intersection(");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_rq_generated_t_");
++      P(ctx, ");\n");
++      P_IND(ctx, "");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_rq_has_committed_");
++      P(ctx, " = true;\n");
++      P_IND(ctx, "");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_rq_committed_t_");
++      P(ctx, " = ");
++      P_RQ_HELPER(ctx, rq_deref, "_kk_rq_generated_t_");
++      P(ctx, ";\n");
++   } break;
++   case nir_intrinsic_load_ray_launch_id:
++      // In raygen, this is a kernel parameter; in other shaders, from rt_ctx
++      if (ctx->shader->info.stage == MESA_SHADER_RAYGEN) {
++         P(ctx, "gl_RayLaunchIDEXT;\n");
++      } else {
++         P(ctx, "rt_ctx.ray_launch_id;\n");
++      }
++      break;
++   case nir_intrinsic_load_ray_launch_size:
++      // In raygen, this is a kernel parameter; in other shaders, from rt_ctx
++      if (ctx->shader->info.stage == MESA_SHADER_RAYGEN) {
++         P(ctx, "gl_RayLaunchSizeEXT;\n");
++      } else {
++         P(ctx, "rt_ctx.ray_launch_size;\n");
++      }
++      break;
++   case nir_intrinsic_trace_ray: {
++      //   0. Acceleration Structure
++      //   1. Ray Flags
++      //   2. Cull Mask
++      //   3. SBT Offset
++      //   4. SBT Stride
++      //   5. Miss shader index
++      //   6. Ray Origin
++      //   7. Ray Tmin
++      //   8. Ray Direction
++      //   9. Ray Tmax
++      //   10. Payload
++
++      P_IND(
++         ctx,
++         "// Set stack_ptr for recursion level (following lavapipe design)\n");
++      P_IND(ctx, "{\n");
++      ctx->indentlevel++;
++      P_IND(ctx, "uint32_t _saved_stack_ptr_trace = rt_ctx.stack_ptr;\n");
++      P_IND(ctx, "rt_ctx.stack_ptr += %u;  // current shader scratch size\n",
++            ctx->shader->scratch_size);
++
++      // Calculate shader_call_data_offset (lavapipe line 746)
++      // Formula: shader_call_data_offset = payload_offset - caller_scratch_size
++      P_IND(ctx, "rt_ctx.shader_call_data_offset = ");
++      src_to_msl(ctx, &instr->src[RT_TRACE_RAY_PAYLOAD]);
++      P(ctx, " - %u;  // payload_offset - caller_scratch_size\n",
++        ctx->shader->scratch_size);
++
++      P_IND(ctx, "trace_ray_recursive(\n");
++      P_IND(ctx, "    buf0, sampler_table,\n");
++      P_IND(ctx, "   _kk_ift,\n");
++      P_IND(ctx, "   *(constant instance_acceleration_structure*)(");
++      src_to_msl(ctx, &instr->src[RT_TRACE_RAY_ACCEL_STRUCT]);
++      P(ctx, "),\n");
++
++      P_IND(ctx, "   ");
++      src_to_msl(ctx, &instr->src[RT_TRACE_RAY_SBT_RECORD_OFFSET]);
++      P(ctx, ",\n");
++
++      P_IND(ctx, "   ");
++      src_to_msl(ctx, &instr->src[RT_TRACE_RAY_SBT_RECORD_STRIDE]);
++      P(ctx, ",\n");
++
++      P_IND(ctx, "   ");
++      src_to_msl(ctx, &instr->src[RT_TRACE_RAY_MISS_INDEX]);
++      P(ctx, ",\n");
++
++      P_IND(ctx, "   ");
++      src_to_msl(ctx, &instr->src[RT_TRACE_RAY_RAY_ORIGIN]);
++      P(ctx, ",\n");
++
++      P_IND(ctx, "   ");
++      src_to_msl(ctx, &instr->src[RT_TRACE_RAY_RAY_TMIN]);
++      P(ctx, ",\n");
++
++      P_IND(ctx, "   ");
++      src_to_msl(ctx, &instr->src[RT_TRACE_RAY_RAY_DIRECTION]);
++      P(ctx, ",\n");
++
++      // Spec allows hits when ray len is 0, metal doesn't. Nudge tmax and save
++      // original for clamping.
++      P_IND(ctx, "   max(");
++      src_to_msl(ctx, &instr->src[RT_TRACE_RAY_RAY_TMIN]);
++      P(ctx, " + 1e-7f, ")
++      src_to_msl(ctx, &instr->src[RT_TRACE_RAY_RAY_TMAX]);
++      P(ctx, "),\n");
++
++      P_IND(ctx, "   ");
++      src_to_msl(ctx, &instr->src[RT_TRACE_RAY_RAY_FLAGS]);
++      P(ctx, ",\n");
++
++      P_IND(ctx, "   ");
++      src_to_msl(ctx, &instr->src[RT_TRACE_RAY_CULL_MASK]);
++      P(ctx, ",\n");
++
++      // Pass rt_ctx by reference (contains payload, launch ID/size, scratch
++      // buffer)
++      P_IND(ctx, "   rt_ctx\n");
++
++      P_IND(ctx, ");\n");
++      P_IND(
++         ctx,
++         "rt_ctx.stack_ptr = _saved_stack_ptr_trace;  // Restore after trace\n");
++      ctx->indentlevel--;
++      P_IND(ctx, "}\n");
++      break;
++   }
++   case nir_intrinsic_report_ray_intersection:
++      // 0: hit t
++      // 1: hit kind
++      P_IND(ctx, "bb.accept = report_ray_intersection(");
++      src_to_msl(ctx, &instr->src[RT_REPORT_INTERSECTION_RAY_T]);
++      P(ctx, ", ");
++      src_to_msl(ctx, &instr->src[RT_REPORT_INTERSECTION_HIT_KIND]);
++      P(ctx, ", rt_ctx);\n");
++      P_IND(ctx, "bb.hit_t = rt_ctx.hit_distance;\n");
++      // propagate ray termination
++      P_IND(ctx, "if (rt_ctx.ray_terminated) {\n");
++      P_IND(ctx, "  return bb;\n");
++      P_IND(ctx, "}\n");
++
++      P_IND(ctx, "if ((rt_ctx.ray_flags & 0x04u) != 0) {\n");
++      P_IND(ctx, "  return bb;\n");
++      P_IND(ctx, "}\n");
++      break;
++   case nir_intrinsic_load_ray_t_min:
++      P_IND(ctx, "rt_ctx.ray_obj.min_distance;\n");
++      break;
++   case nir_intrinsic_load_ray_t_max:
++      // In closest hit, any-hit, and intersection shaders, RayTmax is the hit
++      // distance (parametric t value of the current/closest intersection).
++      // In miss and raygen shaders, it's the original maximum ray distance.
++      if (ctx->shader->info.stage == MESA_SHADER_CLOSEST_HIT ||
++          ctx->shader->info.stage == MESA_SHADER_ANY_HIT ||
++          ctx->shader->info.stage == MESA_SHADER_INTERSECTION) {
++         P_IND(ctx, "rt_ctx.hit_distance;\n");
++      } else {
++         P_IND(ctx, "rt_ctx.ray_obj.max_distance;\n");
++      }
++      break;
++   case nir_intrinsic_load_ray_instance_custom_index:
++      P_IND(ctx, "rt_ctx.instance_custom_index;\n");
++      break;
++   case nir_intrinsic_ignore_ray_intersection:
++      // Set flag to ignore this intersection in any-hit shader
++      // The flag is checked after any-hit returns to skip closest-hit
++      P_IND(ctx, "rt_ctx.intersection_ignored = true;\n");
++      break;
++   case nir_intrinsic_terminate_ray:
++      // Set flag to terminate ray traversal
++      P_IND(ctx, "rt_ctx.ray_terminated = true;\n");
++      break;
++   case nir_intrinsic_load_ray_world_direction:
++      P_IND(ctx, "rt_ctx.world_ray_direction;\n");
++      break;
++   case nir_intrinsic_load_ray_world_origin:
++      P_IND(ctx, "rt_ctx.world_ray_origin;\n");
++      break;
++   case nir_intrinsic_load_ray_object_direction:
++      P_IND(ctx, "rt_ctx.object_ray_direction;\n");
++      break;
++   case nir_intrinsic_load_ray_object_origin:
++      P_IND(ctx, "rt_ctx.object_ray_origin;\n");
++      break;
++   case nir_intrinsic_load_ray_world_to_object:
++      if (nir_intrinsic_has_column(instr)) {
++         unsigned col = nir_intrinsic_column(instr);
++         P_IND(ctx, "rt_ctx.world_to_object[%u];\n", col);
++      } else {
++         P_IND(ctx, "rt_ctx.world_to_object;\n");
++      }
++      break;
++   case nir_intrinsic_load_ray_object_to_world:
++      if (nir_intrinsic_has_column(instr)) {
++         unsigned col = nir_intrinsic_column(instr);
++         P_IND(ctx, "rt_ctx.object_to_world[%u];\n", col);
++      } else {
++         P_IND(ctx, "rt_ctx.object_to_world;\n");
++      }
++      break;
++   case nir_intrinsic_load_ray_flags:
++      P_IND(ctx, "rt_ctx.ray_flags;\n");
++      break;
++   case nir_intrinsic_load_ray_hit_kind:
++      P_IND(ctx, "rt_ctx.hit_kind;\n");
++      break;
++   case nir_intrinsic_execute_callable: {
++      // Handle callable shader invocation
++      // src[0] = callable shader index
++      // src[1] = payload pointer
++      P_IND(ctx, "{\n");
++      ctx->indentlevel++;
++
++      // Load callable SBT address and stride
++      P_IND(
++         ctx,
++         "uint64_t sbt_callable_base_addr = *(constant uint64_t*)((constant uint8_t*)&buf0.contents[0] + %u);\n",
++         ctx->sbt.callable_addr_offset);
++      P_IND(
++         ctx,
++         "uint32_t sbt_callable_stride = *(constant uint32_t*)((constant uint8_t*)&buf0.contents[0] + %u);\n",
++         ctx->sbt.callable_stride_offset);
++
++      // Get callable index and calculate SBT record address
++      P_IND(ctx, "uint callable_index = ");
++      src_to_msl(ctx, &instr->src[0]);
++      P(ctx, ";\n");
++      P_IND(
++         ctx,
++         "uint64_t callable_record_addr = sbt_callable_base_addr + (callable_index * sbt_callable_stride);\n");
++      P_IND(
++         ctx,
++         "uint32_t callable_group_handle = *(constant uint32_t*)callable_record_addr;\n");
++      P_IND(ctx, "ulong shader_record_ptr = callable_record_addr + 32;\n");
++
++      // Save and update stack_ptr for callable's scratch space
++      // Following lavapipe's approach: increment by CURRENT shader's scratch size
++      P_IND(ctx, "uint32_t _saved_stack_ptr_callable = rt_ctx.stack_ptr;\n");
++      P_IND(ctx, "rt_ctx.stack_ptr += %u;  // current shader scratch size\n",
++            ctx->shader->scratch_size);
++
++      // Formula from lavapipe line 459: shader_call_data_offset = payload -
++      // stack_size
++      P_IND(ctx, "rt_ctx.shader_call_data_offset = ");
++      src_to_msl(ctx, &instr->src[1]);
++      P(ctx, " - %u;  // callable_data_offset - caller_scratch_size\n",
++        ctx->shader->scratch_size);
++
++      // Dispatch based on group handle
++      P_IND(ctx, "switch (callable_group_handle) {\n");
++      ctx->indentlevel++;
++      for (uint32_t group_idx = 0; group_idx < ctx->group_count; group_idx++) {
++         struct kk_rt_group *group = &ctx->groups[group_idx];
++         if (group->type != VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR)
++            continue;
++         bool has_callable = false;
++         for (uint32_t stage_idx = 0; stage_idx < group->stage_count;
++              stage_idx++) {
++            if (group->stages[stage_idx].stage == MESA_SHADER_CALLABLE) {
++               has_callable = true;
++               break;
++            }
++         }
++         if (has_callable) {
++            P_IND(
++               ctx,
++               "case %u: callable_%u(buf0, sampler_table, shader_record_ptr, rt_ctx); break;\n",
++               group_idx, group_idx);
++         }
++      }
++      ctx->indentlevel--;
++      P_IND(ctx, "}\n");
++
++      P_IND(ctx, "rt_ctx.stack_ptr = _saved_stack_ptr_callable;  // Restore\n");
++
++      ctx->indentlevel--;
++      P_IND(ctx, "}\n");
++      break;
++   }
++   case nir_intrinsic_load_shader_record_ptr:
++      // In callable shaders, this is passed as a parameter (shader_record_ptr)
++      if (ctx->shader->info.stage == MESA_SHADER_CALLABLE) {
++         P(ctx, "shader_record_ptr;\n");
++      } else {
++         // For raygen, hit, and miss shaders, read from rt_ctx
++         P(ctx, "rt_ctx.shader_record_ptr;\n");
++      }
++      break;
++   case nir_intrinsic_load_ray_geometry_index:
++      P_IND(ctx, "rt_ctx.geometry_id;\n");
++      break;
++   case nir_intrinsic_load_cull_mask:
++      P_IND(ctx, "rt_ctx.cull_mask;\n");
++      break;
+    default:
+       P_IND(ctx, "Unknown intrinsic %s\n", info->name);
+    }
+@@ -2016,13 +3237,27 @@ tex_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
+    }
+ }
+ 
++static void
++emit_rt_halt(struct nir_to_msl_ctx *ctx)
++{
++   P_IND(ctx, "//TODO: halt\n");
++   P_IND(ctx, "return;\n");
++}
++
+ static void
+ jump_instr_to_msl(struct nir_to_msl_ctx *ctx, nir_jump_instr *jump)
+ {
+    switch (jump->type) {
+    case nir_jump_halt:
++      if (mesa_shader_stage_is_rt(ctx->shader->info.stage)) {
++         emit_rt_halt(ctx);
++         break;
++      }
++      P_IND(ctx, "TODO: halt\n");
++      assert(!"Unimplemented");
++      break;
+    case nir_jump_abort:
+-      P_IND(ctx, "TODO: halt/abort\n");
++      P_IND(ctx, "TODO: abort\n");
+       assert(!"Unimplemented");
+       break;
+    case nir_jump_break:
+@@ -2084,6 +3319,43 @@ alu_fp_math_mode_pragma(struct nir_to_msl_ctx *ctx, const nir_alu_instr *alu)
+    return NULL;
+ }
+ 
++static void
++ray_query_deref_var_to_msl(struct nir_to_msl_ctx *ctx, nir_deref_instr *deref)
++{
++   assert(deref->deref_type == nir_deref_type_var);
++   nir_variable *var = nir_deref_instr_get_variable(deref);
++   const char *query_name = get_ray_query_name(ctx, var);
++   P_IND(ctx, "raytracing::intersection_query<%s, %s> %s;\n",
++         "raytracing::instancing", "raytracing::triangle_data", query_name);
++   P_IND(ctx, "uint _kk_rq_mask_%s = 0xFF;\n", query_name);
++   P_IND(ctx, "raytracing::intersection_params _kk_rq_params_%s;\n",
++         query_name);
++   P_IND(ctx, "raytracing::ray _kk_ray_%s;\n", query_name);
++   P_IND(ctx, "instance_acceleration_structure _kk_as_%s;\n", query_name);
++   P_IND(ctx, "uint64_t _kk_as_header_%s = 0;\n",
++         query_name); /* AS header address for SBT lookups */
++   P_IND(ctx, "uint _kk_rq_flags_%s = 0;\n", query_name);
++   P_IND(ctx, "float _kk_rq_generated_t_%s = 0.0f;\n", query_name);
++   P_IND(ctx, "uint _kk_rq_candidate_type_%s = 0;\n", query_name);
++   P_IND(ctx, "bool _kk_rq_candidate_opaque_%s = false;\n", query_name);
++   /* Committed intersection tracking: lets rq_proceed honour
++    * terminate-on-first-hit and keep the closest opaque hit. */
++   P_IND(ctx, "bool _kk_rq_has_committed_%s = false;\n", query_name);
++   P_IND(ctx, "float _kk_rq_committed_t_%s = 0.0f;\n", query_name);
++}
++
++static bool
++deref_var_is_ray_query(nir_deref_instr *deref)
++{
++   /* Walk the deref chain to find the base variable.
++    * For arrays like rayQueries[i], we have: deref_var -> deref_array
++    */
++   nir_variable *var = nir_deref_instr_get_variable(deref);
++   if (!var)
++      return false;
++   return var->data.ray_query != 0;
++}
++
+ static void
+ instr_to_msl(struct nir_to_msl_ctx *ctx, nir_instr *instr)
+ {
+@@ -2102,7 +3374,12 @@ instr_to_msl(struct nir_to_msl_ctx *ctx, nir_instr *instr)
+          P_IND(ctx, "}\n");
+       break;
+    }
+-   case nir_instr_type_deref:
++   case nir_instr_type_deref: {
++      nir_deref_instr *deref = nir_instr_as_deref(instr);
++      if (deref_var_is_ray_query(deref)) {
++         break;
++      }
++   }
+       assert(!"We should have lowered derefs by now");
+       break;
+    case nir_instr_type_call:
+@@ -2130,7 +3407,7 @@ instr_to_msl(struct nir_to_msl_ctx *ctx, nir_instr *instr)
+    }
+ }
+ 
+-static void
++void
+ cf_node_to_metal(struct nir_to_msl_ctx *ctx, nir_cf_node *node)
+ {
+    switch (node->type) {
+@@ -2187,15 +3464,17 @@ cf_node_to_metal(struct nir_to_msl_ctx *ctx, nir_cf_node *node)
+    }
+ }
+ 
+-static void
++void
+ emit_output_return(struct nir_to_msl_ctx *ctx, nir_shader *shader)
+ {
+    if (shader->info.stage == MESA_SHADER_VERTEX ||
+        shader->info.stage == MESA_SHADER_FRAGMENT)
+       P_IND(ctx, "return out;\n");
++   if (shader->info.stage == MESA_SHADER_INTERSECTION)
++      P_IND(ctx, "return bb;\n");
+ }
+ 
+-static void
++void
+ rename_main_entrypoint(struct nir_shader *nir)
+ {
+    /* Rename entrypoint to avoid MSL limitations after we've removed all others.
+@@ -2297,6 +3576,14 @@ bool
+ msl_optimize_nir(struct nir_shader *nir)
+ {
+    bool progress;
++
++   /* Ray tracing keeps deref chains that these passes rewrite: the ray-query
++    * objects and the payload/hit-attribute derefs both have to survive until
++    * the ray tracing lowering has consumed them. Every other stage keeps the
++    * full optimization coverage. */
++   const bool preserve_rt_derefs =
++      mesa_shader_stage_is_rt(nir->info.stage) || nir->info.ray_queries > 0;
++
+    NIR_PASS(_, nir, nir_lower_int64);
+    do {
+       progress = false;
+@@ -2309,11 +3596,13 @@ msl_optimize_nir(struct nir_shader *nir)
+       NIR_PASS(progress, nir, nir_opt_cse);
+       NIR_PASS(progress, nir, nir_opt_dead_cf);
+       NIR_PASS(progress, nir, nir_opt_copy_prop);
+-      NIR_PASS(progress, nir, nir_opt_deref);
++      if (!preserve_rt_derefs) {
++         NIR_PASS(progress, nir, nir_opt_deref);
++         NIR_PASS(progress, nir, nir_opt_copy_prop_vars);
++         NIR_PASS(progress, nir, nir_opt_dead_write_vars);
++         NIR_PASS(progress, nir, nir_opt_combine_stores, nir_var_all);
++      }
+       NIR_PASS(progress, nir, nir_opt_constant_folding);
+-      NIR_PASS(progress, nir, nir_opt_copy_prop_vars);
+-      NIR_PASS(progress, nir, nir_opt_dead_write_vars);
+-      NIR_PASS(progress, nir, nir_opt_combine_stores, nir_var_all);
+       NIR_PASS(progress, nir, nir_remove_dead_variables, nir_var_function_temp,
+                NULL);
+       NIR_PASS(progress, nir, nir_opt_algebraic);
+@@ -2333,6 +3622,8 @@ msl_optimize_nir(struct nir_shader *nir)
+     * the store. */
+    NIR_PASS(_, nir, nir_opt_shrink_stores, false);
+    NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
++   NIR_PASS(_, nir, nir_opt_constant_folding);
++   NIR_PASS(_, nir, nir_opt_dce);
+    NIR_PASS(_, nir, msl_nir_lower_algebraic_late);
+    NIR_PASS(_, nir, nir_convert_from_ssa, true, false);
+    NIR_PASS(_, nir, nir_trivialize_registers);
+@@ -2375,7 +3666,7 @@ msl_preprocess_nir_workarounds(struct nir_shader *nir,
+    }
+ }
+ 
+-static void
++void
+ msl_gather_info(struct nir_to_msl_ctx *ctx, struct nir_to_msl_options *options)
+ {
+    nir_function_impl *impl = nir_shader_get_entrypoint(ctx->shader);
+@@ -2425,7 +3716,75 @@ msl_gather_info(struct nir_to_msl_ctx *ctx, struct nir_to_msl_options *options)
+    }
+ }
+ 
+-static void
++void
++predeclare_ray_queries(struct nir_to_msl_ctx *ctx, nir_function_impl *impl)
++{
++   /* Track which ray query variables we've already declared */
++   struct hash_table *declared_vars = _mesa_pointer_hash_table_create(NULL);
++
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr(instr, block) {
++         if (instr->type != nir_instr_type_deref)
++            continue;
++         nir_deref_instr *deref = nir_instr_as_deref(instr);
++
++         /* Only process base variable derefs, not array element derefs */
++         if (deref->deref_type != nir_deref_type_var)
++            continue;
++
++         if (!deref_var_is_ray_query(deref))
++            continue;
++
++         /* Skip if we've already declared this variable */
++         nir_variable *var = deref->var;
++         if (_mesa_hash_table_search(declared_vars, var))
++            continue;
++         _mesa_hash_table_insert(declared_vars, var, (void *)1);
++
++         const char *query_name = get_ray_query_name(ctx, var);
++
++         /* Check if this is an array */
++         if (glsl_type_is_array(var->type)) {
++            unsigned array_size = glsl_get_length(var->type);
++
++            /* Declare as an array */
++            P_IND(ctx, "raytracing::intersection_query<%s, %s> %s[%u];\n",
++                  "raytracing::instancing", "raytracing::triangle_data",
++                  query_name, array_size);
++            P_IND(ctx, "uint _kk_rq_mask_%s[%u];\n", query_name, array_size);
++            P_IND(ctx,
++                  "raytracing::intersection_params _kk_rq_params_%s[%u];\n",
++                  query_name, array_size);
++            P_IND(ctx, "raytracing::ray _kk_ray_%s[%u];\n", query_name,
++                  array_size);
++            P_IND(ctx, "instance_acceleration_structure _kk_as_%s[%u];\n",
++                  query_name, array_size);
++            P_IND(ctx, "uint64_t _kk_as_header_%s[%u] = {0};\n", query_name,
++                  array_size); /* AS header addresses for SBT lookups */
++            P_IND(ctx, "uint _kk_rq_flags_%s[%u] = {0};\n", query_name,
++                  array_size);
++            P_IND(ctx, "float _kk_rq_generated_t_%s[%u] = {0.0f};\n",
++                  query_name, array_size);
++            P_IND(ctx, "uint _kk_rq_candidate_type_%s[%u] = {0};\n", query_name,
++                  array_size);
++            P_IND(ctx, "bool _kk_rq_candidate_opaque_%s[%u] = {false};\n",
++                  query_name, array_size);
++            /* Committed intersection tracking for array elements */
++            P_IND(ctx, "bool _kk_rq_has_committed_%s[%u] = {false};\n",
++                  query_name, array_size);
++            P_IND(ctx, "float _kk_rq_committed_t_%s[%u] = {0.0f};\n",
++                  query_name, array_size);
++         } else {
++            /* Declare as a single query */
++            ray_query_deref_var_to_msl(ctx, deref);
++         }
++      }
++   }
++
++   _mesa_hash_table_destroy(declared_vars, NULL);
++}
++
++void
+ predeclare_ssa_values(struct nir_to_msl_ctx *ctx, nir_function_impl *impl)
+ {
+    nir_foreach_block(block, impl) {
+@@ -2500,6 +3859,8 @@ nir_to_msl(nir_shader *shader, struct nir_to_msl_options *options)
+       .shader = shader,
+       .text = _mesa_string_buffer_create(options->mem_ctx, 1024),
+       .disabled_workarounds = options->disabled_workarounds,
++      .ray_query_vars = _mesa_hash_table_create(
++         options->mem_ctx, _mesa_hash_pointer, _mesa_key_pointer_equal),
+    };
+    nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+    msl_gather_info(&ctx, options);
+@@ -2509,7 +3870,10 @@ nir_to_msl(nir_shader *shader, struct nir_to_msl_options *options)
+        shader->info.stage == MESA_SHADER_TESS_CTRL)
+       P(&ctx, "#include <metal_compute>\n");
+    P(&ctx, "#include <metal_stdlib>\n");
++   P(&ctx, "#include <metal_raytracing>\n");
++   P(&ctx, "#include <simd/simd.h>\n");
+    P(&ctx, "using namespace metal;\n");
++   P(&ctx, "using namespace raytracing;\n");
+ 
+    msl_emit_constant_data(&ctx, shader);
+ 
+@@ -2539,6 +3903,7 @@ nir_to_msl(nir_shader *shader, struct nir_to_msl_options *options)
+ 
+    msl_emit_output_var(&ctx, shader);
+    emit_local_vars(&ctx, shader);
++   predeclare_ray_queries(&ctx, impl);
+    predeclare_ssa_values(&ctx, impl);
+    foreach_list_typed(nir_cf_node, node, node, &impl->body) {
+       cf_node_to_metal(&ctx, node);
+@@ -2548,6 +3913,7 @@ nir_to_msl(nir_shader *shader, struct nir_to_msl_options *options)
+    P(&ctx, "}\n");
+    char *ret = ctx.text->buf;
+    _mesa_hash_table_destroy(ctx.types, NULL);
++   _mesa_hash_table_destroy(ctx.ray_query_vars, NULL);
+    ralloc_steal(options->mem_ctx, ctx.text->buf);
+    ralloc_free(ctx.text);
+    return ret;
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.h b/src/kosmickrisp/compiler/nir_to_msl.h
+index c0df7293e43..a3c22e43e88 100644
+--- a/src/kosmickrisp/compiler/nir_to_msl.h
++++ b/src/kosmickrisp/compiler/nir_to_msl.h
+@@ -6,6 +6,7 @@
+ 
+ #pragma once
+ 
++#include "msl_private.h"
+ #include "nir.h"
+ 
+ #define MSL_MAX_SAMPLERS 4096
+@@ -131,3 +132,40 @@ static const nir_shader_compiler_options kk_nir_options = {
+    .lower_int64_options = nir_lower_ufind_msb64 | nir_lower_subgroup_shuffle64,
+    .io_options = nir_io_mediump_is_32bit | nir_io_non_interpolated_as_uint,
+ };
++
++/* Combines all NIR shaders of a ray tracing pipeline into a single MSL
++ * compute shader.
++ *
++ * - shaders: NIR shader per pipeline stage, one of which must be the raygen
++ *   shader
++ * - shader_count: number of entries in shaders
++ * - scratch_layout: per-stage scratch frame sizes and total scratch size
++ * - groups: kk_rt_group array with shader group information
++ * - group_count: number of groups
++ * - rt_pipeline_flags: VkPipelineCreateFlags2 the pipeline was created with
++ * - sbt_options: SBT offset configuration for reading from root descriptor
++ *   table
++ * - mem_ctx: ralloc context the returned MSL string is allocated from
++ */
++char *rt_nir_to_msl(nir_shader **shaders, uint32_t shader_count,
++                    struct kk_rt_scratch_layout *scratch_layout,
++                    struct kk_rt_group *groups, uint32_t group_count,
++                    uint64_t rt_pipeline_flags,
++                    const struct shader_binding_table_info *sbt_options,
++                    void *mem_ctx);
++
++/* Shared with nir_to_msl_rt.c */
++
++const char *output_type(nir_shader *shader);
++void predeclare_ray_queries(struct nir_to_msl_ctx *ctx,
++                            nir_function_impl *impl);
++void predeclare_ssa_values(struct nir_to_msl_ctx *ctx, nir_function_impl *impl);
++void cf_node_to_metal(struct nir_to_msl_ctx *ctx, nir_cf_node *node);
++void emit_output_return(struct nir_to_msl_ctx *ctx, nir_shader *shader);
++void emit_local_vars(struct nir_to_msl_ctx *ctx, nir_shader *shader);
++const char *get_stage_string(mesa_shader_stage stage);
++const char *get_entrypoint_name(nir_shader *shader);
++void emit_inputs(struct nir_to_msl_ctx *ctx, nir_shader *shader);
++void rename_main_entrypoint(struct nir_shader *nir);
++void msl_gather_info(struct nir_to_msl_ctx *ctx,
++                     struct nir_to_msl_options *options);
+diff --git a/src/kosmickrisp/kk_ray_tracing_common.h b/src/kosmickrisp/kk_ray_tracing_common.h
+new file mode 100644
+index 00000000000..286b02c15ff
+--- /dev/null
++++ b/src/kosmickrisp/kk_ray_tracing_common.h
+@@ -0,0 +1,24 @@
++/*
++ * Copyright 2025 Schrödinger, Inc.
++ * SPDX-License-Identifier: MIT
++ */
++
++#pragma once
++
++#include "compiler/shader_enums.h"
++#include "vulkan/vulkan_core.h"
++
++struct nir_shader;
++struct kk_shader;
++
++struct kk_rt_stage {
++   struct kk_shader *shader; /* Full kk_shader pointer (for driver use) */
++   struct nir_shader *nir;   /* NIR shader (for compiler use) */
++   mesa_shader_stage stage;
++};
++
++struct kk_rt_group {
++   VkRayTracingShaderGroupTypeKHR type;
++   uint32_t stage_count;
++   struct kk_rt_stage stages[3]; /* Max: closest_hit + any_hit + intersection */
++};

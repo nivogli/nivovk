@@ -1,0 +1,103 @@
+From b0f731f595f43a9a4fd6120e1d65e81173ead6b1 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 03:29:48 +0300
+Subject: [PATCH 073/108] kk: Run the tessellators with 64 patches per
+ threadgroup
+
+Every patch got its own threadgroup, so 31 of 32 SIMD lanes sat idle. Each
+thread handles one patch on its own, so grouping patches does not change
+the results. Threads past the number of patches return, and indirect draws
+now write the number of threadgroups.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/libkk/kk_tessellation.cl |  5 +++--
+ src/kosmickrisp/libkk/kk_tessellator.cl  | 16 +++++++++++++---
+ src/kosmickrisp/libkk/kk_tessellator.h   |  6 ++++++
+ 3 files changed, 22 insertions(+), 5 deletions(-)
+
+diff --git a/src/kosmickrisp/libkk/kk_tessellation.cl b/src/kosmickrisp/libkk/kk_tessellation.cl
+index 7d1ac4dea48..7da406f3162 100644
+--- a/src/kosmickrisp/libkk/kk_tessellation.cl
++++ b/src/kosmickrisp/libkk/kk_tessellation.cl
+@@ -7,6 +7,7 @@
+ 
+ #include "poly/geometry.h"
+ #include "poly/tessellator.h"
++#include "kk_tessellator.h"
+ 
+ KERNEL(1)
+ libkk_tess_setup_indirect(
+@@ -91,8 +92,8 @@ libkk_tess_setup_indirect(
+    grids[7] = instance_count;
+    grids[8] = 1;
+ 
+-   /* Tess grid, the threadgroup size is 1 */
+-   grids[9] = unrolled_patches;
++   /* Tess grid, in threadgroups of KK_TESS_WG_SIZE patches */
++   grids[9] = (unrolled_patches + KK_TESS_WG_SIZE - 1) / KK_TESS_WG_SIZE;
+    grids[10] = 1;
+    grids[11] = 1;
+ }
+diff --git a/src/kosmickrisp/libkk/kk_tessellator.cl b/src/kosmickrisp/libkk/kk_tessellator.cl
+index fc6e8dad59a..e97ac721cf6 100644
+--- a/src/kosmickrisp/libkk/kk_tessellator.cl
++++ b/src/kosmickrisp/libkk/kk_tessellator.cl
+@@ -5,27 +5,37 @@
+  */
+ 
+ #include "poly/cl/tessellator.h"
++#include "kk_tessellator.h"
+ 
+-KERNEL(1)
++KERNEL(KK_TESS_WG_SIZE)
+ libkk_tess_isoline(constant struct poly_tess_params *p,
+                    enum poly_tess_mode tess_mode)
+ {
+    uint patch = cl_global_id.x;
++   if (patch >= p->nr_patches)
++      return;
++
+    poly_tess_isoline_process(p, patch, tess_mode);
+ }
+ 
+-KERNEL(1)
++KERNEL(KK_TESS_WG_SIZE)
+ libkk_tess_tri(constant struct poly_tess_params *p,
+                enum poly_tess_mode tess_mode)
+ {
+    uint patch = cl_global_id.x;
++   if (patch >= p->nr_patches)
++      return;
++
+    poly_tess_tri_process(p, patch, tess_mode);
+ }
+ 
+-KERNEL(1)
++KERNEL(KK_TESS_WG_SIZE)
+ libkk_tess_quad(constant struct poly_tess_params *p,
+                 enum poly_tess_mode tess_mode)
+ {
+    uint patch = cl_global_id.x;
++   if (patch >= p->nr_patches)
++      return;
++
+    poly_tess_quad_process(p, patch, tess_mode);
+ }
+diff --git a/src/kosmickrisp/libkk/kk_tessellator.h b/src/kosmickrisp/libkk/kk_tessellator.h
+index 5d687f40a3a..367b366aa07 100644
+--- a/src/kosmickrisp/libkk/kk_tessellator.h
++++ b/src/kosmickrisp/libkk/kk_tessellator.h
+@@ -9,6 +9,12 @@
+ 
+ #include "poly/tessellator.h"
+ 
++/* Patches per tessellator threadgroup. Each thread handles one patch on its
++ * own; threads past p->nr_patches return. Indirect launches count
++ * threadgroups, so libkk_tess_setup_indirect divides by this.
++ */
++#define KK_TESS_WG_SIZE 64
++
+ #define libkk_tessellate(context, grid, barrier, prim, mode, state)            \
+    if (prim == TESS_PRIMITIVE_QUADS) {                                         \
+       libkk_tess_quad(context, grid, barrier, state, mode);                    \

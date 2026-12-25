@@ -1,0 +1,69 @@
+From bb2259b9831625545c6e5942330c90ca7a27017b Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 03:29:48 +0300
+Subject: [PATCH 074/108] kk: Fix event and timeline waits
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+An endless timeline wait never returned when the submit that signals it had
+failed, so look for a lost device every 100 ms. Take the time left from the
+clock instead of counting it down, and only read the value when a wait has
+no timeout, which avoids a call into the kernel.
+
+Noticing the lost device is based on a patch by Alexander Theißen, which
+credits the Hadron project (https://github.com/Broyojo/hadron).
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/vulkan/kk_sync.c | 29 ++++++++++++++++++++++++++---
+ 1 file changed, 26 insertions(+), 3 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_sync.c b/src/kosmickrisp/vulkan/kk_sync.c
+index f44200c379e..b96832c3b1c 100644
+--- a/src/kosmickrisp/vulkan/kk_sync.c
++++ b/src/kosmickrisp/vulkan/kk_sync.c
+@@ -52,6 +52,8 @@ kk_timeline_get_value(struct vk_device *device, struct vk_sync *sync,
+    return VK_SUCCESS;
+ }
+ 
++#define KK_WAIT_SLICE_MS 100u
++
+ static VkResult
+ kk_timeline_wait(struct vk_device *device, struct vk_sync *sync,
+                  uint64_t wait_value, enum vk_sync_wait_flags wait_flags,
+@@ -76,10 +78,31 @@ kk_timeline_wait(struct vk_device *device, struct vk_sync *sync,
+       timeout_ms =
+          (rel_timeout_ns / 1000000) + (rel_timeout_ns % 1000000 ? 1 : 0);
+    }
+-   int completed = mtl_shared_event_wait_until_signaled_value(
+-      timeline->mtl_handle, wait_value, timeout_ms);
++   /* A poll. Metal's wait enters the kernel for a value that is not signaled
++    * yet, about 10 us; reading the value does not. */
++   if (timeout_ms == 0u) {
++      if (mtl_shared_event_get_signaled_value(timeline->mtl_handle) >=
++          wait_value)
++         return VK_SUCCESS;
++      return vk_device_is_lost(device) ? VK_ERROR_DEVICE_LOST : VK_TIMEOUT;
++   }
+ 
+-   return completed != 0 ? VK_SUCCESS : VK_TIMEOUT;
++   /* Nothing signals the event anymore once the device is lost, so look for
++    * that every now and then. */
++   while (true) {
++      const uint64_t slice_ms = MIN2(timeout_ms, KK_WAIT_SLICE_MS);
++      if (mtl_shared_event_wait_until_signaled_value(timeline->mtl_handle,
++                                                     wait_value, slice_ms))
++         return VK_SUCCESS;
++      if (vk_device_is_lost(device))
++         return VK_ERROR_DEVICE_LOST;
++      if (timeout_ms != OS_TIMEOUT_INFINITE) {
++         const uint64_t cur_time = os_time_get_nano();
++         if (cur_time >= abs_timeout_ns)
++            return VK_TIMEOUT;
++         timeout_ms = DIV_ROUND_UP(abs_timeout_ns - cur_time, 1000000);
++      }
++   }
+ }
+ 
+ const struct vk_sync_type kk_sync_type = {

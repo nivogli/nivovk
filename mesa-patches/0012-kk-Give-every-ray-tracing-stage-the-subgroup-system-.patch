@@ -1,0 +1,123 @@
+From 11fdf173f9ab07f7c33d978af8230fef1453346b Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 16:16:17 +0300
+Subject: [PATCH 012/108] kk: Give every ray tracing stage the subgroup system
+ values
+
+The raygen kernel never declared them, so no stage could read them, and a
+pipeline with a shader that did failed to compile. Declare the ones any stage
+reads as attributes of the kernel and hand them on in the ray context.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/compiler/nir_to_msl_rt.c | 55 +++++++++++++++++++++++-
+ 1 file changed, 53 insertions(+), 2 deletions(-)
+
+diff --git a/src/kosmickrisp/compiler/nir_to_msl_rt.c b/src/kosmickrisp/compiler/nir_to_msl_rt.c
+index 1d9c0bf4975..0208bf55615 100644
+--- a/src/kosmickrisp/compiler/nir_to_msl_rt.c
++++ b/src/kosmickrisp/compiler/nir_to_msl_rt.c
+@@ -8,6 +8,46 @@
+ #include "nir.h"
+ #include "nir_to_msl.h"
+ 
++/* Subgroup system values. Only the kernel, which is the raygen shader, can have
++ * them as attributes, so it copies the ones any stage reads into rt_ctx, see
++ * rt_context_prefix(). */
++static const struct {
++   nir_intrinsic_op op;
++   const char *name;
++   const char *attribute;
++} rt_context_sysvals[] = {
++   {nir_intrinsic_load_subgroup_size, "gl_SubGroupSize",
++    "threads_per_simdgroup"},
++   {nir_intrinsic_load_subgroup_invocation, "gl_SubGroupInvocation",
++    "thread_index_in_simdgroup"},
++   {nir_intrinsic_load_num_subgroups, "gl_NumSubGroups",
++    "simdgroups_per_threadgroup"},
++   {nir_intrinsic_load_subgroup_id, "gl_SubGroupID",
++    "simdgroup_index_in_threadgroup"},
++};
++
++static uint32_t
++gather_rt_context_sysvals(nir_shader **shaders, uint32_t shader_count)
++{
++   uint32_t mask = 0u;
++   for (uint32_t s = 0u; s < shader_count; s++) {
++      nir_foreach_function_impl(impl, shaders[s]) {
++         nir_foreach_block(block, impl) {
++            nir_foreach_instr(instr, block) {
++               if (instr->type != nir_instr_type_intrinsic)
++                  continue;
++               nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
++               for (uint32_t i = 0u; i < ARRAY_SIZE(rt_context_sysvals); i++) {
++                  if (op == rt_context_sysvals[i].op)
++                     mask |= BITFIELD_BIT(i);
++               }
++            }
++         }
++      }
++   }
++   return mask;
++}
++
+ static void
+ emit_prepended_inputs_no_attributes(struct nir_to_msl_ctx *ctx,
+                                     nir_shader *shader)
+@@ -1487,7 +1527,8 @@ emit_callable_shaders(struct nir_to_msl_ctx *ctx, nir_shader **shaders,
+ // worker (indexed by thread_position_in_grid, not by logical ray). The worker
+ // count is always at least one, so the loop can never stride by zero.
+ static void
+-emit_raygen_shader(struct nir_to_msl_ctx *ctx, nir_shader *shader)
++emit_raygen_shader(struct nir_to_msl_ctx *ctx, nir_shader *shader,
++                   uint32_t rt_sysvals)
+ {
+    nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+    P(ctx, "%s %s %s(\n", get_stage_string(shader->info.stage),
+@@ -1497,6 +1538,9 @@ emit_raygen_shader(struct nir_to_msl_ctx *ctx, nir_shader *shader)
+          "uint3 _kk_thread_position_in_grid [[thread_position_in_grid]],\n");
+    P_IND(ctx,
+          "uint3 gl_LocalInvocationID [[thread_position_in_threadgroup]],\n");
++   u_foreach_bit(i, rt_sysvals)
++      P_IND(ctx, "uint %s [[%s]],\n", rt_context_sysvals[i].name,
++            rt_context_sysvals[i].attribute);
+    emit_inputs(ctx, shader);
+    ctx->indentlevel--;
+    P(ctx, ")\n");
+@@ -1575,6 +1619,9 @@ emit_raygen_shader(struct nir_to_msl_ctx *ctx, nir_shader *shader)
+       ".shader_record_ptr = *(constant uint64_t*)((constant uint8_t*)&buf0.contents[0] + %u) + 32,\n",
+       ctx->sbt.raygen_addr_offset);
+    P_IND(ctx, ".scratch_addr = scratch_buffer_addr,\n");
++   u_foreach_bit(i, rt_sysvals)
++      P_IND(ctx, ".%s = %s,\n", rt_context_sysvals[i].name,
++            rt_context_sysvals[i].name);
+    ctx->indentlevel--;
+    P_IND(ctx, "};\n");
+    msl_emit_output_var(ctx, shader);
+@@ -1616,6 +1663,8 @@ rt_nir_to_msl(nir_shader **shaders, uint32_t shader_count,
+     */
+    rename_main_entrypoint(raygen_shader);
+ 
++   const uint32_t rt_sysvals = gather_rt_context_sysvals(shaders, shader_count);
++
+    // for (uint32_t i = 0; i < shader_count; i++) {
+    //    nir_shader *shader = shaders[i];
+    //    nir_print_shader(shader, stdout);
+@@ -1714,6 +1763,8 @@ rt_nir_to_msl(nir_shader **shaders, uint32_t shader_count,
+      "    // Hit attributes at scratch[stack_ptr + shader_base_offset + 0], payloads at scratch[stack_ptr + shader_base_offset + shader_call_data_offset]\n");
+    P(&ctx,
+      "    uint64_t scratch_addr;  // Device buffer address for scratch allocation\n");
++   u_foreach_bit(i, rt_sysvals)
++      P(&ctx, "    uint %s;\n", rt_context_sysvals[i].name);
+    P(&ctx, "};\n\n");
+    P(&ctx, "struct kk_intersection_payload {\n");
+    P(&ctx, "    uint64_t as_header;\n");
+@@ -1755,7 +1806,7 @@ rt_nir_to_msl(nir_shader **shaders, uint32_t shader_count,
+ 
+    msl_emit_recursive_trace_function(&ctx, shaders, shader_count);
+ 
+-   emit_raygen_shader(&ctx, raygen_shader);
++   emit_raygen_shader(&ctx, raygen_shader, rt_sysvals);
+ 
+    char *ret = ctx.text->buf;
+    ralloc_steal(mem_ctx, ctx.text->buf);

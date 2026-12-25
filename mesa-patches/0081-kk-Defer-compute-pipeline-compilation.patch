@@ -1,0 +1,452 @@
+From e2c9c05494d4c76844c1cc97d88933a0e8bc5505 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 03:29:49 +0300
+Subject: [PATCH 081/108] kk: Defer compute pipeline compilation
+
+With MESA_KK_DEFERRED_CS=1, worker threads compile compute pipelines after
+vkCreateComputePipelines has returned. The first use waits for the
+compilation or takes it over. A shader is only written to the disk cache
+once its pipeline exists.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/vulkan/kk_cmd_dispatch.c |  26 ++-
+ src/kosmickrisp/vulkan/kk_device.c       |  22 +++
+ src/kosmickrisp/vulkan/kk_device.h       |   9 ++
+ src/kosmickrisp/vulkan/kk_shader.c       | 191 ++++++++++++++++++++++-
+ src/kosmickrisp/vulkan/kk_shader.h       |  27 ++++
+ 5 files changed, 261 insertions(+), 14 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_dispatch.c b/src/kosmickrisp/vulkan/kk_cmd_dispatch.c
+index 02193e1d7ee..753986c09c8 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_dispatch.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_dispatch.c
+@@ -43,9 +43,17 @@ DEBUG_GET_ONCE_FLAGS_OPTION(kk_rt_debug_flags, "MESA_KK_RT_DEBUG",
+  * float4, so every frame has to start naturally aligned. */
+ #define KK_RT_SCRATCH_STRIDE_ALIGN 16ull
+ 
+-static void
++static bool
+ kk_flush_compute_state(struct kk_cmd_buffer *cmd)
+ {
++   struct kk_device *dev = kk_cmd_buffer_device(cmd);
++   struct kk_shader *cs = cmd->state.shaders[MESA_SHADER_COMPUTE];
++   mtl_compute_pipeline_state *pipeline = kk_shader_get_cs_pipeline(dev, cs);
++   if (unlikely(!pipeline)) {
++      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_DEVICE_LOST);
++      return false;
++   }
++
+    mtl_compute_encoder *encoder = cs_get_compute(cmd);
+ 
+    // Fill Metal argument buffer with descriptor set addresses
+@@ -62,8 +70,8 @@ kk_flush_compute_state(struct kk_cmd_buffer *cmd)
+    if (desc->root.addr)
+       kk_cmd_bind_root_to_argument_table(cmd, desc->root.addr);
+ 
+-   mtl_compute_set_pipeline_state(
+-      encoder, cmd->state.shaders[MESA_SHADER_COMPUTE]->pipeline.cs);
++   mtl_compute_set_pipeline_state(encoder, pipeline);
++   return true;
+ }
+ 
+ static void
+@@ -334,7 +342,8 @@ kk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX,
+       kk_predicate_compute(cmd, patched.gpu, patched.gpu);
+ 
+       /* Flush compute state after predication dispatch */
+-      kk_flush_compute_state(cmd);
++      if (!kk_flush_compute_state(cmd))
++         return;
+       mtl_dispatch_threadgroups_with_indirect_buffer(encoder, patched.gpu,
+                                                      local_size);
+    } else {
+@@ -344,7 +353,8 @@ kk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX,
+          .z = groupCountZ * local_size.z,
+       };
+ 
+-      kk_flush_compute_state(cmd);
++      if (!kk_flush_compute_state(cmd))
++         return;
+       mtl_dispatch_threads(encoder, grid_size, local_size);
+    }
+ 
+@@ -379,11 +389,13 @@ kk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
+       kk_predicate_compute(cmd, patched.gpu, pInfo->addressRange.address);
+ 
+       /* Flush compute state after predication dispatch */
+-      kk_flush_compute_state(cmd);
++      if (!kk_flush_compute_state(cmd))
++         return;
+       mtl_dispatch_threadgroups_with_indirect_buffer(encoder, patched.gpu,
+                                                      local_size);
+    } else {
+-      kk_flush_compute_state(cmd);
++      if (!kk_flush_compute_state(cmd))
++         return;
+       mtl_dispatch_threadgroups_with_indirect_buffer(
+          encoder, pInfo->addressRange.address, local_size);
+    }
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index cccac0632a8..e2a8229aba1 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -670,6 +670,23 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+ 
+    kk_device_metalfx_init(dev);
+ 
++   dev->compile.deferred_cs =
++      debug_get_bool_option("MESA_KK_DEFERRED_CS", false);
++   dev->compile.num_threads =
++      debug_get_num_option("MESA_KK_COMPILE_THREADS", 8);
++   if (dev->compile.deferred_cs && dev->compile.num_threads > 0) {
++      dev->compile.queue_initialized =
++         util_queue_init(&dev->compile.queue, "kkcomp", 64,
++                         dev->compile.num_threads,
++                         UTIL_QUEUE_INIT_RESIZE_IF_FULL,
++                         NULL);
++      if (!dev->compile.queue_initialized)
++         dev->compile.deferred_cs = false;
++   } else {
++      dev->compile.queue_initialized = false;
++      dev->compile.deferred_cs = false;
++   }
++
+    if (pdev->settings.gpu_capture_immediately) {
+       mtl_start_gpu_capture(dev->mtl_handle, pdev->settings.gpu_capture_dir);
+       dev->gpu_capture_active = true;
+@@ -741,6 +758,11 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+    for (uint32_t i = 0u; i < dev->queue_count; i++)
+       kk_queue_wait_for_commits(&dev->queues[i]);
+ 
++   if (dev->compile.queue_initialized) {
++      util_queue_finish(&dev->compile.queue);
++      util_queue_destroy(&dev->compile.queue);
++      dev->compile.queue_initialized = false;
++   }
+    /* Meta first since it may destroy Vulkan objects */
+    kk_device_finish_meta(dev);
+    kk_device_finish_lib(dev);
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+index 08a2ad60231..dc8b50f335b 100644
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -22,6 +22,7 @@
+ #include "util/simple_mtx.h"
+ #include "util/rb_tree.h"
+ #include "util/u_dynarray.h"
++#include "util/u_queue.h"
+ #include "util/vma.h"
+ 
+ #include "vk_device.h"
+@@ -159,6 +160,14 @@ struct kk_device {
+    struct kk_queue *queues;
+    uint32_t queue_count;
+ 
++   /* Deferred compute shader compilation (Parallel Compile Step 1) */
++   struct {
++      struct util_queue queue;
++      bool deferred_cs;      /* MESA_KK_DEFERRED_CS=1 */
++      unsigned num_threads;  /* MESA_KK_COMPILE_THREADS (default 8; 0=inline) */
++      bool queue_initialized;
++   } compile;
++
+    struct vk_meta_device meta;
+ 
+    /* Stand-in textures for null descriptors: a BO holding their resource IDs
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index d80ac6c1805..b88d5f64d7e 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -1305,6 +1305,19 @@ kk_shader_destroy(struct vk_device *vk_dev, struct kk_shader *shader,
+       ralloc_free((void *)shader->entrypoint_name);
+       ralloc_free((void *)shader->msl_code);
+    } else if (shader->info.stage == MESA_SHADER_COMPUTE) {
++      if (shader->compile_initialized) {
++         if (dev->compile.queue_initialized)
++            util_queue_drop_job(&dev->compile.queue, &shader->compile_job.fence);
++         pthread_mutex_lock(&shader->compile_mutex);
++         while (p_atomic_read(&shader->compile_state) == KK_PIPELINE_STATE_COMPILING) {
++            pthread_cond_wait(&shader->compile_cond, &shader->compile_mutex);
++         }
++         pthread_mutex_unlock(&shader->compile_mutex);
++         util_queue_fence_destroy(&shader->compile_job.fence);
++         pthread_mutex_destroy(&shader->compile_mutex);
++         pthread_cond_destroy(&shader->compile_cond);
++         shader->compile_initialized = false;
++      }
+       mtl_release(pipe->cs);
+       pipe->cs = NULL;
+    } else if (shader->info.stage == MESA_SHADER_VERTEX) {
+@@ -2069,6 +2082,107 @@ kk_compile_compute_pipeline(struct kk_device *device,
+    return VK_SUCCESS;
+ }
+ 
++static void
++kk_shader_finish_deferred_cs(struct kk_device *dev, struct kk_shader *shader,
++                             mtl_compute_pipeline_state *pipeline, VkResult res)
++{
++   bool put_disk_cache = false;
++
++   pthread_mutex_lock(&shader->compile_mutex);
++   if (res == VK_SUCCESS) {
++      shader->pipeline.cs = pipeline;
++      p_atomic_set(&shader->compile_state, KK_PIPELINE_STATE_READY);
++      put_disk_cache = shader->disk_cache_pending;
++      bool reset_size = put_disk_cache || shader->serialized_unready;
++      shader->disk_cache_pending = false;
++      shader->serialized_unready = false;
++      if (reset_size) {
++         /* AIR->MSL fallback may have materialized code, changing blob size. */
++         p_atomic_set(&shader->vk.pipeline.cache_obj.data_size, 0);
++      }
++   } else {
++      shader->disk_cache_pending = false;
++      shader->serialized_unready = false;
++      p_atomic_set(&shader->compile_state, KK_PIPELINE_STATE_FAILED);
++   }
++   pthread_cond_broadcast(&shader->compile_cond);
++   pthread_mutex_unlock(&shader->compile_mutex);
++
++   if (put_disk_cache) {
++      vk_pipeline_cache_object_put_disk_cache(dev->vk.physical->disk_cache,
++                                              &shader->vk.pipeline.cache_obj);
++   }
++}
++
++static void
++kk_compile_worker_job(void *job, UNUSED void *gdata, UNUSED int thread_index)
++{
++   struct kk_deferred_compile_job *cjob = job;
++   struct kk_shader *shader = cjob->shader;
++   struct kk_device *dev = cjob->dev;
++
++   if (p_atomic_cmpxchg(&shader->compile_state, KK_PIPELINE_STATE_QUEUED,
++                        KK_PIPELINE_STATE_COMPILING) != KK_PIPELINE_STATE_QUEUED)
++      return; /* Caller took over inline */
++
++   const struct mtl_size l = shader->info.cs.local_size;
++   mtl_compute_pipeline_state *pipeline = NULL;
++   VkResult res = kk_compile_compute_pipeline(
++      dev, &shader->msl_data[MESA_SHADER_COMPUTE], l.x * l.y * l.z,
++      cjob->cached, &pipeline);
++
++   kk_shader_finish_deferred_cs(dev, shader, pipeline, res);
++}
++
++mtl_compute_pipeline_state *
++kk_shader_get_cs_pipeline(struct kk_device *dev, struct kk_shader *shader)
++{
++   if (unlikely(!shader))
++      return NULL;
++
++   uint32_t state = p_atomic_read(&shader->compile_state);
++   if (likely(state == KK_PIPELINE_STATE_READY))
++      return shader->pipeline.cs;
++
++   if (!shader->compile_initialized)
++      return shader->pipeline.cs;
++
++   if (state == KK_PIPELINE_STATE_QUEUED) {
++      if (p_atomic_cmpxchg(&shader->compile_state, KK_PIPELINE_STATE_QUEUED,
++                           KK_PIPELINE_STATE_COMPILING) == KK_PIPELINE_STATE_QUEUED) {
++         const struct mtl_size l = shader->info.cs.local_size;
++         mtl_compute_pipeline_state *pipeline = NULL;
++         VkResult res = kk_compile_compute_pipeline(
++            dev, &shader->msl_data[MESA_SHADER_COMPUTE], l.x * l.y * l.z,
++            shader->compile_job.cached, &pipeline);
++
++         kk_shader_finish_deferred_cs(dev, shader, pipeline, res);
++
++         if (res != VK_SUCCESS) {
++            vk_device_set_lost(&dev->vk, "Deferred compute pipeline compilation failed");
++            return NULL;
++         }
++         return shader->pipeline.cs;
++      }
++      state = p_atomic_read(&shader->compile_state);
++   }
++
++   if (state == KK_PIPELINE_STATE_COMPILING) {
++      pthread_mutex_lock(&shader->compile_mutex);
++      while (p_atomic_read(&shader->compile_state) == KK_PIPELINE_STATE_COMPILING) {
++         pthread_cond_wait(&shader->compile_cond, &shader->compile_mutex);
++      }
++      pthread_mutex_unlock(&shader->compile_mutex);
++      state = p_atomic_read(&shader->compile_state);
++   }
++
++   if (unlikely(state == KK_PIPELINE_STATE_FAILED)) {
++      vk_device_set_lost(&dev->vk, "Deferred compute pipeline compilation failed");
++      return NULL;
++   }
++
++   return shader->pipeline.cs;
++}
+ static mtl_depth_stencil_state *
+ kk_compile_ds_state(struct kk_device *device, struct kk_shader_info *info)
+ {
+@@ -3012,10 +3126,29 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+       uint32_t local_size_threads = s->info.cs.local_size.x *
+                                     s->info.cs.local_size.y *
+                                     s->info.cs.local_size.z;
+-      result =
+-         kk_compile_compute_pipeline(dev, &s->msl_data[MESA_SHADER_COMPUTE],
+-                                     local_size_threads, false,
+-                                     &s->pipeline.cs);
++      if (dev->compile.deferred_cs && dev->compile.queue_initialized) {
++         p_atomic_set(&s->compile_state, KK_PIPELINE_STATE_QUEUED);
++         pthread_mutex_init(&s->compile_mutex, NULL);
++         pthread_cond_init(&s->compile_cond, NULL);
++         s->compile_initialized = true;
++         s->compile_job.dev = dev;
++         s->compile_job.shader = s;
++         s->compile_job.cached = false;
++         util_queue_fence_init(&s->compile_job.fence);
++         util_queue_add_job(&dev->compile.queue, &s->compile_job,
++                            &s->compile_job.fence, kk_compile_worker_job,
++                            NULL, 0);
++         result = VK_SUCCESS;
++      } else {
++         result =
++            kk_compile_compute_pipeline(dev, &s->msl_data[MESA_SHADER_COMPUTE],
++                                        local_size_threads, false,
++                                        &s->pipeline.cs);
++         if (result == VK_SUCCESS)
++            p_atomic_set(&s->compile_state, KK_PIPELINE_STATE_READY);
++         else
++            p_atomic_set(&s->compile_state, KK_PIPELINE_STATE_FAILED);
++      }
+    } else {
+       gather_graphics_pipeline_create_info(state, shaders, total_shaders);
+       shaders[0]->info.vs.robust2_vertex_inputs =
+@@ -3208,9 +3341,28 @@ kk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
+       uint32_t local_size_threads = shader->info.cs.local_size.x *
+                                     shader->info.cs.local_size.y *
+                                     shader->info.cs.local_size.z;
+-      result = kk_compile_compute_pipeline(
+-         dev, &shader->msl_data[MESA_SHADER_COMPUTE], local_size_threads, true,
+-         &shader->pipeline.cs);
++      if (dev->compile.deferred_cs && dev->compile.queue_initialized) {
++         p_atomic_set(&shader->compile_state, KK_PIPELINE_STATE_QUEUED);
++         pthread_mutex_init(&shader->compile_mutex, NULL);
++         pthread_cond_init(&shader->compile_cond, NULL);
++         shader->compile_initialized = true;
++         shader->compile_job.dev = dev;
++         shader->compile_job.shader = shader;
++         shader->compile_job.cached = true;
++         util_queue_fence_init(&shader->compile_job.fence);
++         util_queue_add_job(&dev->compile.queue, &shader->compile_job,
++                            &shader->compile_job.fence, kk_compile_worker_job,
++                            NULL, 0);
++         result = VK_SUCCESS;
++      } else {
++         result = kk_compile_compute_pipeline(
++            dev, &shader->msl_data[MESA_SHADER_COMPUTE], local_size_threads,
++            true, &shader->pipeline.cs);
++         if (result == VK_SUCCESS)
++            p_atomic_set(&shader->compile_state, KK_PIPELINE_STATE_READY);
++         else
++            p_atomic_set(&shader->compile_state, KK_PIPELINE_STATE_FAILED);
++      }
+    } else if (info.stage == MESA_SHADER_VERTEX) {
+       result = kk_compile_graphics_pipeline(dev, shader, true);
+    }
+@@ -3320,6 +3472,30 @@ kk_vk_shader_destroy(struct vk_device *vk_dev, struct vk_shader *vk_shader,
+                      pAllocator);
+ }
+ 
++static bool
++kk_shader_should_disk_cache(struct vk_device *vk_dev,
++                            struct vk_shader *vk_shader,
++                            struct disk_cache *disk_cache)
++{
++   struct kk_shader *shader = container_of(vk_shader, struct kk_shader, vk);
++
++   if (shader->info.stage != MESA_SHADER_COMPUTE ||
++       !shader->compile_initialized ||
++       disk_cache != vk_dev->physical->disk_cache)
++      return true;
++
++   pthread_mutex_lock(&shader->compile_mutex);
++   uint32_t state = p_atomic_read(&shader->compile_state);
++   if (state == KK_PIPELINE_STATE_READY) {
++      pthread_mutex_unlock(&shader->compile_mutex);
++      return true;
++   }
++   if (state != KK_PIPELINE_STATE_FAILED)
++      shader->disk_cache_pending = true;
++   pthread_mutex_unlock(&shader->compile_mutex);
++   return false;
++}
++
+ static void
+ kk_cmd_set_rt_state(struct vk_command_buffer *cmd_buffer,
+                     struct vk_pipeline_layout *layout,
+@@ -3347,6 +3523,7 @@ kk_cmd_set_stack_size(struct vk_command_buffer *cmd_buffer,
+ static const struct vk_shader_ops kk_shader_ops = {
+    .destroy = kk_vk_shader_destroy,
+    .serialize = kk_shader_serialize,
++   .should_disk_cache = kk_shader_should_disk_cache,
+    .get_executable_properties = kk_shader_get_executable_properties,
+    .get_executable_statistics = kk_shader_get_executable_statistics,
+    .get_executable_internal_representations =
+diff --git a/src/kosmickrisp/vulkan/kk_shader.h b/src/kosmickrisp/vulkan/kk_shader.h
+index 776fe351618..ef7c18f4a9e 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.h
++++ b/src/kosmickrisp/vulkan/kk_shader.h
+@@ -11,6 +11,8 @@
+ #include "kk_device_memory.h"
+ #include "kk_private.h"
+ 
++#include "util/u_queue.h"
++#include <pthread.h>
+ #include "kosmickrisp/bridge/mtl_format.h"
+ 
+ #include "poly/nir/poly_nir.h"
+@@ -179,6 +181,20 @@ struct msl_compile_data {
+    uint8_t air_fallback_rts_cc[MAX_DRAW_BUFFERS];
+ };
+ 
++enum kk_pipeline_compile_state {
++   KK_PIPELINE_STATE_QUEUED = 0,
++   KK_PIPELINE_STATE_COMPILING,
++   KK_PIPELINE_STATE_READY,
++   KK_PIPELINE_STATE_FAILED,
++};
++
++struct kk_deferred_compile_job {
++   struct util_queue_fence fence;
++   struct kk_device *dev;
++   struct kk_shader *shader;
++   bool cached; /* Loaded from a pipeline cache, for the AIR log */
++};
++
+ struct kk_shader {
+    struct vk_shader vk;
+ 
+@@ -190,6 +206,14 @@ struct kk_shader {
+    struct msl_compile_data gs_main;
+    struct msl_compile_data gs_count;
+    struct msl_compile_data gs_pre;
++   /* Deferred compute compilation (Parallel Compile Step 1) */
++   uint32_t compile_state; /* enum kk_pipeline_compile_state */
++   pthread_mutex_t compile_mutex;
++   pthread_cond_t compile_cond;
++   bool compile_initialized;
++   bool disk_cache_pending; /* Protected by compile_mutex */
++   bool serialized_unready; /* Protected by compile_mutex */
++   struct kk_deferred_compile_job compile_job;
+ 
+    /* For ray tracing: NIR is stored here until all shaders in the pipeline
+     * are collected and compiled together to MSL */
+@@ -199,6 +223,9 @@ struct kk_shader {
+    const char *msl_code;
+ };
+ 
++mtl_compute_pipeline_state *
++kk_shader_get_cs_pipeline(struct kk_device *dev, struct kk_shader *shader);
++
+ VK_DEFINE_NONDISP_HANDLE_CASTS(kk_shader, vk.base, VkShaderEXT,
+                                VK_OBJECT_TYPE_SHADER_EXT);
+ 

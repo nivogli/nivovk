@@ -1,0 +1,551 @@
+From 6e300495c3689af4d888ead5f4e56c29061d6cef Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 18:22:02 +0300
+Subject: [PATCH 035/108] kk/msl: move fp math mode and form decisions into
+ kk_fp_mode
+
+The math_mode pragma choice and the per-instruction form choices
+(precise::, the WA14 buf0 guard, the WA17 isnan guards, x == x / x != x,
+and the expanded ffract, flrp and fmin/fmax forms) move out of
+nir_to_msl.c into kk_fp_mode.{c,h}, so another backend can make the same
+decisions. The MSL printed is unchanged.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/compiler/kk_fp_mode.c | 153 ++++++++++++++++++++++++++
+ src/kosmickrisp/compiler/kk_fp_mode.h |  58 ++++++++++
+ src/kosmickrisp/compiler/meson.build  |   1 +
+ src/kosmickrisp/compiler/nir_to_msl.c | 122 +++++++-------------
+ 4 files changed, 250 insertions(+), 84 deletions(-)
+ create mode 100644 src/kosmickrisp/compiler/kk_fp_mode.c
+ create mode 100644 src/kosmickrisp/compiler/kk_fp_mode.h
+
+diff --git a/src/kosmickrisp/compiler/kk_fp_mode.c b/src/kosmickrisp/compiler/kk_fp_mode.c
+new file mode 100644
+index 00000000000..c90532c660c
+--- /dev/null
++++ b/src/kosmickrisp/compiler/kk_fp_mode.c
+@@ -0,0 +1,153 @@
++/*
++ * Copyright 2026 Sercan Firat, Nivogli
++ * SPDX-License-Identifier: MIT
++ *
++ * Floating-point mode and form decisions, moved out of nir_to_msl.c so the
++ * AIR emitter makes the same choices. nir_to_msl prints exactly what it
++ * printed before the move.
++ *
++ * Probe table: Apple's AIR for each form, from the Metal front end at -O0
++ * with the driver's runtime flags (-std=metal4.1 -fmetal-math-mode=fast
++ * -fmetal-math-fp32-functions=fast) then sroa. Metal toolchain 27.2.47,
++ * macOS 27.2, 15 Nov 2026 (tools/air_r7/probes/fpmatrix.py, 324 kernels:
++ * every op below x {fast, relaxed, safe} x {f32, f16}).
++ *
++ *   flags            FAST    RELAXED                          SAFE
++ *   fadd fsub fmul   fast    reassoc nsz arcp contract afn     (none)
++ *   fdiv ("/")       fast    reassoc nsz arcp contract afn     (none)
++ *   fcmp (all)       fast    reassoc nsz arcp contract afn     (none)
++ *   float phi/select fast    reassoc nsz arcp contract afn     (none)
++ *   air.convert.f.*  fast    reassoc nsz arcp contract afn     (none)
++ *     (int to float; float to int and fptrunc/fpext carry no flags)
++ *
++ *   Not affected by the mode:
++ *   fneg             fneg fast (any mode)
++ *   air.* math calls call fast (any mode)
++ *   a*b+c in SAFE    @llvm.fmuladd (contraction stays on); in FAST and
++ *                    RELAXED it is fmul + fadd with the mode's flags
++ *   1/x              air.convert.f.fN.s.i32(i32 1) with the mode's flags,
++ *                    then fdiv with the mode's flags
++ *
++ *   Call names (f32 / f16):
++ *   fmin fmax sqrt rsqrt exp2 log2 sin cos pow floor ceil fabs fmod ldexp:
++ *                    air.fast_<name>.f32, precise:: -> air.<name>.f32
++ *   fract saturate rint trunc (nir_to_msl never prints precise:: for them):
++ *                    air.fast_<name>.f32
++ *   all of the above in f16: air.<name>.f16
++ *   fma sign mix:    air.<name>.fN (precise::fma is the same as fma)
++ *
++ *   Integer-test forms (no float compare, mode does not matter):
++ *   f32: bitcast to i32, and 0x7fffffff, then
++ *     isnan icmp ugt 0x7f800000; isfinite icmp ult 0x7f800000;
++ *     isnormal sub 0x800000, icmp ult 0x7f000000
++ *   f16: bitcast to i16, zext to i32, and 0xffff7fff (-32769), then
++ *     isnan icmp sgt 0x7c00; isfinite icmp slt 0x7c00;
++ *     isnormal sub nsw 0x400, trunc/zext through i16, icmp slt 0x7800
++ *   (the f16 forms are Apple's -O0 output, nsw included; the emitter's
++ *   rule "never nsw" is checked against this when it emits them)
++ *   WA17 guards      short-circuit branches: isnan test per operand, then
++ *                    the fcmp, joined by an i1 phi (as in probe 3a)
++ */
++
++#include "kk_fp_mode.h"
++
++enum kk_fp_mode
++kk_fp_mode_for_alu(const nir_alu_instr *alu, uint64_t disabled_workarounds)
++{
++   unsigned fp_math_ctrl = alu->fp_math_ctrl;
++
++   /* A select only moves bits, but Metal puts the fast math flags on it and
++    * then assumes that the result is never NAN. */
++   if (alu->op == nir_op_bcsel)
++      return KK_FP_MODE_SAFE;
++
++   /* KK_WORKAROUND_14 Since comparison operations must always preserve NANs,
++    * this is always applied */
++   if (!(disabled_workarounds & BITFIELD64_BIT(14))) {
++      bool is_min_max_sz = (alu->op == nir_op_fmin || alu->op == nir_op_fmax) &&
++                           (fp_math_ctrl & nir_fp_preserve_signed_zero);
++      if (is_min_max_sz || nir_alu_instr_is_comparison(alu))
++         return KK_FP_MODE_SAFE;
++   }
++
++   if (fp_math_ctrl & (nir_fp_no_contract | nir_fp_no_reassoc))
++      return KK_FP_MODE_SAFE;
++
++   /* TODO_KOSMICKRISP nir_fp_preserve_signed_zero should be preserved even if
++    * fast math, but we are just being overly cautious here, probably not
++    * needed. */
++   if (fp_math_ctrl & (nir_fp_preserve_inf | nir_fp_preserve_nan |
++                       nir_fp_preserve_signed_zero))
++      return KK_FP_MODE_RELAXED;
++   return KK_FP_MODE_FAST;
++}
++
++const char *
++kk_fp_mode_pragma(enum kk_fp_mode mode)
++{
++   switch (mode) {
++   case KK_FP_MODE_RELAXED:
++      return "relaxed";
++   case KK_FP_MODE_SAFE:
++      return "safe";
++   case KK_FP_MODE_FAST:
++   default:
++      return NULL;
++   }
++}
++
++/* KK_WORKAROUND_14 only guards an fmul/imul (sources a, b) or an expanded
++ * flrp (sources a, b, c) when one of those sources is a constant. */
++static bool
++kk_fp_has_const_src(const nir_alu_instr *alu)
++{
++   unsigned count = alu->op == nir_op_flrp ? 3 : 2;
++   if (count > nir_op_infos[alu->op].num_inputs)
++      count = nir_op_infos[alu->op].num_inputs;
++   for (unsigned i = 0; i < count; i++)
++      if (nir_src_is_const(alu->src[i].src))
++         return true;
++   return false;
++}
++
++struct kk_fp_form
++kk_fp_form_for_alu(const nir_alu_instr *alu, uint64_t disabled_workarounds)
++{
++   const bool inf_nan = nir_alu_instr_is_inf_preserve(alu) ||
++                        nir_alu_instr_is_nan_preserve(alu);
++   const bool sz = nir_alu_instr_is_signed_zero_preserve(alu);
++   struct kk_fp_form form = {
++      /* Metal's precise:: functions are fp32 only */
++      .precise = alu->def.bit_size == 32 && inf_nan,
++      .wa14_guard = !(disabled_workarounds & BITFIELD64_BIT(14)) && inf_nan &&
++                    kk_fp_has_const_src(alu),
++      /* KK_WORKAROUND_17 Follow up to KK_WORKAROUND_14 since the safe pragma
++       * is not enough in macOS26 */
++      .fcmp_nan_guard = !(disabled_workarounds & BITFIELD64_BIT(17)),
++   };
++
++   switch (alu->op) {
++   case nir_op_feq:
++   case nir_op_fneu:
++      /* "x == x" / "x != x" are special cases checking for NANs */
++      form.isnan_self = nir_alu_srcs_equal(alu, alu, 0, 1);
++      break;
++   case nir_op_ffract:
++      /* Metal's fract returns values [0, 1] disregarding INFs and NANs */
++      form.expand = inf_nan;
++      break;
++   case nir_op_flrp:
++      /* Metal's mix may be "a * (1 - c) + b * c", which loses -0.0; see
++       * nir_to_msl.c for the full case. */
++      form.expand = sz || inf_nan;
++      break;
++   case nir_op_fmin:
++   case nir_op_fmax:
++      /* Metal does not preserve signed zeroes for min/max */
++      form.expand = sz;
++      break;
++   default:
++      break;
++   }
++   return form;
++}
+diff --git a/src/kosmickrisp/compiler/kk_fp_mode.h b/src/kosmickrisp/compiler/kk_fp_mode.h
+new file mode 100644
+index 00000000000..a24071bd9b7
+--- /dev/null
++++ b/src/kosmickrisp/compiler/kk_fp_mode.h
+@@ -0,0 +1,58 @@
++/*
++ * Copyright 2026 Sercan Firat, Nivogli
++ * SPDX-License-Identifier: MIT
++ *
++ * Floating-point mode and form decisions for one NIR ALU instruction, shared
++ * by the MSL printer (nir_to_msl.c) and the AIR emitter (air_emit.c), so
++ * both paths make the same fast-math choices.
++ */
++
++#pragma once
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#include "nir.h"
++
++/* The Metal fp math_mode the instruction runs under. */
++enum kk_fp_mode {
++   KK_FP_MODE_FAST,    /* no pragma: the shader-wide fast math */
++   KK_FP_MODE_RELAXED, /* #pragma METAL fp math_mode(relaxed) */
++   KK_FP_MODE_SAFE,    /* #pragma METAL fp math_mode(safe) */
++};
++
++/* How the instruction is written out. Each field is only read by the ops
++ * named in its comment; the others ignore it.
++ */
++struct kk_fp_form {
++   /* 32-bit math call: precise:: in MSL. Also set for ops nir_to_msl never
++    * prints with precise:: (ffract, fsat, fround_even, ftrunc), so the AIR
++    * call name comes only from kk_fp_air_uses_fast_variant(). Never set for
++    * other bit sizes. */
++   bool precise;
++   /* KK_WORKAROUND_14, fmul/imul and the c operand of an expanded flrp,
++    * only when one of the op's sources is a constant:
++    * "!&buf0.contents[0] ? 1 : x". */
++   bool wa14_guard;
++   /* KK_WORKAROUND_17, every float compare the instruction prints
++    * (flt, fge, feq, fneu, and the equality test of an expanded fmin/fmax):
++    * isnan() guards on both operands. */
++   bool fcmp_nan_guard;
++   /* feq/fneu with both sources equal: !isnan(x) / isnan(x). Read before
++    * fcmp_nan_guard: when set, no compare is printed at all. */
++   bool isnan_self;
++   /* ffract: x - floor(x) instead of fract(x).
++    * flrp: a + (b - a) * c instead of mix(a, b, c).
++    * fmin/fmax: equal-operand test + bitwise or/and before fmin/fmax, so
++    * signed zeroes are kept. */
++   bool expand;
++};
++
++enum kk_fp_mode kk_fp_mode_for_alu(const nir_alu_instr *alu,
++                                   uint64_t disabled_workarounds);
++
++/* The pragma argument for a mode, or NULL for KK_FP_MODE_FAST. */
++const char *kk_fp_mode_pragma(enum kk_fp_mode mode);
++
++struct kk_fp_form kk_fp_form_for_alu(const nir_alu_instr *alu,
++                                     uint64_t disabled_workarounds);
+diff --git a/src/kosmickrisp/compiler/meson.build b/src/kosmickrisp/compiler/meson.build
+index aa88605c98f..40c153732da 100644
+--- a/src/kosmickrisp/compiler/meson.build
++++ b/src/kosmickrisp/compiler/meson.build
+@@ -3,6 +3,7 @@
+ # SPDX-License-Identifier: MIT
+ 
+ libmsl_compiler_files = files(
++    'kk_fp_mode.c',
+     'nir_to_msl.c',
+     'nir_to_msl_rt.c',
+     'msl_type_inference.c',
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.c b/src/kosmickrisp/compiler/nir_to_msl.c
+index 77a41b0f6a6..d1fbe0f80c9 100644
+--- a/src/kosmickrisp/compiler/nir_to_msl.c
++++ b/src/kosmickrisp/compiler/nir_to_msl.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include "nir_to_msl.h"
++#include "kk_fp_mode.h"
+ #include "vulkan/vulkan_core.h"
+ #include "msl_private.h"
+ #include "nir.h"
+@@ -349,11 +350,9 @@ alu_funclike(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr, const char *name)
+ 
+ static void
+ alu_funclike_precise(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr,
+-                     const char *name)
++                     const struct kk_fp_form *form, const char *name)
+ {
+-   /* Metal's precise:: functions are fp32 only */
+-   if (instr->def.bit_size == 32 && (nir_alu_instr_is_inf_preserve(instr) ||
+-                                     nir_alu_instr_is_nan_preserve(instr)))
++   if (form->precise)
+       P(ctx, "precise::");
+ 
+    alu_funclike(ctx, instr, name);
+@@ -383,22 +382,12 @@ alu_shift_to_msl(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr,
+    P(ctx, " & %u)", instr->def.bit_size - 1);
+ }
+ 
+-static bool
+-alu_has_const_src(const nir_alu_instr *instr, unsigned count)
+-{
+-   for (unsigned i = 0; i < count; i++)
+-      if (nir_src_is_const(instr->src[i].src))
+-         return true;
+-   return false;
+-}
+-
+ static void
+ alu_fcmp_to_msl(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr,
+-                const char *op)
++                const struct kk_fp_form *form, const char *op)
+ {
+-   /* KK_WORKAROUND_17 Follow up to KK_WORKAROUND_14 since the safe pragma is
+-    * not enough in macOS26 */
+-   if (!(ctx->disabled_workarounds & BITFIELD64_BIT(17))) {
++   /* KK_WORKAROUND_17, see kk_fp_mode.h */
++   if (form->fcmp_nan_guard) {
+       /* fneu is unordered (true on NaN), the others are ordered. */
+       bool ordered = instr->op != nir_op_fneu;
+       for (unsigned i = 0; i < 2; i++) {
+@@ -413,6 +402,9 @@ alu_fcmp_to_msl(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr,
+ static void
+ alu_to_msl(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr)
+ {
++   const struct kk_fp_form form =
++      kk_fp_form_for_alu(instr, ctx->disabled_workarounds);
++
+    switch (instr->op) {
+    case nir_op_isign:
+       alu_src_to_msl(ctx, instr, 0);
+@@ -434,10 +426,8 @@ alu_to_msl(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr)
+       break;
+    case nir_op_imul:
+    case nir_op_fmul:
+-      if (!(ctx->disabled_workarounds & BITFIELD64_BIT(14)) &&
+-          (nir_alu_instr_is_inf_preserve(instr) ||
+-           nir_alu_instr_is_nan_preserve(instr)) &&
+-          alu_has_const_src(instr, 2))
++      /* KK_WORKAROUND_14, see kk_fp_mode.h */
++      if (form.wa14_guard)
+          P(ctx, "!&buf0.contents[0] ? 1 : ")
+       ALU_BINOP("*");
+       break;
+@@ -471,14 +461,14 @@ alu_to_msl(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr)
+       ALU_BINOP(">=");
+       break;
+    case nir_op_fge:
+-      alu_fcmp_to_msl(ctx, instr, ">=");
++      alu_fcmp_to_msl(ctx, instr, &form, ">=");
+       break;
+    case nir_op_ilt:
+    case nir_op_ult:
+       ALU_BINOP("<");
+       break;
+    case nir_op_flt:
+-      alu_fcmp_to_msl(ctx, instr, "<");
++      alu_fcmp_to_msl(ctx, instr, &form, "<");
+       break;
+    case nir_op_iand:
+       ALU_BINOP("&");
+@@ -510,24 +500,24 @@ alu_to_msl(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr)
+       break;
+    case nir_op_feq:
+       /* "x == x" is a special case checking for non-NANs */
+-      if (nir_alu_srcs_equal(instr, instr, 0, 1)) {
++      if (form.isnan_self) {
+          P(ctx, "!isnan(");
+          alu_src_to_msl(ctx, instr, 0);
+          P(ctx, ")");
+       } else
+-         alu_fcmp_to_msl(ctx, instr, "==");
++         alu_fcmp_to_msl(ctx, instr, &form, "==");
+       break;
+    case nir_op_ine:
+       ALU_BINOP("!=");
+       break;
+    case nir_op_fneu:
+       /* "x != x" is a special case checking for NANs */
+-      if (nir_alu_srcs_equal(instr, instr, 0, 1)) {
++      if (form.isnan_self) {
+          P(ctx, "isnan(");
+          alu_src_to_msl(ctx, instr, 0);
+          P(ctx, ")");
+       } else
+-         alu_fcmp_to_msl(ctx, instr, "!=");
++         alu_fcmp_to_msl(ctx, instr, &form, "!=");
+       break;
+    case nir_op_umax:
+    case nir_op_imax:
+@@ -561,13 +551,13 @@ alu_to_msl(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr)
+    /* Functions from <metal_math> */
+    case nir_op_iabs:
+    case nir_op_fabs:
+-      alu_funclike_precise(ctx, instr, "abs");
++      alu_funclike_precise(ctx, instr, &form, "abs");
+       break;
+    case nir_op_fceil:
+-      alu_funclike_precise(ctx, instr, "ceil");
++      alu_funclike_precise(ctx, instr, &form, "ceil");
+       break;
+    case nir_op_fcos:
+-      alu_funclike_precise(ctx, instr, "cos");
++      alu_funclike_precise(ctx, instr, &form, "cos");
+       break;
+    case nir_op_fdot2:
+    case nir_op_fdot3:
+@@ -575,18 +565,17 @@ alu_to_msl(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr)
+       alu_funclike(ctx, instr, "dot");
+       break;
+    case nir_op_fexp2:
+-      alu_funclike_precise(ctx, instr, "exp2");
++      alu_funclike_precise(ctx, instr, &form, "exp2");
+       break;
+    case nir_op_ffloor:
+-      alu_funclike_precise(ctx, instr, "floor");
++      alu_funclike_precise(ctx, instr, &form, "floor");
+       break;
+    case nir_op_ffma:
+-      alu_funclike_precise(ctx, instr, "fma");
++      alu_funclike_precise(ctx, instr, &form, "fma");
+       break;
+    case nir_op_ffract:
+       /* Metal's fract returns values [0, 1] disregarding INFs and NANs */
+-      if (nir_alu_instr_is_inf_preserve(instr) ||
+-          nir_alu_instr_is_nan_preserve(instr)) {
++      if (form.expand) {
+          alu_src_to_msl(ctx, instr, 0);
+          P(ctx, " - ");
+          alu_funclike(ctx, instr, "floor");
+@@ -594,7 +583,7 @@ alu_to_msl(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr)
+          alu_funclike(ctx, instr, "fract");
+       break;
+    case nir_op_flog2:
+-      alu_funclike_precise(ctx, instr, "log2");
++      alu_funclike_precise(ctx, instr, &form, "log2");
+       break;
+    case nir_op_flrp:
+       /* Metal defines mix as "a + (b – a) * c" OR "a * (1 - c) + b * c". The
+@@ -615,19 +604,14 @@ alu_to_msl(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr)
+        * Test that caught the issue:
+        * dEQP-VK.spirv_assembly.instruction.compute.float_controls2.fp*.input_args.reflect_testedWithout_NSZ_arg1_minusZero_arg2_one_res_minusZero_*
+        */
+-      if (nir_alu_instr_is_signed_zero_preserve(instr) ||
+-          nir_alu_instr_is_inf_preserve(instr) ||
+-          nir_alu_instr_is_nan_preserve(instr)) {
++      if (form.expand) {
+          alu_src_to_msl(ctx, instr, 0);
+          P(ctx, " + (");
+          alu_src_to_msl(ctx, instr, 1);
+          P(ctx, " - ");
+          alu_src_to_msl(ctx, instr, 0);
+          P(ctx, ") * (");
+-         if (!(ctx->disabled_workarounds & BITFIELD64_BIT(14)) &&
+-             (nir_alu_instr_is_inf_preserve(instr) ||
+-              nir_alu_instr_is_nan_preserve(instr)) &&
+-             alu_has_const_src(instr, 3))
++         if (form.wa14_guard)
+             P(ctx, "!&buf0.contents[0] ? 1 : ")
+          alu_src_to_msl(ctx, instr, 2);
+          P(ctx, ")");
+@@ -649,44 +633,44 @@ alu_to_msl(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr)
+        * value to int which then won't be able to demote for 16-bit values...
+        */
+       const bool is_min = instr->op == nir_op_fmin;
+-      if (nir_alu_instr_is_signed_zero_preserve(instr)) {
++      if (form.expand) {
+          const char *ftype = msl_type_for_def(ctx->types, &instr->def);
+          const char *utype = msl_uint_type(instr->def.bit_size, 1);
+-         alu_fcmp_to_msl(ctx, instr, "==");
++         alu_fcmp_to_msl(ctx, instr, &form, "==");
+          P(ctx, " ? as_type<%s>(%s(as_type<%s>(", ftype, utype, utype);
+          alu_src_to_msl(ctx, instr, 0);
+          P(ctx, ") %s as_type<%s>(", is_min ? "|" : "&", utype);
+          alu_src_to_msl(ctx, instr, 1);
+          P(ctx, "))) : ");
+       }
+-      alu_funclike_precise(ctx, instr, is_min ? "fmin" : "fmax");
++      alu_funclike_precise(ctx, instr, &form, is_min ? "fmin" : "fmax");
+       break;
+    }
+    case nir_op_frem:
+-      alu_funclike_precise(ctx, instr, "fmod");
++      alu_funclike_precise(ctx, instr, &form, "fmod");
+       break;
+    case nir_op_fpow:
+       /* lower_fpow removes fpow in nir_opt_algebraic; this only handles an
+        * fpow created after the last algebraic pass. */
+-      alu_funclike_precise(ctx, instr, "pow");
++      alu_funclike_precise(ctx, instr, &form, "pow");
+       break;
+    case nir_op_fround_even:
+       alu_funclike(ctx, instr, "rint");
+       break;
+    case nir_op_frsq:
+-      alu_funclike_precise(ctx, instr, "rsqrt");
++      alu_funclike_precise(ctx, instr, &form, "rsqrt");
+       break;
+    case nir_op_fsign:
+       alu_funclike(ctx, instr, "sign");
+       break;
+    case nir_op_fsqrt:
+-      alu_funclike_precise(ctx, instr, "sqrt");
++      alu_funclike_precise(ctx, instr, &form, "sqrt");
+       break;
+    case nir_op_fsin:
+-      alu_funclike_precise(ctx, instr, "sin");
++      alu_funclike_precise(ctx, instr, &form, "sin");
+       break;
+    case nir_op_ldexp:
+-      alu_funclike_precise(ctx, instr, "ldexp");
++      alu_funclike_precise(ctx, instr, &form, "ldexp");
+       break;
+    case nir_op_ftrunc:
+       alu_funclike(ctx, instr, "trunc");
+@@ -3146,37 +3130,6 @@ jump_instr_to_msl(struct nir_to_msl_ctx *ctx, nir_jump_instr *jump)
+    }
+ }
+ 
+-static const char *
+-alu_fp_math_mode_pragma(struct nir_to_msl_ctx *ctx, const nir_alu_instr *alu)
+-{
+-   unsigned fp_math_ctrl = alu->fp_math_ctrl;
+-
+-   /* A select only moves bits, but Metal puts the fast math flags on it and
+-    * then assumes that the result is never NAN. */
+-   if (alu->op == nir_op_bcsel)
+-      return "safe";
+-
+-   /* KK_WORKAROUND_14 Since comparison operations must always preserve NANs,
+-    * this is always applied */
+-   if (!(ctx->disabled_workarounds & BITFIELD64_BIT(14))) {
+-      bool is_min_max_sz = (alu->op == nir_op_fmin || alu->op == nir_op_fmax) &&
+-                           (fp_math_ctrl & nir_fp_preserve_signed_zero);
+-      if (is_min_max_sz || nir_alu_instr_is_comparison(alu))
+-         return "safe";
+-   }
+-
+-   if (fp_math_ctrl & (nir_fp_no_contract | nir_fp_no_reassoc))
+-      return "safe";
+-
+-   /* TODO_KOSMICKRISP nir_fp_preserve_signed_zero should be preserved even if
+-    * fast math, but we are just being overly cautious here, probably not
+-    * needed. */
+-   if (fp_math_ctrl & (nir_fp_preserve_inf | nir_fp_preserve_nan |
+-                       nir_fp_preserve_signed_zero))
+-      return "relaxed";
+-   return NULL;
+-}
+-
+ static void
+ ray_query_deref_var_to_msl(struct nir_to_msl_ctx *ctx, nir_deref_instr *deref)
+ {
+@@ -3214,7 +3167,8 @@ instr_to_msl(struct nir_to_msl_ctx *ctx, nir_instr *instr)
+    switch (instr->type) {
+    case nir_instr_type_alu: {
+       nir_alu_instr *alu = nir_instr_as_alu(instr);
+-      const char *math_mode = alu_fp_math_mode_pragma(ctx, alu);
++      const char *math_mode = kk_fp_mode_pragma(
++         kk_fp_mode_for_alu(alu, ctx->disabled_workarounds));
+       if (math_mode) {
+          P_IND(ctx, "{\n");
+          P_IND(ctx, "#pragma METAL fp math_mode(%s)\n", math_mode);
