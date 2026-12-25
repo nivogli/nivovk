@@ -9,14 +9,14 @@ PHONE_LIBS = -framework Network -framework Security -framework CoreImage
 
 BUILD_DIR = build
 
-.PHONY: all clean install fgwarp-test mfx-hook-test ui-test known-test home-test drivers-test phone-test report-test bottles-test
+.PHONY: all clean install fgwarp-test mfx-hook-test ui-test known-test home-test drivers-test phone-test report-test bottles-test stutter-test
 
 all: $(BUILD_DIR)/nivovk $(BUILD_DIR)/nivovk-panel $(BUILD_DIR)/nivovk-translate $(BUILD_DIR)/libnivovk_d3dm_mako.dylib $(BUILD_DIR)/libnivovk_winemac.dylib $(BUILD_DIR)/libnivovk_winemetal.dylib $(BUILD_DIR)/libnivovk_loopback.dylib $(BUILD_DIR)/libnivovk_fsr4.dylib
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-$(BUILD_DIR)/nivovk: src/nivovk_launcher.m src/launcher_ui.h src/report.h src/compat.h src/store_apps.h src/mako_pin.h src/nivo_ui_kit.h | $(BUILD_DIR)
+$(BUILD_DIR)/nivovk: src/nivovk_launcher.m src/launcher_ui.h src/stutter.h src/report.h src/compat.h src/store_apps.h src/mako_pin.h src/nivo_ui_kit.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $<
 	codesign --force --sign - $@
 
@@ -89,6 +89,11 @@ known-test: | $(BUILD_DIR)
 	python3 -m unittest discover compat/tests
 	$(CC) -fobjc-arc -O1 -Wno-unused-function -mmacosx-version-min=15.0 $(LDFLAGS) -o $(BUILD_DIR)/known_test tests/known_test.m
 	$(BUILD_DIR)/known_test $(if $(OUT),"$(OUT)")
+
+# The line about stutters after a game: make stutter-test
+stutter-test: | $(BUILD_DIR)
+	$(CC) -fobjc-arc -O1 -Wno-unused-function -mmacosx-version-min=15.0 $(LDFLAGS) -o $(BUILD_DIR)/stutter_test tests/stutter_test.m
+	$(BUILD_DIR)/stutter_test
 
 # What a problem report keeps of logs and crashes, in a folder of its own: make report-test
 report-test: | $(BUILD_DIR)

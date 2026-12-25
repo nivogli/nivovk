@@ -769,6 +769,7 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
     cfg[@"compat_asked"] = [asked arrayByAddingObject:playedAppid];
     nivoSaveConfig(cfg);
   }
+  if (playedAppid) [self recordRun:playedAppid];   // the last counts, written after the last look
   playedAppid = run;
   playedSince = playedLast = run ? NSDate.date : nil;
 }
@@ -782,6 +783,10 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
     for (NSString *line in [[NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil] componentsSeparatedByString:@"\n"])
       for (NSString *key in @[@"nr", @"fg", @"route", @"api", @"upscale", @"play_s", @"fps"])
         if ([line hasPrefix:[key stringByAppendingString:@"="]]) now[key] = [line substringFromIndex:key.length + 1];
+  NSString *slow = nivoSlowFramesPath();
+  date = [NSFileManager.defaultManager attributesOfItemAtPath:slow error:nil][NSFileModificationDate];
+  if (date && playedSince && [date compare:playedSince] == NSOrderedDescending)
+    now[@"slow_frames"] = nivoSlowFrames([NSData dataWithContentsOfFile:slow]);
   if (!now[@"route"]) {
     NSString *gfx = nivoGameProfile(cfg, run)[@"gfx_backend"] ?: @"auto";
     if ([gfx isEqualToString:@"wined3d"]) now[@"route"] = @"wined3d";
@@ -809,6 +814,8 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   if (fgWhy) [t addObject:[@"NivoFG didn't run: " stringByAppendingString:fgWhy]];
   NSString *nrWhy = nuiAneWhyText(l[@"nr"]);
   if (nrWhy) [t addObject:[@"NivoANE didn't run: " stringByAppendingString:nrWhy]];
+  NSString *slow = nivoStutterText(l[@"slow_frames"]);
+  if (slow) [t addObject:slow];
   return [t componentsJoinedByString:@"\n"];
 }
 

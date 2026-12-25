@@ -195,6 +195,7 @@ static NSString *nivoFindWine(void);
 static int nivoRunTask(NSString *exe, NSArray<NSString *> *args, NSDictionary *env, NSString *cwd);
 static NSString *nivoPrefixDir(void);
 #include "bottles.h"
+#include "stutter.h"
 
 static NSString *nivoPrefixDir(void) {
   const char *env = getenv("NIVOVK_PREFIX");
@@ -3312,6 +3313,7 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
       nivoAddCompatRule(env, [NSString stringWithFormat:@"exe=%s;dxgi=dxmt", kStoreApps[i].exe]);
   env[@"NIVOVK_HOME"] = nivoSupportDir();
   env[@"NIVOVK_LUTS_DIR"] = nivoLutsDir();
+  env[@"MESA_KK_SLOW_FRAMES"] = nivoSlowFramesPath();
   env[@"MESA_KK_NR_CTRL"] = nivoCtrlPath();
   env[@"MESA_KK_FSR4_CTRL"] = nivoCtrlPath();
   env[@"MESA_KK_ANR_CTRL"] = nivoCtrlPath();
