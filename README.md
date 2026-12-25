@@ -22,6 +22,7 @@ On top of these come upscaling (**MetalFX** or **FSR 4**), frame generation (**N
 > - **NivoFG 3x and 4x:** two or three generated frames for each real one, on Vulkan and on DirectX 12. A 40 FPS cap suits 3x and a 30 FPS cap 4x on a 120 Hz screen. There are also no more lines trailing behind a character when the camera turns.
 > - **Vulkan driver:** now built directly on Mesa's main version. Enshrouded ran about 8% faster than with 0.5.0 on an M5 Pro. Games with many indirect draws need less memory.
 > - **Shaders are kept between starts:** every game has its own shader cache. In Path of Exile 2 (Vulkan), shaders compiled for 3 minutes at the first start and not at all at the next ones. **After this update every game compiles its shaders once more.** *Settings → Shader cache* shows the old shared cache and can delete it.
+> - **Open NivoANE:** no more pale outlines beside the character and branches when the camera turns.
 > - **Control Panel on your phone:** scan a QR code and change the settings from the sofa, over your home network. It keeps working when you close the panel on the Mac, and ends when you quit the game.
 > - **Driver choice:** go back to an older NivoVK driver if a game runs worse with the new one.
 > - **Tested by NivoVK:** games we tested ourselves show their settings, and one click applies them.
