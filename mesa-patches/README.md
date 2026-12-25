@@ -48,6 +48,6 @@ checkout. The driver also builds after every single patch.
 - **0093-0100: picture and frame generation:** the Open NivoANE hook, FSR 4, MetalFX and MAKO FG frame
   generation, and our own NivoFG 2x, 3x and 4x.
 - **0101-0107: idTech games:** line mode, sparse buffers, 64-bit atomics, two settings for DOOM: The
-  Dark Ages, and R9G9B9E5 images left uncompressed when shaders write to them.
+  Dark Ages, and a fence between reads and writes of the same image in a shader.
 - **0108, 0109: a frame logger** (off unless `KK_FRAMELOG_DIR` is set) and the name of the build in the
   pipeline cache key.
