@@ -1,0 +1,126 @@
+From f7c49a930fb53a4a227566ef10cf9bb3e76e979c Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 12:58:28 +0300
+Subject: [PATCH 107/109] kk: Fence read-write images between a read and a
+ write
+
+A shader may read a texel and then write the same texel without the
+written value depending on the read. The write can then take effect
+before the read, so the read returns the new value.
+
+DOOM: The Dark Ages does this below water. It copies the scene color to
+a second image and clears the original. The copy ended up black in random
+8x8 tiles.
+
+Add a fence before such writes as well.
+
+Assisted-by: LLM
+---
+ .../vulkan/kk_nir_lower_textures.c            | 66 ++++++++++++++++++-
+ 1 file changed, 65 insertions(+), 1 deletion(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_nir_lower_textures.c b/src/kosmickrisp/vulkan/kk_nir_lower_textures.c
+index c314baff3aa..1ec06dd15b5 100644
+--- a/src/kosmickrisp/vulkan/kk_nir_lower_textures.c
++++ b/src/kosmickrisp/vulkan/kk_nir_lower_textures.c
+@@ -14,6 +14,9 @@
+ 
+ #include "nir.h"
+ #include "nir_builder.h"
++#include "nir_worklist.h"
++
++#include "util/set.h"
+ 
+ #include "stdbool.h"
+ 
+@@ -196,9 +199,62 @@ lower_image(nir_builder *b, nir_instr *instr)
+    return false;
+ }
+ 
++static bool
++is_read_write_image_load(const nir_instr *instr)
++{
++   if (instr->type != nir_instr_type_intrinsic)
++      return false;
++
++   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++   return (intr->intrinsic == nir_intrinsic_bindless_image_load ||
++           intr->intrinsic == nir_intrinsic_bindless_image_sparse_load) &&
++          !(nir_intrinsic_access(intr) & ACCESS_NON_WRITEABLE);
++}
++
++static unsigned
++count_read_write_image_loads(nir_shader *nir)
++{
++   unsigned count = 0;
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block)
++            count += is_read_write_image_load(instr);
++      }
++   }
++   return count;
++}
++
++/* Whether the instruction uses the results of this many read-write image
++ * loads, directly or indirectly. */
++static bool
++depends_on_image_loads(nir_instr *instr, unsigned load_count)
++{
++   nir_instr_worklist worklist;
++   struct set *visited = _mesa_pointer_set_create(NULL);
++   unsigned found = 0;
++
++   nir_instr_worklist_init(&worklist);
++   nir_instr_worklist_add_ssa_srcs(&worklist, instr);
++   nir_foreach_instr_in_worklist(src_instr, &worklist) {
++      bool seen;
++      _mesa_set_search_or_add(visited, src_instr, &seen);
++      if (seen)
++         continue;
++
++      found += is_read_write_image_load(src_instr);
++      nir_instr_worklist_add_ssa_srcs(&worklist, src_instr);
++   }
++
++   _mesa_set_destroy(visited, NULL);
++   nir_instr_worklist_fini(&worklist);
++   return found == load_count;
++}
++
+ static bool
+ fence_image(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
+ {
++   const unsigned *load_count = data;
++
+    b->cursor = nir_after_instr(&intr->instr);
+ 
+    /* If the image is write-only, there is no fencing needed */
+@@ -212,6 +268,13 @@ fence_image(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
+    case nir_intrinsic_bindless_image_atomic:
+    case nir_intrinsic_bindless_image_atomic_swap:
+       nir_bindless_image_fence_kk(b, intr->src[0].ssa);
++
++      /* A write that does not depend on an earlier read of the same texel may
++       * take effect before it. Order them too. */
++      if (!depends_on_image_loads(&intr->instr, *load_count)) {
++         b->cursor = nir_before_instr(&intr->instr);
++         nir_bindless_image_fence_kk(b, intr->src[0].ssa);
++      }
+       return true;
+ 
+    default:
+@@ -237,8 +300,9 @@ kk_nir_lower_textures(nir_shader *nir)
+       }
+    }
+ 
++   unsigned load_count = count_read_write_image_loads(nir);
+    NIR_PASS(progress, nir, nir_shader_intrinsics_pass, fence_image,
+-            nir_metadata_control_flow, NULL);
++            nir_metadata_control_flow, &load_count);
+ 
+    return progress;
+ }
+-- 
+2.52.0
+

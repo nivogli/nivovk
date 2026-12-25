@@ -18,7 +18,7 @@ On top of these come upscaling (**MetalFX** or **FSR 4**), frame generation (**N
 
 > **Status: `v0.5.1`**
 > **What’s new in `v0.5.1`:**
-> - **DOOM: The Dark Ages *(experimental)*:** starts on our Vulkan driver, with ray tracing. Known problems: the picture is black with TAA, so keep *Upscaler* on DLSS, and small dark specks can flicker on water. Use FEX, not CrossArch: with CrossArch its text flickers. Leave path tracing off.
+> - **DOOM: The Dark Ages *(experimental)*:** starts on our Vulkan driver, with ray tracing. Known problems: the picture is black with TAA, so keep *Upscaler* on DLSS. Rarely, the game starts with a black screen: quit it and start it again. Use FEX, not CrossArch: with CrossArch its text flickers. Leave path tracing off.
 > - **Shaders are kept between starts:** every game has its own shader cache. In Path of Exile 2 (Vulkan), shaders compiled for 3 minutes at the first start and not at all at the next ones. **After this update every game compiles its shaders once more.** *Settings → Shader cache* shows the old shared cache and can delete it.
 > - **Ray tracing switch per game:** off by default, except in DOOM: The Dark Ages. For the Vulkan driver only.
 > - **Tested by NivoVK:** games we tested ourselves show their settings, and one click applies them.
