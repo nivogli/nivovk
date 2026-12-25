@@ -1,0 +1,56 @@
+// What a problem report keeps of a long log and of a crash. Makes its own empty folder and never uses yours.
+// Copyright 2026 Sercan Firat, Nivogli · SPDX-License-Identifier: Apache-2.0
+// build: see `make report-test`. With a log file as argument it prints what a report would keep of it.
+#define main nivovk_main
+#include "../src/nivovk_launcher.m"
+#undef main
+
+static int fails;
+#define OK(c) do { if (!(c)) { fails++; fprintf(stderr, "FAIL %d: %s\n", __LINE__, #c); } } while (0)
+
+static NSUInteger count(NSString *s, NSString *what) { return [s componentsSeparatedByString:what].count - 1; }
+
+int main(int argc, char **argv) {
+  @autoreleasepool {
+    if (argc > 1) { puts(nivoTrimLog([NSString stringWithContentsOfFile:@(argv[1]) encoding:NSISOLatin1StringEncoding error:nil] ?: @"", 150, 500).UTF8String); return 0; }
+    OK([nivoTrimLog(@"a\nb\nb\nb\nc\nd\ne\nf", 2, 2) isEqual:@"a\nb\n… 3 lines left out …\ne\nf"]);
+    OK([nivoTrimLog(@"a\nb", 1, 1) isEqual:@"a\nb"] && [nivoTrimLog(@"", 1, 1) isEqual:@""]);
+    // DOOM on M3 (issue 5): the reason is in the middle, and one message fills the end
+    NSMutableString *t = [NSMutableString string];
+    for (int i = 0; i < 2000; i++) [t appendFormat:@"%04x:fixme:one:thing%c%c stub\n", i, 'a' + i % 26, 'a' + i / 26 % 26];
+    [t appendString:@"compatdb: DOOMTheDarkAges.exe [x86_64]\nMESA: warning: vkCreateDevice: X.samplerFilterMinmax not supported\n"];
+    for (int i = 0; i < 50; i++) [t appendFormat:@"%04x:err:again: 0x%x\n", i, i * 77];
+    for (int i = 0; i < 1000; i++) [t appendFormat:@"other %c%c%c\n", 'a' + i % 26, 'a' + i / 26 % 26, 'a' + i / 676];
+    [t appendString:@"last words\n"];
+    for (int i = 0; i < 3000; i++) [t appendFormat:@"%04x:fixme:appbar:handle hwnd=%x\n", i, i * 3];
+    NSString *r = nivoTrimLog(t, 150, 500);
+    OK(count(r, @"samplerFilterMinmax") == 1 && count(r, @"DOOMTheDarkAges.exe") == 1 && count(r, @"err:again") == 3);
+    OK(count(r, @"last words") == 1 && count(r, @"fixme:appbar") == 100 && [r hasSuffix:@"hwnd=2325"]);
+    OK(count(r, @"\n") < 900);
+    // Never more than 200 telling lines, the first and the last ones
+    [t setString:@""];
+    for (int i = 0; i < 676; i++) [t appendFormat:@"err:x%c%c\n", 'g' + i % 20, 'g' + i / 20 % 20];
+    r = nivoTrimLog(t, 10, 10);
+    OK(count(r, @"err:") <= 220);
+    // A crash of "wine" names what was started before it
+    NSString *home = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"nivovk-report-test-%d", getpid()]];
+    setenv("NIVOVK_HOME", home.fileSystemRepresentation, 1);
+    OK([nivoLogsDir() hasPrefix:home]);
+    if ([nivoLogsDir() hasPrefix:home]) {
+      [NSFileManager.defaultManager createDirectoryAtPath:nivoLogsDir() withIntermediateDirectories:YES attributes:nil error:nil];
+      NSDateFormatter *df = [[NSDateFormatter alloc] init]; df.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+      NSArray *what = @[@"Steam", @"Epic, game 7", @"GOG"];
+      for (int i = 0; i < 3; i++) {
+        df.dateFormat = @"yyyyMMdd-HHmmss";
+        NSString *n = [[df stringFromDate:[NSDate dateWithTimeIntervalSince1970:1780000000 + i * 600]] stringByAppendingString:@"-1-1.txt"];
+        [[what[i] stringByAppendingString:@"\nmore\n"] writeToFile:[nivoLogsDir() stringByAppendingPathComponent:n] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+      }
+      df.timeZone = [NSTimeZone timeZoneForSecondsFromGMT:0]; df.dateFormat = @"yyyy-MM-dd HH:mm:ss.SSSS Z";
+      NSString *(^at)(int) = ^(int s) { return nivoStartedBefore([df stringFromDate:[NSDate dateWithTimeIntervalSince1970:1780000000 + s]]); };
+      OK([at(900) hasPrefix:@"Epic, game 7 (log "] && [at(5000) hasPrefix:@"GOG"] && !at(-60) && !nivoStartedBefore(@"x") && !nivoStartedBefore(nil));
+      [NSFileManager.defaultManager removeItemAtPath:home error:nil];
+    }
+    puts(fails ? "report test FAILED" : "report test OK");
+  }
+  return fails != 0;
+}

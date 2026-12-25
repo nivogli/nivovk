@@ -148,7 +148,25 @@ static NSString *nivoStoreText(NSDictionary *game) {
   return nivoIsLocalId(ident) ? @"added by hand" : [@"Steam " stringByAppendingString:ident ?: @""];
 }
 
-// The beginning and the end of a text, with long lines cut and repeated lines counted.
+// The same message with other numbers in it has the same shape.
+static NSString *nivoLineShape(NSString *l) {
+  static NSRegularExpression *re;
+  if (!re) re = [NSRegularExpression regularExpressionWithPattern:@"\\b0x[0-9a-f]+\\b|(?<==)[0-9a-f]+\\b|\\b[0-9a-f]*[0-9][0-9a-f]*\\b" options:NSRegularExpressionCaseInsensitive error:nil];
+  return [re stringByReplacingMatchesInString:l options:0 range:NSMakeRange(0, l.length) withTemplate:@"#"];
+}
+
+// Lines that tell what started and what went wrong
+static BOOL nivoTellingLine(NSString *l) {
+  static NSRegularExpression *re;
+  if (!re) re = [NSRegularExpression regularExpressionWithPattern:
+    @"\\berr(?:or)?\\b|\\bseh:|exception|crash|unhandled|fatal|assert|abort|\\bfail|VK_ERROR|vkCreateDevice|device lost|not supported|exit code|^compatdb: \\S|^\\[(?:nivo|kk)|^MESA"
+    options:NSRegularExpressionCaseInsensitive error:nil];
+  return [re firstMatchInString:l options:0 range:NSMakeRange(0, l.length)] != nil;
+}
+
+// The first and the last lines of a text, and between them those that tell something. Long lines are cut and repeated
+// ones counted. In the end part a message counts three times at most, except in the last 100 lines, so that one
+// message that comes all the time does not push the others out.
 static NSString *nivoTrimLog(NSString *text, NSUInteger first, NSUInteger last) {
   NSMutableArray<NSString *> *lines = [NSMutableArray array];
   __block NSString *prev = nil; __block NSUInteger same = 0;
@@ -160,11 +178,35 @@ static NSString *nivoTrimLog(NSString *text, NSUInteger first, NSUInteger last) 
     flush(); [lines addObject:l]; prev = l;
   }];
   flush();
-  if (lines.count > first + last) {
-    NSUInteger cut = lines.count - first - last;
-    [lines replaceObjectsInRange:NSMakeRange(first, cut) withObjectsFromArray:@[[NSString stringWithFormat:@"… %lu lines left out …", (unsigned long)cut]]];
+  if (lines.count <= first + last) return [lines componentsJoinedByString:@"\n"];
+
+  NSMutableIndexSet *keep = [NSMutableIndexSet indexSetWithIndexesInRange:NSMakeRange(0, first)];
+  NSCountedSet<NSString *> *seen = [NSCountedSet set];
+  NSUInteger i = lines.count, kept = 0;
+  while (i > first && kept < last) {
+    NSString *shape = nivoLineShape(lines[--i]);
+    if (lines.count - i > 100 && [seen countForObject:shape] >= 3) continue;
+    [seen addObject:shape]; [keep addIndex:i]; kept++;
   }
-  return [lines componentsJoinedByString:@"\n"];
+  NSMutableArray<NSNumber *> *telling = [NSMutableArray array];
+  [seen removeAllObjects];
+  for (NSUInteger j = first; j < i; j++) {
+    if (!nivoTellingLine(lines[j])) continue;
+    NSString *shape = nivoLineShape(lines[j]);
+    if ([seen countForObject:shape] >= 3) continue;
+    [seen addObject:shape]; [telling addObject:@(j)];
+  }
+  if (telling.count > 200) [telling removeObjectsInRange:NSMakeRange(100, telling.count - 200)];
+  for (NSNumber *n in telling) [keep addIndex:n.unsignedIntegerValue];
+
+  NSMutableArray<NSString *> *out = [NSMutableArray array];
+  __block NSUInteger next = 0;
+  [keep enumerateIndexesUsingBlock:^(NSUInteger k, BOOL *stop) {
+    (void)stop;
+    if (k > next) [out addObject:[NSString stringWithFormat:@"… %lu lines left out …", (unsigned long)(k - next)]];
+    [out addObject:lines[k]]; next = k + 1;
+  }];
+  return [out componentsJoinedByString:@"\n"];
 }
 
 static NSString *nivoReadLog(NSString *path) {
@@ -175,6 +217,23 @@ static NSString *nivoReadLog(NSString *path) {
 
 static id nivoKind(id x, Class c) { return [x isKindOfClass:c] ? x : nil; }
 
+// macOS calls every Windows program "wine", so the report says what was started last before it.
+static NSString *nivoStartedBefore(NSString *launch) {
+  NSDateFormatter *df = [[NSDateFormatter alloc] init];
+  df.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+  df.dateFormat = @"yyyy-MM-dd HH:mm:ss.SSSS Z";
+  NSDate *t = launch ? [df dateFromString:launch] : nil;
+  df.dateFormat = @"yyyyMMdd-HHmmss";
+  NSString *best = nil; NSDate *when = nil;
+  for (NSString *p in t ? nivoLogs() : @[]) {
+    NSString *n = p.lastPathComponent;
+    NSDate *d = n.length > 15 ? [df dateFromString:[n substringToIndex:15]] : nil;
+    if (d && [d compare:[t dateByAddingTimeInterval:1]] == NSOrderedAscending && (!when || [d compare:when] == NSOrderedDescending)) { best = p; when = d; }
+  }
+  NSString *what = best ? [nivoReadLog(best) componentsSeparatedByString:@"\n"].firstObject : nil;
+  return what.length ? [NSString stringWithFormat:@"%@ (log %@)", what, best.lastPathComponent] : nil;
+}
+
 // What matters of a macOS crash report; the whole file also has identifiers of this Mac.
 static NSString *nivoCrashText(NSString *path) {
   NSString *all = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
@@ -184,6 +243,9 @@ static NSString *nivoCrashText(NSString *path) {
   NSString *proc = nivoKind(d[@"procPath"], NSString.class);
   if (![proc.lowercaseString containsString:@"nivovk"]) return nil;
   NSMutableString *s = [NSMutableString stringWithFormat:@"%@ at %@\n", d[@"procName"], d[@"captureTime"]];
+  NSString *launch = nivoKind(d[@"procLaunch"], NSString.class), *before = nivoStartedBefore(launch);
+  if (launch) [s appendFormat:@"Running since %@\n", launch];
+  if (before) [s appendFormat:@"Last start before it: %@\n", before];
   NSDictionary *ex = nivoKind(d[@"exception"], NSDictionary.class), *te = nivoKind(d[@"termination"], NSDictionary.class), *asi = nivoKind(d[@"asi"], NSDictionary.class);
   [s appendFormat:@"%@ %@ %@\n", ex[@"type"] ?: @"", ex[@"signal"] ?: @"", ex[@"subtype"] ?: ex[@"codes"] ?: @""];
   if (te) [s appendFormat:@"%@ %@ %@\n", te[@"namespace"] ?: @"", te[@"code"] ?: @"", te[@"indicator"] ?: @""];
