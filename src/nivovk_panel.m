@@ -232,7 +232,9 @@
   NSButton *btnPhoneOff;
   NSImageView *ivPhone;
   NSTextField *lbPhone;
-  BOOL phoneSawWine;
+  NSString *support;       // NivoVK's folder
+  BOOL sawWine, sawOwner;  // a game or store ran, or the launcher was open, since the panel started
+  int noWine, noOwner;     // checks in a row without them
   BOOL closed;             // the window is closed, but a phone still uses the panel
 }
 @end
@@ -704,12 +706,27 @@ static const int kFpsCaps[7] = {0, 30, 40, 45, 60, 90, 120};
   return NO;
 }
 
-static BOOL nivoWineRuns(void) {
+// NivoVK's Wine: its server runs as long as a game or a store is open. Another app's Wine (CrossOver) doesn't count.
+static BOOL nivoWineRuns(NSString *support) {
   static pid_t pids[8192];
   int n = proc_listallpids(pids, sizeof pids);
-  char name[64];
-  for (int i = 0; i < n; i++) if (proc_name(pids[i], name, sizeof name) > 0 && !strcmp(name, "wineserver")) return YES;
+  const char *own = getenv("NIVOVK_WINE");   // a Wine chosen by hand
+  char home[PATH_MAX], mine[PATH_MAX];
+  if (realpath(support.fileSystemRepresentation, home)) support = @(home);
+  NSString *ownDir = own && own[0] ? [@(realpath(own, mine) ?: own).stringByDeletingLastPathComponent stringByAppendingString:@"/"] : nil;
+  for (int i = 0; i < n; i++) {
+    char path[PROC_PIDPATHINFO_MAXSIZE], real[PATH_MAX];
+    if (proc_pidpath(pids[i], path, sizeof path) <= 0) continue;
+    const char *name = strrchr(path, '/');
+    if (!name || (strcmp(name + 1, "nivovk-wineserver") && strcmp(name + 1, "wineserver"))) continue;
+    NSString *f = @(realpath(path, real) ?: path);
+    if ([f hasPrefix:[support stringByAppendingString:@"/"]] || (ownDir && [f hasPrefix:ownDir])) return YES;
+  }
   return NO;
+}
+
+static BOOL nivoLauncherRuns(void) {
+  return [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.nivogli.nivovk.launcher"].count > 0;
 }
 
 // The button shows the code in a bubble, which closes when a phone has connected. While it is on, the button is coloured
@@ -726,7 +743,6 @@ static BOOL nivoWineRuns(void) {
     phone.changed = ^{ [me phoneChanged]; };
     phone.connected = ^{ NivoPanelController *o = me; if (o) [o->popPhone close]; };
   }
-  phoneSawWine = nivoWineRuns();
   if (![phone startOn:nil]) [self showPhone];
 }
 
@@ -744,7 +760,7 @@ static BOOL nivoWineRuns(void) {
   BOOL on = phone.address != nil;
   ivPhone.hidden = btnPhoneOff.hidden = !on;
   ivPhone.image = on ? nivoQrImage(phone.address, 150) : nil;
-  lbPhone.stringValue = on ? @"Scan with your phone's camera. It must be on the same Wi-Fi network. It keeps working when you close this panel."
+  lbPhone.stringValue = on ? @"Scan with your phone's camera. It must be on the same Wi-Fi network. It keeps working when you close this panel, until you quit the game."
                            : @"Connect this Mac to your home network, then try again.";
   NSView *v = popPhone.contentViewController.view;
   [v layoutSubtreeIfNeeded];
@@ -752,13 +768,27 @@ static BOOL nivoWineRuns(void) {
   [popPhone showRelativeToRect:btnPhone.bounds ofView:btnPhone preferredEdge:NSRectEdgeMinY];
 }
 
-// Off again when the game and Steam have ended, or in another network
-- (void)checkPhone {
+- (void)checkSession {
   static int tick;
-  if (!phone.address || ++tick % 10) return;
-  BOOL wine = nivoWineRuns();
-  if ((phoneSawWine && !wine) || phone.networkIsGone) [phone stop];
-  phoneSawWine |= wine;
+  if (++tick % 10) return;
+  if (phone.address && phone.networkIsGone) [phone stop];
+  [self session:nivoWineRuns(support) launcher:nivoLauncherRuns()];
+}
+
+// Every five seconds. Nothing of the panel stays behind: the phone page ends with the last game or store, and the whole panel
+// once the launcher is closed too. Three checks in a row, because Wine is restarted between two games now and then.
+// A panel opened on its own, with neither of them, stays until its window is closed.
+- (void)session:(BOOL)wine launcher:(BOOL)launcher {
+  sawWine |= wine;
+  sawOwner |= wine || launcher;
+  noWine = wine ? 0 : noWine + 1;
+  noOwner = wine || launcher ? 0 : noOwner + 1;
+  if (sawWine && noWine >= 3) {
+    sawWine = NO;
+    nivoEndMakoHelper();
+    if (phone.address) [phone stop];   // this ends a panel whose window is closed
+  }
+  if ((sawOwner || closed) && noOwner >= 3) { sawOwner = NO; [NSApp terminate:nil]; }
 }
 
 - (void)onOpenSupport:(id)sender {
@@ -804,7 +834,7 @@ static BOOL nivoWineRuns(void) {
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
   (void)n;
   const char *envHome = getenv("NIVOVK_HOME");
-  NSString *support = (envHome && envHome[0]) ? @(envHome)
+  support = (envHome && envHome[0]) ? @(envHome)
                         : [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/NivoVK"];
   const char *envCtrl = getenv("MESA_KK_NR_CTRL");
   ctrlPath = (envCtrl && envCtrl[0]) ? @(envCtrl) : [support stringByAppendingPathComponent:@"ctrl.txt"];
@@ -998,7 +1028,7 @@ static BOOL nivoWineRuns(void) {
     [self loadCtrlIfChanged];
     [self loadBackendIfChanged];
     [self loadWhy];
-    [self checkPhone];
+    [self checkSession];
   }];
 
   // The launcher's Control Panel button, when this panel is already running
@@ -1014,6 +1044,7 @@ static BOOL nivoWineRuns(void) {
   if (!phone.address) { [NSApp terminate:nil]; return; }
   [popPhone close];
   closed = YES;
+  noOwner = 0;
 }
 
 - (void)showWindow {

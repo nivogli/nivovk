@@ -73,7 +73,6 @@ static NSString *const kMakoReleaseUrl =
   @"https://huggingface.co/eugeniosegala/MAKO-FG/resolve/6de4b10a2d43ed7fd05b57137fb0456187038fc3/runtime/macos-arm64/MAKO-FG-macos-arm64.zip";
 static NSString *const kMakoReleaseSha = @"000ca4eba08624b3a2c6635ca7aefded9e2769367e9b4118d113891610ffb021";
 static NSString *const kMakoVersion = @"1.34";
-static NSString *const kMakoServiceName = @"io.nivovk.mako-fg";
 
 static NSString *nivoMakoDir(void) {
   return [nivoSupportDir() stringByAppendingPathComponent:@"mako-fg"];

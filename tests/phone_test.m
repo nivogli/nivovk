@@ -131,6 +131,20 @@ static int ends;
   ends = 0; [win performClose:nil]; spinFor(0.4); OK(!win.visible && !ends);
   [phone stop]; spinFor(0.4); OK(ends == 1);
   [self showWindow]; [win performClose:nil]; spinFor(0.4); OK(ends == 2);
+  // Nothing stays behind: the phone page ends with the last game or store, the panel once the launcher is closed too
+  [syncTimer invalidate];
+  void (^checks)(int, BOOL, BOOL) = ^(int n, BOOL wine, BOOL launcher) { while (n--) [self session:wine launcher:launcher]; };
+  BOOL (^again)(void) = ^BOOL { [self showWindow]; [phone startOn:@"127.0.0.1"]; for (int i = 0; i < 100 && !phone.address; i++) spinFor(0.02); ends = 0; return phone.address != nil; };
+  sawWine = sawOwner = NO; noWine = noOwner = 0;
+  OK(again()); checks(9, NO, NO); OK(phone.address && !ends);                       // on its own, window open: stays
+  checks(1, NO, YES); checks(9, NO, YES); OK(phone.address && !ends);               // only the launcher: stays
+  checks(1, YES, YES); checks(2, NO, YES); checks(1, YES, YES); checks(2, NO, YES); OK(phone.address);   // Wine restarts
+  checks(1, NO, YES); spinFor(0.3); OK(!phone.address && !ends);                    // game over, launcher open: only the panel
+  checks(2, NO, NO); OK(!ends); checks(1, NO, NO); OK(ends == 1);                   // launcher closed too
+  OK(again()); checks(1, YES, NO); [win performClose:nil]; checks(9, YES, NO); OK(phone.address && !ends);   // game, window closed
+  checks(3, NO, YES); spinFor(0.3); OK(!phone.address && ends);                     // game over: nothing needs it
+  OK(again()); sawWine = sawOwner = NO; [win performClose:nil]; checks(3, NO, NO); OK(ends);   // never had a game or the launcher
+  [phone stop];
   NSString *home = nivoHomeAddress(NULL);
   if (home) OK([home hasPrefix:@"192.168."] || [home hasPrefix:@"10."] || [home hasPrefix:@"172."]);
 }

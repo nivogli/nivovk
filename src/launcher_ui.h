@@ -2831,6 +2831,11 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app { (void)app; return YES; }
 
+- (void)applicationWillTerminate:(NSNotification *)n {
+  (void)n;
+  if (!nivoFindPrefixProc(^BOOL(NSString *exe) { (void)exe; return YES; }, nil)) nivoEndMakoHelper();
+}
+
 - (BOOL)hasUnfinishedWork { return updating || gettingWine || importing || installing || addonBusy.count; }
 
 // Quitting kills a download or an import half way: ask first.

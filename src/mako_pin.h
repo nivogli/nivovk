@@ -16,3 +16,14 @@ static NSString *nivoSha256File(NSString *path) {
   }
   return hex;
 }
+
+// macOS starts MAKO's helper when a game first uses it, and then leaves it running. End it once no game needs it; the next
+// game gets a new one.
+static NSString *const kMakoServiceName = @"io.nivovk.mako-fg";
+static inline void nivoEndMakoHelper(void) {
+  NSTask *t = [[NSTask alloc] init];
+  t.executableURL = [NSURL fileURLWithPath:@"/bin/launchctl"];
+  t.arguments = @[@"kill", @"SIGTERM", [NSString stringWithFormat:@"gui/%u/%@", (unsigned)getuid(), kMakoServiceName]];
+  t.standardOutput = t.standardError = NSFileHandle.fileHandleWithNullDevice;
+  [t launchAndReturnError:nil];
+}
