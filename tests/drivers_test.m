@@ -48,6 +48,16 @@ int main(int argc, const char *argv[]) {
     OK(!nivoUnpackDriver([home stringByAppendingPathComponent:@"bad"], v, &m) && nivoOlderDriverIcd(v));
     OK([[fm contentsOfDirectoryAtPath:nivoDriversDir() error:nil] isEqual:@[v]]);
     OK(!nivoDownloadDriver(@"0.4.6", &m));
+    // Test drivers: only complete folders named test-...
+    for (NSString *n in @[@"test-a", @"mine", @"test-half"])
+      for (NSString *f in [n isEqual:@"test-half"] ? @[json] : @[json, lib]) {
+        NSString *p = [NSString pathWithComponents:@[nivoDriversDir(), n, f]];
+        [fm createDirectoryAtPath:p.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+        [@"x" writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil];
+      }
+    OK([nivoTestDrivers() isEqual:@[@"test-a"]] && nivoOtherDrivers().count == nivoOlderDrivers().count + 1);
+    OK(nivoOlderDriverIcd(@"test-a") && !nivoOlderDriverIcd(@"mine") && !nivoOlderDriverIcd(@"test-half") && !nivoOlderDriverIcd(@"test-a/../mine"));
+    OK(!nivoDownloadDriver(@"test-a", &m));
     if (argc > 1) {
       [fm removeItemAtPath:nivoDriversDir() error:nil];
       OK(nivoDownloadDriver(v, &m) && nivoOlderDriverIcd(v));

@@ -10,19 +10,35 @@ static NSArray<NSArray<NSString *> *> *nivoOlderDrivers(void) {
 
 static NSString *nivoDriversDir(void) { return [nivoSupportDir() stringByAppendingPathComponent:@"drivers"]; }
 
-// The driver's description file for Vulkan, nil if that version is unknown or not (completely) installed
-static NSString *nivoOlderDriverIcd(NSString *version) {
-  for (NSArray *d in nivoOlderDrivers()) {
-    if (![d[0] isEqual:version]) continue;
-    NSString *kk = [nivoDriversDir() stringByAppendingPathComponent:version];
-    NSString *icd = [kk stringByAppendingPathComponent:@"share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json"];
-    NSFileManager *fm = NSFileManager.defaultManager;
-    return [fm isReadableFileAtPath:icd] && [fm isReadableFileAtPath:[kk stringByAppendingPathComponent:@"lib/libvulkan_kosmickrisp.dylib"]] ? icd : nil;
-  }
-  return nil;
+// The description file for Vulkan of the driver in that folder, nil if it is not there or not complete
+static NSString *nivoDriverFolderIcd(NSString *name) {
+  NSString *kk = [nivoDriversDir() stringByAppendingPathComponent:name];
+  NSString *icd = [kk stringByAppendingPathComponent:@"share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json"];
+  NSFileManager *fm = NSFileManager.defaultManager;
+  return [fm isReadableFileAtPath:icd] && [fm isReadableFileAtPath:[kk stringByAppendingPathComponent:@"lib/libvulkan_kosmickrisp.dylib"]] ? icd : nil;
 }
 
-// The older driver a game is set to, nil for the installed one. Only NivoVK's own Vulkan driver has versions.
+// Drivers to try out: complete folders named "test-..." that you put into the drivers folder yourself. Never downloaded.
+static NSArray<NSString *> *nivoTestDrivers(void) {
+  NSMutableArray<NSString *> *a = [NSMutableArray array];
+  for (NSString *n in [NSFileManager.defaultManager contentsOfDirectoryAtPath:nivoDriversDir() error:nil])
+    if ([n hasPrefix:@"test-"] && nivoDriverFolderIcd(n)) [a addObject:n];
+  return [a sortedArrayUsingSelector:@selector(localizedStandardCompare:)];
+}
+
+// Everything to choose from besides the installed driver
+static NSArray<NSString *> *nivoOtherDrivers(void) {
+  NSMutableArray<NSString *> *a = [NSMutableArray array];
+  for (NSArray *d in nivoOlderDrivers()) [a addObject:d[0]];
+  return [a arrayByAddingObjectsFromArray:nivoTestDrivers()];
+}
+
+// Its description file, nil if that driver is unknown or not (completely) installed
+static NSString *nivoOlderDriverIcd(NSString *version) {
+  return [nivoOtherDrivers() containsObject:version] ? nivoDriverFolderIcd(version) : nil;
+}
+
+// The older or test driver a game is set to, nil for the installed one. Only NivoVK's own Vulkan driver has versions.
 static NSString *nivoChosenDriver(NSDictionary *profile) {
   NSString *v = profile[@"driver"];
   return [profile[@"gfx_backend"] ?: @"auto" isEqual:@"auto"] && [v isKindOfClass:NSString.class] && v.length ? v : nil;

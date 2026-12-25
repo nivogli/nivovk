@@ -523,11 +523,12 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
     : @"CrossArch needs the Game Porting Toolkit add-on. Using FEX.";
   NSString *older = nivoChosenDriver([self profile]);
   NSUInteger di = 0;
-  for (NSUInteger i = 0; i < nivoOlderDrivers().count; i++) if ([nivoOlderDrivers()[i][0] isEqual:older]) di = i + 1;
+  if (older && [popDriver itemWithTitle:older]) di = (NSUInteger)[popDriver indexOfItemWithTitle:older];
   [popDriver selectItemAtIndex:(NSInteger)di];
   popDriver.enabled = (gi == 0) && !gettingDriver;
   capDriver.stringValue = gettingDriver ? @"Downloading…"
     : (gi != 0) ? @"Only works for Vulkan / DX 11 & 12 (KosmicKrisp)."
+    : [older hasPrefix:@"test-"] ? @"A driver to try out, from your NivoVK drivers folder."
     : older ? @"The Vulkan driver of an older NivoVK. Newer options may do nothing with it."
             : @"Choose an older driver if this game got worse after an update.";
   capRt.stringValue = (gi != 0)
@@ -553,9 +554,8 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   else if (sender == popGfx) p[@"gfx_backend"] = @[@"auto", @"d3dmetal", @"wined3d", @"mach9_kk"][(NSUInteger)popGfx.indexOfSelectedItem];
   else if (sender == popCompiler) p[@"shader_compiler"] = popCompiler.indexOfSelectedItem == 1 ? @"air" : @"msl";
   else if (sender == popDriver) {
-    NSInteger i = popDriver.indexOfSelectedItem;
-    NSString *v = i > 0 ? nivoOlderDrivers()[(NSUInteger)i - 1][0] : nil;
-    if (v && !nivoOlderDriverIcd(v)) { [self getDriver:v for:p]; return; }
+    NSString *v = popDriver.indexOfSelectedItem > 0 ? popDriver.titleOfSelectedItem : nil;
+    if (v && ![v hasPrefix:@"test-"] && !nivoOlderDriverIcd(v)) { [self getDriver:v for:p]; return; }
     p[@"driver"] = v;
   }
   else if (sender == popCpu) p[@"cpu_emu"] = popCpu.indexOfSelectedItem == 1 ? @"crossarch" : @"fex";
@@ -2613,7 +2613,7 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   popGfx = [self makePopup:@[@"Vulkan / DX 11 & 12", @"D3DMetal 4 (DX12)", @"Legacy (WineD3D)", @"Fallback (Stock Vulkan)"]];
   popCompiler = [self makePopup:@[@"Standard (MSL)", @"Fast (AIR)"]];
   NSMutableArray<NSString *> *driverItems = [NSMutableArray arrayWithObject:[NSString stringWithFormat:@"Newest (%@)", kNivoVKVersion]];
-  for (NSArray<NSString *> *d in nivoOlderDrivers()) [driverItems addObject:d[0]];
+  [driverItems addObjectsFromArray:nivoOtherDrivers()];
   popDriver = [self makePopup:driverItems];
   popDriver.accessibilityLabel = @"Driver version";
   capDriver = nuiCaption(@"");

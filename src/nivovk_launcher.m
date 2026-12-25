@@ -3195,7 +3195,7 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
   }
   NSString *older = nivoChosenDriver(profile);
   if (older && !(activeIcd = nivoOlderDriverIcd(older))) {
-    if (outErr) *outErr = [NSString stringWithFormat:@"This game is set to the driver of NivoVK %@, which is not installed. Choose it again under Driver version, or choose Newest.", older];
+    if (outErr) *outErr = [NSString stringWithFormat:@"This game is set to the driver %@, which is not installed. Choose it again under Driver version, or choose Newest.", older];
     return NO;
   }
 
