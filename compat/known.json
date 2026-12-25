@@ -1,2 +1,67 @@
-{"known": [
-]}
+{
+ "known": [
+  {
+   "name": "Enshrouded",
+   "ids": [
+    "steam:1203620"
+   ],
+   "rev": 1,
+   "verdict": "good",
+   "set": {
+    "gfx_backend": "auto",
+    "ray_tracing": false,
+    "dlss_hook": true,
+    "cpu_emu": "crossarch"
+   },
+   "tested": {
+    "nivovk": "0.5.1",
+    "chip": "M5 Pro",
+    "macos": "27.2",
+    "date": "2026-12-25"
+   },
+   "source": "own"
+  },
+  {
+   "name": "Path of Exile 2",
+   "ids": [
+    "steam:2694490"
+   ],
+   "rev": 1,
+   "verdict": "good",
+   "set": {
+    "gfx_backend": "d3dmetal",
+    "dlss_hook": true
+   },
+   "tested": {
+    "nivovk": "0.5.1",
+    "chip": "M5 Pro",
+    "macos": "27.2",
+    "date": "2026-12-25"
+   },
+   "source": "own"
+  },
+  {
+   "name": "DOOM: The Dark Ages",
+   "ids": [
+    "bnet:aris",
+    "steam:3017860"
+   ],
+   "rev": 1,
+   "verdict": "ok",
+   "set": {
+    "gfx_backend": "auto",
+    "ray_tracing": true,
+    "cpu_emu": "fex",
+    "dlss_hook": true
+   },
+   "note": "Experimental. Leave path tracing off.",
+   "tested": {
+    "nivovk": "0.5.1",
+    "chip": "M5 Pro",
+    "macos": "27.2",
+    "date": "2026-12-25"
+   },
+   "source": "own"
+  }
+ ]
+}
