@@ -20,7 +20,7 @@ On top of these come upscaling (**MetalFX** or **FSR 4**), frame generation (**N
 > **What’s new in `v0.5.4`:**
 > - **Detroit: Become Human *(experimental)*:** starts on our Vulkan driver with the original game files. It prepares about 99,000 shader pipelines at every start, and the driver now keeps them in memory only when the game draws with them. On an M5 Pro the main menu took 6.5 GB, down from about 10 GB with an earlier test version. The first start compiles shaders for a few minutes. Once in the menu, quit and start the game again: that saves another 1.4 GB. Leave Open NivoANE off, it makes the white menus too bright. We played it for about half an hour in all, so please [tell us](https://github.com/nivogli/nivovk/issues) how it runs on your Mac. 16 GB may not be enough.
 > - **Enshrouded:** about 1% more FPS on an M5 Pro, and up to 0.4 GB less memory. **After this update every game compiles its shaders once more.**
-> - **When a game freezes:** NivoVK now records what the game was doing, and *Report a Problem* includes it. Errors of the graphics chip are in the report too. Please send one if DOOM: The Dark Ages or another game freezes for you.
+> - **When a game freezes:** wait about 20 seconds before you close it. NivoVK then records what the game, the graphics chip and the memory were doing, and *Report a Problem* includes it, together with errors of the graphics chip. This works for games started from the NivoVK app that use its Vulkan driver, not with D3DMetal. Please send a report if DOOM: The Dark Ages or another game freezes for you.
 > - **Driver version:** `0.5.2` is in the list if a game runs worse with the new driver.
 >
 > **What’s new in `v0.5.2`:**

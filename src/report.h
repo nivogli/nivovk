@@ -28,33 +28,78 @@ static NSArray<NSString *> *nivoLogs(void) {
 
 // --- Freezes ---
 // The driver writes this line when a game has not shown a new frame for MESA_KK_FREEZE_LOG seconds. The helper then has
-// macOS record for a few seconds what the game's threads are doing, twice per start at most, in <file>.freeze1 and 2.
+// macOS record for a few seconds what the game's threads are doing, in <file>.freeze1 and 2. The last two stay: a long
+// loading screen also stops the picture, and the freeze that made someone send a report comes last.
 
 static const char *const kFreezeLine = "kk-watch: pid ";
-enum { kFreezes = 2 };
+enum { kFreezes = 2, kFreezeTries = 20 };
 
 static NSString *nivoFreezeFile(NSString *log, int n) { return [log stringByAppendingFormat:@".freeze%d", n]; }
 
+// What a tool prints, at most 4000 characters. Only for tools that end by themselves.
+static NSString *nivoToolText(NSString *tool, NSArray<NSString *> *args) {
+  NSTask *t = [[NSTask alloc] init];
+  NSPipe *p = [NSPipe pipe];
+  t.executableURL = [NSURL fileURLWithPath:tool];
+  t.arguments = args;
+  t.standardInput = t.standardError = NSFileHandle.fileHandleWithNullDevice;
+  t.standardOutput = p;
+  if (![t launchAndReturnError:nil]) return @"";
+  NSString *s = [[NSString alloc] initWithData:[p.fileHandleForReading readDataToEndOfFile] encoding:NSUTF8StringEncoding] ?: @"";
+  [t waitUntilExit];
+  s = [s stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+  return s.length > 4000 ? [s substringToIndex:4000] : s;
+}
+
+static dispatch_queue_t nivoFreezeQueue(void) {
+  static dispatch_queue_t q;
+  if (!q) q = dispatch_queue_create("nivovk.freeze", DISPATCH_QUEUE_SERIAL);
+  return q;
+}
+
+// Stores that sit still in the background are not frozen games.
+static BOOL nivoIsStoreProgram(NSString *name) {
+  for (NSString *n in @[@"steam.exe", @"steamwebhelper.exe", @"battle.net.exe", @"epicgameslauncher.exe", @"epicwebhelper.exe", @"galaxyclient.exe", @"galaxyclient helper.exe"])
+    if ([name.lowercaseString hasSuffix:n]) return YES;
+  return NO;
+}
+
+// On nivoFreezeQueue: how busy the game and the Mac are, then the threads
+static void nivoRecordFreeze(NSString *log, int pid, NSString *line) {
+  static int count;
+  NSString *id_ = @(pid).stringValue, *name = nivoToolText(@"/bin/ps", @[@"-o", @"comm=", @"-p", id_]);
+  if (count >= kFreezeTries || !name.length || nivoIsStoreProgram(name)) return;
+  NSString *file = nivoFreezeFile(log, count++ % kFreezes + 1), *tmp = [log stringByAppendingString:@".freeze-new"];
+  NSFileManager *fm = NSFileManager.defaultManager;
+  NSMutableString *s = [NSMutableString stringWithFormat:@"%@\n%@\nProgram: %@\n", NSDate.date, line, name];
+  [s appendFormat:@"CPU %%, memory in KB, state, running for: %@\n", nivoToolText(@"/bin/ps", @[@"-o", @"pcpu=,rss=,state=,etime=", @"-p", id_])];
+  NSString *gpu = nivoToolText(@"/bin/sh", @[@"-c", @"/usr/sbin/ioreg -r -d1 -w0 -c IOAccelerator | /usr/bin/grep -oE '\"(Device|Renderer|Tiler) Utilization %\"=[0-9]+'"]);
+  [s appendFormat:@"Graphics chip: %@\n", [gpu stringByReplacingOccurrencesOfString:@"\n" withString:@", "]];
+  [s appendFormat:@"%@\n%@\n", nivoToolText(@"/bin/sh", @[@"-c", @"/usr/bin/memory_pressure | /usr/bin/tail -1"]), nivoToolText(@"/usr/sbin/sysctl", @[@"vm.swapusage"])];
+  [s writeToFile:file atomically:YES encoding:NSUTF8StringEncoding error:nil];   // stays if the game is closed now
+  nivoToolText(@"/usr/bin/sample", @[id_, @"3", @"-mayDie", @"-file", tmp]);
+  NSString *threads = [NSString stringWithContentsOfFile:tmp encoding:NSUTF8StringEncoding error:nil];
+  [s appendFormat:@"\n%@", threads ?: @"macOS could not record the threads.\n"];
+  [s writeToFile:file atomically:YES encoding:NSUTF8StringEncoding error:nil];
+  [fm removeItemAtPath:tmp error:nil];
+}
+
 static void nivoLookForFreeze(NSString *log, const char *text, size_t n) {
-  static char seen[128]; static size_t kept; static int count;   // `seen`: the end of the text before, as a line can come in two parts
+  static char seen[128]; static size_t kept;   // `seen`: the end of the text before, as a line can come in two parts
   static char all[sizeof seen + 65536];
-  if (count >= kFreezes || n > sizeof all - sizeof seen) return;
+  if (n > sizeof all - sizeof seen) return;
   memcpy(all, seen, kept); memcpy(all + kept, text, n);
   size_t len = kept + n, from = 0;
-  for (char *hit; count < kFreezes && (hit = memmem(all + from, len - from, kFreezeLine, strlen(kFreezeLine))); ) {
+  for (char *hit; (hit = memmem(all + from, len - from, kFreezeLine, strlen(kFreezeLine))); ) {
     char *end = memchr(hit, '\n', (size_t)(all + len - hit));
     if (!end) break;
     from = (size_t)(end - all) + 1;
     int pid = atoi(hit + strlen(kFreezeLine));
-    if (pid <= 1) continue;
-    NSTask *t = [[NSTask alloc] init];
-    t.executableURL = [NSURL fileURLWithPath:@"/usr/bin/sample"];
-    t.arguments = @[@(pid).stringValue, @"3", @"-mayDie", @"-file", nivoFreezeFile(log, ++count)];
-    t.standardInput = t.standardOutput = t.standardError = NSFileHandle.fileHandleWithNullDevice;
-    [t launchAndReturnError:nil];
+    NSString *line = [[NSString alloc] initWithBytes:hit length:MIN((size_t)(end - hit), 200u) encoding:NSISOLatin1StringEncoding];
+    if (pid > 1) dispatch_async(nivoFreezeQueue(), ^{ @autoreleasepool { nivoRecordFreeze(log, pid, line); } });
   }
   kept = MIN(len - from, sizeof seen);
-  memcpy(seen, all + len - kept, kept);
+  memmove(seen, all + len - kept, kept);
 }
 
 // Without the long list of libraries at the end
@@ -83,6 +128,7 @@ static int nivoKeepLog(NSString *path) {
     head = NO; size = 0;
   }
   if (f) fclose(f);
+  dispatch_sync(nivoFreezeQueue(), ^{});   // a recording that has begun is finished first
   return 0;
 }
 
@@ -95,7 +141,7 @@ static void (^nivoLogTask(NSTask *t, NSString *what))(void) {
   [fm createDirectoryAtPath:nivoLogsDir() withIntermediateDirectories:YES attributes:nil error:nil];
   NSArray<NSString *> *old = nivoLogs();
   for (NSUInteger i = 11; i < old.count; i++)
-    for (NSString *end in @[@"", @".0", @".1", @".freeze1", @".freeze2"]) [fm removeItemAtPath:[old[i] stringByAppendingString:end] error:nil];
+    for (NSString *end in @[@"", @".0", @".1", @".freeze1", @".freeze2", @".freeze-new"]) [fm removeItemAtPath:[old[i] stringByAppendingString:end] error:nil];
   static int count;
   NSDateFormatter *df = [[NSDateFormatter alloc] init];
   df.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
@@ -204,6 +250,11 @@ static BOOL nivoTellingLine(NSString *l) {
   return [re firstMatchInString:l options:0 range:NSMakeRange(0, l.length)] != nil;
 }
 
+// What the driver says about a freeze or a GPU error. These lines differ only in their numbers, so none is a repeat.
+static BOOL nivoDriverVerdict(NSString *l) {
+  return [l containsString:@"kk-watch: "] || [l containsString:@"GPU error "] || [l rangeOfString:@"device lost" options:NSCaseInsensitiveSearch].location != NSNotFound;
+}
+
 // The first and the last lines of a text, and between them those that tell something. Long lines are cut and repeated
 // ones counted. In the end part a message counts three times at most, except in the last 100 lines, so that one
 // message that comes all the time does not push the others out.
@@ -224,7 +275,8 @@ static NSString *nivoTrimLog(NSString *text, NSUInteger first, NSUInteger last) 
   NSCountedSet<NSString *> *seen = [NSCountedSet set];
   NSUInteger i = lines.count, kept = 0;
   while (i > first && kept < last) {
-    NSString *shape = nivoLineShape(lines[--i]);
+    i--;
+    NSString *shape = nivoDriverVerdict(lines[i]) ? lines[i] : nivoLineShape(lines[i]);
     if (lines.count - i > 100 && [seen countForObject:shape] >= 3) continue;
     [seen addObject:shape]; [keep addIndex:i]; kept++;
   }
@@ -232,7 +284,7 @@ static NSString *nivoTrimLog(NSString *text, NSUInteger first, NSUInteger last) 
   [seen removeAllObjects];
   for (NSUInteger j = first; j < i; j++) {
     if (!nivoTellingLine(lines[j])) continue;
-    NSString *shape = nivoLineShape(lines[j]);
+    NSString *shape = nivoDriverVerdict(lines[j]) ? lines[j] : nivoLineShape(lines[j]);
     if ([seen countForObject:shape] >= 3) continue;
     [seen addObject:shape]; [telling addObject:@(j)];
   }
@@ -352,10 +404,20 @@ static NSString *nivoReportText(NSDictionary *game, NSDictionary *cfg, NSArray<N
   NSArray<NSString *> *logs = nivoLogs();
   logs = [logs subarrayWithRange:NSMakeRange(0, MIN(logs.count, 3u))];
   for (NSString *l in logs) part([@"Log " stringByAppendingString:l.lastPathComponent], nivoTrimLog(nivoReadLog(l), 150, 500));
-  int freezes = 0;
-  for (NSString *l in logs) for (int i = 1; i <= kFreezes && freezes < 2; i++) {
-    NSString *t = nivoFreezeText(nivoFreezeFile(l, i));
-    if (t.length) { part([@"What the game did while it was frozen, " stringByAppendingString:nivoFreezeFile(l, i).lastPathComponent], t); freezes++; }
+  // The newest two, also when the game was started a few times since
+  NSMutableArray<NSString *> *freezes = [NSMutableArray array];
+  NSFileManager *fm = NSFileManager.defaultManager;
+  for (NSString *l in nivoLogs()) for (int i = 1; i <= kFreezes; i++)
+    if ([fm fileExistsAtPath:nivoFreezeFile(l, i)]) [freezes addObject:nivoFreezeFile(l, i)];
+  NSDate *(^when)(NSString *) = ^(NSString *f) { return [fm attributesOfItemAtPath:f error:nil][NSFileModificationDate] ?: NSDate.distantPast; };
+  [freezes sortUsingComparator:^(NSString *a, NSString *b) { return [when(b) compare:when(a)]; }];
+  for (NSUInteger i = 0; i < MIN(freezes.count, 2u); i++) {
+    NSString *l = [freezes[i] substringToIndex:freezes[i].length - @".freeze1".length];
+    if (![logs containsObject:l]) {
+      part([@"Log " stringByAppendingString:l.lastPathComponent], nivoTrimLog(nivoReadLog(l), 150, 500));
+      logs = [logs arrayByAddingObject:l];
+    }
+    part([@"What the game did while it was frozen, " stringByAppendingString:freezes[i].lastPathComponent], nivoFreezeText(freezes[i]));
   }
   return [@"NivoVK problem report\nNames, folders, addresses and sign-in details were taken out automatically. Please look it over before you share it.\n"
           stringByAppendingString:nivoRedact(s)];

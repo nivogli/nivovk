@@ -27,6 +27,14 @@ int main(int argc, char **argv) {
     OK(count(r, @"samplerFilterMinmax") == 1 && count(r, @"DOOMTheDarkAges.exe") == 1 && count(r, @"err:again") == 3);
     OK(count(r, @"last words") == 1 && count(r, @"fixme:appbar") == 100 && [r hasSuffix:@"hwnd=2325"]);
     OK(count(r, @"\n") < 900);
+    // What the driver says about each queue and each freeze stays, although only the numbers differ
+    [t setString:@""];
+    for (int i = 0; i < 300; i++) [t appendFormat:@"start %d\n", i];
+    for (int i = 0; i < 8; i++) [t appendFormat:@"MESA: warning: kk-watch: queue %d: 1 commits not finished\n", i];
+    [t appendString:@"MESA: error: GPU error X after 1.0 ms: y\n"];
+    for (int i = 0; i < 2000; i++) [t appendFormat:@"other %c%c%c\n", 'g' + i % 20, 'g' + i / 20 % 20, 'g' + i / 400];
+    r = nivoTrimLog(t, 150, 500);
+    OK(count(r, @"kk-watch: queue") == 8 && count(r, @"GPU error X") == 1);
     // Never more than 200 telling lines, the first and the last ones
     [t setString:@""];
     for (int i = 0; i < 676; i++) [t appendFormat:@"err:x%c%c\n", 'g' + i % 20, 'g' + i / 20 % 20];
@@ -48,7 +56,7 @@ int main(int argc, char **argv) {
       df.timeZone = [NSTimeZone timeZoneForSecondsFromGMT:0]; df.dateFormat = @"yyyy-MM-dd HH:mm:ss.SSSS Z";
       NSString *(^at)(int) = ^(int s) { return nivoStartedBefore([df stringFromDate:[NSDate dateWithTimeIntervalSince1970:1780000000 + s]]); };
       OK([at(900) hasPrefix:@"Epic, game 7 (log "] && [at(5000) hasPrefix:@"GOG"] && !at(-60) && !nivoStartedBefore(@"x") && !nivoStartedBefore(nil));
-      // The driver's line about a freeze, also in two parts, makes macOS record that process; at most twice
+      // The driver's line about a freeze, also in two parts, makes macOS record that process; the last two stay
       NSString *log = nivoLogs().firstObject;
       NSFileManager *fm = NSFileManager.defaultManager;
       nivoLookForFreeze(log, "kk-watch: queue 0: 1 commits\nabc", 32);
@@ -59,11 +67,18 @@ int main(int argc, char **argv) {
         const size_t part = MIN(cut, strlen(c));
         nivoLookForFreeze(log, c, part); nivoLookForFreeze(log, c + part, strlen(c) - part);
       }
-      NSString *rep = @"";
-      for (int i = 0; i < 100 && count(rep, @"== What the game did while it was frozen") < 2; i++) { usleep(200000); rep = nivoReportText(nil, @{}, @[]); }
+      dispatch_sync(nivoFreezeQueue(), ^{});
+      NSString *rep = nivoReportText(nil, @{}, @[]);
       for (NSTask *g in games) [g terminate];
       OK(count(rep, @"== What the game did while it was frozen") == 2 && count(rep, @"Call graph:") == 2 && count(rep, @"nanosleep") > 0 && !count(rep, @"Binary Images:"));
       OK(![fm fileExistsAtPath:[log stringByAppendingString:@".freeze3"]] && nivoLogs().count == 3);
+      OK(count(rep, @"Graphics chip: \"") == 2 && count(rep, @"CPU %, memory in KB") == 2 && count(rep, @"sleep\n") >= 2);
+      OK(count(rep, ([NSString stringWithFormat:@"kk-watch: pid %d:", games.lastObject.processIdentifier])) == 1);   // the last one is there
+      OK(nivoIsStoreProgram(@"C:\\Steam\\steamwebhelper.exe") && !nivoIsStoreProgram(@"D:\\Games\\DOOMTheDarkAges.exe"));
+      // Also after five more starts
+      for (int i = 0; i < 5; i++) [@"Steam\n" writeToFile:[nivoLogsDir() stringByAppendingPathComponent:[NSString stringWithFormat:@"20300101-00000%d-1-1.txt", i]] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+      rep = nivoReportText(nil, @{}, @[]);
+      OK(count(rep, @"== What the game did while it was frozen") == 2 && count(rep, ([@"== Log " stringByAppendingString:log.lastPathComponent])) == 1);
       [NSFileManager.defaultManager removeItemAtPath:home error:nil];
     }
     puts(fails ? "report test FAILED" : "report test OK");
