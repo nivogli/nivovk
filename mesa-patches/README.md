@@ -1,6 +1,6 @@
 # KosmicKrisp patches for NivoVK
 
-These 127 patches are the source of the KosmicKrisp Vulkan driver that ships in the NivoVK
+These 129 patches are the source of the KosmicKrisp Vulkan driver that ships in the NivoVK
 runtime (`share/nivovk/runtime/kk/lib/libvulkan_kosmickrisp.dylib`). They go straight on top of
 Mesa's `main` branch.
 
@@ -53,7 +53,7 @@ checkout. The driver also builds after every single patch.
   pipeline cache key.
 - **0110-0113: new in 0.5.2:** fewer guards around min and max, a feature DOOM: The Dark Ages needs on
   M1 to M4, the new build name, and the name of a refused feature in the log.
-- **0114-0127: new in 0.5.4:** one bounds check per vector load; less memory for shaders and their
+- **0114-0129: new in 0.5.4:** one bounds check per vector load; less memory for shaders and their
   cache, for games with tens of thousands of pipelines (0115-0121, 0124); cheaper memory maps and
   cache size queries (0122, 0123); GPU errors and freezes in the log (`MESA_KK_FREEZE_LOG=<seconds>`);
   the new build name.

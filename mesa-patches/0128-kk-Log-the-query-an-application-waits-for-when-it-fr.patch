@@ -1,0 +1,122 @@
+From 3c2fa75e1d70502d266e0f15a258ce46e77185d8 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 16:15:30 +0300
+Subject: [PATCH 128/129] kk: Log the query an application waits for when it
+ freezes
+
+Applications that ask for a result in a loop look busy, and nothing told
+which query never became available.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/vulkan/kk_query_pool.c |  7 +++++-
+ src/kosmickrisp/vulkan/kk_watch.c      | 32 ++++++++++++++++++++++++++
+ src/kosmickrisp/vulkan/kk_watch.h      | 13 +++++++++++
+ 3 files changed, 51 insertions(+), 1 deletion(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_query_pool.c b/src/kosmickrisp/vulkan/kk_query_pool.c
+index 0fa8248ba31..d960a29f6e0 100644
+--- a/src/kosmickrisp/vulkan/kk_query_pool.c
++++ b/src/kosmickrisp/vulkan/kk_query_pool.c
+@@ -734,8 +734,11 @@ kk_GetQueryPoolResults(VkDevice device, VkQueryPool queryPool,
+    VK_FROM_HANDLE(kk_device, dev, device);
+    VK_FROM_HANDLE(kk_query_pool, pool, queryPool);
+ 
+-   if (vk_device_is_lost(&dev->vk))
++   if (vk_device_is_lost(&dev->vk)) {
++      kk_watch_query(&dev->watch, pool->vk.query_type, firstQuery, queryCount,
++                     false);
+       return VK_ERROR_DEVICE_LOST;
++   }
+ 
+    VkResult status = VK_SUCCESS;
+    for (uint32_t i = 0; i < queryCount; i++) {
+@@ -771,6 +774,8 @@ kk_GetQueryPoolResults(VkDevice device, VkQueryPool queryPool,
+          cpu_write_query_result(dst, reports, flags, available);
+    }
+ 
++   kk_watch_query(&dev->watch, pool->vk.query_type, firstQuery, queryCount,
++                  status == VK_SUCCESS);
+    return status;
+ }
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_watch.c b/src/kosmickrisp/vulkan/kk_watch.c
+index f8634a045b4..a94cd40916d 100644
+--- a/src/kosmickrisp/vulkan/kk_watch.c
++++ b/src/kosmickrisp/vulkan/kk_watch.c
+@@ -47,6 +47,38 @@ kk_watch_log(struct kk_device *dev, uint64_t frame, double seconds)
+                 i, unfinished, seconds_since(now, committed),
+                 seconds_since(now, finished));
+    }
++
++   const uint32_t misses = p_atomic_read(&dev->watch.query_misses);
++   if (misses > 0u) {
++      mesa_logw("kk-watch: query results not ready %u times in a row: type "
++                "%u, queries %u to %u, last asked %.1f s ago",
++                misses, p_atomic_read(&dev->watch.query_type),
++                p_atomic_read(&dev->watch.query_first),
++                p_atomic_read(&dev->watch.query_first) +
++                   p_atomic_read(&dev->watch.query_count) - 1u,
++                seconds_since(os_time_get_nano(),
++                              p_atomic_read(&dev->watch.query_ns)));
++   }
++}
++
++void
++kk_watch_query(struct kk_watch *watch, uint32_t type, uint32_t first,
++               uint32_t count, bool ready)
++{
++   if (likely(!watch->running))
++      return;
++
++   if (ready) {
++      if (p_atomic_read(&watch->query_misses) != 0u)
++         p_atomic_set(&watch->query_misses, 0u);
++      return;
++   }
++
++   p_atomic_set(&watch->query_type, type);
++   p_atomic_set(&watch->query_first, first);
++   p_atomic_set(&watch->query_count, count);
++   p_atomic_set(&watch->query_ns, os_time_get_nano());
++   p_atomic_inc(&watch->query_misses);
+ }
+ 
+ static int
+diff --git a/src/kosmickrisp/vulkan/kk_watch.h b/src/kosmickrisp/vulkan/kk_watch.h
+index a29b5ed125c..eea0d48514e 100644
+--- a/src/kosmickrisp/vulkan/kk_watch.h
++++ b/src/kosmickrisp/vulkan/kk_watch.h
+@@ -9,6 +9,7 @@
+ #include "c11/threads.h"
+ 
+ #include <stdbool.h>
++#include <stdint.h>
+ 
+ struct kk_device;
+ 
+@@ -21,9 +22,21 @@ struct kk_watch {
+    unsigned seconds;
+    bool running;
+    bool stop; /* Protected by mutex */
++
++   /* The last query whose result was asked for and not ready. Only for the
++    * log, so the fields may belong to different calls. */
++   uint32_t query_type;
++   uint32_t query_first;
++   uint32_t query_count;
++   uint32_t query_misses; /* In a row, over all pools */
++   int64_t query_ns;
+ };
+ 
+ void kk_watch_init(struct kk_device *dev);
+ void kk_watch_finish(struct kk_device *dev);
+ 
++/* After every vkGetQueryPoolResults */
++void kk_watch_query(struct kk_watch *watch, uint32_t type, uint32_t first,
++                    uint32_t count, bool ready);
++
+ #endif
+-- 
+2.52.0
+
