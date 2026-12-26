@@ -1,0 +1,302 @@
+From 4fdc0d943abebc4f3cd3a3fcdbbd6a6455326369 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 11:26:30 +0300
+Subject: [PATCH 126/127] kk: Log the state of the queues when an application
+ freezes
+
+MESA_KK_FREEZE_LOG=<seconds> starts a thread that writes how much work each
+queue has left once the application has not presented for that long.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/vulkan/kk_device.c |   4 +
+ src/kosmickrisp/vulkan/kk_device.h |   3 +
+ src/kosmickrisp/vulkan/kk_queue.c  |   5 ++
+ src/kosmickrisp/vulkan/kk_queue.h  |   4 +
+ src/kosmickrisp/vulkan/kk_watch.c  | 121 +++++++++++++++++++++++++++++
+ src/kosmickrisp/vulkan/kk_watch.h  |  29 +++++++
+ src/kosmickrisp/vulkan/meson.build |   2 +
+ 7 files changed, 168 insertions(+)
+ create mode 100644 src/kosmickrisp/vulkan/kk_watch.c
+ create mode 100644 src/kosmickrisp/vulkan/kk_watch.h
+
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index 2bfb8642844..f963ebd76e1 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -760,6 +760,8 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+       dev->gpu_capture_active = true;
+    }
+ 
++   kk_watch_init(dev);
++
+    *pDevice = kk_device_to_handle(dev);
+ 
+    return VK_SUCCESS;
+@@ -820,6 +822,8 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+    if (!dev)
+       return;
+ 
++   kk_watch_finish(dev);
++
+    /* End capture before we start releasing resources. Otherwise, Metal capture
+     * may run into issues. */
+    if (dev->gpu_capture_active) {
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+index 6d363067555..c480eb45378 100644
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -15,6 +15,7 @@
+ #include "kk_cmd_mfxfg.h"
+ #include "kk_query_table.h"
+ #include "kk_queue.h"
++#include "kk_watch.h"
+ 
+ #include "kosmickrisp/bridge/mtl_types.h"
+ 
+@@ -189,6 +190,8 @@ struct kk_device {
+    struct kk_queue *queues;
+    uint32_t queue_count;
+ 
++   struct kk_watch watch;
++
+    /* Deferred compute shader compilation (Parallel Compile Step 1) */
+    struct {
+       struct util_queue queue;
+diff --git a/src/kosmickrisp/vulkan/kk_queue.c b/src/kosmickrisp/vulkan/kk_queue.c
+index a08f9a2c8e1..a8701bfd9ab 100644
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -19,6 +19,7 @@
+ #include "vk_cmd_queue.h"
+ 
+ #include "util/log.h"
++#include "util/os_time.h"
+ 
+ #define KK_MAX_COMMIT_CMD_BUFFERS 64u
+ 
+@@ -86,6 +87,7 @@ commit_callback(struct mtl_feedback_data *data)
+ 
+    /* Last: device teardown waits for this. */
+    mtx_lock(&queue->mutex);
++   queue->last_finish_ns = os_time_get_nano();
+    assert(queue->pending_feedback_count > 0u);
+    if (--queue->pending_feedback_count == 0u)
+       cnd_broadcast(&queue->cond);
+@@ -107,6 +109,7 @@ rerecord_commit_callback(struct mtl_feedback_data *data)
+ 
+    kk_queue_release_cmd_buffer_locked(queue, commit->cmd);
+ 
++   queue->last_finish_ns = os_time_get_nano();
+    assert(queue->commits_in_flight > 0u);
+    if (--queue->commits_in_flight == 0u) {
+       kk_ResetCommandPool(kk_device_to_handle(dev),
+@@ -206,6 +209,7 @@ kk_queue_commit_app_cmd_buffers(struct kk_queue *queue,
+ 
+    mtx_lock(&queue->mutex);
+    queue->pending_feedback_count++;
++   queue->last_commit_ns = os_time_get_nano();
+    mtx_unlock(&queue->mutex);
+    kk_queue_commit(queue, cmd_bufs, count, commit_callback, feedback);
+ 
+@@ -270,6 +274,7 @@ rerecord_and_commit_cmd_buffer(struct kk_queue *queue,
+    kk_device_make_resources_resident(dev);
+ 
+    queue->commits_in_flight++;
++   queue->last_commit_ns = os_time_get_nano();
+    /* Reset only after completion, so it can release the retired buffers. */
+    rerecord->submitted = true;
+    kk_queue_commit(queue, &rerecord->metal.cmd_buf, 1u,
+diff --git a/src/kosmickrisp/vulkan/kk_queue.h b/src/kosmickrisp/vulkan/kk_queue.h
+index 6918d88a5b5..c6abe1fede1 100644
+--- a/src/kosmickrisp/vulkan/kk_queue.h
++++ b/src/kosmickrisp/vulkan/kk_queue.h
+@@ -36,6 +36,10 @@ struct kk_queue {
+     * every handler so its queue/device pointers and deferred buffers stay
+     * valid until the callback has finished. */
+    uint32_t pending_feedback_count;
++
++   /* For kk_watch. Protected by mutex. */
++   int64_t last_commit_ns;
++   int64_t last_finish_ns;
+ };
+ 
+ static inline struct kk_device *
+diff --git a/src/kosmickrisp/vulkan/kk_watch.c b/src/kosmickrisp/vulkan/kk_watch.c
+new file mode 100644
+index 00000000000..f8634a045b4
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_watch.c
+@@ -0,0 +1,121 @@
++/*
++ * Copyright 2026 Sercan Firat, Nivogli
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "kk_watch.h"
++
++#include "kk_device.h"
++#include "kk_queue.h"
++
++#include "util/log.h"
++#include "util/os_time.h"
++#include "util/u_atomic.h"
++#include "util/u_debug.h"
++
++#include <inttypes.h>
++#include <unistd.h>
++
++static double
++seconds_since(int64_t now, int64_t then)
++{
++   return then > 0 ? (now - then) / 1e9 : -1.0;
++}
++
++static void
++kk_watch_log(struct kk_device *dev, uint64_t frame, double seconds)
++{
++   /* NivoVK looks for this line, see kFreezeLine in report.h there */
++   mesa_logw("kk-watch: pid %d: no new frame for %.0f s after frame %" PRIu64
++             "%s",
++             (int)getpid(), seconds, frame,
++             vk_device_is_lost_no_report(&dev->vk) ? ", device lost" : "");
++
++   for (uint32_t i = 0u; i < dev->queue_count; i++) {
++      struct kk_queue *queue = &dev->queues[i];
++
++      mtx_lock(&queue->mutex);
++      const uint32_t unfinished =
++         queue->commits_in_flight + queue->pending_feedback_count;
++      const int64_t committed = queue->last_commit_ns;
++      const int64_t finished = queue->last_finish_ns;
++      mtx_unlock(&queue->mutex);
++
++      const int64_t now = os_time_get_nano();
++      mesa_logw("kk-watch: queue %u: %u commits not finished, last commit "
++                "%.1f s ago, last finish %.1f s ago",
++                i, unfinished, seconds_since(now, committed),
++                seconds_since(now, finished));
++   }
++}
++
++static int
++kk_watch_thread(void *data)
++{
++   struct kk_device *dev = data;
++   struct kk_watch *watch = &dev->watch;
++   uint64_t frame = 0u;
++   int64_t since = os_time_get_nano();
++   bool logged = false;
++
++   mtx_lock(&watch->mutex);
++   while (!watch->stop) {
++      struct timespec ts;
++      timespec_get(&ts, TIME_UTC);
++      ts.tv_sec += 1;
++      cnd_timedwait(&watch->cond, &watch->mutex, &ts);
++
++      const int64_t now = os_time_get_nano();
++      const uint64_t current = p_atomic_read(&dev->mfx.present_seq);
++      const double seconds = (now - since) / 1e9;
++      if (current != frame) {
++         if (logged)
++            mesa_logw("kk-watch: new frames again after %.0f s", seconds);
++         frame = current;
++         since = now;
++         logged = false;
++      } else if (frame > 0u && !logged && seconds >= watch->seconds) {
++         kk_watch_log(dev, frame, seconds);
++         logged = true;
++      }
++   }
++   mtx_unlock(&watch->mutex);
++   return 0;
++}
++
++void
++kk_watch_init(struct kk_device *dev)
++{
++   struct kk_watch *watch = &dev->watch;
++
++   watch->seconds = debug_get_num_option("MESA_KK_FREEZE_LOG", 0);
++   if (watch->seconds == 0u)
++      return;
++
++   mtx_init(&watch->mutex, mtx_plain);
++   cnd_init(&watch->cond);
++   watch->running =
++      thrd_create(&watch->thread, kk_watch_thread, dev) == thrd_success;
++   if (!watch->running) {
++      cnd_destroy(&watch->cond);
++      mtx_destroy(&watch->mutex);
++   }
++}
++
++void
++kk_watch_finish(struct kk_device *dev)
++{
++   struct kk_watch *watch = &dev->watch;
++
++   if (!watch->running)
++      return;
++
++   mtx_lock(&watch->mutex);
++   watch->stop = true;
++   cnd_signal(&watch->cond);
++   mtx_unlock(&watch->mutex);
++   thrd_join(watch->thread, NULL);
++   cnd_destroy(&watch->cond);
++   mtx_destroy(&watch->mutex);
++   watch->running = false;
++}
+diff --git a/src/kosmickrisp/vulkan/kk_watch.h b/src/kosmickrisp/vulkan/kk_watch.h
+new file mode 100644
+index 00000000000..a29b5ed125c
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_watch.h
+@@ -0,0 +1,29 @@
++/*
++ * Copyright 2026 Sercan Firat, Nivogli
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef KK_WATCH_H
++#define KK_WATCH_H 1
++
++#include "c11/threads.h"
++
++#include <stdbool.h>
++
++struct kk_device;
++
++/* MESA_KK_FREEZE_LOG=<seconds>: a thread that logs what the queues are doing
++ * when the application has not presented for that long. */
++struct kk_watch {
++   thrd_t thread;
++   mtx_t mutex;
++   cnd_t cond;
++   unsigned seconds;
++   bool running;
++   bool stop; /* Protected by mutex */
++};
++
++void kk_watch_init(struct kk_device *dev);
++void kk_watch_finish(struct kk_device *dev);
++
++#endif
+diff --git a/src/kosmickrisp/vulkan/meson.build b/src/kosmickrisp/vulkan/meson.build
+index 79fa96c71d6..3986ac80444 100644
+--- a/src/kosmickrisp/vulkan/meson.build
++++ b/src/kosmickrisp/vulkan/meson.build
+@@ -129,6 +129,8 @@ kk_files = files(
+   'kk_sync.h',
+   'kk_sync.c',
+   'kk_wsi.h',
++  'kk_watch.c',
++  'kk_watch.h',
+   'kk_wsi.c',
+ )
+ 
+-- 
+2.52.0
+

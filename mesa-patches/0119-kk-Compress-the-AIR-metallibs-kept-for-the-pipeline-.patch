@@ -1,0 +1,316 @@
+From 07210bc532100a12e511043777cb334acefb3bcf Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:08:19 +0300
+Subject: [PATCH 119/127] kk: Compress the AIR metallibs kept for the pipeline
+ cache
+
+Metal only needs a metallib while it creates the pipeline, but every shader
+keeps its own for as long as it lives, so that it can be serialized.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/vulkan/kk_shader.c | 143 ++++++++++++++++++++---------
+ src/kosmickrisp/vulkan/kk_shader.h |   9 +-
+ 2 files changed, 107 insertions(+), 45 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index e62fe69129b..01ff950d23d 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -24,6 +24,7 @@
+ #include "kosmickrisp/compiler/nir_to_air.h"
+ #include "kosmickrisp/compiler/nir_to_msl.h"
+ 
++#include "util/compress.h"
+ #include "util/u_atomic.h"
+ #define XXH_INLINE_ALL
+ #include "util/xxhash.h"
+@@ -1343,6 +1344,82 @@ kk_msl_data_finish(struct msl_compile_data *data)
+    memset(data, 0, sizeof(*data));
+ }
+ 
++static void
++kk_msl_data_free_air(struct msl_compile_data *data)
++{
++   free(data->air);
++   data->air = NULL;
++   data->air_size = 0;
++   data->air_raw_size = 0;
++}
++
++/* Takes ownership of the metallib */
++static void
++kk_msl_data_set_air(struct msl_compile_data *data, void *air, uint32_t size)
++{
++   data->air = air;
++   data->air_size = size;
++   data->air_raw_size = size;
++
++#ifdef HAVE_COMPRESSION
++   const size_t max_size = util_compress_max_compressed_len(size);
++   void *compressed = malloc(max_size);
++   if (compressed == NULL)
++      return;
++
++   const size_t compressed_size =
++      util_compress_deflate(air, size, compressed, max_size);
++   if (compressed_size == 0 || compressed_size >= size) {
++      free(compressed);
++      return;
++   }
++
++   void *shrunk = realloc(compressed, compressed_size);
++   data->air = shrunk ? shrunk : compressed;
++   data->air_size = compressed_size;
++   free(air);
++#endif
++}
++
++/* The library from the emitter's metallib, or NULL if Metal rejects it. hash
++ * gets the metallib's hash for the AIR log, or 0 when that is off. */
++static mtl_library *
++kk_new_air_library(struct kk_device *device,
++                   const struct msl_compile_data *data, uint64_t *hash)
++{
++   const struct kk_physical_device *pdev = kk_device_physical(device);
++   const void *air = data->air;
++   void *inflated = NULL;
++
++   *hash = 0;
++   if (data->air_size != data->air_raw_size) {
++#ifdef HAVE_COMPRESSION
++      inflated = malloc(data->air_raw_size);
++      if (inflated == NULL ||
++          !util_compress_inflate(data->air, data->air_size, inflated,
++                                 data->air_raw_size)) {
++         free(inflated);
++         return NULL;
++      }
++      air = inflated;
++#else
++      return NULL;
++#endif
++   }
++
++   if (pdev->settings.air_log)
++      *hash = XXH64(air, data->air_raw_size, 0);
++
++   /* Copies the metallib */
++   mtl_library *library =
++      pdev->settings.air_reject_lib
++         ? NULL
++         : mtl_new_library_with_data(device->mtl_handle, air,
++                                     data->air_raw_size);
++   free(inflated);
++   return library;
++}
++
+ static void
+ kk_msl_data_copy(struct msl_compile_data *dst, struct msl_compile_data *src)
+ {
+@@ -1351,11 +1428,13 @@ kk_msl_data_copy(struct msl_compile_data *dst, struct msl_compile_data *src)
+       src->entrypoint_name ? ralloc_strdup(NULL, src->entrypoint_name) : NULL;
+    dst->air = NULL;
+    dst->air_size = 0;
++   dst->air_raw_size = 0;
+    if (src->air && src->air_size) {
+       dst->air = malloc(src->air_size);
+       if (dst->air) {
+          memcpy(dst->air, src->air, src->air_size);
+          dst->air_size = src->air_size;
++         dst->air_raw_size = src->air_raw_size;
+       }
+    }
+    /* Transfer fallback NIR ownership to the VS pipeline holder so later-stage
+@@ -1736,8 +1815,7 @@ kk_compile_air(struct kk_physical_device *pdev, nir_shader *nir,
+                        XXH64(bin.data, bin.size, 0), &bin, nir);
+    if (free_nir)
+       ralloc_free(nir);
+-   data->air = bin.data;
+-   data->air_size = bin.size;
++   kk_msl_data_set_air(data, bin.data, bin.size);
+    return true;
+ }
+ 
+@@ -2129,12 +2207,8 @@ kk_compile_air_pipeline(struct kk_device *device,
+ {
+    const struct kk_physical_device *pdev = kk_device_physical(device);
+    const bool air_log = pdev->settings.air_log;
+-   const uint64_t h = XXH64(data->air, data->air_size, 0);
+-   mtl_library *library =
+-      pdev->settings.air_reject_lib
+-         ? NULL
+-         : mtl_new_library_with_data(device->mtl_handle, data->air,
+-                                     data->air_size);
++   uint64_t h;
++   mtl_library *library = kk_new_air_library(device, data, &h);
+    if (library == NULL) {
+       if (air_log)
+          fprintf(stderr,
+@@ -2164,7 +2238,7 @@ kk_compile_air_pipeline(struct kk_device *device,
+    }
+    if (air_log)
+       fprintf(stderr, "KKAIR h=%016" PRIx64 " len=%u from=%s\n", h,
+-              data->air_size, cached ? "cache" : "emitter");
++              data->air_raw_size, cached ? "cache" : "emitter");
+    return pipeline;
+ }
+ 
+@@ -2190,9 +2264,7 @@ kk_compile_compute_pipeline(struct kk_device *device,
+    if (lock)
+       pthread_mutex_lock(lock);
+    /* A rejected metallib isn't kept for the pipeline cache either */
+-   free(data->air);
+-   data->air = NULL;
+-   data->air_size = 0;
++   kk_msl_data_free_air(data);
+    const bool has_msl = kk_materialize_msl(data);
+    if (lock)
+       pthread_mutex_unlock(lock);
+@@ -2619,6 +2691,7 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs,
+    struct msl_compile_data *vs_data = &vs->msl_data[vs_stage];
+    struct msl_compile_data *fs_data = &vs->msl_data[MESA_SHADER_FRAGMENT];
+    const bool air_log = pdev->settings.air_log;
++   uint64_t vs_air_hash = 0, fs_air_hash = 0;
+ 
+    for (unsigned attempt = 0; attempt < 2; ++attempt) {
+       const bool force_msl = attempt > 0;
+@@ -2628,11 +2701,7 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs,
+ 
+       mtl_library *vertex_library = NULL;
+       if (!force_msl && vs_data->air) {
+-         vertex_library =
+-            pdev->settings.air_reject_lib
+-               ? NULL
+-               : mtl_new_library_with_data(device->mtl_handle, vs_data->air,
+-                                           vs_data->air_size);
++         vertex_library = kk_new_air_library(device, vs_data, &vs_air_hash);
+          if (vertex_library) {
+             vs_used_air = true;
+          } else {
+@@ -2640,10 +2709,8 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs,
+                fprintf(stderr,
+                        "KKAIR fallback stage=vs reason=metal: MTLLibrary rejected h=%016" PRIx64
+                        "\n",
+-                       XXH64(vs_data->air, vs_data->air_size, 0));
+-            free(vs_data->air);
+-            vs_data->air = NULL;
+-            vs_data->air_size = 0;
++                       vs_air_hash);
++            kk_msl_data_free_air(vs_data);
+          }
+       }
+       if (vertex_library == NULL) {
+@@ -2662,11 +2729,7 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs,
+ 
+       mtl_library *fragment_library = NULL;
+       if (!force_msl && fs_data->air) {
+-         fragment_library =
+-            pdev->settings.air_reject_lib
+-               ? NULL
+-               : mtl_new_library_with_data(device->mtl_handle, fs_data->air,
+-                                           fs_data->air_size);
++         fragment_library = kk_new_air_library(device, fs_data, &fs_air_hash);
+          if (fragment_library) {
+             fs_used_air = true;
+          } else {
+@@ -2674,10 +2737,8 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs,
+                fprintf(stderr,
+                        "KKAIR fallback stage=fs reason=metal: MTLLibrary rejected h=%016" PRIx64
+                        "\n",
+-                       XXH64(fs_data->air, fs_data->air_size, 0));
+-            free(fs_data->air);
+-            fs_data->air = NULL;
+-            fs_data->air_size = 0;
++                       fs_air_hash);
++            kk_msl_data_free_air(fs_data);
+          }
+       }
+       if (fragment_library == NULL) {
+@@ -2761,12 +2822,10 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs,
+          if (air_log) {
+             if (vs_used_air)
+                fprintf(stderr, "KKAIR h=%016" PRIx64 " len=%u stage=vs from=%s\n",
+-                       XXH64(vs_data->air, vs_data->air_size, 0),
+-                       vs_data->air_size, cached ? "cache" : "emitter");
++                       vs_air_hash, vs_data->air_raw_size, cached ? "cache" : "emitter");
+             if (fs_used_air)
+                fprintf(stderr, "KKAIR h=%016" PRIx64 " len=%u stage=fs from=%s\n",
+-                       XXH64(fs_data->air, fs_data->air_size, 0),
+-                       fs_data->air_size, cached ? "cache" : "emitter");
++                       fs_air_hash, fs_data->air_raw_size, cached ? "cache" : "emitter");
+          }
+          return VK_SUCCESS;
+       }
+@@ -2779,14 +2838,10 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs,
+                     : vs_used_air              ? "vs"
+                                                : "fs");
+          if (vs_used_air) {
+-            free(vs_data->air);
+-            vs_data->air = NULL;
+-            vs_data->air_size = 0;
++            kk_msl_data_free_air(vs_data);
+          }
+          if (fs_used_air) {
+-            free(fs_data->air);
+-            fs_data->air = NULL;
+-            fs_data->air_size = 0;
++            kk_msl_data_free_air(fs_data);
+          }
+          continue;
+       }
+@@ -3372,8 +3427,10 @@ kk_msl_serialize(const struct msl_compile_data *data, struct blob *blob)
+    /* MESA_KK_AIR metallib, 0 bytes when none (part of the cache key, see
+     * kk_physical_device_init_pipeline_cache) */
+    blob_write_uint32(blob, data->air ? data->air_size : 0);
+-   if (data->air)
++   if (data->air) {
++      blob_write_uint32(blob, data->air_raw_size);
+       blob_write_bytes(blob, data->air, data->air_size);
++   }
+ }
+ 
+ static bool
+@@ -3451,14 +3508,16 @@ kk_msl_deserialize(struct blob_reader *blob, struct msl_compile_data *data)
+        (size_t)air_size > (size_t)(blob->end - blob->current))
+       return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+    if (air_size) {
++      const uint32_t air_raw_size = blob_read_uint32(blob);
+       const void *air = blob_read_bytes(blob, air_size);
+-      if (blob->overrun)
++      if (blob->overrun || air_raw_size < air_size)
+          return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+       data->air = malloc(air_size);
+       if (data->air == NULL)
+          return VK_ERROR_OUT_OF_HOST_MEMORY;
+       memcpy(data->air, air, air_size);
+       data->air_size = air_size;
++      data->air_raw_size = air_raw_size;
+    }
+ 
+    return VK_SUCCESS;
+diff --git a/src/kosmickrisp/vulkan/kk_shader.h b/src/kosmickrisp/vulkan/kk_shader.h
+index 6e25fd465cd..679217661d5 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.h
++++ b/src/kosmickrisp/vulkan/kk_shader.h
+@@ -158,11 +158,14 @@ struct msl_compile_data {
+    char *code;
+    char *entrypoint_name;
+    /* MESA_KK_AIR: the emitter's metallib (malloc), NULL when the emitter is
+-    * off or fell back. When air_keep_msl is false, code stays NULL and
+-    * air_fallback_nir retains the SSA NIR until PSO creation succeeds (then
+-    * freed) or Metal rejects the metallib (materializing MSL on demand). */
++    * off or fell back. Compressed if air_size != air_raw_size, as only
++    * pipeline creation needs the content. When air_keep_msl is false, code
++    * stays NULL and air_fallback_nir retains the SSA NIR until PSO creation
++    * succeeds (then freed) or Metal rejects the metallib (materializing MSL
++    * on demand). */
+    void *air;
+    uint32_t air_size;
++   uint32_t air_raw_size;
+    nir_shader *air_fallback_nir;
+    uint64_t air_fallback_dwa;
+    bool air_fallback_single_sample;
+-- 
+2.52.0
+

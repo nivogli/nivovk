@@ -1,0 +1,327 @@
+From 143a3b6e1f98f71c1d83b38c6e8877c830e4025f Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 11:06:09 +0300
+Subject: [PATCH 124/127] kk: Keep render pipelines only once they are used
+
+Many applications create far more graphics pipelines than they draw with,
+and each Metal render pipeline takes tens of kilobytes. Still create it with
+the Vulkan pipeline, so that Metal compiles and accepts the shaders then, but
+release it right away. The first draw creates it again, which is cheap as
+Metal has the compiled code, and it stays until the pipeline is destroyed.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/vulkan/kk_cmd_draw.c |  13 +-
+ src/kosmickrisp/vulkan/kk_shader.c   | 184 +++++++++++++++++++--------
+ src/kosmickrisp/vulkan/kk_shader.h   |   4 +
+ 3 files changed, 146 insertions(+), 55 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index d056b9cffce..9bdac063fc5 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -1172,7 +1172,12 @@ kk_flush_pipeline(struct kk_cmd_buffer *cmd)
+ 
+    if (IS_SHADER_DIRTY(VERTEX)) {
+       struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
+-      mtl_render_set_pipeline_state(enc, vs->pipeline.gfx.render);
++      mtl_render_pipeline_state *render =
++         kk_shader_get_render_pipeline(device, vs);
++      if (render != NULL)
++         mtl_render_set_pipeline_state(enc, render);
++      else
++         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+       if (!ds_bound && gfx->depth_stencil_state)
+          mtl_set_depth_stencil_state(enc, gfx->depth_stencil_state);
+    }
+@@ -2880,7 +2885,7 @@ kk_draw_icb(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+ 
+    /* Restore the application's pipeline and root table */
+    struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
+-   mtl_render_set_pipeline_state(enc, vs->pipeline.gfx.render);
++   mtl_render_set_pipeline_state(enc, kk_shader_get_render_pipeline(dev, vs));
+    mtl_set_address(cmd->argument_table, cmd->state.root_addr, 0u);
+ 
+    for (uint32_t i = 0u; i < num_icbs; i++)
+@@ -2901,6 +2906,10 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+ 
+    kk_flush_gfx_state(cmd);
+ 
++   /* There may be no pipeline to draw with */
++   if (vk_command_buffer_has_error(&cmd->vk))
++      return;
++
+    data->restart = dyn->ia.primitive_restart_enable;
+    data->restart_index = dyn->ia.primitive_restart_index;
+    data->flatshade_first =
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index 62015c84ca8..7d5c1536f5f 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -1510,7 +1510,8 @@ kk_shader_destroy(struct vk_device *vk_dev, struct kk_shader *shader,
+       pipe->gfx.pre_render_count = 0u;
+ 
+       /* Graphics pipeline. */
+-      mtl_release(pipe->gfx.render);
++      if (pipe->gfx.render)
++         mtl_release(pipe->gfx.render);
+       pipe->gfx.render = NULL;
+ 
+       if (pipe->gfx.gs_count)
+@@ -2613,6 +2614,126 @@ gather_graphics_pipeline_create_info(
+       vk_primitive_topology_to_mtl_primitive_topology_class(topology);
+ }
+ 
++/* The stage that is paired with the fragment shader in the render pipeline */
++static mesa_shader_stage
++kk_last_vertex_stage(const struct kk_shader *vs)
++{
++   const uint32_t stages = vs->info.vs.additional_stages_bits &
++                           ~BITFIELD_BIT(MESA_SHADER_FRAGMENT);
++   return stages ? util_last_bit(stages) - 1 : MESA_SHADER_VERTEX;
++}
++
++/* Requires pipeline.gfx.icb_support to be set */
++static mtl_render_pipeline_state *
++kk_new_render_pipeline(struct kk_device *device, const struct kk_shader *vs,
++                       mtl_library *vertex_library,
++                       mtl_library *fragment_library)
++{
++   mtl_function_descriptor *vertex_function =
++      mtl_new_library_function_descriptor(
++         vertex_library, vs->msl_data[kk_last_vertex_stage(vs)].entrypoint_name);
++   mtl_function_descriptor *fragment_function =
++      mtl_new_library_function_descriptor(
++         fragment_library, vs->msl_data[MESA_SHADER_FRAGMENT].entrypoint_name);
++
++   mtl_render_pipeline_descriptor *pipeline_descriptor =
++      mtl_new_render_pipeline_descriptor();
++   mtl_render_pipeline_descriptor_set_vertex_shader(pipeline_descriptor,
++                                                    vertex_function);
++   mtl_render_pipeline_descriptor_set_fragment_shader(pipeline_descriptor,
++                                                      fragment_function);
++
++   /* Layered rendering in Metal requires setting primitive topology class */
++   mtl_render_pipeline_descriptor_set_input_primitive_topology(
++      pipeline_descriptor, vs->info.vs.topology);
++
++   /* If color attachments are reordered there might be unused / invalid gaps
++    * in the array so need to check them all, not just first
++    * color_attachment_count entries.
++    */
++   for (uint8_t i = 0; i < MAX_DRAW_BUFFERS; ++i) {
++      if (vs->info.vs.rt_formats[i] != MTL_PIXEL_FORMAT_INVALID)
++         mtl_render_pipeline_descriptor_set_color_attachment_format(
++            pipeline_descriptor, i, vs->info.vs.rt_formats[i]);
++   }
++
++   if (vs->info.vs.view_mask) {
++      uint32_t max_amplification = util_bitcount(vs->info.vs.view_mask);
++      mtl_render_pipeline_descriptor_set_max_vertex_amplification_count(
++         pipeline_descriptor, max_amplification);
++   }
++
++   if (vs->info.vs.has_ms) {
++      mtl_render_pipeline_descriptor_set_raster_sample_count(
++         pipeline_descriptor, vs->info.vs.sample_count);
++   }
++
++   if (device->icb.enabled &&
++       vs->pipeline.gfx.icb_support == KK_ICB_SUPPORTED)
++      mtl_render_pipeline_descriptor_set_support_icb(pipeline_descriptor,
++                                                     true);
++
++   mtl_render_pipeline_state *render = mtl_new_render_pipeline(
++      device->mtl_compiler_handle, pipeline_descriptor);
++
++   mtl_release(pipeline_descriptor);
++   mtl_release(fragment_function);
++   mtl_release(vertex_function);
++   return render;
++}
++
++/* The library from the code Metal accepted when the pipeline was created. Must
++ * not change data, which can be serialized at the same time. */
++static mtl_library *
++kk_new_accepted_library(struct kk_device *device,
++                        const struct msl_compile_data *data)
++{
++   if (data->air) {
++      uint64_t hash;
++      return kk_new_air_library(device, data, &hash);
++   }
++
++   const struct kk_physical_device *pdev = kk_device_physical(device);
++   return mtl_new_library(device->mtl_compiler_handle, data->code,
++                          pdev->info.msl_version, MTL_MATH_MODE_FAST,
++                          MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
++}
++
++/* The render pipeline is created when it's first needed and lives as long as
++ * the shader. Returns NULL on failure. */
++mtl_render_pipeline_state *
++kk_shader_get_render_pipeline(struct kk_device *device, struct kk_shader *vs)
++{
++   mtl_render_pipeline_state *render = p_atomic_read(&vs->pipeline.gfx.render);
++   if (likely(render != NULL))
++      return render;
++
++   mtl_library *vertex_library = kk_new_accepted_library(
++      device, &vs->msl_data[kk_last_vertex_stage(vs)]);
++   mtl_library *fragment_library =
++      kk_new_accepted_library(device, &vs->msl_data[MESA_SHADER_FRAGMENT]);
++
++   if (vertex_library != NULL && fragment_library != NULL)
++      render = kk_new_render_pipeline(device, vs, vertex_library,
++                                      fragment_library);
++
++   if (fragment_library != NULL)
++      mtl_release(fragment_library);
++   if (vertex_library != NULL)
++      mtl_release(vertex_library);
++   if (render == NULL)
++      return NULL;
++
++   /* Another thread may have been faster */
++   mtl_render_pipeline_state *other =
++      p_atomic_cmpxchg(&vs->pipeline.gfx.render, NULL, render);
++   if (other != NULL) {
++      mtl_release(render);
++      return other;
++   }
++   return render;
++}
++
+ static VkResult
+ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs,
+                              bool cached)
+@@ -2669,6 +2790,7 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs,
+       }
+    }
+ 
++   assert(kk_last_vertex_stage(vs) == vs_stage);
+    struct msl_compile_data *vs_data = &vs->msl_data[vs_stage];
+    struct msl_compile_data *fs_data = &vs->msl_data[MESA_SHADER_FRAGMENT];
+    const bool air_log = pdev->settings.air_log;
+@@ -2704,10 +2826,6 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs,
+       if (vertex_library == NULL)
+          return VK_ERROR_INVALID_SHADER_NV;
+ 
+-      mtl_function_descriptor *vertex_function =
+-         mtl_new_library_function_descriptor(vertex_library,
+-                                             vs_data->entrypoint_name);
+-
+       mtl_library *fragment_library = NULL;
+       if (!force_msl && fs_data->air) {
+          fragment_library = kk_new_air_library(device, fs_data, &fs_air_hash);
+@@ -2724,7 +2842,6 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs,
+       }
+       if (fragment_library == NULL) {
+          if (!kk_materialize_msl(fs_data)) {
+-            mtl_release(vertex_function);
+             mtl_release(vertex_library);
+             return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+          }
+@@ -2733,69 +2850,30 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs,
+             MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
+       }
+       if (fragment_library == NULL) {
+-         mtl_release(vertex_function);
+          mtl_release(vertex_library);
+          return VK_ERROR_INVALID_SHADER_NV;
+       }
+-      mtl_function_descriptor *fragment_function =
+-         mtl_new_library_function_descriptor(fragment_library,
+-                                             fs_data->entrypoint_name);
+-
+-      mtl_render_pipeline_descriptor *pipeline_descriptor =
+-         mtl_new_render_pipeline_descriptor();
+-      mtl_render_pipeline_descriptor_set_vertex_shader(pipeline_descriptor,
+-                                                       vertex_function);
+-      mtl_render_pipeline_descriptor_set_fragment_shader(pipeline_descriptor,
+-                                                         fragment_function);
+-
+-      /* Layered rendering in Metal requires setting primitive topology class */
+-      mtl_render_pipeline_descriptor_set_input_primitive_topology(
+-         pipeline_descriptor, vs->info.vs.topology);
+-
+-      /* If color attachments are reordered there might be unused / invalid gaps
+-       * in the array so need to check them all, not just first
+-       * color_attachment_count entries.
+-       */
+-      for (uint8_t i = 0; i < MAX_DRAW_BUFFERS; ++i) {
+-         if (vs->info.vs.rt_formats[i] != MTL_PIXEL_FORMAT_INVALID)
+-            mtl_render_pipeline_descriptor_set_color_attachment_format(
+-               pipeline_descriptor, i, vs->info.vs.rt_formats[i]);
+-      }
+-
+-      if (vs->info.vs.view_mask) {
+-         uint32_t max_amplification = util_bitcount(vs->info.vs.view_mask);
+-         mtl_render_pipeline_descriptor_set_max_vertex_amplification_count(
+-            pipeline_descriptor, max_amplification);
+-      }
+-
+-      if (vs->info.vs.has_ms) {
+-         mtl_render_pipeline_descriptor_set_raster_sample_count(
+-            pipeline_descriptor, vs->info.vs.sample_count);
+-      }
+-
+       /* Only single-sample pipelines support ICBs, see enum kk_icb_support */
+       pipe->gfx.icb_support =
+          vs->info.vs.has_ms && vs->info.vs.sample_count == 1u
+             ? vs->info.vs.fs_icb_support
+             : KK_ICB_NO_MULTISAMPLE;
+-      if (device->icb.enabled && pipe->gfx.icb_support == KK_ICB_SUPPORTED)
+-         mtl_render_pipeline_descriptor_set_support_icb(pipeline_descriptor,
+-                                                        true);
+ 
+-      pipe->gfx.render =
++      mtl_render_pipeline_state *render =
+          (!force_msl && (vs_used_air || fs_used_air) &&
+           pdev->settings.air_reject_pso)
+             ? NULL
+-            : mtl_new_render_pipeline(device->mtl_compiler_handle,
+-                                      pipeline_descriptor);
++            : kk_new_render_pipeline(device, vs, vertex_library,
++                                     fragment_library);
+ 
+-      mtl_release(pipeline_descriptor);
+-      mtl_release(fragment_function);
+       mtl_release(fragment_library);
+-      mtl_release(vertex_function);
+       mtl_release(vertex_library);
+ 
+-      if (pipe->gfx.render != NULL) {
++      if (render != NULL) {
++         /* Many applications create far more pipelines than they use, and each
++          * takes tens of kilobytes. Metal has compiled this one now, so it is
++          * cheap to create again for the first draw. */
++         mtl_release(render);
+          ralloc_free(vs_data->air_fallback_nir);
+          vs_data->air_fallback_nir = NULL;
+          ralloc_free(fs_data->air_fallback_nir);
+diff --git a/src/kosmickrisp/vulkan/kk_shader.h b/src/kosmickrisp/vulkan/kk_shader.h
+index 679217661d5..738382c867a 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.h
++++ b/src/kosmickrisp/vulkan/kk_shader.h
+@@ -139,6 +139,7 @@ struct kk_shader_info {
+ struct kk_pipeline_handles {
+    union {
+       struct {
++         /* NULL until the first draw, see kk_shader_get_render_pipeline() */
+          mtl_render_pipeline_state *render;
+          /* VS, TCS, TES and the GS compute pass at most run before the render
+           * pipeline. */
+@@ -217,6 +218,9 @@ struct kk_shader {
+ mtl_compute_pipeline_state *
+ kk_shader_get_cs_pipeline(struct kk_device *dev, struct kk_shader *shader);
+ 
++mtl_render_pipeline_state *
++kk_shader_get_render_pipeline(struct kk_device *device, struct kk_shader *vs);
++
+ VK_DEFINE_NONDISP_HANDLE_CASTS(kk_shader, vk.base, VkShaderEXT,
+                                VK_OBJECT_TYPE_SHADER_EXT);
+ 
+-- 
+2.52.0
+

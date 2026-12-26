@@ -1,0 +1,345 @@
+From c78181cd938887ddd5c176e3d134598853323dbf Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:07:21 +0300
+Subject: [PATCH 115/127] vulkan/pipeline: Look for the finished shader before
+ precompiling
+
+Every pipeline translated its shaders from SPIR-V to NIR, or loaded that
+NIR from the cache, before looking for the finished shaders.  When they are
+found the NIR isn't needed, so only precompile the stages that have to be
+compiled.  Libraries that retain link-time optimization info still need it.
+
+Ray tracing pipelines do the same for single shaders and linked groups.
+
+Assisted-by: LLM
+---
+ src/vulkan/runtime/vk_pipeline.c | 159 ++++++++++++++++++++++---------
+ 1 file changed, 114 insertions(+), 45 deletions(-)
+
+diff --git a/src/vulkan/runtime/vk_pipeline.c b/src/vulkan/runtime/vk_pipeline.c
+index 28f459b4fc4..516d5722e68 100644
+--- a/src/vulkan/runtime/vk_pipeline.c
++++ b/src/vulkan/runtime/vk_pipeline.c
+@@ -1674,11 +1674,39 @@ vk_release_graphics_pipeline_compile_info(struct vk_graphics_pipeline_compile_in
+       vk_pipeline_stage_finish(device, &info->stages[i]);
+ }
+ 
++static VkResult
++vk_graphics_pipeline_precompile_stage(struct vk_device *device,
++                                      struct vk_pipeline_cache *cache,
++                                      VkPipelineCreateFlags2KHR pipeline_flags,
++                                      const VkGraphicsPipelineCreateInfo *pCreateInfo,
++                                      struct vk_pipeline_stage *stage)
++{
++   if (stage->precomp != NULL)
++      return VK_SUCCESS;
++
++   /* A library whose shaders can be linked again has retained its precompiled
++    * shaders.
++    */
++   assert(!stage->imported);
++
++   const VkShaderStageFlagBits vk_stage = mesa_to_vk_shader_stage(stage->stage);
++   for (uint32_t i = 0; i < pCreateInfo->stageCount; i++) {
++      if (pCreateInfo->pStages[i].stage == vk_stage) {
++         return vk_pipeline_precompile_shader(device, cache, pipeline_flags,
++                                              pCreateInfo->pNext,
++                                              &pCreateInfo->pStages[i], stage);
++      }
++   }
++
++   UNREACHABLE("Every stage that is not imported has a create info");
++}
++
+ static VkResult
+ vk_graphics_pipeline_compile_shaders(struct vk_device *device,
+                                      struct vk_pipeline_cache *cache,
+                                      VkPipelineCreateFlags2KHR pipeline_flags,
+                                      struct vk_pipeline_layout *pipeline_layout,
++                                     const VkGraphicsPipelineCreateInfo *pCreateInfo,
+                                      struct vk_graphics_pipeline_compile_info *compile_info,
+                                      VkPipelineCreationFeedback *stage_feedbacks)
+ {
+@@ -1703,30 +1731,17 @@ vk_graphics_pipeline_compile_shaders(struct vk_device *device,
+ 
+    bool have_all_shaders = true;
+    VkShaderStageFlags all_stages = 0;
+-   struct vk_pipeline_precomp_shader *tcs_precomp = NULL, *tes_precomp = NULL;
+    for (uint32_t i = 0; i < compile_info->stage_count; i++) {
+       all_stages |= mesa_to_vk_shader_stage(compile_info->stages[i].stage);
+ 
+       if (compile_info->stages[i].shader == NULL)
+          have_all_shaders = false;
+-
+-      if (compile_info->stages[i].stage == MESA_SHADER_TESS_CTRL)
+-         tcs_precomp = compile_info->stages[i].precomp;
+-
+-      if (compile_info->stages[i].stage == MESA_SHADER_TESS_EVAL)
+-         tes_precomp = compile_info->stages[i].precomp;
+    }
+ 
+    /* If we already have a shader for each stage, there's nothing to do. */
+    if (have_all_shaders)
+       return VK_SUCCESS;
+ 
+-   struct vk_pipeline_tess_info tess_info = { ._pad = 0 };
+-   if (tcs_precomp != NULL && tes_precomp != NULL) {
+-      tess_info = tcs_precomp->tess;
+-      vk_pipeline_tess_info_merge(&tess_info, &tes_precomp->tess);
+-   }
+-
+    for (uint32_t p = 0; p < compile_info->part_count; p++) {
+       const int64_t part_start = os_time_get_nano();
+ 
+@@ -1824,6 +1839,31 @@ vk_graphics_pipeline_compile_shaders(struct vk_device *device,
+           VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR)
+          return VK_PIPELINE_COMPILE_REQUIRED;
+ 
++      /* Only now do we need the precompiled shaders.  Tessellation stages are
++       * always in the same partition.
++       */
++      struct vk_pipeline_precomp_shader *tcs_precomp = NULL, *tes_precomp = NULL;
++      for (uint32_t i = compile_info->partition[p]; i < compile_info->partition[p + 1]; i++) {
++         struct vk_pipeline_stage *stage = &compile_info->stages[i];
++
++         result = vk_graphics_pipeline_precompile_stage(device, cache,
++                                                        pipeline_flags,
++                                                        pCreateInfo, stage);
++         if (result != VK_SUCCESS)
++            return result;
++
++         if (stage->stage == MESA_SHADER_TESS_CTRL)
++            tcs_precomp = stage->precomp;
++         else if (stage->stage == MESA_SHADER_TESS_EVAL)
++            tes_precomp = stage->precomp;
++      }
++
++      struct vk_pipeline_tess_info tess_info = { ._pad = 0 };
++      if (tcs_precomp != NULL && tes_precomp != NULL) {
++         tess_info = tcs_precomp->tess;
++         vk_pipeline_tess_info_merge(&tess_info, &tes_precomp->tess);
++      }
++
+       const VkShaderCreateFlagsMESA internal_flags =
+          vk_pipeline_to_internal_flags(pipeline_flags, pipeline_layout);
+ 
+@@ -2197,6 +2237,12 @@ vk_create_graphics_pipeline(struct vk_device *device,
+ 
+          stage_feedbacks[stage].flags |= VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
+ 
++         /* Other pipelines look for the finished shaders first and only
++          * precompile the ones they have to compile.
++          */
++         if (!compile_info.retain_precomp)
++            continue;
++
+          struct vk_pipeline_stage *pipeline_stage =
+             &compile_info.stages[compile_info.stage_to_index[stage]];
+          result = vk_pipeline_precompile_shader(device, cache, pipeline_flags,
+@@ -2212,6 +2258,7 @@ vk_create_graphics_pipeline(struct vk_device *device,
+       result = vk_graphics_pipeline_compile_shaders(device, cache,
+                                                     pipeline_flags,
+                                                     pipeline_layout,
++                                                    pCreateInfo,
+                                                     &compile_info,
+                                                     stage_feedbacks);
+       if (result != VK_SUCCESS)
+@@ -2476,6 +2523,7 @@ vk_pipeline_compile_compute_stage(struct vk_device *device,
+                                   struct vk_pipeline_cache *cache,
+                                   struct vk_compute_pipeline *pipeline,
+                                   struct vk_pipeline_layout *pipeline_layout,
++                                  const VkComputePipelineCreateInfo *pCreateInfo,
+                                   struct vk_pipeline_stage *stage,
+                                   bool *cache_hit)
+ {
+@@ -2498,6 +2546,12 @@ vk_pipeline_compile_compute_stage(struct vk_device *device,
+        VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR)
+       return VK_PIPELINE_COMPILE_REQUIRED;
+ 
++   result = vk_pipeline_precompile_shader(device, cache, pipeline->base.flags,
++                                          pCreateInfo->pNext,
++                                          &pCreateInfo->stage, stage);
++   if (result != VK_SUCCESS)
++      return result;
++
+    const struct nir_shader_compiler_options *nir_options =
+       ops->get_nir_options(device->physical, stage->stage,
+                            &stage->precomp->rs);
+@@ -2661,7 +2715,7 @@ vk_create_compute_pipeline(struct vk_device *device,
+ 
+    pipeline->base.stages = VK_SHADER_STAGE_COMPUTE_BIT;
+ 
+-   bool cache_hit;
++   bool cache_hit = false;
+    if (bin_info != NULL && bin_info->binaryCount > 0) {
+       VK_FROM_HANDLE(vk_pipeline_binary, binary,
+                      bin_info->pPipelineBinaries[0]);
+@@ -2670,16 +2724,9 @@ vk_create_compute_pipeline(struct vk_device *device,
+       if (result != VK_SUCCESS)
+          goto fail_pipeline;
+    } else {
+-      result = vk_pipeline_precompile_shader(device, cache, pipeline_flags,
+-                                             pCreateInfo->pNext,
+-                                             &pCreateInfo->stage,
+-                                             &stage);
+-      if (result != VK_SUCCESS)
+-         goto fail_pipeline;
+-
+       result = vk_pipeline_compile_compute_stage(device, cache, pipeline,
+-                                                 pipeline_layout, &stage,
+-                                                 &cache_hit);
++                                                 pipeline_layout, pCreateInfo,
++                                                 &stage, &cache_hit);
+       if (result != VK_SUCCESS)
+          goto fail_pipeline;
+    }
+@@ -3260,10 +3307,13 @@ vk_pipeline_compile_rt_shader(struct vk_device *device,
+                               struct vk_pipeline_cache *cache,
+                               VkPipelineCreateFlags2KHR pipeline_flags,
+                               struct vk_pipeline_layout *pipeline_layout,
++                              const void *pipeline_info_pNext,
++                              const VkPipelineShaderStageCreateInfo *stage_info,
+                               struct vk_pipeline_stage *stage,
+                               VkPipelineCreationFeedback *stage_feedback)
+ {
+    const struct vk_device_shader_ops *ops = device->shader_ops;
++   VkResult result;
+ 
+    int64_t stage_start = os_time_get_nano();
+ 
+@@ -3295,6 +3345,12 @@ vk_pipeline_compile_rt_shader(struct vk_device *device,
+        VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR)
+       return VK_PIPELINE_COMPILE_REQUIRED;
+ 
++   result = vk_pipeline_precompile_shader(device, cache, pipeline_flags,
++                                          pipeline_info_pNext, stage_info,
++                                          stage);
++   if (result != VK_SUCCESS)
++      return result;
++
+    const struct nir_shader_compiler_options *nir_options =
+       ops->get_nir_options(device->physical, stage->stage, &stage->precomp->rs);
+    nir_shader *nir = vk_pipeline_precomp_shader_get_nir(stage->precomp,
+@@ -3333,9 +3389,9 @@ vk_pipeline_compile_rt_shader(struct vk_device *device,
+    };
+ 
+    struct vk_shader *shader;
+-   VkResult result = vk_compile_shaders(device, 1, &compile_info,
+-                                        NULL, &device->enabled_features,
+-                                        &device->alloc, &shader);
++   result = vk_compile_shaders(device, 1, &compile_info,
++                               NULL, &device->enabled_features,
++                               &device->alloc, &shader);
+    if (result != VK_SUCCESS)
+       return result;
+ 
+@@ -3376,7 +3432,10 @@ vk_pipeline_compile_rt_shader_group(struct vk_device *device,
+                                     struct vk_pipeline_cache *cache,
+                                     VkPipelineCreateFlags2KHR pipeline_flags,
+                                     struct vk_pipeline_layout *pipeline_layout,
++                                    const VkRayTracingPipelineCreateInfoKHR *pCreateInfo,
++                                    struct vk_pipeline_stage *pipeline_stages,
+                                     uint32_t stage_count,
++                                    const uint32_t *stage_indices,
+                                     struct vk_pipeline_stage *stages,
+                                     bool *all_cache_hit)
+ {
+@@ -3426,11 +3485,29 @@ vk_pipeline_compile_rt_shader_group(struct vk_device *device,
+     */
+    vk_pipeline_stages_unref_shader(device, stages, stage_count);
+ 
++   /* The precompiled shaders belong to the pipeline's stages, where other
++    * groups find them as well.
++    */
++   for (uint32_t i = 0; i < stage_count; i++) {
++      const uint32_t s = stage_indices[i];
++      assert(s < pCreateInfo->stageCount);
++      if (pipeline_stages[s].precomp != NULL)
++         continue;
++
++      VkResult precomp_result =
++         vk_pipeline_precompile_shader(device, cache, pipeline_flags,
++                                       pCreateInfo->pNext,
++                                       &pCreateInfo->pStages[s],
++                                       &pipeline_stages[s]);
++      if (precomp_result != VK_SUCCESS)
++         return precomp_result;
++   }
++
+    struct vk_shader_compile_info compile_info[3] = { 0 };
+    for (uint32_t i = 0; i < stage_count; i++) {
+       mesa_shader_stage stage = stages[i].stage;
+-      struct vk_pipeline_precomp_shader *precomp = stages[i].precomp;
+-      assert(precomp != NULL);
++      const struct vk_pipeline_precomp_shader *precomp =
++         pipeline_stages[stage_indices[i]].precomp;
+ 
+       const VkPushConstantRange *push_range =
+          get_push_range_for_stage(pipeline_layout, stages[i].stage);
+@@ -3690,17 +3767,11 @@ vk_create_rt_pipeline(struct vk_device *device,
+          if (result != VK_SUCCESS)
+             goto fail_stages_compile;
+       } else {
+-         result = vk_pipeline_precompile_shader(device, cache, pipeline_flags,
+-                                                pCreateInfo->pNext,
+-                                                stage_info, &compile_info.stages[i]);
+-         if (result != VK_SUCCESS)
+-            goto fail_stages_compile;
+-
+-         assert(compile_info.stages[i].precomp != NULL);
+-
+          result = vk_pipeline_compile_rt_shader(device, cache,
+                                                 pipeline_flags,
+                                                 pipeline_layout,
++                                                pCreateInfo->pNext,
++                                                stage_info,
+                                                 &compile_info.stages[i],
+                                                 &feedback);
+ 
+@@ -3738,16 +3809,16 @@ vk_create_rt_pipeline(struct vk_device *device,
+       group->type = group_info->type;
+ 
+       struct vk_pipeline_stage linked_stages[3];
++      uint32_t linked_stage_indices[3];
+       uint32_t linked_stage_count = 0;
+       for (uint32_t s = 0; s < compile_info.groups[i].stage_count; s++) {
+          if (!compile_info.groups[i].stages[s].linked)
+             continue;
+ 
+-         struct vk_pipeline_stage stage = vk_pipeline_stage_clone(
++         linked_stage_indices[linked_stage_count] =
++            compile_info.groups[i].stage_indices[s];
++         linked_stages[linked_stage_count++] = vk_pipeline_stage_clone(
+             &compile_info.groups[i].stages[s]);
+-         stage.precomp = compile_info.stages[
+-            compile_info.groups[i].stage_indices[s]].precomp;
+-         linked_stages[linked_stage_count++] = stage;
+       }
+ 
+       if (linked_stage_count > 0) {
+@@ -3769,7 +3840,10 @@ vk_create_rt_pipeline(struct vk_device *device,
+             result = vk_pipeline_compile_rt_shader_group(device, cache,
+                                                          pipeline_flags,
+                                                          pipeline_layout,
++                                                         pCreateInfo,
++                                                         compile_info.stages,
+                                                          linked_stage_count,
++                                                         linked_stage_indices,
+                                                          linked_stages,
+                                                          &cache_hit);
+             if (result != VK_SUCCESS)
+@@ -3777,11 +3851,6 @@ vk_create_rt_pipeline(struct vk_device *device,
+ 
+             all_cache_hit &= cache_hit;
+          }
+-
+-         /* Discard the precomps */
+-         for (uint32_t s = 0; s < linked_stage_count; s++) {
+-            linked_stages[s].precomp = NULL;
+-         }
+       }
+ 
+       /* Build the final group with either linked stages or standaline stages.
+-- 
+2.52.0
+

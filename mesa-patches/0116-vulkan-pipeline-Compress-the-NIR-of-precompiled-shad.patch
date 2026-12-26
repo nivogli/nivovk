@@ -1,0 +1,186 @@
+From de6ca874a05720da06bcf442a2e9fe1f42205492 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:07:43 +0300
+Subject: [PATCH 116/127] vulkan/pipeline: Compress the NIR of precompiled
+ shaders
+
+An application that keeps its pipeline cache for a long time keeps the
+serialized NIR of every shader it ever used as well.
+
+Assisted-by: LLM
+---
+ src/vulkan/runtime/vk_pipeline.c | 95 ++++++++++++++++++++++++++++----
+ 1 file changed, 83 insertions(+), 12 deletions(-)
+
+diff --git a/src/vulkan/runtime/vk_pipeline.c b/src/vulkan/runtime/vk_pipeline.c
+index 516d5722e68..73097221587 100644
+--- a/src/vulkan/runtime/vk_pipeline.c
++++ b/src/vulkan/runtime/vk_pipeline.c
+@@ -45,6 +45,7 @@
+ 
+ #include "shader_enums.h"
+ 
++#include "util/compress.h"
+ #include "util/mesa-blake3.h"
+ 
+ struct vk_pipeline_binary {
+@@ -695,7 +696,10 @@ struct vk_pipeline_precomp_shader {
+    uint32_t embedded_sampler_count;
+    struct vk_sampler_state *embedded_samplers;
+ 
+-   struct blob nir_blob;
++   /* Serialized NIR, compressed if nir_size != nir_data_size */
++   void *nir_data;
++   size_t nir_data_size;
++   size_t nir_size;
+ };
+ 
+ static struct vk_pipeline_precomp_shader *
+@@ -721,6 +725,45 @@ vk_pipeline_precomp_shader_from_cache_obj(struct vk_pipeline_cache_object *obj)
+    return container_of(obj, struct vk_pipeline_precomp_shader, cache_obj);
+ }
+ 
++/* Takes ownership of the blob.  Many of these objects can stay in a pipeline
++ * cache for a long time, so keep them small.
++ */
++static bool
++vk_pipeline_precomp_shader_set_nir(struct vk_pipeline_precomp_shader *shader,
++                                   struct blob *blob)
++{
++   void *data;
++   size_t size;
++   blob_finish_get_buffer(blob, &data, &size);
++   if (data == NULL)
++      return false;
++
++   shader->nir_data = data;
++   shader->nir_data_size = size;
++   shader->nir_size = size;
++
++#ifdef HAVE_COMPRESSION
++   const size_t max_size = util_compress_max_compressed_len(size);
++   void *compressed = malloc(max_size);
++   if (compressed == NULL)
++      return true;
++
++   const size_t compressed_size =
++      util_compress_deflate(data, size, compressed, max_size);
++   if (compressed_size == 0 || compressed_size >= size) {
++      free(compressed);
++      return true;
++   }
++
++   void *shrunk = realloc(compressed, compressed_size);
++   shader->nir_data = shrunk != NULL ? shrunk : compressed;
++   shader->nir_data_size = compressed_size;
++   free(data);
++#endif
++
++   return true;
++}
++
+ static struct vk_pipeline_precomp_shader *
+ vk_pipeline_precomp_shader_create(struct vk_device *device,
+                                   const void *key_data, size_t key_size,
+@@ -765,7 +808,11 @@ vk_pipeline_precomp_shader_create(struct vk_device *device,
+    for (uint32_t i = 0; i < embedded_sampler_count; i++)
+       shader->embedded_samplers[i] = embedded_samplers[i];
+ 
+-   shader->nir_blob = blob;
++   if (!vk_pipeline_precomp_shader_set_nir(shader, &blob)) {
++      vk_pipeline_cache_object_finish(&shader->cache_obj);
++      vk_free(&device->alloc, shader);
++      return NULL;
++   }
+ 
+    return shader;
+ 
+@@ -790,8 +837,9 @@ vk_pipeline_precomp_shader_serialize(struct vk_pipeline_cache_object *obj,
+    blob_write_bytes(blob, shader->embedded_samplers,
+                     shader->embedded_sampler_count *
+                     sizeof(*shader->embedded_samplers));
+-   blob_write_uint64(blob, shader->nir_blob.size);
+-   blob_write_bytes(blob, shader->nir_blob.data, shader->nir_blob.size);
++   blob_write_uint64(blob, shader->nir_size);
++   blob_write_uint64(blob, shader->nir_data_size);
++   blob_write_bytes(blob, shader->nir_data, shader->nir_data_size);
+ 
+    return !blob->out_of_memory;
+ }
+@@ -814,11 +862,12 @@ vk_pipeline_precomp_shader_deserialize(struct vk_device *device,
+    const struct vk_sampler_state *embedded_samplers =
+       blob_read_bytes(blob, embedded_sampler_count * sizeof(*embedded_samplers));
+ 
+-   uint64_t nir_size = blob_read_uint64(blob);
+-   if (blob->overrun || nir_size > SIZE_MAX)
++   const uint64_t nir_size = blob_read_uint64(blob);
++   const uint64_t nir_data_size = blob_read_uint64(blob);
++   if (blob->overrun || nir_size > SIZE_MAX || nir_data_size > nir_size)
+       return NULL;
+ 
+-   const void *nir_data = blob_read_bytes(blob, nir_size);
++   const void *nir_data = blob_read_bytes(blob, nir_data_size);
+    if (blob->overrun)
+       return NULL;
+ 
+@@ -848,11 +897,14 @@ vk_pipeline_precomp_shader_deserialize(struct vk_device *device,
+    for (uint32_t i = 0; i < embedded_sampler_count; i++)
+       shader->embedded_samplers[i] = embedded_samplers[i];
+ 
+-   blob_init(&shader->nir_blob);
+-   blob_write_bytes(&shader->nir_blob, nir_data, nir_size);
+-   if (shader->nir_blob.out_of_memory)
++   shader->nir_data = malloc(nir_data_size);
++   if (shader->nir_data == NULL)
+       goto fail_cache_obj;
+ 
++   memcpy(shader->nir_data, nir_data, nir_data_size);
++   shader->nir_data_size = nir_data_size;
++   shader->nir_size = nir_size;
++
+    return &shader->cache_obj;
+ 
+ fail_cache_obj:
+@@ -878,7 +930,7 @@ vk_pipeline_precomp_shader_destroy(struct vk_device *device,
+    struct vk_pipeline_precomp_shader *shader =
+       vk_pipeline_precomp_shader_from_cache_obj(obj);
+ 
+-   blob_finish(&shader->nir_blob);
++   free(shader->nir_data);
+    vk_pipeline_cache_object_finish(&shader->cache_obj);
+    vk_free(&device->alloc, shader);
+ }
+@@ -887,10 +939,29 @@ static nir_shader *
+ vk_pipeline_precomp_shader_get_nir(const struct vk_pipeline_precomp_shader *shader,
+                                    const struct nir_shader_compiler_options *nir_options)
+ {
++   const void *data = shader->nir_data;
++   void *inflated = NULL;
++
++   if (shader->nir_data_size != shader->nir_size) {
++#ifdef HAVE_COMPRESSION
++      inflated = malloc(shader->nir_size);
++      if (inflated == NULL ||
++          !util_compress_inflate(shader->nir_data, shader->nir_data_size,
++                                 inflated, shader->nir_size)) {
++         free(inflated);
++         return NULL;
++      }
++      data = inflated;
++#else
++      return NULL;
++#endif
++   }
++
+    struct blob_reader blob;
+-   blob_reader_init(&blob, shader->nir_blob.data, shader->nir_blob.size);
++   blob_reader_init(&blob, data, shader->nir_size);
+ 
+    nir_shader *nir = nir_deserialize(NULL, nir_options, &blob);
++   free(inflated);
+    if (blob.overrun) {
+       ralloc_free(nir);
+       return NULL;
+-- 
+2.52.0
+

@@ -1,0 +1,159 @@
+From 052ba0e0e379a6f6c61a40e7ed135904ac8d6e75 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:13:59 +0300
+Subject: [PATCH 120/127] kk: Keep the code of a graphics pipeline in one place
+
+The vertex shader creates the pipeline and got a copy of the code of all
+other stages for that.  Nothing uses the originals afterwards, but they
+stayed in memory and went into the pipeline cache as well.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/vulkan/kk_shader.c | 67 ++++++++++++------------------
+ 1 file changed, 27 insertions(+), 40 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index 01ff950d23d..6730f7e418f 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -1421,30 +1421,10 @@ kk_new_air_library(struct kk_device *device,
+ }
+ 
+ static void
+-kk_msl_data_copy(struct msl_compile_data *dst, struct msl_compile_data *src)
+-{
+-   dst->code = src->code ? ralloc_strdup(NULL, src->code) : NULL;
+-   dst->entrypoint_name =
+-      src->entrypoint_name ? ralloc_strdup(NULL, src->entrypoint_name) : NULL;
+-   dst->air = NULL;
+-   dst->air_size = 0;
+-   dst->air_raw_size = 0;
+-   if (src->air && src->air_size) {
+-      dst->air = malloc(src->air_size);
+-      if (dst->air) {
+-         memcpy(dst->air, src->air, src->air_size);
+-         dst->air_size = src->air_size;
+-         dst->air_raw_size = src->air_raw_size;
+-      }
+-   }
+-   /* Transfer fallback NIR ownership to the VS pipeline holder so later-stage
+-    * kk_shader objects don't retain NIR for the lifetime of the pipeline. */
+-   dst->air_fallback_nir = src->air_fallback_nir;
+-   src->air_fallback_nir = NULL;
+-   dst->air_fallback_dwa = src->air_fallback_dwa;
+-   dst->air_fallback_single_sample = src->air_fallback_single_sample;
+-   memcpy(dst->air_fallback_rts_cc, src->air_fallback_rts_cc,
+-          sizeof(dst->air_fallback_rts_cc));
++kk_msl_data_move(struct msl_compile_data *dst, struct msl_compile_data *src)
++{
++   *dst = *src;
++   memset(src, 0, sizeof(*src));
+ }
+ 
+ /* Materialize MSL on demand from retained SSA NIR when Metal rejects an AIR
+@@ -2571,13 +2551,13 @@ gather_graphics_pipeline_create_info(
+       info->vs.sample_count = ms->rasterization_samples;
+    }
+ 
+-   /* We need to store all other stage sources in the vertex too otherwise we
+-    * won't be able to create the whole pipeline correctly. */
++   /* The vertex shader creates the whole pipeline, also when it comes from a
++    * cache, so it takes over the code of all other stages. */
+    struct kk_shader *gs = NULL;
+    for (uint32_t i = 1; i < shader_count; ++i) {
+       struct kk_shader *s = shaders[i];
+       mesa_shader_stage stage = s->info.stage;
+-      kk_msl_data_copy(&vs->msl_data[stage], &s->msl_data[stage]);
++      kk_msl_data_move(&vs->msl_data[stage], &s->msl_data[stage]);
+ 
+       info->vs.additional_stages_bits |= BITFIELD_BIT(stage);
+ 
+@@ -2588,11 +2568,11 @@ gather_graphics_pipeline_create_info(
+          info->vs.tess_local_thread_size = s->info.tess.tcs_output_patch_size;
+ 
+       if (s->info.stage == MESA_SHADER_GEOMETRY) {
+-         kk_msl_data_copy(&vs->gs_main, &s->gs_main);
++         kk_msl_data_move(&vs->gs_main, &s->gs_main);
+          if (s->info.gs.prefix_sum)
+-            kk_msl_data_copy(&vs->gs_count, &s->gs_count);
++            kk_msl_data_move(&vs->gs_count, &s->gs_count);
+          if (s->info.gs.xfb)
+-            kk_msl_data_copy(&vs->gs_pre, &s->gs_pre);
++            kk_msl_data_move(&vs->gs_pre, &s->gs_pre);
+          info->vs.gs = s->info.gs;
+          gs = s;
+       }
+@@ -3402,14 +3382,13 @@ out:
+    return result;
+ }
+ 
+-/* A GS and the VS holding its pipeline also carry the GS compute pass. */
++/* The code of the other graphics stages is in the vertex shader, see
++ * gather_graphics_pipeline_create_info() */
+ static bool
+-kk_has_gs_main(const struct kk_shader_info *info)
++kk_shader_has_code(const struct kk_shader_info *info)
+ {
+-   return info->stage == MESA_SHADER_GEOMETRY ||
+-          (info->stage == MESA_SHADER_VERTEX &&
+-           (info->vs.additional_stages_bits &
+-            BITFIELD_BIT(MESA_SHADER_GEOMETRY)));
++   return info->stage == MESA_SHADER_VERTEX ||
++          !(BITFIELD_BIT(info->stage) & BITFIELD_MASK(MESA_SHADER_COMPUTE));
+ }
+ 
+ static void
+@@ -3440,6 +3419,9 @@ kk_shader_serialize(struct vk_device *vk_dev, const struct vk_shader *vk_shader,
+    struct kk_shader *shader = container_of(vk_shader, struct kk_shader, vk);
+ 
+    blob_write_bytes(blob, &shader->info, sizeof(shader->info));
++   if (!kk_shader_has_code(&shader->info))
++      return !blob->out_of_memory;
++
+    if (shader->info.stage == MESA_SHADER_COMPUTE) {
+       /* The disk cache saves a shader right after its creation, while a worker
+        * may still build the pipeline. Metal can reject the metallib until
+@@ -3464,10 +3446,10 @@ kk_shader_serialize(struct vk_device *vk_dev, const struct vk_shader *vk_shader,
+          kk_msl_serialize(&shader->msl_data[stage], blob);
+       }
+    }
+-   if (kk_has_gs_main(&shader->info))
+-      kk_msl_serialize(&shader->gs_main, blob);
+ 
+    const struct poly_gs_info *gs = kk_shader_gs_info(&shader->info);
++   if (gs)
++      kk_msl_serialize(&shader->gs_main, blob);
+    if (gs && gs->prefix_sum)
+       kk_msl_serialize(&shader->gs_count, blob);
+    if (gs && gs->xfb)
+@@ -3547,6 +3529,11 @@ kk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
+ 
+    shader->info = info;
+ 
++   if (!kk_shader_has_code(&info)) {
++      *shader_out = &shader->vk;
++      return VK_SUCCESS;
++   }
++
+    const bool accepted =
+       info.stage == MESA_SHADER_COMPUTE && blob_read_uint32(blob);
+ 
+@@ -3562,13 +3549,13 @@ kk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
+       }
+    }
+ 
+-   if (kk_has_gs_main(&info)) {
++   const struct poly_gs_info *gs = kk_shader_gs_info(&info);
++   if (gs) {
+       result = kk_msl_deserialize(blob, &shader->gs_main);
+       if (result != VK_SUCCESS)
+          goto fail;
+    }
+ 
+-   const struct poly_gs_info *gs = kk_shader_gs_info(&info);
+    if (gs && gs->prefix_sum) {
+       result = kk_msl_deserialize(blob, &shader->gs_count);
+       if (result != VK_SUCCESS)
+-- 
+2.52.0
+

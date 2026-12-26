@@ -16,7 +16,13 @@
 
 On top of these come upscaling (**MetalFX** or **FSR 4**), frame generation (**NivoFG 2×/3×/4×**, **MetalFX 2×** or **MAKO FG**), **Open NivoANE v1.0** and a cap on real FPS. The [compatibility matrix](#feature-compatibility-matrix) shows what works with which. Windows itself comes from **Mach9 Wine**, with **FEX** or Apple's **CrossArchitecture** for the processor. D3DMetal 4 and CrossArchitecture (both from Apple's **Game Porting Toolkit 4**), FSR 4 and MAKO FG are optional 1-click downloads.
 
-> **Status: `v0.5.2`**
+> **Status: `v0.5.4`**
+> **What’s new in `v0.5.4`:**
+> - **Detroit: Become Human *(experimental)*:** starts on our Vulkan driver with the original game files. It prepares about 99,000 shader pipelines at every start, and the driver now keeps them in memory only when the game draws with them. On an M5 Pro the main menu took 6.5 GB, down from about 10 GB with an earlier test version. The first start compiles shaders for a few minutes. Once in the menu, quit and start the game again: that saves another 1.4 GB. Leave Open NivoANE off, it makes the white menus too bright. We played it for about half an hour in all, so please [tell us](https://github.com/nivogli/nivovk/issues) how it runs on your Mac. 16 GB may not be enough.
+> - **Enshrouded:** about 1% more FPS on an M5 Pro, and up to 0.4 GB less memory. **After this update every game compiles its shaders once more.**
+> - **When a game freezes:** NivoVK now records what the game was doing, and *Report a Problem* includes it. Errors of the graphics chip are in the report too. Please send one if DOOM: The Dark Ages or another game freezes for you.
+> - **Driver version:** `0.5.2` is in the list if a game runs worse with the new driver.
+>
 > **What’s new in `v0.5.2`:**
 > - **DOOM: The Dark Ages on M3 and M4:** 0.5.1 crashed at the start with a BugSplat window, because the driver refused a feature that the game always asks for. We could only test the fix on an M5 Pro set up to behave like an M3, so please [tell us](https://github.com/nivogli/nivovk/issues/5) how it runs on yours.
 > - **Enshrouded:** about 2.6% more FPS on an M5 Pro. The driver leaves out work in shaders that can't change the picture. **After this update every game compiles its shaders once more.**

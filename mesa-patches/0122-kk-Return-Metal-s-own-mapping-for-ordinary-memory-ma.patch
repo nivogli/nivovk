@@ -1,0 +1,90 @@
+From 25d8a03e3d8ae28c3f674b396cd411cc097aaa44 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 11:02:47 +0300
+Subject: [PATCH 122/127] kk: Return Metal's own mapping for ordinary memory
+ maps
+
+Every vkMapMemory created a second mapping of the allocation with
+mach_vm_remap, and every vkUnmapMemory removed it again. Metal keeps shared
+memory mapped for its whole lifetime, so ordinary maps can use that address
+without any system call. Placed maps, and all maps when the application
+enables memoryUnmapReserve, still get a mapping of their own.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/vulkan/kk_bo.c            |  4 ++--
+ src/kosmickrisp/vulkan/kk_device_memory.c | 28 +++++++++++++++++------
+ 2 files changed, 23 insertions(+), 9 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_bo.c b/src/kosmickrisp/vulkan/kk_bo.c
+index 67d871743d5..6a0c1a0e799 100644
+--- a/src/kosmickrisp/vulkan/kk_bo.c
++++ b/src/kosmickrisp/vulkan/kk_bo.c
+@@ -127,8 +127,8 @@ kk_bo_map_placed(struct kk_device *dev, struct kk_bo *bo, void **addr)
+ 
+    /* Metal provides us with its own CPU mapping of the memory. mach_vm_remap
+     * allows us to create a second mapping pointing to that same memory, placed
+-    * wherever the caller requests. Note that this is used even without a fixed
+-    * address, since we need a unique mapping to support reserved unmap. */
++    * wherever the caller requests. Without a fixed address, this is only needed
++    * to support reserved unmap, which requires a unique mapping. */
+    kern_return_t ret = mach_vm_remap(mach_task_self(), &dst_addr, bo->size_B, 0,
+                                      flags, mach_task_self(), src_addr, false,
+                                      &cur_prot, &max_prot, VM_INHERIT_DEFAULT);
+diff --git a/src/kosmickrisp/vulkan/kk_device_memory.c b/src/kosmickrisp/vulkan/kk_device_memory.c
+index 5b602708928..de52da14ddc 100644
+--- a/src/kosmickrisp/vulkan/kk_device_memory.c
++++ b/src/kosmickrisp/vulkan/kk_device_memory.c
+@@ -168,7 +168,7 @@ kk_FreeMemory(VkDevice device, VkDeviceMemory _mem,
+       return;
+ 
+    /* According to spec, memory is implicitly unmapped upon free */
+-   if (mem->map)
++   if (mem->map && mem->map != mem->bo->cpu)
+       kk_bo_unmap(dev, mem->bo, mem->map, false);
+ 
+    kk_destroy_bo(dev, mem->bo);
+@@ -225,10 +225,20 @@ kk_MapMemory2KHR(VkDevice device, const VkMemoryMapInfoKHR *pMemoryMapInfo,
+                        "Memory object already mapped.");
+    }
+ 
++   /* Metal keeps shared memory mapped for its whole lifetime, so most maps can
++    * use that address and need no system calls. A placed map needs its own
++    * mapping, and so does one that could be unmapped with
++    * VK_MEMORY_UNMAP_RESERVE_BIT_EXT: the application may reuse that range
++    * afterwards, which must not replace Metal's mapping. */
+    void *mapped_addr = fixed_addr;
+-   result = kk_bo_map_placed(dev, mem->bo, &mapped_addr);
+-   if (result != VK_SUCCESS)
+-      return result;
++   if (fixed_addr || dev->vk.enabled_features.memoryUnmapReserve ||
++       !mem->bo->cpu) {
++      result = kk_bo_map_placed(dev, mem->bo, &mapped_addr);
++      if (result != VK_SUCCESS)
++         return result;
++   } else {
++      mapped_addr = mem->bo->cpu;
++   }
+ 
+    assert(!fixed_addr || mapped_addr == fixed_addr);
+    mem->map = mapped_addr;
+@@ -250,9 +260,13 @@ kk_UnmapMemory2KHR(VkDevice device,
+ 
+    bool reserved = pMemoryUnmapInfo->flags & VK_MEMORY_UNMAP_RESERVE_BIT_EXT;
+ 
+-   result = kk_bo_unmap(dev, mem->bo, mem->map, reserved);
+-   if (result != VK_SUCCESS)
+-      return result;
++   if (mem->map != mem->bo->cpu) {
++      result = kk_bo_unmap(dev, mem->bo, mem->map, reserved);
++      if (result != VK_SUCCESS)
++         return result;
++   } else {
++      assert(!reserved);
++   }
+ 
+    /* According to spec, memory is not unmapped on failure, so we only clear to
+     * NULL on success */
+-- 
+2.52.0
+

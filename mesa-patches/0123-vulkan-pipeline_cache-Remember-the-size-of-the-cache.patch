@@ -1,0 +1,130 @@
+From f6cf00a12cdc9787a1ef5a5859f04422e3f71368 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 11:02:47 +0300
+Subject: [PATCH 123/127] vulkan/pipeline_cache: Remember the size of the cache
+ data
+
+Applications may call vkGetPipelineCacheData for the size over and over.
+With tens of thousands of objects, adding it up takes a while and keeps the
+cache locked. Remember the size until the cache changes. Drivers that reset
+the size of an object tell so with vk_device::pipeline_cache_size_seqno.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/vulkan/kk_shader.c     |  1 +
+ src/vulkan/runtime/vk_device.h         |  7 +++++++
+ src/vulkan/runtime/vk_pipeline_cache.c | 22 ++++++++++++++++++++++
+ src/vulkan/runtime/vk_pipeline_cache.h |  8 ++++++++
+ 4 files changed, 38 insertions(+)
+
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index 8c4bf7f6548..62015c84ca8 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -2289,6 +2289,7 @@ kk_shader_finish_deferred_cs(struct kk_device *dev, struct kk_shader *shader,
+       if (reset_size) {
+          /* AIR->MSL fallback may have materialized code, changing blob size. */
+          p_atomic_set(&shader->vk.pipeline.cache_obj.data_size, 0);
++         p_atomic_inc(&dev->vk.pipeline_cache_size_seqno);
+       }
+    } else {
+       shader->disk_cache_pending = false;
+diff --git a/src/vulkan/runtime/vk_device.h b/src/vulkan/runtime/vk_device.h
+index cf00f149c1e..b6713edd7ad 100644
+--- a/src/vulkan/runtime/vk_device.h
++++ b/src/vulkan/runtime/vk_device.h
+@@ -230,6 +230,13 @@ struct vk_device {
+    /** Implicit pipeline cache, or NULL */
+    struct vk_pipeline_cache *mem_cache;
+ 
++   /** Incremented by drivers after resetting vk_pipeline_cache_object::data_size
++    *
++    * An object can be in several caches, so this makes all of them forget the
++    * size of their data.
++    */
++   uint32_t pipeline_cache_size_seqno;
++
+    /** An enum describing how timeline semaphores work */
+    enum vk_device_timeline_mode {
+       /** Timeline semaphores are not supported */
+diff --git a/src/vulkan/runtime/vk_pipeline_cache.c b/src/vulkan/runtime/vk_pipeline_cache.c
+index 9156e2c8eee..f0635602426 100644
+--- a/src/vulkan/runtime/vk_pipeline_cache.c
++++ b/src/vulkan/runtime/vk_pipeline_cache.c
+@@ -172,6 +172,7 @@ vk_pipeline_cache_remove_object(struct vk_pipeline_cache *cache,
+          vk_pipeline_cache_object_unref(cache->base.device, object);
+ 
+       _mesa_set_remove(cache->object_cache, entry);
++      cache->data_size = 0;
+    }
+ }
+ 
+@@ -314,11 +315,13 @@ vk_pipeline_cache_insert_object(struct vk_pipeline_cache *cache,
+           assert(object->ref_cnt == 1);
+           entry->key = object;
+           object = found_object;
++          cache->data_size = 0;
+        }
+ 
+       result = vk_pipeline_cache_object_ref((void *)entry->key);
+    } else {
+       result = object;
++      cache->data_size = 0;
+       if (!cache->weak_ref)
+          vk_pipeline_cache_object_ref(result);
+       else
+@@ -767,6 +770,18 @@ vk_common_GetPipelineCacheData(VkDevice _device,
+ 
+    vk_pipeline_cache_lock(cache);
+ 
++   /* Applications may ask for the size over and over, and adding it up takes a
++    * while with many objects.
++    */
++   const uint32_t size_seqno =
++      p_atomic_read(&cache->base.device->pipeline_cache_size_seqno);
++   if (!pData && cache->data_size > 0 && cache->size_seqno == size_seqno) {
++      *pDataSize = cache->data_size;
++      vk_pipeline_cache_unlock(cache);
++      blob_finish(&blob);
++      return VK_SUCCESS;
++   }
++
+    VkResult result = VK_SUCCESS;
+    if (cache->object_cache != NULL) {
+       set_foreach(cache->object_cache, entry) {
+@@ -815,6 +830,13 @@ vk_common_GetPipelineCacheData(VkDevice _device,
+       }
+    }
+ 
++   if (!pData) {
++      cache->data_size = blob.size;
++      cache->size_seqno = size_seqno;
++   } else if (result == VK_INCOMPLETE) {
++      cache->data_size = 0;
++   }
++
+    vk_pipeline_cache_unlock(cache);
+ 
+    blob_overwrite_uint32(&blob, count_offset, count);
+diff --git a/src/vulkan/runtime/vk_pipeline_cache.h b/src/vulkan/runtime/vk_pipeline_cache.h
+index 848c77d9b17..558404a0935 100644
+--- a/src/vulkan/runtime/vk_pipeline_cache.h
++++ b/src/vulkan/runtime/vk_pipeline_cache.h
+@@ -181,6 +181,14 @@ struct vk_pipeline_cache {
+    simple_mtx_t lock;
+ 
+    struct set *object_cache;
++
++   /** Size of the vkGetPipelineCacheData() data, 0 if unknown
++    *
++    * Protected by lock.  Only valid while size_seqno matches
++    * vk_device::pipeline_cache_size_seqno.
++    */
++   size_t data_size;
++   uint32_t size_seqno;
+ };
+ 
+ VK_DEFINE_NONDISP_HANDLE_CASTS(vk_pipeline_cache, base, VkPipelineCache,
+-- 
+2.52.0
+

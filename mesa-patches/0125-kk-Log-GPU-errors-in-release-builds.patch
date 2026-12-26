@@ -1,0 +1,58 @@
+From 78b5ff8df4c0d549ada6afc34855f9e13bfbde45 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 11:26:30 +0300
+Subject: [PATCH 125/127] kk: Log GPU errors in release builds
+
+The runtime only logs them in debug builds or for applications that ask for
+debug messages. Most applications just stop, so nothing told what happened.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/bridge/vk_to_mtl_map.c |  2 +-
+ src/kosmickrisp/vulkan/kk_queue.c      | 10 ++++++++++
+ 2 files changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/src/kosmickrisp/bridge/vk_to_mtl_map.c b/src/kosmickrisp/bridge/vk_to_mtl_map.c
+index 59ca179710d..37a79ffb4e1 100644
+--- a/src/kosmickrisp/bridge/vk_to_mtl_map.c
++++ b/src/kosmickrisp/bridge/vk_to_mtl_map.c
+@@ -328,7 +328,7 @@ mtl_command_queue_error_to_string(enum mtl_command_queue_error error)
+    case MTL_COMMAND_QUEUE_ERROR_INTERNAL:
+       return "MTL_COMMAND_QUEUE_ERROR_INTERNAL";
+    default:
+-      UNREACHABLE("Unsupported error value");
++      return "unknown error";
+    }
+ }
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_queue.c b/src/kosmickrisp/vulkan/kk_queue.c
+index d7ea11f459f..a08f9a2c8e1 100644
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -18,6 +18,8 @@
+ 
+ #include "vk_cmd_queue.h"
+ 
++#include "util/log.h"
++
+ #define KK_MAX_COMMIT_CMD_BUFFERS 64u
+ 
+ struct kk_commit_data {
+@@ -53,6 +55,14 @@ static void
+ check_device_lost(struct kk_device *dev, struct mtl_feedback_data *data)
+ {
+    if (data->error != MTL_COMMAND_QUEUE_ERROR_NONE) {
++      /* The runtime only logs errors in debug builds, and most applications
++       * just stop here. */
++      if (!vk_device_is_lost_no_report(&dev->vk))
++         mesa_loge("GPU error %s after %.1f ms: %s",
++                   mtl_command_queue_error_to_string(data->error),
++                   (data->gpu_end - data->gpu_start) * 1e3,
++                   data->error_message ? data->error_message : "no message");
++
+       vk_device_set_lost(
+          &dev->vk, "Command queue error: %s, with message \"%s\"",
+          mtl_command_queue_error_to_string(data->error), data->error_message);
+-- 
+2.52.0
+

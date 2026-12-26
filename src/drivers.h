@@ -5,7 +5,8 @@
 // Newest first: version and SHA-256 of its nivovk-runtime-<version>.tar.gz on GitHub. Add the outgoing version at each
 // release whose driver differs. Not older than 0.5.0: before that, driver and launcher used other settings.
 static NSArray<NSArray<NSString *> *> *nivoOlderDrivers(void) {
-  return @[@[@"0.5.1", @"5b3cf5bafb8ab9e8e75038c0038a2955035c8afa56ca96724af05610bc24c570"],
+  return @[@[@"0.5.2", @"620b0a0c6cd231f3c63e494fcea93b3d522e479c93d639cfec12f3cffdc68d3d"],
+           @[@"0.5.1", @"5b3cf5bafb8ab9e8e75038c0038a2955035c8afa56ca96724af05610bc24c570"],
            @[@"0.5.0", @"a93e682d574ee9928537f5da07bad5d5f5a8691cf1b2a703097b2b98ba8728e6"]];
 }
 

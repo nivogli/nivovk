@@ -1,0 +1,109 @@
+From f77b53eddbb76b930f2e156b4539c4901f92e16f Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 01:01:36 +0300
+Subject: [PATCH 114/127] nir,kk: Check the bounds of a vector load from an
+ SSBO once
+
+Splitting a vec4 load gives four loads with a branch around each. Vulkan
+allows treating the whole vector as out of bounds if any component is, so
+an option keeps 32-bit vectors together with a single check.
+
+Assisted-by: LLM
+---
+ src/compiler/nir/nir_lower_explicit_io.c      | 34 +++++++++++++++++--
+ .../nir/nir_shader_compiler_options.h         |  7 ++++
+ src/kosmickrisp/compiler/nir_to_msl.h         |  1 +
+ 3 files changed, 39 insertions(+), 3 deletions(-)
+
+diff --git a/src/compiler/nir/nir_lower_explicit_io.c b/src/compiler/nir/nir_lower_explicit_io.c
+index 0a8aa0d9fbd..71a6880747f 100644
+--- a/src/compiler/nir/nir_lower_explicit_io.c
++++ b/src/compiler/nir/nir_lower_explicit_io.c
+@@ -447,6 +447,29 @@ addr_is_in_bounds(nir_builder *b, nir_def *addr,
+                   nir_channel(b, addr, 2));
+ }
+ 
++/* Unlike addr_is_in_bounds(), offset + size may wrap around here. */
++static nir_def *
++addr_vector_is_in_bounds(nir_builder *b, nir_def *addr,
++                         nir_address_format addr_format, unsigned size)
++{
++   assert(addr_format == nir_address_format_64bit_bounded_global);
++   assert(addr->num_components == 4);
++   assert(size > 0);
++   return nir_ult(b, nir_channel(b, addr, 3),
++                  nir_usub_sat(b, nir_channel(b, addr, 2),
++                               nir_imm_int(b, size - 1)));
++}
++
++static bool
++checks_whole_vector(const nir_builder *b, const nir_intrinsic_instr *load,
++                    const nir_deref_instr *deref, unsigned vec_stride,
++                    unsigned scalar_size)
++{
++   return b->shader->options->ssbo_vector_bounds_check &&
++          deref->modes == nir_var_mem_ssbo && vec_stride == scalar_size &&
++          load->def.bit_size == 32 && load->num_components <= 4;
++}
++
+ static void
+ nir_get_explicit_deref_range(nir_deref_instr *deref,
+                              nir_address_format addr_format,
+@@ -852,9 +875,11 @@ build_explicit_io_load(nir_builder *b, nir_intrinsic_instr *intrin,
+       nir_def *zero = nir_imm_zero(b, load->num_components, bit_size);
+ 
+       /* TODO: Better handle block_intel. */
+-      assert(load->num_components == 1);
+-      const unsigned load_size = bit_size / 8;
+-      nir_push_if(b, addr_is_in_bounds(b, addr, addr_format, load_size));
++      const unsigned load_size = load->num_components * bit_size / 8;
++      nir_push_if(b, load->num_components == 1
++                        ? addr_is_in_bounds(b, addr, addr_format, load_size)
++                        : addr_vector_is_in_bounds(b, addr, addr_format,
++                                                   load_size));
+ 
+       nir_builder_instr_insert(b, &load->instr);
+ 
+@@ -1499,6 +1524,9 @@ nir_lower_explicit_io_instr(nir_builder *b,
+    switch (intrin->intrinsic) {
+    case nir_intrinsic_load_deref: {
+       nir_def *value;
++      if (checks_whole_vector(b, intrin, deref, vec_stride, scalar_size))
++         scalarize = false;
++
+       if (scalarize) {
+          nir_def *comps[NIR_MAX_VEC_COMPONENTS] = {
+             NULL,
+diff --git a/src/compiler/nir/nir_shader_compiler_options.h b/src/compiler/nir/nir_shader_compiler_options.h
+index 99ef0d5eb87..d92960dad6b 100644
+--- a/src/compiler/nir/nir_shader_compiler_options.h
++++ b/src/compiler/nir/nir_shader_compiler_options.h
+@@ -745,6 +745,13 @@ typedef struct nir_shader_compiler_options {
+    /** Backend supports load_global_bounded intrinsics. */
+    bool has_load_global_bounded;
+ 
++   /**
++    * nir_lower_explicit_io checks the bounds of a 32-bit vector load from an
++    * SSBO once, instead of splitting it and checking every component. All of
++    * its components read zero if any is out of bounds.
++    */
++   bool ssbo_vector_bounds_check;
++
+    /** Backend supports store_global_bounded intrinsics. */
+    bool has_store_global_bounded;
+ 
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.h b/src/kosmickrisp/compiler/nir_to_msl.h
+index 5616c6256fc..38a2d68ab40 100644
+--- a/src/kosmickrisp/compiler/nir_to_msl.h
++++ b/src/kosmickrisp/compiler/nir_to_msl.h
+@@ -121,6 +121,7 @@ bool msl_gather_uses_per_draw_data(nir_shader *nir);
+ void msl_fixup_fs_system_values(nir_shader *nir, bool single_sample);
+ 
+ static const nir_shader_compiler_options kk_nir_options = {
++   .ssbo_vector_bounds_check = true,
+    .has_fsub = true,
+    .has_isub = true,
+    .float_mul_add16 = nir_float_muladd_support_has_ffma,
+-- 
+2.52.0
+

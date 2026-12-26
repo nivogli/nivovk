@@ -1,0 +1,116 @@
+From 4e4542500ae63759486fd738060f770e07aa497f Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:07:44 +0300
+Subject: [PATCH 117/127] vulkan/pipeline: Leave redundant NIR out of the
+ pipeline cache data
+
+The finished shaders are looked up first now, so an application that loads
+its saved pipeline cache has no use for the NIR next to them.  Only
+libraries that retain link-time optimization info need it again.
+
+The disk cache still has all of it, for pipelines that use a known shader
+with other state.
+
+Assisted-by: LLM
+---
+ src/vulkan/runtime/vk_pipeline.c       | 21 +++++++++++++++++++++
+ src/vulkan/runtime/vk_pipeline_cache.c |  4 ++++
+ src/vulkan/runtime/vk_pipeline_cache.h |  7 +++++++
+ 3 files changed, 32 insertions(+)
+
+diff --git a/src/vulkan/runtime/vk_pipeline.c b/src/vulkan/runtime/vk_pipeline.c
+index 73097221587..65ea6f3ff11 100644
+--- a/src/vulkan/runtime/vk_pipeline.c
++++ b/src/vulkan/runtime/vk_pipeline.c
+@@ -47,6 +47,7 @@
+ 
+ #include "util/compress.h"
+ #include "util/mesa-blake3.h"
++#include "util/u_atomic.h"
+ 
+ struct vk_pipeline_binary {
+    struct vk_object_base base;
+@@ -700,6 +701,9 @@ struct vk_pipeline_precomp_shader {
+    void *nir_data;
+    size_t nir_data_size;
+    size_t nir_size;
++
++   /* Set once a library retains this shader for link-time optimization */
++   bool retained;
+ };
+ 
+ static struct vk_pipeline_precomp_shader *
+@@ -923,6 +927,20 @@ vk_pipeline_precomp_shader_deserialize_cb(struct vk_pipeline_cache *cache,
+                                                  key_data, key_size, blob);
+ }
+ 
++/* Applications can save their pipeline cache, and the finished shaders in it
++ * make the precompiled ones redundant.  The exception are libraries which
++ * retain link-time optimization info, they need the precompiled shader each
++ * time they are created.
++ */
++static bool
++vk_pipeline_precomp_shader_should_export(struct vk_pipeline_cache_object *obj)
++{
++   struct vk_pipeline_precomp_shader *shader =
++      vk_pipeline_precomp_shader_from_cache_obj(obj);
++
++   return p_atomic_read_relaxed(&shader->retained);
++}
++
+ static void
+ vk_pipeline_precomp_shader_destroy(struct vk_device *device,
+                                    struct vk_pipeline_cache_object *obj)
+@@ -973,6 +991,7 @@ vk_pipeline_precomp_shader_get_nir(const struct vk_pipeline_precomp_shader *shad
+ static const struct vk_pipeline_cache_object_ops pipeline_precomp_shader_cache_ops = {
+    .serialize = vk_pipeline_precomp_shader_serialize,
+    .deserialize = vk_pipeline_precomp_shader_deserialize_cb,
++   .should_export = vk_pipeline_precomp_shader_should_export,
+    .destroy = vk_pipeline_precomp_shader_destroy,
+ };
+ 
+@@ -2322,6 +2341,8 @@ vk_create_graphics_pipeline(struct vk_device *device,
+          if (result != VK_SUCCESS)
+             goto fail_stages;
+ 
++         p_atomic_set(&pipeline_stage->precomp->retained, true);
++
+          const int64_t stage_end = os_time_get_nano();
+          stage_feedbacks[stage].duration += stage_end - stage_start;
+       }
+diff --git a/src/vulkan/runtime/vk_pipeline_cache.c b/src/vulkan/runtime/vk_pipeline_cache.c
+index e00a9f35a5c..9156e2c8eee 100644
+--- a/src/vulkan/runtime/vk_pipeline_cache.c
++++ b/src/vulkan/runtime/vk_pipeline_cache.c
+@@ -775,6 +775,10 @@ vk_common_GetPipelineCacheData(VkDevice _device,
+          if (object->ops->serialize == NULL)
+             continue;
+ 
++         if (object->ops->should_export != NULL &&
++             !object->ops->should_export(object))
++            continue;
++
+          size_t blob_size_save = blob.size;
+ 
+          int32_t type = find_type_for_ops(device->physical, object->ops);
+diff --git a/src/vulkan/runtime/vk_pipeline_cache.h b/src/vulkan/runtime/vk_pipeline_cache.h
+index 4b539bf2be5..848c77d9b17 100644
+--- a/src/vulkan/runtime/vk_pipeline_cache.h
++++ b/src/vulkan/runtime/vk_pipeline_cache.h
+@@ -93,6 +93,13 @@ struct vk_pipeline_cache_object_ops {
+    bool (*should_disk_cache)(struct vk_pipeline_cache_object *object,
+                              struct disk_cache *disk_cache);
+ 
++   /** Optional hook to leave an object out of vkGetPipelineCacheData()
++    *
++    * If provided and returning false, the object only stays in memory and in
++    * the disk cache.  The result may change from false to true, but not back.
++    */
++   bool (*should_export)(struct vk_pipeline_cache_object *object);
++
+    /** Destroys the object
+     *
+     * Called when vk_pipeline_cache_object.ref_cnt hits 0.
+-- 
+2.52.0
+

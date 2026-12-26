@@ -1,0 +1,67 @@
+From b0c5b3ba9e5c48b454eb49a73d1bb28e14562af2 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:07:44 +0300
+Subject: [PATCH 118/127] vulkan/pipeline: Don't keep NIR with compute and ray
+ tracing pipelines
+
+They held on to their precompiled shaders until they were destroyed, though
+nothing uses those after creation.
+
+Assisted-by: LLM
+---
+ src/vulkan/runtime/vk_pipeline.c | 18 +++++++++++++++---
+ 1 file changed, 15 insertions(+), 3 deletions(-)
+
+diff --git a/src/vulkan/runtime/vk_pipeline.c b/src/vulkan/runtime/vk_pipeline.c
+index 65ea6f3ff11..3db24406640 100644
+--- a/src/vulkan/runtime/vk_pipeline.c
++++ b/src/vulkan/runtime/vk_pipeline.c
+@@ -1213,6 +1213,18 @@ vk_pipeline_stage_clone(const struct vk_pipeline_stage *in)
+    return out;
+ }
+ 
++/* For pipelines that never need the precompiled shader again */
++static struct vk_pipeline_stage
++vk_pipeline_stage_clone_shader(const struct vk_pipeline_stage *in)
++{
++   struct vk_pipeline_stage out = *in;
++
++   out.precomp = NULL;
++   out.shader = vk_shader_ref(in->shader);
++
++   return out;
++}
++
+ static struct vk_pipeline_stage
+ vk_pipeline_stage_copy_non_shaders(const struct vk_pipeline_stage *in)
+ {
+@@ -2823,7 +2835,7 @@ vk_create_compute_pipeline(struct vk_device *device,
+          goto fail_pipeline;
+    }
+ 
+-   pipeline->stage = vk_pipeline_stage_clone(&stage);
++   pipeline->stage = vk_pipeline_stage_clone_shader(&stage);
+ 
+    const int64_t pipeline_end = os_time_get_nano();
+    if (feedback_info != NULL) {
+@@ -3882,7 +3894,7 @@ vk_create_rt_pipeline(struct vk_device *device,
+       assert(compile_info.stages[i].shader);
+ 
+       pipeline->stages[pipeline->stage_count++] =
+-         vk_pipeline_stage_clone(&compile_info.stages[i]);
++         vk_pipeline_stage_clone_shader(&compile_info.stages[i]);
+ 
+       if (feedback_info &&
+           feedback_info->pipelineStageCreationFeedbackCount > 0) {
+@@ -3949,7 +3961,7 @@ vk_create_rt_pipeline(struct vk_device *device,
+        */
+       for (uint32_t s = 0; s < compile_info.groups[i].stage_count; s++) {
+          if (!compile_info.groups[i].stages[s].linked) {
+-            group->stages[s] = vk_pipeline_stage_clone(
++            group->stages[s] = vk_pipeline_stage_clone_shader(
+                &compile_info.stages[compile_info.groups[i].stage_indices[s]]);
+          } else {
+             for (uint32_t j = 0; j < linked_stage_count; j++) {
+-- 
+2.52.0
+
