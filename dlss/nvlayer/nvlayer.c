@@ -4,7 +4,7 @@
  *
  * Reports an NVIDIA GPU identity to the application and logs what it asks for:
  *  - vkGetPhysicalDeviceProperties(2): vendorID 0x10DE, deviceID 0x2704 (GeForce RTX 4080) and a driver
- *    version in NVIDIA's encoding (596.50: major << 22 | minor << 14), nothing else changed;
+ *    version in NVIDIA's encoding (596.90: major << 22 | minor << 14), nothing else changed;
  *  - vkCreateInstance / vkCreateDevice: the layers, extensions and feature structs requested, with the
  *    VkPhysicalDeviceFeatures bits that are on, plus vkEnumerateDeviceExtensionProperties calls.
  * Log: $NVLAYER_LOG (default /tmp/nvlayer.log). NVLAYER_SPOOF=0 logs without changing the identity.
@@ -27,7 +27,8 @@
 #define EXPORT __attribute__((visibility("default")))
 #define NV_VENDOR 0x10DE
 #define NV_DEVICE 0x2704
-#define NV_DRIVER ((596u << 22) | (50u << 14))
+/* Some games compare both parts of the version on their own ("445.87 or more recent"), so keep the second one high */
+#define NV_DRIVER ((596u << 22) | (90u << 14))
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static FILE *logf;
@@ -216,7 +217,7 @@ nv_GetPhysicalDeviceProperties2(VkPhysicalDevice pd, VkPhysicalDeviceProperties2
          if (idtech) {
             d->driverID = VK_DRIVER_ID_NVIDIA_PROPRIETARY;
             snprintf(d->driverName, sizeof(d->driverName), "NVIDIA");
-            snprintf(d->driverInfo, sizeof(d->driverInfo), "596.50");
+            snprintf(d->driverInfo, sizeof(d->driverInfo), "596.90");
          }
       } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES) {
          VkPhysicalDeviceIDProperties *d = (VkPhysicalDeviceIDProperties *)s;
@@ -225,7 +226,7 @@ nv_GetPhysicalDeviceProperties2(VkPhysicalDevice pd, VkPhysicalDeviceProperties2
          VkPhysicalDeviceVulkan12Properties *d = (VkPhysicalDeviceVulkan12Properties *)s;
          d->driverID = VK_DRIVER_ID_NVIDIA_PROPRIETARY;
          snprintf(d->driverName, sizeof(d->driverName), "NVIDIA");
-         snprintf(d->driverInfo, sizeof(d->driverInfo), "596.50");
+         snprintf(d->driverInfo, sizeof(d->driverInfo), "596.90");
       } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES) {
          VkPhysicalDeviceVulkan11Properties *d = (VkPhysicalDeviceVulkan11Properties *)s;
          patch_luid(d->deviceLUID, &d->deviceLUIDValid, "Vulkan 1.1 properties");

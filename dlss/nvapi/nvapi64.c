@@ -5,7 +5,7 @@
  * entries that Streamline's sl.common.dll checks to recognize an RTX GPU and match its DXGI LUID,
  * then lets sl.dlss.dll hand off to NivoVK's Vulkan NGX stand-in (C:\ngxcore\nvngx.dll).
  *
- * Build: x86_64-w64-mingw32-clang -O2 -shared -o nvapi64.dll nvapi64.c -ldxgi
+ * Build: x86_64-w64-mingw32-clang -O2 -shared -o nvapi64.dll nvapi64.c -ldxgi -ldxguid
  */
 #define COBJMACROS
 #include <windows.h>
@@ -97,9 +97,9 @@ static NvAPI_Status st_Unload(void)
 
 static NvAPI_Status st_SYS_GetDriverAndBranchVersion(uint32_t *ver, char *branch)
 {
-	if (ver) *ver = 59650u;
+	if (ver) *ver = 59690u;
 	if (branch) strcpy(branch, "r596_00");
-	logm("NvAPI_SYS_GetDriverAndBranchVersion -> 596.50");
+	logm("NvAPI_SYS_GetDriverAndBranchVersion -> 596.90");
 	return NVAPI_OK;
 }
 
