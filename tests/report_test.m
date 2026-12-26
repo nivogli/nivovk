@@ -40,6 +40,19 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 676; i++) [t appendFormat:@"err:x%c%c\n", 'g' + i % 20, 'g' + i / 20 % 20];
     r = nivoTrimLog(t, 10, 10);
     OK(count(r, @"err:") <= 220);
+    // Sign-in details with a space, IPv6 and IPv4 go; times, Wine's prefixes, versions and C++ names stay
+    r = nivoRedact(@"-password hunter2 -user bob -windowed\n--token \"a b\" -session -novid\n2a02:908:1a2b:3c4d:5e6f:7081:92a3:b4c5 fe80::1 10.1.2.3\n12:34:56 0024:err:x std::vector::size version 1.0.1.2 v2.0.3.4\n");
+    OK(!count(r, @"hunter2") && !count(r, @"bob") && !count(r, @"a b") && count(r, @"-windowed") == 1 && count(r, @"-novid") == 1);
+    OK(!count(r, @"2a02") && !count(r, @"fe80") && !count(r, @"10.1.2.3") && count(r, @"<IP address>") == 3);
+    OK(count(r, @"12:34:56 0024:err:x std::vector::size version 1.0.1.2 v2.0.3.4") == 1);
+    // One wrong byte changes its own line only
+    OK([nivoDecode([NSData dataWithBytes:"Jos\xc3\xa9\n\xff\nJos\xc3\xa9" length:13]) isEqual:@"José\nÿ\nJosé"]);
+    OK(nivoToolText(@"/bin/echo", @[@"x"]).length == 1);
+    // Which game a log is about
+    NSSet *doom = [NSSet setWithObject:@"doomthedarkages.exe"];
+    OK(nivoLogIsAbout(@"DOOM, NivoVK 1\nGame id: 77\n", @"77", nil) && nivoLogIsAbout(@"Steam, NivoVK 1\ncompatdb: DOOMTheDarkAges.exe [x]", @"77", doom));
+    OK(!nivoLogIsAbout(@"Steam, game 777, NivoVK 1\nGame id: 777\ncompatdb: other.exe", @"77", doom));
+    OK(nivoIsOurs(@"DOOMTheDarkAge", doom) && nivoIsOurs(@"wine64", doom) && !nivoIsOurs(@"Safari", doom) && !nivoIsOurs(nil, doom));
     // A crash of "wine" names what was started before it
     NSString *home = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"nivovk-report-test-%d", getpid()]];
     setenv("NIVOVK_HOME", home.fileSystemRepresentation, 1);

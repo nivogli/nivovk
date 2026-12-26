@@ -4,7 +4,7 @@
 PREFIX ?= /opt/homebrew
 CC      = clang
 CFLAGS  = -fobjc-arc -O2 -Wall -Werror -mmacosx-version-min=15.0
-LDFLAGS = -framework Cocoa -framework QuartzCore -framework UniformTypeIdentifiers
+LDFLAGS = -framework Cocoa -framework IOKit -framework QuartzCore -framework UniformTypeIdentifiers
 PHONE_LIBS = -framework Network -framework Security -framework CoreImage
 
 BUILD_DIR = build

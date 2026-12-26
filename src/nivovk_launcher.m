@@ -3434,7 +3434,7 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
     if (!epic && !bnetCode && [[NSFileManager defaultManager] fileExistsAtPath:local[@"workdir"]])
       g.currentDirectoryURL = [NSURL fileURLWithPath:local[@"workdir"]];
     NSError *e = nil;
-    void (^started)(void) = nivoLogTask(g, local[@"name"]);
+    void (^started)(void) = nivoLogTask(g, local[@"name"], appid, profile);
     BOOL ok = [g launchAndReturnError:&e];
     started();
     if (!ok && outErr) *outErr = e.localizedDescription;
@@ -3502,7 +3502,7 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
   t.arguments = args;
   t.environment = env;
   NSError *err = nil;
-  void (^started)(void) = nivoLogTask(t, appid.length ? [@"Steam, game " stringByAppendingString:appid] : @"Steam");
+  void (^started)(void) = nivoLogTask(t, appid.length ? [@"Steam, game " stringByAppendingString:appid] : @"Steam", appid, profile);
   BOOL ok = [t launchAndReturnError:&err];
   started();
   if (!ok) {
@@ -3797,7 +3797,7 @@ static BOOL nivoRunInstaller(NSString *exe, NSString * __autoreleasing *outErr) 
   nivoBlockEpicOverlay(env);   // a store's installer starts the store when it's done
   t.environment = env;
   NSError *e = nil;
-  void (^started)(void) = nivoLogTask(t, [@"Installer " stringByAppendingString:exe.lastPathComponent]);
+  void (^started)(void) = nivoLogTask(t, [@"Installer " stringByAppendingString:exe.lastPathComponent], nil, nil);
   BOOL ok = [t launchAndReturnError:&e];
   started();
   if (!ok) {
