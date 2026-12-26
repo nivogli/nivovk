@@ -3294,6 +3294,8 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
   if (!getenv("MESA_KK_DEFERRED_CS") && [appid isEqualToString:@"1203620"])
     env[@"MESA_KK_DEFERRED_CS"] = @"1";
   if ([gfx isEqualToString:@"auto"] && [[profile[@"shader_compiler"] ?: @"air" lowercaseString] isEqualToString:@"air"]) env[@"MESA_KK_AIR"] = @"1";
+  // The driver logs when a game shows no new frame for this many seconds, see "Freezes" in report.h
+  if (!getenv("MESA_KK_FREEZE_LOG")) env[@"MESA_KK_FREEZE_LOG"] = @"15";
   // All games share the driver's shader cache, and Mesa's 1 GB default fills up after a few games or driver
   // versions: they then push out each other's shaders. Setting MESA_SHADER_CACHE_MAX_SIZE yourself still wins.
   if (!getenv("MESA_SHADER_CACHE_MAX_SIZE")) env[@"MESA_SHADER_CACHE_MAX_SIZE"] = @"4G";

@@ -48,6 +48,22 @@ int main(int argc, char **argv) {
       df.timeZone = [NSTimeZone timeZoneForSecondsFromGMT:0]; df.dateFormat = @"yyyy-MM-dd HH:mm:ss.SSSS Z";
       NSString *(^at)(int) = ^(int s) { return nivoStartedBefore([df stringFromDate:[NSDate dateWithTimeIntervalSince1970:1780000000 + s]]); };
       OK([at(900) hasPrefix:@"Epic, game 7 (log "] && [at(5000) hasPrefix:@"GOG"] && !at(-60) && !nivoStartedBefore(@"x") && !nivoStartedBefore(nil));
+      // The driver's line about a freeze, also in two parts, makes macOS record that process; at most twice
+      NSString *log = nivoLogs().firstObject;
+      NSFileManager *fm = NSFileManager.defaultManager;
+      nivoLookForFreeze(log, "kk-watch: queue 0: 1 commits\nabc", 32);
+      NSMutableArray<NSTask *> *games = [NSMutableArray array];
+      for (size_t cut = 1; cut < 100; cut += 32) {
+        [games addObject:[NSTask launchedTaskWithExecutableURL:[NSURL fileURLWithPath:@"/bin/sleep"] arguments:@[@"60"] error:nil terminationHandler:nil]];
+        const char *c = [NSString stringWithFormat:@"MESA: warning: kk-watch: pid %d: no new frame for 15 s after frame 7\n", games.lastObject.processIdentifier].UTF8String;
+        const size_t part = MIN(cut, strlen(c));
+        nivoLookForFreeze(log, c, part); nivoLookForFreeze(log, c + part, strlen(c) - part);
+      }
+      NSString *rep = @"";
+      for (int i = 0; i < 100 && count(rep, @"== What the game did while it was frozen") < 2; i++) { usleep(200000); rep = nivoReportText(nil, @{}, @[]); }
+      for (NSTask *g in games) [g terminate];
+      OK(count(rep, @"== What the game did while it was frozen") == 2 && count(rep, @"Call graph:") == 2 && count(rep, @"nanosleep") > 0 && !count(rep, @"Binary Images:"));
+      OK(![fm fileExistsAtPath:[log stringByAppendingString:@".freeze3"]] && nivoLogs().count == 3);
       [NSFileManager.defaultManager removeItemAtPath:home error:nil];
     }
     puts(fails ? "report test FAILED" : "report test OK");

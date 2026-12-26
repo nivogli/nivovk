@@ -26,6 +26,45 @@ static NSArray<NSString *> *nivoLogs(void) {
   return [when keysSortedByValueUsingComparator:^(NSDate *a, NSDate *b) { return [b compare:a]; }];
 }
 
+// --- Freezes ---
+// The driver writes this line when a game has not shown a new frame for MESA_KK_FREEZE_LOG seconds. The helper then has
+// macOS record for a few seconds what the game's threads are doing, twice per start at most, in <file>.freeze1 and 2.
+
+static const char *const kFreezeLine = "kk-watch: pid ";
+enum { kFreezes = 2 };
+
+static NSString *nivoFreezeFile(NSString *log, int n) { return [log stringByAppendingFormat:@".freeze%d", n]; }
+
+static void nivoLookForFreeze(NSString *log, const char *text, size_t n) {
+  static char seen[128]; static size_t kept; static int count;   // `seen`: the end of the text before, as a line can come in two parts
+  static char all[sizeof seen + 65536];
+  if (count >= kFreezes || n > sizeof all - sizeof seen) return;
+  memcpy(all, seen, kept); memcpy(all + kept, text, n);
+  size_t len = kept + n, from = 0;
+  for (char *hit; count < kFreezes && (hit = memmem(all + from, len - from, kFreezeLine, strlen(kFreezeLine))); ) {
+    char *end = memchr(hit, '\n', (size_t)(all + len - hit));
+    if (!end) break;
+    from = (size_t)(end - all) + 1;
+    int pid = atoi(hit + strlen(kFreezeLine));
+    if (pid <= 1) continue;
+    NSTask *t = [[NSTask alloc] init];
+    t.executableURL = [NSURL fileURLWithPath:@"/usr/bin/sample"];
+    t.arguments = @[@(pid).stringValue, @"3", @"-mayDie", @"-file", nivoFreezeFile(log, ++count)];
+    t.standardInput = t.standardOutput = t.standardError = NSFileHandle.fileHandleWithNullDevice;
+    [t launchAndReturnError:nil];
+  }
+  kept = MIN(len - from, sizeof seen);
+  memcpy(seen, all + len - kept, kept);
+}
+
+// Without the long list of libraries at the end
+static NSString *nivoFreezeText(NSString *path) {
+  NSString *s = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+  NSRange r = [s rangeOfString:@"\nBinary Images:"];
+  if (r.location != NSNotFound) s = [s substringToIndex:r.location];
+  return s.length > 1500000 ? [s substringToIndex:[s rangeOfComposedCharacterSequenceAtIndex:1500000].location] : s;
+}
+
 static int nivoKeepLog(NSString *path) {
   signal(SIGHUP, SIG_IGN); signal(SIGINT, SIG_IGN);
   const size_t headMax = 256 << 10, tailMax = 512 << 10;
@@ -36,6 +75,7 @@ static int nivoKeepLog(NSString *path) {
   while ((n = read(STDIN_FILENO, buf, sizeof buf)) > 0 || (n < 0 && errno == EINTR)) {   // keeps reading when the disk is full
     if (n < 0) continue;
     if (f) { fwrite(buf, 1, (size_t)n, f); fflush(f); }
+    @autoreleasepool { nivoLookForFreeze(path, buf, (size_t)n); }
     if ((size += (size_t)n) < (head ? headMax : tailMax)) continue;
     if (f) fclose(f);
     if (!head) rename(t1.fileSystemRepresentation, t0.fileSystemRepresentation);
@@ -55,7 +95,7 @@ static void (^nivoLogTask(NSTask *t, NSString *what))(void) {
   [fm createDirectoryAtPath:nivoLogsDir() withIntermediateDirectories:YES attributes:nil error:nil];
   NSArray<NSString *> *old = nivoLogs();
   for (NSUInteger i = 11; i < old.count; i++)
-    for (NSString *end in @[@"", @".0", @".1"]) [fm removeItemAtPath:[old[i] stringByAppendingString:end] error:nil];
+    for (NSString *end in @[@"", @".0", @".1", @".freeze1", @".freeze2"]) [fm removeItemAtPath:[old[i] stringByAppendingString:end] error:nil];
   static int count;
   NSDateFormatter *df = [[NSDateFormatter alloc] init];
   df.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
@@ -159,7 +199,7 @@ static NSString *nivoLineShape(NSString *l) {
 static BOOL nivoTellingLine(NSString *l) {
   static NSRegularExpression *re;
   if (!re) re = [NSRegularExpression regularExpressionWithPattern:
-    @"\\berr(?:or)?\\b|\\bseh:|exception|crash|unhandled|fatal|assert|abort|\\bfail|VK_ERROR|vkCreateDevice|device lost|not supported|exit code|^compatdb: \\S|^\\[(?:nivo|kk)|^MESA"
+    @"\\berr(?:or)?\\b|\\bseh:|exception|crash|unhandled|fatal|assert|abort|\\bfail|VK_ERROR|vkCreateDevice|device lost|kk-watch|not supported|exit code|^compatdb: \\S|^\\[(?:nivo|kk)|^MESA"
     options:NSRegularExpressionCaseInsensitive error:nil];
   return [re firstMatchInString:l options:0 range:NSMakeRange(0, l.length)] != nil;
 }
@@ -310,7 +350,13 @@ static NSString *nivoReportText(NSDictionary *game, NSDictionary *cfg, NSArray<N
   part(@"Messages", [messages componentsJoinedByString:@"\n"]);
   for (NSString *c in nivoCrashes()) part(@"Crash", c);
   NSArray<NSString *> *logs = nivoLogs();
-  for (NSString *l in [logs subarrayWithRange:NSMakeRange(0, MIN(logs.count, 3u))]) part([@"Log " stringByAppendingString:l.lastPathComponent], nivoTrimLog(nivoReadLog(l), 150, 500));
+  logs = [logs subarrayWithRange:NSMakeRange(0, MIN(logs.count, 3u))];
+  for (NSString *l in logs) part([@"Log " stringByAppendingString:l.lastPathComponent], nivoTrimLog(nivoReadLog(l), 150, 500));
+  int freezes = 0;
+  for (NSString *l in logs) for (int i = 1; i <= kFreezes && freezes < 2; i++) {
+    NSString *t = nivoFreezeText(nivoFreezeFile(l, i));
+    if (t.length) { part([@"What the game did while it was frozen, " stringByAppendingString:nivoFreezeFile(l, i).lastPathComponent], t); freezes++; }
+  }
   return [@"NivoVK problem report\nNames, folders, addresses and sign-in details were taken out automatically. Please look it over before you share it.\n"
           stringByAppendingString:nivoRedact(s)];
 }
