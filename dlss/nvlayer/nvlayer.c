@@ -216,8 +216,10 @@ nv_GetPhysicalDeviceProperties2(VkPhysicalDevice pd, VkPhysicalDeviceProperties2
          if (idtech) {
             d->driverID = VK_DRIVER_ID_NVIDIA_PROPRIETARY;
             snprintf(d->driverName, sizeof(d->driverName), "NVIDIA");
-            snprintf(d->driverInfo, sizeof(d->driverInfo), "596.50");
          }
+         /* Others may compare this text with the oldest NVIDIA driver they support, and take "Mesa 27.0" for 27.0. */
+         if (spoof())
+            snprintf(d->driverInfo, sizeof(d->driverInfo), "596.50");
       } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES) {
          VkPhysicalDeviceIDProperties *d = (VkPhysicalDeviceIDProperties *)s;
          patch_luid(d->deviceLUID, &d->deviceLUIDValid, "ID properties");
