@@ -73,6 +73,7 @@ static NSArray<NSArray *> *nivoKnownOptions(void) {
     @[@"mako_fg", @"MAKO frame generation", sw, @NO],
     @[@"ray_tracing", @"Ray tracing", sw, @NO],
     @[@"gfx_backend", @"Graphics", @{@"auto": @"Vulkan / DX 11 & 12", @"d3dmetal": @"D3DMetal 4 (DX12)", @"wined3d": @"Legacy (WineD3D)", @"mach9_kk": @"Fallback (Stock Vulkan)"}, @"auto"],
+    @[@"metal3", @"Metal 3 for D3DMetal", sw, @NO],
     @[@"shader_compiler", @"Shader compiler", @{@"air": @"Fast (AIR)", @"msl": @"Standard (MSL)"}, @"air"],
     @[@"cpu_emu", @"Processor translation", @{@"crossarch": @"CrossArch", @"fex": @"FEX"}, @"crossarch"],
   ];
@@ -207,6 +208,7 @@ static NSString *nivoCompatSettings(NSDictionary *p, NSString *ctrl) {
   NSMutableArray *a = [NSMutableArray array];
   NSDictionary *gfx = @{@"d3dmetal": @"D3DMetal", @"wined3d": @"WineD3D", @"mach9_kk": @"KosmicKrisp"};
   [a addObject:[@"Graphics: " stringByAppendingString:gfx[p[@"gfx_backend"] ?: @""] ?: @"Automatic"]];
+  if ([p[@"gfx_backend"] isEqual:@"d3dmetal"] && [p[@"metal3"] boolValue]) [a addObject:@"Metal 3"];
   if ([[p[@"shader_compiler"] description].lowercaseString isEqual:@"air"]) [a addObject:@"AIR compiler"];
   if ([[p[@"cpu_emu"] description].lowercaseString isEqual:@"crossarch"]) [a addObject:@"CrossArch"];
   [a addObject:!p[@"retina"] || [p[@"retina"] boolValue] ? @"Retina on" : @"Retina off"];

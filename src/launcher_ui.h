@@ -92,14 +92,14 @@ static NSToolbarItemIdentifier const kTbSteam = @"steam", kTbPanel = @"panel", k
   BOOL setupPending, gettingWine, installerOpened;
   NSTimer *wineTimer;
   NSSegmentedControl *segHud;
-  NSSwitch *swRetina, *swHdr, *swDlss, *swMako, *swRt;
+  NSSwitch *swRetina, *swHdr, *swDlss, *swMako, *swRt, *swMetal3;
   NSPopUpButton *popDriver;
   NSTextField *capDriver;
   BOOL gettingDriver;
   NSButton *btnGetMako;
   NSPopUpButton *popGfx, *popCompiler, *popCpu;
   NSString *shownAppid;   // the game whose options are on screen; the table's selection changes first
-  NSTextField *tfArgs, *lbArgsNote, *capGfx, *capCpu, *capCompiler, *capRt, *capDlss, *capMako, *capHdr;
+  NSTextField *tfArgs, *lbArgsNote, *capGfx, *capCpu, *capCompiler, *capRt, *capMetal3, *capDlss, *capMako, *capHdr;
   NSView *gDisplay, *gPerf, *gCompat, *gStore;
   NSTextField *secPerf, *secCompat, *secStore;
   NSStackView *tipRows;
@@ -483,6 +483,7 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   swDlss.state = [p[@"dlss_hook"] boolValue];
   swMako.state = [p[@"mako_fg"] boolValue] && hasMako;
   swRt.state = [p[@"ray_tracing"] boolValue];
+  swMetal3.state = [p[@"metal3"] boolValue];
   NSString *gfx = p[@"gfx_backend"] ?: @"auto";
   NSInteger gi = 0;
   if ([gfx isEqualToString:@"d3dmetal"] && nivoHasGptk4D3DMetal()) gi = 1;
@@ -514,6 +515,10 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   capHdr.stringValue = gi == 1 ? @"With D3DMetal, turn HDR on or off in the game's own settings."
                                : @"Also turn on HDR in the game's own settings.";
   popCompiler.enabled = swRt.enabled = (gi == 0);   // only NivoVK's own Vulkan driver has them
+  swMetal3.enabled = (gi == 1);
+  capMetal3.stringValue = (gi != 1)
+    ? @"Only works for D3DMetal 4 (DX12)."
+    : @"Try it if a game crashes with D3DMetal 4. It can be slower, and some NivoVK extras may do nothing.";
   swMako.enabled = !stock;
   swMako.hidden = !hasMako;
   btnGetMako.hidden = hasMako;
@@ -559,6 +564,7 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   else if (sender == swHdr) p[@"hdr_linear"] = @(swHdr.state == NSControlStateValueOn);
   else if (sender == swDlss) p[@"dlss_hook"] = @(swDlss.state == NSControlStateValueOn);
   else if (sender == swMako) p[@"mako_fg"] = @(swMako.state == NSControlStateValueOn);
+  else if (sender == swMetal3) p[@"metal3"] = @(swMetal3.state == NSControlStateValueOn);
   else if (sender == swRt) p[@"ray_tracing"] = @(swRt.state == NSControlStateValueOn);
   else if (sender == popGfx) p[@"gfx_backend"] = @[@"auto", @"d3dmetal", @"wined3d", @"mach9_kk"][(NSUInteger)popGfx.indexOfSelectedItem];
   else if (sender == popCompiler) p[@"shader_compiler"] = popCompiler.indexOfSelectedItem == 1 ? @"air" : @"msl";
@@ -2646,6 +2652,8 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   capDriver = nuiCaption(@"");
   popCpu = [self makePopup:@[@"FEX", @"CrossArch"]];
   capGfx = nuiCaption(@"");
+  swMetal3 = [self makeSwitch];
+  capMetal3 = nuiCaption(@"");
   capCompiler = nuiCaption(@"");
   capCpu = nuiCaption(@"");
   tfArgs = [[NSTextField alloc] init];
@@ -2656,6 +2664,7 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   lbArgsNote.hidden = YES;
   gCompat = [self groupWithRows:@[
     [self rowTitle:@"Graphics" caption:capGfx control:popGfx],
+    [self rowTitle:@"Metal 3 for D3DMetal" caption:capMetal3 control:swMetal3],
     [self rowTitle:@"Shader compiler" caption:capCompiler control:popCompiler],
     [self rowTitle:@"Driver version" caption:capDriver control:popDriver],
     [self rowTitle:@"Processor translation" caption:capCpu control:popCpu],

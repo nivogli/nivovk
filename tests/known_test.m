@@ -80,6 +80,11 @@ static void testCard(void) {
   OK([nivoCompatSettings(@{@"ray_tracing": @YES}, nil) containsString:@"Ray tracing on"] && ![nivoCompatSettings(@{@"ray_tracing": @NO}, nil) containsString:@"Ray"] && ![nivoCompatSettings(@{}, nil) containsString:@"Ray"]);
   OK(nivoIsManagedEnvKey(@"MESA_KK_RT")
      && ![nivoCompatSettings(@{@"ray_tracing": @YES, @"gfx_backend": @"d3dmetal"}, nil) containsString:@"Ray"]);   // changing it restarts a running Steam
+  // Metal 3 only counts with D3DMetal
+  OK(nivoIsManagedEnvKey(@"D3DM_MTL4") && nivoKnownSetOK(@{@"metal3": @YES}) && !nivoKnownSetOK(@{@"metal3": @"on"}));
+  OK([nivoCompatSettings(@{@"metal3": @YES, @"gfx_backend": @"d3dmetal"}, nil) containsString:@"Metal 3"]
+     && ![nivoCompatSettings(@{@"metal3": @YES}, nil) containsString:@"Metal 3"]
+     && ![nivoCompatSettings(@{@"metal3": @NO, @"gfx_backend": @"d3dmetal"}, nil) containsString:@"Metal 3"]);
 }
 
 // Off unless the game needs it. A choice that was made stays, also in settings from before 0.5.1.

@@ -758,6 +758,7 @@ static NSMutableDictionary *nivoGameProfile(NSMutableDictionary *cfg, NSString *
       @"mako_fg": @(!isStore),   // active automatically when MAKO FG add-on is installed
       @"ray_tracing": @(nivoNeedsRayTracing(appid)),   // NO hides it from the game (gfx_backend auto only)
       @"gfx_backend": @"auto", // auto | d3dmetal | mach9_kk | wined3d
+      @"metal3": @NO,             // YES: D3DMetal draws with Metal 3 instead of Metal 4 (gfx_backend d3dmetal only)
       @"shader_compiler": @"air", // air | msl
       @"cpu_emu": @"crossarch",   // crossarch | fex (falls back to fex if GPTK 4 not installed)
       @"extra_args": @""
@@ -3300,7 +3301,7 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
     // D3DMetal.framework is a native macOS framework that reads D3DM_* via Unix getenv(),
     // whereas WINE_COMPATDB's env= only writes to the Windows PEB environment block.
     // Setting D3DM_* in Unix env is safe for Steam/steamwebhelper because they stay on DXMT.
-    env[@"D3DM_MTL4"] = @"1";
+    env[@"D3DM_MTL4"] = [profile[@"metal3"] boolValue] ? @"0" : @"1";
     if (wantMfx) env[@"D3DM_ENABLE_METALFX"] = @"1";
     env[@"WINE_COMPATDB"] = wantMfx
       ? [NSString stringWithFormat:@"exe=%@;dxgi=wined3d;dll_overrides=nvapi64,nvngx,_nvngx=b", who]
