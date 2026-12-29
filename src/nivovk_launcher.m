@@ -3313,7 +3313,8 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
   if (wantD3dMetal || [gfx isEqualToString:@"wined3d"])
     for (size_t i = 0; i < sizeof(kStoreApps) / sizeof(*kStoreApps); i++)
       nivoAddCompatRule(env, [NSString stringWithFormat:@"exe=%s;dxgi=dxmt", kStoreApps[i].exe]);
-  if (appid.length > 0 && [profile[@"net_log"] boolValue]) {
+  // Only with the log helper, which takes the sign-in data out. Without it Wine would print everything.
+  if (appid.length > 0 && nivoKeepLogs && [profile[@"net_log"] boolValue]) {
     NSDictionary *about = local;
     if (!about) for (NSDictionary *g in nivoScanSteamGames()) if ([g[@"appid"] isEqual:appid]) about = g;
     NSArray *programs = nivoGamePrograms(about).allObjects;

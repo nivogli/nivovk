@@ -150,6 +150,12 @@ static const char *const kNetLog = "NIVOVK_NETLOG";   // set for the log helper 
 // Sends what `t` prints to a new log. Call the block that comes back once `t` is started.
 static void (^nivoLogTask(NSTask *t, NSString *what, NSString *ident, NSDictionary *profile))(void) {
   void (^nothing)(void) = ^{};
+  NSDictionary *full = t.environment;
+  if (full[@(kNetLog)]) {   // until the helper runs: Wine's network lines may only go through it
+    NSMutableDictionary *env = [full mutableCopy];
+    [env removeObjectForKey:@"WINEDEBUG"]; [env removeObjectForKey:@(kNetLog)];
+    t.environment = env;
+  }
   NSString *me = NSBundle.mainBundle.executablePath;
   if (!nivoKeepLogs || !me) return nothing;
   NSFileManager *fm = NSFileManager.defaultManager;
@@ -163,12 +169,12 @@ static void (^nivoLogTask(NSTask *t, NSString *what, NSString *ident, NSDictiona
   df.dateFormat = @"yyyyMMdd-HHmmss";
   NSString *path = [nivoLogsDir() stringByAppendingPathComponent:
     [NSString stringWithFormat:@"%@-%d-%d.txt", [df stringFromDate:NSDate.date], (int)getpid(), ++count]];
-  if (![nivoStartText(what, ident, profile, t.environment) writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil]) return nothing;
+  if (![nivoStartText(what, ident, profile, full) writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil]) return nothing;
   NSPipe *p = [NSPipe pipe];
   NSTask *k = [[NSTask alloc] init];
   k.executableURL = [NSURL fileURLWithPath:me];
   k.arguments = @[@"__keep-log", path];
-  if (t.environment[@(kNetLog)]) {
+  if (full[@(kNetLog)]) {
     NSMutableDictionary *env = [NSProcessInfo.processInfo.environment mutableCopy];
     env[@(kNetLog)] = @"1";
     k.environment = env;
@@ -176,6 +182,7 @@ static void (^nivoLogTask(NSTask *t, NSString *what, NSString *ident, NSDictiona
   k.standardInput = p;
   k.standardOutput = k.standardError = NSFileHandle.fileHandleWithNullDevice;
   if (![k launchAndReturnError:nil]) return nothing;
+  t.environment = full;
   t.standardOutput = t.standardError = p.fileHandleForWriting;
   return ^{ [p.fileHandleForWriting closeAndReturnError:nil]; };   // so that the helper ends when Wine does
 }
