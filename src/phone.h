@@ -142,7 +142,8 @@ static NSImage *nivoQrImage(NSString *text, CGFloat side) {
 
 - (void)accept:(nw_connection_t)c {
   nw_connection_set_queue(c, dispatch_get_main_queue());
-  const struct sockaddr *a = nw_endpoint_get_address(nw_connection_copy_endpoint(c));
+  nw_endpoint_t ep = nw_connection_copy_endpoint(c);  // owns the address below
+  const struct sockaddr *a = nw_endpoint_get_address(ep);
   struct in_addr mine;
   inet_pton(AF_INET, ip.UTF8String, &mine);
   if (!listener || open.count >= 16 || !a || a->sa_family != AF_INET ||
