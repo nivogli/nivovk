@@ -624,7 +624,7 @@ static NSSet<NSString *> *nivoGamePrograms(NSDictionary *game) {
   }
   // Helpers that many games bring along
   for (NSString *n in names.allObjects)
-    for (NSString *w in @[@"unins", @"setup", @"redist", @"crash", @"dxwebsetup", @"steam"]) if ([n containsString:w]) [names removeObject:n];
+    for (NSString *w in @[@"unins", @"setup", @"redist", @"crash", @"dxwebsetup"]) if ([n containsString:w] || [n hasPrefix:@"steam"]) [names removeObject:n];   // but not PathOfExileSteam.exe
   return names;
 }
 
