@@ -98,7 +98,7 @@ static NSToolbarItemIdentifier const kTbSteam = @"steam", kTbPanel = @"panel", k
   NSButton *btnGetMako;
   NSPopUpButton *popGfx, *popCompiler, *popCpu;
   NSString *shownAppid;   // the game whose options are on screen; the table's selection changes first
-  NSTextField *tfArgs, *lbArgsNote, *capGfx, *capCpu, *capCompiler, *capRt, *capDlss, *capMako;
+  NSTextField *tfArgs, *lbArgsNote, *capGfx, *capCpu, *capCompiler, *capRt, *capDlss, *capMako, *capHdr;
   NSView *gDisplay, *gPerf, *gCompat, *gStore;
   NSTextField *secPerf, *secCompat, *secStore;
   NSStackView *tipRows;
@@ -503,7 +503,10 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   [popGfx itemAtIndex:1].enabled = nivoHasGptk4D3DMetal();
   [popGfx itemAtIndex:1].title = nivoHasGptk4D3DMetal() ? @"D3DMetal 4 (DX12)" : @"D3DMetal 4 (not installed)";
   [popCpu itemAtIndex:1].enabled = nivoHasGptk4CrossArch();
-  swHdr.enabled = swDlss.enabled = !stock;
+  swDlss.enabled = !stock;
+  swHdr.enabled = !stock && gi != 1;   // D3DMetal doesn't read it: there the game alone decides
+  capHdr.stringValue = gi == 1 ? @"With D3DMetal, turn HDR on or off in the game's own settings."
+                               : @"Also turn on HDR in the game's own settings.";
   popCompiler.enabled = swRt.enabled = (gi == 0);   // only NivoVK's own Vulkan driver has them
   swMako.enabled = !stock;
   swMako.hidden = !hasMako;
@@ -2587,9 +2590,10 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
                                                    target:self action:@selector(onOptionChanged:)];
   swRetina = [self makeSwitch];
   swHdr = [self makeSwitch];
+  capHdr = nuiCaption(@"");
   gDisplay = [self groupWithRows:@[
     [self rowTitle:@"Full Retina resolution" caption:nuiCaption(@"Lets the game use every pixel. Turn it off for more speed.") control:swRetina],
-    [self rowTitle:@"HDR" caption:nuiCaption(@"Also turn on HDR in the game's own settings.") control:swHdr],
+    [self rowTitle:@"HDR" caption:capHdr control:swHdr],
     [self rowTitle:@"Performance overlay" caption:nuiCaption(@"Shift-F9 shows or hides it while you play.") control:segHud],
   ]];
 
