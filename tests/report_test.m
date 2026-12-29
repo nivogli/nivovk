@@ -45,6 +45,23 @@ int main(int argc, char **argv) {
     OK(!count(r, @"hunter2") && !count(r, @"bob") && !count(r, @"a b") && count(r, @"-windowed") == 1 && count(r, @"-novid") == 1);
     OK(!count(r, @"2a02") && !count(r, @"fe80") && !count(r, @"10.1.2.3") && count(r, @"<IP address>") == 3);
     OK(count(r, @"12:34:56 0024:err:x std::vector::size version 1.0.1.2 v2.0.3.4") == 1);
+    // The network log: only known functions, and nothing of headers, data, queries and names
+    if (getenv("NETLOG_SAMPLE")) for (NSString *l in [[NSString stringWithContentsOfFile:@(getenv("NETLOG_SAMPLE")) encoding:NSISOLatin1StringEncoding error:nil] componentsSeparatedByString:@"\n"]) {
+      NSString *k = nivoNetLine(l.UTF8String, strlen(l.UTF8String));
+      if (k) puts(k.UTF8String);
+    }
+    NSString *(^net)(const char *) = ^(const char *l) { return nivoNetLine(l, strlen(l)); };
+    r = net("1.0:0020:0024:trace:winhttp:WinHttpOpenRequest 0002, L\"GET\", L\"/users/xuid(2533274800000001)/abc?token=SECRET\", (null)");
+    OK(count(r, @"/users/<id>/abc?<removed>") == 1 && !count(r, @"25332") && !count(r, @"SECRET"));
+    r = net("1.0:0020:0024:trace:winhttp:WinHttpOpenRequest 0002, L\"POST\", L\"/titles/abc/sessions/0a1b2c3d-0a1b-0a1b-0a1b-0a1b2c3d4e5f/x\", (null)");
+    OK(count(r, @"/titles/abc/sessions/<id>/x") == 1);
+    OK([net("1.0:0020:0024:trace:winhttp:WinHttpSendRequest 0003, L\"Authorization: XBL3.0 x=SECRET;SECRET\\r\\nX: SECRET\", 4294967295, 1, 10, 10, 0") hasSuffix:@"WinHttpSendRequest 0003"]);
+    OK(!net("1.0:0020:0024:trace:winhttp:process_header L\"Authorization\": L\"SECRET\" 0xa0000000") && !net("1.0:0020:0024:trace:winhttp:send_request full request: \"GET SECRET\""));
+    OK(!net("1.0:0020:0024:trace:winhttp:read_reply raw headers: L\"HTTP/1.1 200 OK\\r\\nSet-Cookie: SECRET\"") && !net("0024:fixme:x:y z"));
+    OK(count(net("1.0:0020:0024:trace:winhttp:read_reply version [\"HTTP/1.1\"] status code [L\"404\"] status text [\"Not Found\"]"), @"404") == 1);
+    OK(count(net("1.0:0020:0024:trace:winhttp:WinHttpConnect 0001, L\"title.mgt.xboxlive.com\", 443, 0"), @"title.mgt.xboxlive.com") == 1);
+    OK(nivoPlainLine(@"1.0:0020:0024:fixme:x:y z") && nivoPlainLine(@"0024:err:x:y z") && nivoPlainLine(@"compatdb: Gears5.exe") && !nivoPlainLine(@"x=SECRET;SECRET\\r\\nX-Test: SECRET"));
+    OK([nivoNetDebug(@[@"a.exe", @"b,c.exe"], nil) isEqual:@"a.exe:+timestamp,a.exe:+pid,a.exe:+winhttp,a.exe:+winsock"] && nivoIsManagedEnvKey(@"WINEDEBUG"));
     // One wrong byte changes its own line only
     OK([nivoDecode([NSData dataWithBytes:"Jos\xc3\xa9\n\xff\nJos\xc3\xa9" length:13]) isEqual:@"José\nÿ\nJosé"]);
     OK(nivoToolText(@"/bin/echo", @[@"x"]).length == 1);

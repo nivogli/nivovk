@@ -758,6 +758,7 @@ static NSMutableDictionary *nivoGameProfile(NSMutableDictionary *cfg, NSString *
       @"mako_fg": @(!isStore),   // active automatically when MAKO FG add-on is installed
       @"ray_tracing": @(nivoNeedsRayTracing(appid)),   // NO hides it from the game (gfx_backend auto only)
       @"gfx_backend": @"auto", // auto | d3dmetal | mach9_kk | wined3d
+      @"net_log": @NO,            // YES: writes the web addresses a game asks and the answers into its log, without sign-in data
       @"metal3": @NO,             // YES: D3DMetal draws with Metal 3 instead of Metal 4 (gfx_backend d3dmetal only)
       @"shader_compiler": @"air", // air | msl
       @"cpu_emu": @"crossarch",   // crossarch | fex (falls back to fex if GPTK 4 not installed)
@@ -3007,7 +3008,7 @@ static BOOL nivoIsManagedEnvKey(NSString *k) {
     if ([k hasPrefix:pre]) return YES;
   return [@[@"VK_DRIVER_FILES", @"VK_LAYER_PATH", @"VK_INSTANCE_LAYERS", @"WINE_COMPATDB",
             @"DXMT_CONFIG", @"WINEDLLOVERRIDES", @"WINEDLLPATH", @"D3DM_MTL4", @"D3DM_ENABLE_METALFX",
-            @"NIVOVK_D3DM_MAKO_LIB", @"MESA_SHADER_CACHE_MAX_SIZE"] containsObject:k];
+            @"NIVOVK_D3DM_MAKO_LIB", @"MESA_SHADER_CACHE_MAX_SIZE", @"WINEDEBUG"] containsObject:k];
 }
 
 static NSArray<NSString *> *nivoManagedEnvDiff(NSDictionary *running, NSDictionary *wanted) {
@@ -3312,6 +3313,15 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
   if (wantD3dMetal || [gfx isEqualToString:@"wined3d"])
     for (size_t i = 0; i < sizeof(kStoreApps) / sizeof(*kStoreApps); i++)
       nivoAddCompatRule(env, [NSString stringWithFormat:@"exe=%s;dxgi=dxmt", kStoreApps[i].exe]);
+  if (appid.length > 0 && [profile[@"net_log"] boolValue]) {
+    NSDictionary *about = local;
+    if (!about) for (NSDictionary *g in nivoScanSteamGames()) if ([g[@"appid"] isEqual:appid]) about = g;
+    NSArray *programs = nivoGamePrograms(about).allObjects;
+    if (programs.count) {
+      env[@"WINEDEBUG"] = nivoNetDebug(programs, env[@"WINEDEBUG"]);
+      env[@(kNetLog)] = @"1";
+    }
+  }
   env[@"NIVOVK_HOME"] = nivoSupportDir();
   env[@"NIVOVK_LUTS_DIR"] = nivoLutsDir();
   env[@"MESA_KK_SLOW_FRAMES"] = nivoSlowFramesPath();

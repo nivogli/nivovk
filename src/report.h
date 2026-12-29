@@ -145,6 +145,8 @@ static NSString *nivoStartText(NSString *what, NSString *ident, NSDictionary *pr
   return s;
 }
 
+static const char *const kNetLog = "NIVOVK_NETLOG";   // set for the log helper when a game's "Network log" is on
+
 // Sends what `t` prints to a new log. Call the block that comes back once `t` is started.
 static void (^nivoLogTask(NSTask *t, NSString *what, NSString *ident, NSDictionary *profile))(void) {
   void (^nothing)(void) = ^{};
@@ -154,7 +156,7 @@ static void (^nivoLogTask(NSTask *t, NSString *what, NSString *ident, NSDictiona
   [fm createDirectoryAtPath:nivoLogsDir() withIntermediateDirectories:YES attributes:nil error:nil];
   NSArray<NSString *> *old = nivoLogs();
   for (NSUInteger i = 11; i < old.count; i++)
-    for (NSString *end in @[@"", @".0", @".1", @".freeze1", @".freeze2", @".freeze-new", @".mid"]) [fm removeItemAtPath:[old[i] stringByAppendingString:end] error:nil];
+    for (NSString *end in @[@"", @".0", @".1", @".freeze1", @".freeze2", @".freeze-new", @".mid", @".net"]) [fm removeItemAtPath:[old[i] stringByAppendingString:end] error:nil];
   static int count;
   NSDateFormatter *df = [[NSDateFormatter alloc] init];
   df.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
@@ -166,6 +168,11 @@ static void (^nivoLogTask(NSTask *t, NSString *what, NSString *ident, NSDictiona
   NSTask *k = [[NSTask alloc] init];
   k.executableURL = [NSURL fileURLWithPath:me];
   k.arguments = @[@"__keep-log", path];
+  if (t.environment[@(kNetLog)]) {
+    NSMutableDictionary *env = [NSProcessInfo.processInfo.environment mutableCopy];
+    env[@(kNetLog)] = @"1";
+    k.environment = env;
+  }
   k.standardInput = p;
   k.standardOutput = k.standardError = NSFileHandle.fileHandleWithNullDevice;
   if (![k launchAndReturnError:nil]) return nothing;
@@ -373,10 +380,124 @@ static NSString *nivoTellingPart(NSString *text, NSCountedSet<NSString *> *seen)
   return out;
 }
 
+// --- The network log (a game's "Network log" switch) ---
+// Wine writes whole requests with their sign-in data. Only lines of these functions are kept, and of those only the
+// parts that nivoNetLine lets through; the rest never reaches the disk.
+
+static const char *const kNetFunctions[] = {
+  "WinHttpConnect", "WinHttpOpenRequest", "WinHttpSendRequest", "WinHttpReceiveResponse", "WinHttpCloseHandle", "WinHttpSetTimeouts",
+  "WinHttpSetOption", "WinHttpWebSocketCompleteUpgrade", "WinHttpWebSocketClose", "WinHttpWebSocketShutdown", "read_reply", "open_connection",
+  "resolve_hostname", "netconn_create", "netconn_secure_connect", "netconn_verify_cert", "netconn_recv", "netconn_send", "handle_authorization", "send_callback",
+  "getaddrinfo", "GetAddrInfoW", "GetAddrInfoExW", "connect", "WSAConnect", "WS2_ConnectEx",
+};
+
+// The name after "winhttp:" or "winsock:", NULL when the line is about something else
+static const char *nivoNetCall(const char *line, size_t n) {
+  const char *h = memmem(line, n, "winhttp:", 8) ?: memmem(line, n, "winsock:", 8);
+  return h ? h + 8 : NULL;
+}
+
+// What the network log keeps of a line, nil = nothing
+static NSString *nivoNetLine(const char *line, size_t n) {
+  const char *call = nivoNetCall(line, n), *end = line + n;
+  if (!call) return nil;
+  size_t len = 0;
+  while (call + len < end && (isalnum((unsigned char)call[len]) || call[len] == '_')) len++;
+  BOOL known = NO;
+  for (size_t i = 0; i < sizeof kNetFunctions / sizeof *kNetFunctions && !known; i++)
+    known = strlen(kNetFunctions[i]) == len && !strncmp(call, kNetFunctions[i], len);
+  if (!known) return nil;
+  NSString *l = [[NSString alloc] initWithBytes:line length:n encoding:NSUTF8StringEncoding] ?: [[NSString alloc] initWithBytes:line length:n encoding:NSISOLatin1StringEncoding];
+  NSString *f = [[NSString alloc] initWithBytes:call length:len encoding:NSASCIIStringEncoding];
+  if ([l containsString:@"raw headers"] || [l containsString:@" bytes"]) return nil;
+  NSMutableString *s = [l mutableCopy];
+  if ([f isEqualToString:@"WinHttpSendRequest"] || [f isEqualToString:@"handle_authorization"] || [f hasPrefix:@"WinHttpWebSocket"]) {   // headers and data follow
+    NSRange r = [s rangeOfString:@"," options:0 range:NSMakeRange(0, s.length)];
+    if (r.location != NSNotFound) [s deleteCharactersInRange:NSMakeRange(r.location, s.length - r.location)];
+    nivoReplace(s, @"L?\".*$", @"<removed>");
+  }
+  // Addresses can name the player
+  nivoReplace(s, @"\\?[^\"]*", @"?<removed>");
+  nivoReplace(s, @"\\([^)\"]*\\)(?=[^\"]*\")", @"(<id>)");
+  nivoReplace(s, @"(/(?:users?|players?|profiles?|gamertags?|accounts?|people)/)[^/\"]+", @"$1<id>");
+  nivoReplace(s, @"(?<=[/\"])[a-z0-9_%~+=-]{24,}(?=[/\".])", @"<id>");
+  nivoReplace(s, @"(\"[^\"]*?)[0-9]{6,}", @"$1<id>");
+  if (s.length > 300) [s deleteCharactersInRange:NSMakeRange(300, s.length - 300)];
+  return nivoRedact(s);
+}
+
+// A part of a line can come alone when many programs write at once, so with the network log only what looks like a
+// whole line of something else goes to the normal log.
+static BOOL nivoPlainLine(NSString *l) {
+  static NSRegularExpression *re;
+  if (!re) re = [NSRegularExpression regularExpressionWithPattern:
+    @"^(?:(?:\\d+\\.\\d+:)?[0-9a-f]{4}:(?:[0-9a-f]{4}:)?(?:trace|warn|err|fixme):|compatdb:|\\[(?:nivo|kk)|MESA|kk-|msync:|D3DM|-- |Unhandled|wine:)" options:0 error:nil];
+  return [re firstMatchInString:l options:0 range:NSMakeRange(0, l.length)] != nil;
+}
+
+// Wine's own choice for the game's programs only, so that Steam and the stores are not written down
+static NSString *nivoNetDebug(NSArray<NSString *> *programs, NSString *before) {
+  NSMutableArray *a = [NSMutableArray array];
+  if (before.length) [a addObject:before];
+  for (NSString *p in programs) {
+    if ([p rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@",:"]].location != NSNotFound || a.count > 160) continue;
+    for (NSString *c in @[@"+timestamp", @"+pid", @"+winhttp", @"+winsock"]) [a addObject:[NSString stringWithFormat:@"%@:%@", p, c]];
+  }
+  return [a componentsJoinedByString:@","];
+}
+
 static NSString *nivoTimeLine(NSString *what) {
   time_t t = time(NULL); struct tm m; char b[16];
   strftime(b, sizeof b, "%H:%M:%S", localtime_r(&t, &m));
   return [NSString stringWithFormat:@"%@%s%@ --\n", kLogTime, b, what];
+}
+
+static char *nivoLastByte(char *b, int c, size_t n) {
+  while (n--) if (b[n] == c) return b + n;
+  return NULL;
+}
+
+// Reads Wine's lines, puts the network ones into <file>.net and passes on the rest
+static ssize_t nivoNetFilter(NSString *path, char *out, size_t max) {
+  static char in[131072]; static size_t have;
+  static FILE *net; static size_t size; static time_t last;
+  const size_t most = 3 << 20;
+  for (;;) {
+    char *nl = nivoLastByte(in, '\n', have);
+    if (!nl && have > sizeof in / 2) { have = 0; continue; }   // no line is this long
+    if (nl) {
+      size_t whole = (size_t)(nl - in) + 1, n = 0;
+      @autoreleasepool {
+        for (char *p = in, *e; p < in + whole; p = e + 1) {
+          e = memchr(p, '\n', (size_t)(in + whole - p));
+          size_t k = (size_t)(e - p);
+          if (k && p[k - 1] == '\r') k--;
+          if (nivoNetCall(p, k)) {
+            NSString *l = size < most ? nivoNetLine(p, k) : nil;
+            if (!l) continue;
+            if (!net && !(net = fopen([path stringByAppendingString:@".net"].fileSystemRepresentation, "a"))) { size = most; continue; }
+            if (time(NULL) - last >= 10) { last = time(NULL); fputs(nivoTimeLine(@"").UTF8String, net); }
+            fprintf(net, "%s\n", l.UTF8String); size += l.length + 1;
+            if (size >= most) fputs("-- the network log is full --\n", net);
+            fflush(net);
+            continue;
+          }
+          NSString *l = [[NSString alloc] initWithBytes:p length:k encoding:NSUTF8StringEncoding] ?: [[NSString alloc] initWithBytes:p length:k encoding:NSISOLatin1StringEncoding];
+          if (!nivoPlainLine(l)) continue;
+          const char *c = nivoRedact(l).UTF8String; size_t cn = strlen(c);
+          if (n + cn + 1 > max && n) { whole = (size_t)(p - in); break; }   // the rest comes next time
+          if (cn + 1 > max) continue;
+          memcpy(out + n, c, cn); out[n + cn] = '\n'; n += cn + 1;
+        }
+      }
+      memmove(in, in + whole, have - whole); have -= whole;
+      if (n) return (ssize_t)n;
+    }
+    ssize_t r = read(STDIN_FILENO, in + have, MIN(sizeof in - have, 65536u));
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) { if (net) fclose(net); net = NULL; return r; }
+    have += (size_t)r;
+  }
 }
 
 static int nivoKeepLog(NSString *path) {
@@ -388,7 +509,8 @@ static int nivoKeepLog(NSString *path) {
   FILE *f = fopen(path.fileSystemRepresentation, "a");
   size_t size = 0; BOOL head = YES;
   static char buf[65536]; ssize_t n;
-  while ((n = read(STDIN_FILENO, buf, sizeof buf)) > 0 || (n < 0 && errno == EINTR)) {   // keeps reading when the disk is full
+  const BOOL netLog = getenv(kNetLog) != NULL;
+  while ((n = netLog ? nivoNetFilter(path, buf, sizeof buf) : read(STDIN_FILENO, buf, sizeof buf)) > 0 || (n < 0 && errno == EINTR)) {   // keeps reading when the disk is full
     if (n < 0) continue;
     if (f && lineStart && time(NULL) - lastTime >= 30) { lastTime = time(NULL); @autoreleasepool { fputs(nivoTimeLine(@"").UTF8String, f); } }
     if (f) { fwrite(buf, 1, (size_t)n, f); fflush(f); }
@@ -643,7 +765,10 @@ static NSString *nivoReportText(NSDictionary *game, NSDictionary *cfg, NSArray<N
     part(@"Steam's windows", nivoTrimLog(nivoReadLog([steam stringByAppendingPathComponent:@"cef_log.txt"]), 0, 40));
     part(@"Steam's windows and the graphics chip", nivoTrimLog(nivoReadLog([steam stringByAppendingPathComponent:@"webhelper_gpu.txt"]), 40, 0));
   }
-  for (NSString *l in logs) part([@"Log " stringByAppendingString:l.lastPathComponent], nivoTrimLog(nivoReadLog(l), 150, 500));
+  for (NSString *l in logs) {
+    part([@"Log " stringByAppendingString:l.lastPathComponent], nivoTrimLog(nivoReadLog(l), 150, 500));
+    part([@"Network log " stringByAppendingString:l.lastPathComponent], nivoRedact(nivoReadLog([l stringByAppendingString:@".net"])));
+  }
   // The newest two of this game, also when it was started a few times since
   NSMutableArray<NSString *> *freezes = [NSMutableArray array];
   NSFileManager *fm = NSFileManager.defaultManager;
