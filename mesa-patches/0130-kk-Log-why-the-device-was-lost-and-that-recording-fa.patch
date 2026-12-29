@@ -1,0 +1,156 @@
+From 6cd248b8a4892c136fd3db33a99960a1a104bb2a Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 00:46:00 +0300
+Subject: [PATCH 130/144] kk: Log why the device was lost and that recording
+ failed
+
+The runtime only logs errors in debug builds. A query that never becomes
+available, a deferred pipeline that does not compile and a command buffer
+that ran out of memory while recording left nothing in the log.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/vulkan/kk_cmd_buffer.c | 20 ++++++++++++++++++++
+ src/kosmickrisp/vulkan/kk_query_pool.c |  8 ++++++++
+ src/kosmickrisp/vulkan/kk_shader.c     | 15 +++++++++++++--
+ src/kosmickrisp/vulkan/kk_watch.c      |  3 +++
+ 4 files changed, 44 insertions(+), 2 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index 939c500243e..4d82098c940 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -24,9 +24,13 @@
+ #include "kosmickrisp/bridge/mtl_encoder.h"
+ #include "kosmickrisp/bridge/vk_to_mtl_map.h"
+ 
++#include "util/log.h"
++#include "util/u_atomic.h"
++
+ #include "vk_alloc.h"
+ #include "vk_common_entrypoints.h"
+ #include "vk_device.h"
++#include "vk_enum_to_str.h"
+ #include "vk_format.h"
+ #include "vk_pipeline_layout.h"
+ 
+@@ -329,6 +333,19 @@ fail_cmd:
+    return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+ }
+ 
++/* Work is missing from such a command buffer. The runtime only logs errors in
++ * debug builds. Applications may try again, so log the first ones only. */
++static void
++kk_log_recording_error(VkResult result)
++{
++   static uint32_t count;
++   if (p_atomic_inc_return(&count) > 10u)
++      return;
++
++   mesa_loge("recording a command buffer failed: %s",
++             vk_Result_to_str(result));
++}
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ kk_EndCommandBuffer(VkCommandBuffer commandBuffer)
+ {
+@@ -336,6 +353,9 @@ kk_EndCommandBuffer(VkCommandBuffer commandBuffer)
+ 
+    end_recording(cmd, true);
+ 
++   if (vk_command_buffer_has_error(&cmd->vk))
++      kk_log_recording_error(vk_command_buffer_get_record_result(&cmd->vk));
++
+    return vk_command_buffer_end(&cmd->vk);
+ }
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_query_pool.c b/src/kosmickrisp/vulkan/kk_query_pool.c
+index d960a29f6e0..e61a0cfeac8 100644
+--- a/src/kosmickrisp/vulkan/kk_query_pool.c
++++ b/src/kosmickrisp/vulkan/kk_query_pool.c
+@@ -21,6 +21,8 @@
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+ 
++#include "util/log.h"
++
+ struct kk_query_report {
+    uint64_t value;
+ };
+@@ -709,6 +711,12 @@ kk_query_wait_for_available(struct kk_device *dev, struct kk_query_pool *pool,
+          return status;
+    }
+ 
++   /* The runtime only logs errors in debug builds. */
++   if (!vk_device_is_lost_no_report(&dev->vk))
++      mesa_loge("device lost: query %u of type %u not ready after %llu s",
++                query, (unsigned)pool->vk.query_type,
++                KK_QUERY_TIMEOUT / 1000000000ull);
++
+    return vk_device_set_lost(&dev->vk, "query timeout");
+ }
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index 7d5c1536f5f..05e6d7d16c8 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -25,6 +25,7 @@
+ #include "kosmickrisp/compiler/nir_to_msl.h"
+ 
+ #include "util/compress.h"
++#include "util/log.h"
+ #include "util/u_atomic.h"
+ #define XXH_INLINE_ALL
+ #include "util/xxhash.h"
+@@ -2326,6 +2327,16 @@ kk_compile_worker_job(void *job, UNUSED void *gdata, UNUSED int thread_index)
+    kk_shader_finish_deferred_cs(dev, shader, pipeline, res);
+ }
+ 
++static void
++kk_deferred_cs_set_lost(struct kk_device *dev)
++{
++   /* The runtime only logs errors in debug builds. */
++   if (!vk_device_is_lost_no_report(&dev->vk))
++      mesa_loge("device lost: a deferred compute pipeline did not compile");
++
++   vk_device_set_lost(&dev->vk, "Deferred compute pipeline compilation failed");
++}
++
+ mtl_compute_pipeline_state *
+ kk_shader_get_cs_pipeline(struct kk_device *dev, struct kk_shader *shader)
+ {
+@@ -2351,7 +2362,7 @@ kk_shader_get_cs_pipeline(struct kk_device *dev, struct kk_shader *shader)
+          kk_shader_finish_deferred_cs(dev, shader, pipeline, res);
+ 
+          if (res != VK_SUCCESS) {
+-            vk_device_set_lost(&dev->vk, "Deferred compute pipeline compilation failed");
++            kk_deferred_cs_set_lost(dev);
+             return NULL;
+          }
+          return shader->pipeline.cs;
+@@ -2369,7 +2380,7 @@ kk_shader_get_cs_pipeline(struct kk_device *dev, struct kk_shader *shader)
+    }
+ 
+    if (unlikely(state == KK_PIPELINE_STATE_FAILED)) {
+-      vk_device_set_lost(&dev->vk, "Deferred compute pipeline compilation failed");
++      kk_deferred_cs_set_lost(dev);
+       return NULL;
+    }
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_watch.c b/src/kosmickrisp/vulkan/kk_watch.c
+index a94cd40916d..00421528ac6 100644
+--- a/src/kosmickrisp/vulkan/kk_watch.c
++++ b/src/kosmickrisp/vulkan/kk_watch.c
+@@ -46,6 +46,9 @@ kk_watch_log(struct kk_device *dev, uint64_t frame, double seconds)
+                 "%.1f s ago, last finish %.1f s ago",
+                 i, unfinished, seconds_since(now, committed),
+                 seconds_since(now, finished));
++      if (vk_queue_is_lost(&queue->vk))
++         mesa_logw("kk-watch: queue %u lost: %s", i,
++                   queue->vk._lost.error_msg);
+    }
+ 
+    const uint32_t misses = p_atomic_read(&dev->watch.query_misses);
+-- 
+2.52.0
+

@@ -1,6 +1,6 @@
 # KosmicKrisp patches for NivoVK
 
-These 129 patches are the source of the KosmicKrisp Vulkan driver that ships in the NivoVK
+These 144 patches are the source of the KosmicKrisp Vulkan driver that ships in the NivoVK
 runtime (`share/nivovk/runtime/kk/lib/libvulkan_kosmickrisp.dylib`). They go straight on top of
 Mesa's `main` branch.
 
@@ -8,7 +8,7 @@ Mesa's `main` branch.
 |---|---|
 | Mesa base commit | `f725b21c8d5` ([mesa/mesa](https://gitlab.freedesktop.org/mesa/mesa), `main`) |
 | Build recipe | `bin/build-mesa.sh` from [Mach9](https://github.com/allquixotic/mach9), tag `arm64-11.20-4` |
-| NivoVK runtime | 0.5.4 (`runtime/kk/BUILD-INFO.txt` names the commit and driver SHA-256) |
+| NivoVK runtime | 0.5.5 (`runtime/kk/BUILD-INFO.txt` names the commit and driver SHA-256) |
 
 Up to 0.5.0 the driver was based on `athei/mesa`. The patches of those versions are in this
 folder at their release tags.
@@ -57,3 +57,8 @@ checkout. The driver also builds after every single patch.
   cache, for games with tens of thousands of pipelines (0115-0121, 0124); cheaper memory maps and
   cache size queries (0122, 0123); GPU errors and freezes in the log (`MESA_KK_FREEZE_LOG=<seconds>`);
   the new build name.
+- **0130-0144: new in 0.5.5, bug fixes:** the reason for a lost device in the log (0130); work that waits
+  more than four seconds for a signal (0131-0133); ray tracing instances without geometry (0134); texel
+  buffer views at any texel, which vkd3d-proton needs (0135); memory of unused indirect command buffers
+  (0136, 0137); occlusion counts over a restarted render pass (0138); 16-bit denormals (0139); fence stages
+  for MetalFX and FSR 4 (0141); GPU timers per command buffer instead of per query pool (0143); build names.

@@ -16,7 +16,18 @@
 
 On top of these come upscaling (**MetalFX** or **FSR 4**), frame generation (**NivoFG 2×/3×/4×**, **MetalFX 2×** or **MAKO FG**), **Open NivoANE v1.0** and a cap on real FPS. The [compatibility matrix](#feature-compatibility-matrix) shows what works with which. Windows itself comes from **Mach9 Wine**, with **FEX** or Apple's **CrossArchitecture** for the processor. D3DMetal 4 and CrossArchitecture (both from Apple's **Game Porting Toolkit 4**), FSR 4 and MAKO FG are optional 1-click downloads.
 
-> **Status: `v0.5.4`**
+> **Status: `v0.5.5`**
+> **What’s new in `v0.5.5`** (a bug fix release)**:**
+> - **Switching from FSR 4 to MetalFX** in the Control Panel no longer crashes the game on M5 Macs.
+> - **DirectX 12 through `Vulkan / DX 11 & 12`:** with 0.5.4 no DirectX 12 game started on this route. Games that are content with feature level 11 can start again. `D3DMetal 4 (DX12)` is still the better choice for most DirectX 12 games.
+> - **“Out of memory” although memory is free:** some games ask for more GPU timers than Metal offers, and the driver gave up. It now only takes a timer when the game uses it.
+> - **More correct drawing:** objects the game checks for visibility are counted right when a render pass is interrupted, and work that waits longer than four seconds for a signal no longer runs too early.
+> - **HDR switch:** greyed out with D3DMetal, where it never did anything. Turn HDR on or off in the game’s own settings there.
+> - **Control Panel on your phone:** fixes a possible crash when a phone connects.
+> - **Problem reports** now say why the graphics chip was lost.
+> - **DOOM: The Dark Ages can still freeze on M3.** We’re [testing a fix](https://github.com/nivogli/nivovk/issues/6) with a player.
+> - **Driver version:** `0.5.4` is in the list if a game runs worse with the new driver. **After this update every game compiles its shaders once more.** We could only test on an M5 Pro.
+>
 > **What’s new in `v0.5.4`:**
 > - **Detroit: Become Human *(experimental)*:** now starts on our Vulkan driver with the original game files, and ran smoothly on an M5 Pro. **It needs a lot of memory:** 13–15 GB while playing, so 16 GB Macs will probably struggle. The first start compiles shaders for a few minutes. Once you're in the menu, quit and start the game again: that saves about 1.4 GB. Leave Open NivoANE off, it makes the white menus too bright. We've only played the first chapters, so please [tell us](https://github.com/nivogli/nivovk/issues) how it runs on your Mac.
 > - **Enshrouded:** about 1% more FPS on an M5 Pro, and up to 0.4 GB less memory. **After this update every game compiles its shaders once more.**
@@ -180,7 +191,7 @@ Native macOS app that follows your light or dark appearance, plus a CLI (`nivovk
 - **Store apps stay light:** Steam, Epic, GOG Galaxy and Battle.net run without Retina, the performance overlay, frame generation, Real FPS cap, and NivoANE. Games get these when you start them from their own entry in NivoVK's sidebar.
 - **Smart suggestions & status:** Before first launch, NivoVK scans the game's folder to hint at DX12, Vulkan, or DLSS (preferring D3DMetal 4 on dual-API DX12+Vulkan games like Path of Exile 2). After you play, the game page shows the detected graphics API/driver and any feature that didn't run, with one-click **Apply** suggestions.
 - **Tested by NivoVK:** games we tested ourselves say so next to their ratings, and one click applies the settings we used. Nothing changes without **Apply**.
-- **Display (per game):** `Full Retina resolution`, `HDR`, and the `Performance overlay` (`Off` | `FPS` | `Full`; `Shift+F9` toggles it in the game).
+- **Display (per game):** `Full Retina resolution`, `HDR` (for the Vulkan driver; with D3DMetal the game’s own setting decides), and the `Performance overlay` (`Off` | `FPS` | `Full`; `Shift+F9` toggles it in the game).
 - **Performance (per game):**
   - **DLSS upscaling** *(on by default)*: answers the game's DLSS with MetalFX or FSR 4, through the GPU ID spoof and clean-room NGX/NVAPI stand-in, or Apple's `D3DM_ENABLE_METALFX=1` under D3DMetal 4. Turn it **off** in games with kernel or online anti-cheat.
   - **MAKO frame generation** *(on by default when the add-on is installed)*: out-of-process MAKO FG for SDR and HDR10 games.

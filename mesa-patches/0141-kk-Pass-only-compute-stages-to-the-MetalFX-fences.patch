@@ -1,0 +1,83 @@
+From b7f2af7f271db479aaf2acb7dc618bacba3438ea Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 12:13:29 +0300
+Subject: [PATCH 141/144] kk: Pass only compute stages to the MetalFX fences
+
+A compute encoder's fence update and wait take dispatch, blit and
+acceleration structure stages only. Metal's validation layer rejects
+MTLStageAll.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/kosmickrisp/bridge/mtl_metalfx.m    | 4 +++-
+ src/kosmickrisp/vulkan/kk_cmd_interp.c  | 4 ++--
+ src/kosmickrisp/vulkan/kk_cmd_metalfx.c | 8 +++++---
+ 3 files changed, 10 insertions(+), 6 deletions(-)
+
+diff --git a/src/kosmickrisp/bridge/mtl_metalfx.m b/src/kosmickrisp/bridge/mtl_metalfx.m
+index a625c3ca840..cfd44139632 100644
+--- a/src/kosmickrisp/bridge/mtl_metalfx.m
++++ b/src/kosmickrisp/bridge/mtl_metalfx.m
+@@ -1360,7 +1360,9 @@ mtl_mfxfg_queue_run(struct mtl_mfxfg_queue *q,
+           * update. */
+          id<MTL4ComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+          [enc fillBuffer:q->scratch range:NSMakeRange(0, 16) value:0];
+-         [enc updateFence:q->fence afterEncoderStages:MTLStageAll];
++         [enc updateFence:q->fence
++            afterEncoderStages:MTLStageDispatch | MTLStageBlit |
++                               MTLStageAccelerationStructure];
+          [enc endEncoding];
+          mtl_metalfx_interp_encode(q->interp, q->dev, cmd, q->fence, &p);
+       }
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_interp.c b/src/kosmickrisp/vulkan/kk_cmd_interp.c
+index 955a2b90b0b..08bcc343259 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_interp.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_interp.c
+@@ -346,7 +346,7 @@ kk_cmd_interp_after_scale(struct kk_cmd_buffer *cmd, struct kk_image *output,
+    /* The MetalFX bracket's fence, for the interpolator to wait on. */
+    mtl_compute_encoder *encoder = cs_get_compute(cmd);
+    kk_interp_copy_on(encoder, mo, it->hist[cur], size);
+-   mtl_update_fence(encoder, fence, MTL_STAGE_ALL);
++   mtl_update_fence(encoder, fence, MTL_STAGES_ALL_COMPUTE_ENCODER);
+    cs_end(cmd);
+ 
+    const bool have_prev = it->have_prev;
+@@ -388,7 +388,7 @@ kk_cmd_interp_after_scale(struct kk_cmd_buffer *cmd, struct kk_image *output,
+                                 cmd->metal.cmd_buf, fence, &interp);
+       it->reset_pending = false;
+       mtl_wait_for_fence(cs_get_compute(cmd), fence,
+-                         MTL_STAGE_ALL);
++                         MTL_STAGES_ALL_COMPUTE_ENCODER);
+       cs_end(cmd);
+ 
+       it->mo = output;
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_metalfx.c b/src/kosmickrisp/vulkan/kk_cmd_metalfx.c
+index ac1f474e974..c82fba8dc15 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_metalfx.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_metalfx.c
+@@ -189,7 +189,8 @@ kk_cmd_metalfx_intercept(struct kk_cmd_buffer *cmd,
+    struct kk_ptr pre_scratch = kk_pool_alloc(cmd, 4, 4);
+    if (pre_scratch.gpu)
+       kk_cmd_write(cmd, (struct libkk_imm_write){pre_scratch.gpu, 0});
+-   mtl_update_fence(cs_get_compute(cmd), dev->mfx.fence, MTL_STAGE_ALL);
++   mtl_update_fence(cs_get_compute(cmd), dev->mfx.fence,
++                    MTL_STAGES_ALL_COMPUTE_ENCODER);
+    cs_end(cmd);
+ 
+    const bool encoded = mtl_metalfx_temporal_encode(
+@@ -198,9 +199,10 @@ kk_cmd_metalfx_intercept(struct kk_cmd_buffer *cmd,
+    simple_mtx_unlock(&dev->mfx.lock);
+ 
+    /* After: wait for MetalFX, write 4-byte scratch so the encoder is non-empty,
+-    * and end the encoder so its barrier holds back the game's next work. */
++    * and end the encoder. The game's own barrier holds back its next work. */
+    if (encoded) {
+-      mtl_wait_for_fence(cs_get_compute(cmd), dev->mfx.fence, MTL_STAGE_ALL);
++      mtl_wait_for_fence(cs_get_compute(cmd), dev->mfx.fence,
++                         MTL_STAGES_ALL_COMPUTE_ENCODER);
+       struct kk_ptr post_scratch = kk_pool_alloc(cmd, 4, 4);
+       if (post_scratch.gpu)
+          kk_cmd_write(cmd, (struct libkk_imm_write){post_scratch.gpu, 0});
+-- 
+2.52.0
+

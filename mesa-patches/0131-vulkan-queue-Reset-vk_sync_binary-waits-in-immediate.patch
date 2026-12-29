@@ -1,0 +1,85 @@
+From dfd71bed0ee193380d78182eb93a958d52a12e96 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 01:03:16 +0300
+Subject: [PATCH 131/144] vulkan/queue: Reset vk_sync_binary waits in immediate
+ submits
+
+vk_queue_submit_final() unwraps a vk_sync_binary to its timeline, so the
+loop that resets waited binary semaphores afterwards skipped them. A queue
+with a submit thread then took a stale payload for a pending signal, and
+could move it away while the signal was still being submitted. Gather the
+syncs before they are unwrapped.
+
+No driver combined vk_sync_binary with assisted timelines so far.
+
+Assisted-by: LLM
+---
+ src/vulkan/runtime/vk_queue.c | 28 ++++++++++++++++------------
+ 1 file changed, 16 insertions(+), 12 deletions(-)
+
+diff --git a/src/vulkan/runtime/vk_queue.c b/src/vulkan/runtime/vk_queue.c
+index 851f2e2171f..9d8988b9c9c 100644
+--- a/src/vulkan/runtime/vk_queue.c
++++ b/src/vulkan/runtime/vk_queue.c
+@@ -1131,10 +1131,6 @@ vk_queue_submit_locked(struct vk_queue *queue,
+             goto fail;
+       }
+ 
+-      result = vk_queue_submit_final(queue, submit);
+-      if (unlikely(result != VK_SUCCESS))
+-         goto fail;
+-
+       /* If threaded submit is possible on this device, we need to ensure that
+        * binary semaphore payloads get reset so that any other threads can
+        * properly wait on them for dependency checking.  Because we don't
+@@ -1145,7 +1141,12 @@ vk_queue_submit_locked(struct vk_queue *queue,
+        * been both reset and signaled by queue_submit_final().  A reset in
+        * this case would be wrong because it would throw away our signal
+        * operation.  If we don't signal the vk_sync, then we need to reset it.
++       *
++       * Gather them first: vk_queue_submit_final() replaces each vk_sync_binary
++       * in the submit by its timeline, which can't be reset.
+        */
++      STACK_ARRAY(struct vk_sync *, resets, submit->wait_count);
++      uint32_t reset_count = 0;
+       if (vk_device_supports_threaded_submit(device) &&
+           submit->_has_binary_permanent_semaphore_wait) {
+          for (uint32_t i = 0; i < submit->wait_count; i++) {
+@@ -1153,23 +1154,26 @@ vk_queue_submit_locked(struct vk_queue *queue,
+                 submit->_wait_temps[i] != NULL)
+                continue;
+ 
+-            bool was_signaled = false;
++            bool is_signaled = false;
+             for (uint32_t j = 0; j < submit->signal_count; j++) {
+                if (submit->signals[j].sync == submit->waits[i].sync) {
+-                  was_signaled = true;
++                  is_signaled = true;
+                   break;
+                }
+             }
+ 
+-            if (!was_signaled) {
+-               result = vk_sync_reset(queue->base.device,
+-                                      submit->waits[i].sync);
+-               if (unlikely(result != VK_SUCCESS))
+-                  goto fail;
+-            }
++            if (!is_signaled)
++               resets[reset_count++] = submit->waits[i].sync;
+          }
+       }
+ 
++      result = vk_queue_submit_final(queue, submit);
++      if (likely(result == VK_SUCCESS) && reset_count > 0)
++         result = vk_sync_reset_many(device, reset_count, resets);
++      STACK_ARRAY_FINISH(resets);
++      if (unlikely(result != VK_SUCCESS))
++         goto fail;
++
+       vk_queue_submit_destroy(queue, submit);
+       return result;
+ 
+-- 
+2.52.0
+
