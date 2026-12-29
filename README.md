@@ -25,7 +25,7 @@ On top of these come upscaling (**MetalFX** or **FSR 4**), frame generation (**N
 > - **HDR switch:** greyed out with D3DMetal, where it never did anything. Turn HDR on or off in the game’s own settings there.
 > - **Control Panel on your phone:** fixes a possible crash when a phone connects.
 > - **Problem reports** now say why the graphics chip was lost.
-> - **DOOM: The Dark Ages can still freeze on M3.** We’re [testing a fix](https://github.com/nivogli/nivovk/issues/6) with a player.
+> - **DOOM: The Dark Ages can still freeze on M3.** We’ve [found what stops it](https://github.com/nivogli/nivovk/issues/6), and a fix is coming soon.
 > - **Driver version:** `0.5.4` is in the list if a game runs worse with the new driver. **After this update every game compiles its shaders once more.** We could only test on an M5 Pro.
 >
 > **What’s new in `v0.5.4`:**
