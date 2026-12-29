@@ -9,7 +9,7 @@ PHONE_LIBS = -framework Network -framework Security -framework CoreImage
 
 BUILD_DIR = build
 
-.PHONY: all clean install fgwarp-test ui-test known-test home-test drivers-test phone-test report-test
+.PHONY: all clean install fgwarp-test mfx-hook-test ui-test known-test home-test drivers-test phone-test report-test
 
 all: $(BUILD_DIR)/nivovk $(BUILD_DIR)/nivovk-panel $(BUILD_DIR)/libnivovk_d3dm_mako.dylib $(BUILD_DIR)/libnivovk_winemac.dylib $(BUILD_DIR)/libnivovk_winemetal.dylib $(BUILD_DIR)/libnivovk_loopback.dylib $(BUILD_DIR)/libnivovk_fsr4.dylib
 
@@ -24,7 +24,7 @@ $(BUILD_DIR)/nivovk-panel: src/nivovk_panel.m src/mako_pin.h src/nivo_ui_kit.h s
 	$(CC) $(CFLAGS) $(LDFLAGS) $(PHONE_LIBS) -o $@ $<
 	codesign --force --sign - $@
 
-$(BUILD_DIR)/libnivovk_d3dm_mako.dylib: src/mako/d3dm_mako_hook.m src/mako/d3dm_fg_probe.m src/mako/d3dm_fg_cap.m src/mako/d3dm_fg_probe.h src/mako/mtl_mako_fg.m src/mako/mtl_mako_fg.h src/mako/mtl_types.h src/mako/d3dm_fgwarp.m src/mako/d3dm_fgwarp.h src/fgwarp/mtl_fgwarp.m src/fgwarp/mtl_fgwarp.h src/fgwarp/mtl_fgwarp_msl.h | $(BUILD_DIR)
+$(BUILD_DIR)/libnivovk_d3dm_mako.dylib: src/mako/d3dm_mako_hook.m src/mako/d3dm_fg_probe.m src/mako/d3dm_fg_cap.m src/mako/d3dm_fg_probe.h src/mako/mfx_depth.h src/mako/mtl_mako_fg.m src/mako/mtl_mako_fg.h src/mako/mtl_types.h src/mako/d3dm_fgwarp.m src/mako/d3dm_fgwarp.h src/fgwarp/mtl_fgwarp.m src/fgwarp/mtl_fgwarp.h src/fgwarp/mtl_fgwarp_msl.h | $(BUILD_DIR)
 	$(CC) -fno-objc-arc -O2 -Wall -Werror -mmacosx-version-min=26.0 -dynamiclib -Isrc/mako \
 		-install_name @rpath/libnivovk_d3dm_mako.dylib \
 		-framework Cocoa -framework Metal -framework MetalFX -framework IOSurface -framework QuartzCore \
@@ -99,6 +99,13 @@ fgwarp-test: | $(BUILD_DIR)
 	$(CC) -fno-objc-arc -O2 -Wall -Werror -mmacosx-version-min=26.0 -Isrc/mako -framework Foundation -framework Metal -framework MetalFX \
 		-o $(BUILD_DIR)/fgwarp_test tests/fgwarp_test.m src/mako/d3dm_fgwarp.m src/fgwarp/mtl_fgwarp.m
 	$(BUILD_DIR)/fgwarp_test
+
+# The MetalFX hook with every scaler class of this Mac, FSR 4 on: make mfx-hook-test FSR4_ROOT=<folder of the FSR 4 add-on>
+mfx-hook-test: $(BUILD_DIR)/libnivovk_d3dm_mako.dylib $(BUILD_DIR)/libnivovk_fsr4.dylib
+	$(CC) -fobjc-arc -O1 -Wall -Werror -mmacosx-version-min=26.0 -framework Foundation -framework Metal -framework MetalFX -o $(BUILD_DIR)/mfx_hook_test tests/mfx_hook_test.m
+	printf 'upscaler=fsr4\n' > $(BUILD_DIR)/mfx_hook_ctrl.txt
+	MESA_KK_FSR4=1 FSR4_ROOT="$(FSR4_ROOT)" MESA_KK_FSR4_LIB=$(abspath $(BUILD_DIR))/libnivovk_fsr4.dylib MESA_KK_NR_CTRL=$(abspath $(BUILD_DIR))/mfx_hook_ctrl.txt MESA_KK_FSR4_CTRL=$(abspath $(BUILD_DIR))/mfx_hook_ctrl.txt \
+		$(BUILD_DIR)/mfx_hook_test $(abspath $(BUILD_DIR))/libnivovk_d3dm_mako.dylib
 
 # The panel on a phone, in a folder of its own and on the loopback address: make phone-test [OUT=<folder for pictures>]
 phone-test: | $(BUILD_DIR)

@@ -21,6 +21,7 @@
 #import <time.h>
 
 #include "d3dm_fg_probe.h"
+#include "mfx_depth.h"
 
 static bool g_on;
 static pthread_mutex_t g_pmu = PTHREAD_MUTEX_INITIALIZER;
@@ -72,7 +73,7 @@ static void probe_scaler_details(id<MTLFXTemporalScalerBase> s, const char *api)
            (unsigned long)s.inputContentWidth, (unsigned long)s.inputContentHeight,
            (unsigned long)s.outputWidth, (unsigned long)s.outputHeight,
            s.jitterOffsetX, s.jitterOffsetY, s.motionVectorScaleX, s.motionVectorScaleY,
-           s.isDepthReversed ? 1 : 0, s.reset ? 1 : 0, s.preExposure);
+           mfx_depth_reversed(s) ? 1 : 0, s.reset ? 1 : 0, s.preExposure);
    probe_tex("color", s.colorTexture);
    probe_tex("depth", s.depthTexture);
    probe_tex("motion", s.motionTexture);
@@ -193,7 +194,7 @@ static void probe_interp(id fi, bool mtl4)
            mtl4 ? "Metal 4" : "Metal 3", (unsigned long)b.inputWidth, (unsigned long)b.inputHeight,
            (unsigned long)b.outputWidth, (unsigned long)b.outputHeight,
            b.isUITextureComposited ? 1 : 0, b.jitterOffsetX, b.jitterOffsetY,
-           b.motionVectorScaleX, b.motionVectorScaleY, b.isDepthReversed ? 1 : 0);
+           b.motionVectorScaleX, b.motionVectorScaleY, mfx_depth_reversed(b) ? 1 : 0);
    probe_tex("color", b.colorTexture);
    probe_tex("prev color", b.prevColorTexture);
    probe_tex("depth", b.depthTexture);

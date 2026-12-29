@@ -31,6 +31,7 @@
 #import <unistd.h>
 
 #include "d3dm_fg_probe.h"
+#include "mfx_depth.h"
 
 #define CAP_N 24
 #define CAP_MAX_DRAWABLES 8
@@ -229,7 +230,7 @@ void d3dm_cap_upscale(id scaler, id cmdbuf)
    f->mvy = s.motionVectorScaleY;
    f->pre = s.preExposure;
    f->reset = s.reset;
-   f->rev = s.isDepthReversed;
+   f->rev = mfx_depth_reversed(s);
 
    id<MTL4CommandBuffer> cb = cmdbuf;
    [cb useResidencySet:C.rs];

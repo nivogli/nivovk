@@ -35,6 +35,7 @@
 
 #include "d3dm_fg_probe.h"
 #include "d3dm_fgwarp.h"
+#include "mfx_depth.h"
 #include "mtl_mako_fg.h"
 
 /* Live-frame ABI v2 (matches KosmicKrisp mtl_metalfx.m, src/fsr4/fsr4_connector.m and the older libfsr4_kk.dylib). */
@@ -646,7 +647,7 @@ static void hook_fx4_encode(id<MTL4FXTemporalScaler> self, SEL _cmd, id<MTL4Comm
       v2.frame.mv_scale_y = self.motionVectorScaleY;
       v2.frame.pre_exposure = (self.preExposure > 0.0f) ? self.preExposure : 1.0f;
       v2.frame.reset = (self.reset || !was_active) ? 1 : 0;
-      v2.frame.depth_reversed = self.isDepthReversed ? 1 : 0;
+      v2.frame.depth_reversed = mfx_depth_reversed(self) ? 1 : 0;
       v2.frame.auto_exposure = (self.exposureTexture == nil) ? 1 : 0;
       v2.geometry.color = (struct d3dm_fsr4_surface){ rw, rh, 0, 0 };
       v2.geometry.depth = (struct d3dm_fsr4_surface){ (uint32_t)dep.width, (uint32_t)dep.height, 0, 0 };

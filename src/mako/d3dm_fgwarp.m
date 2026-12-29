@@ -31,6 +31,7 @@
 #import <unistd.h>
 
 #include "d3dm_fgwarp.h"
+#include "mfx_depth.h"
 #include "../fgwarp/mtl_fgwarp.h"
 
 #define FGW_RING 8
@@ -241,7 +242,7 @@ void d3dm_fgw_upscale(id scaler, id cmdbuf)
    f->oh = (uint32_t)(s.outputHeight ?: (out ? out.height : 0));
    f->mvx = s.motionVectorScaleX;
    f->mvy = s.motionVectorScaleY;
-   f->rev = s.isDepthReversed;
+   f->rev = mfx_depth_reversed(s);
    f->reset = s.reset;
 
    id<MTL4CommandBuffer> cb = cmdbuf;
