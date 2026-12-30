@@ -191,7 +191,7 @@
 
 @interface NivoPanelController : NSObject <NSApplicationDelegate, NSWindowDelegate> {
   NSPanel *win;
-  NSStackView *stack, *rowFsrModel, *rowsMako, *rowWarp, *rowFpsCap, *rowTranslate, *rowsAne, *rowLutStr, *rowFgWhy, *rowAneWhy, *rowMemWhy;
+  NSStackView *stack, *rowFsrModel, *rowSpatialSharp, *rowSpatialWhy, *rowsMako, *rowWarp, *rowFpsCap, *rowTranslate, *rowsAne, *rowLutStr, *rowFgWhy, *rowAneWhy, *rowMemWhy;
   NSString *savedVramBudgetMB;
   NSTextField *lbGame;
   NSImageView *ivGame;
@@ -209,20 +209,20 @@
   BOOL hasMako;  // MAKO FG by Eugenio Segala (optional macOS runtime in Application Support/NivoVK/mako-fg)
 
   NSButton *btnPin;
-  NSSegmentedControl *segUpscaler, *segWarpFactor, *segMakoFactor, *segMakoFlow, *segMakoRes;
+  NSSegmentedControl *segUpscaler, *segSpatial, *segWarpFactor, *segMakoFactor, *segMakoFlow, *segMakoRes;
   NSPopUpButton *popFsrModel, *popFg, *popMakoPeriod, *popFpsCap;
   NSSwitch *swAne;
   NSSlider *slStr, *slTone, *slGi, *slSpec;
   NSSlider *slSat, *slCon, *slDet;
   NSPopUpButton *popLut;
   NSMutableArray<NSString *> *lutNames;
-  NSSlider *slLutStr, *slSplit;
+  NSSlider *slLutStr, *slSplit, *slSpatialSharp;
   NSPopUpButton *popTranslate;
   NSArray<NSString *> *translateTo;   // languages in popTranslate, from its second item on
   NSTask *translator;
 
   NSTextField *lbStr, *lbTone, *lbGi, *lbSpec;
-  NSTextField *lbSat, *lbCon, *lbDet, *lbLutStr, *lbSplit, *lbStatus, *lbFgWhy, *lbAneWhy, *lbMemWhy;
+  NSTextField *lbSat, *lbCon, *lbDet, *lbLutStr, *lbSplit, *lbSpatialSharp, *lbSpatialWhy, *lbStatus, *lbFgWhy, *lbAneWhy, *lbMemWhy;
 
   NSTimer *syncTimer;
   ino_t lastIno;
@@ -375,15 +375,17 @@ static const int kFpsCaps[7] = {0, 30, 40, 45, 60, 90, 120};
   lbDet.stringValue    = [NSString stringWithFormat:@"%.2f", slDet.doubleValue];
   lbLutStr.stringValue = [NSString stringWithFormat:@"%.2f", slLutStr.doubleValue];
   lbSplit.stringValue = slSplit.doubleValue > 0.0 ? [NSString stringWithFormat:@"%.0f%%", slSplit.doubleValue * 100] : @"Off";
+  lbSpatialSharp.stringValue = [NSString stringWithFormat:@"%.0f%%", slSpatialSharp.doubleValue * 100.0];
 
   // Only Mach9 Stock KK swaps out NivoVK's KosmicKrisp; D3DMetal 4 / WineD3D only override DirectX,
   // so Vulkan games (and dual-API games running Vulkan) still use NivoVK KosmicKrisp live controls.
   BOOL kkActive = ![activeBackend isEqualToString:@"mach9_kk"];
-  for (NSControl *c in @[segUpscaler, popFsrModel, popFg, segWarpFactor, segMakoFactor, segMakoFlow, segMakoRes, popMakoPeriod, popFpsCap, swAne, popLut, slStr, slTone, slGi,
+  for (NSControl *c in @[segUpscaler, popFsrModel, segSpatial, slSpatialSharp, popFg, segWarpFactor, segMakoFactor, segMakoFlow, segMakoRes, popMakoPeriod, popFpsCap, swAne, popLut, slStr, slTone, slGi,
                          slSpec, slSat, slCon, slDet, slLutStr, slSplit, btnReset, btnResetAne]) c.enabled = kkActive;
   [segUpscaler setEnabled:kkActive && hasFsr4 forSegment:1];
 
   rowFsrModel.hidden = !(hasFsrModels && segUpscaler.selectedSegment == 1);
+  rowSpatialSharp.hidden = (segSpatial.selectedSegment != 2);
   rowsMako.hidden = !(popFg.indexOfSelectedItem == 2 && hasMako);
   rowWarp.hidden = popFg.indexOfSelectedItem != 3;
   rowFpsCap.hidden = [activeApp hasPrefix:@"store-"];
@@ -459,7 +461,10 @@ static const int kFpsCaps[7] = {0, 30, 40, 45, 60, 90, 120};
   NSString *fgPath = [ctrlPath.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"fg.txt"];
   if (stat(fgPath.fileSystemRepresentation, &st) == 0 && time(NULL) - st.st_mtimespec.tv_sec <= 6)
     sscanf([NSString stringWithContentsOfFile:fgPath encoding:NSUTF8StringEncoding error:nil].UTF8String ?: "", "shown=%d real=%d hz=%d", &shown, &real, &hz);
-  NSString *fg = @"", *ane = @"";
+  NSString *fg = @"", *ane = @"", *sp = @"";
+  if (segSpatial.selectedSegment > 0 && [lines containsObject:@"upscale=yes"]) {
+    sp = @"Spatial skipped while DLSS/XeSS is active.";
+  }
   if (popFg.indexOfSelectedItem == 3) {
     if ([lines containsObject:@"fg=noupscale"]) fg = [@"Not running: " stringByAppendingString:nuiFgWhyText(@"noupscale")];
     else if (shown >= 2 && shown < factor && hz > 0) {
@@ -486,13 +491,16 @@ static const int kFpsCaps[7] = {0, 30, 40, 45, 60, 90, 120};
     if ([mlines containsObject:@"pressure=critical"]) mem = @"Memory pressure: Critical — lowering VRAM budget and trimming idle caches.";
     else if ([mlines containsObject:@"pressure=warn"]) mem = @"Memory pressure: High — trimming idle caches.";
   }
-  if ([fg isEqualToString:lbFgWhy.stringValue] && [ane isEqualToString:lbAneWhy.stringValue] && [mem isEqualToString:lbMemWhy.stringValue]) return;
+  if ([fg isEqualToString:lbFgWhy.stringValue] && [ane isEqualToString:lbAneWhy.stringValue] &&
+      [mem isEqualToString:lbMemWhy.stringValue] && [sp isEqualToString:lbSpatialWhy.stringValue]) return;
   lbFgWhy.stringValue = fg;
   lbAneWhy.stringValue = ane;
   lbMemWhy.stringValue = mem;
+  lbSpatialWhy.stringValue = sp;
   rowFgWhy.hidden = lbFgWhy.hidden = !fg.length;
   rowAneWhy.hidden = lbAneWhy.hidden = !ane.length;
   rowMemWhy.hidden = lbMemWhy.hidden = !mem.length;
+  rowSpatialWhy.hidden = lbSpatialWhy.hidden = !sp.length;
   [self fitWindow];
 }
 
@@ -508,6 +516,8 @@ static const int kFpsCaps[7] = {0, 30, 40, 45, 60, 90, 120};
 
   [popFsrModel selectItemAtIndex:kFsrLite];   // a file from before the model choice: what the driver uses then
   [popFpsCap selectItemAtIndex:0];
+  segSpatial.selectedSegment = 0;
+  slSpatialSharp.doubleValue = 0.5;
   segMakoRes.selectedSegment = 0;
   savedVramBudgetMB = nil;
   BOOL fgOn = NO;
@@ -522,6 +532,8 @@ static const int kFpsCaps[7] = {0, 30, 40, 45, 60, 90, 120};
 
     if ([k isEqualToString:@"mode"]) swAne.state = [val isEqualToString:@"on"] ? NSControlStateValueOn : NSControlStateValueOff;
     else if ([k isEqualToString:@"upscaler"]) segUpscaler.selectedSegment = ([val isEqualToString:@"fsr4"] && hasFsr4) ? 1 : 0;
+    else if ([k isEqualToString:@"spatial_upscale"]) segSpatial.selectedSegment = [val isEqualToString:@"metalfx"] ? 1 : ([val isEqualToString:@"cas"] ? 2 : 0);
+    else if ([k isEqualToString:@"spatial_sharpness"]) slSpatialSharp.doubleValue = MIN(1.0, MAX(0.0, val.doubleValue));
     else if ([k isEqualToString:@"fsr_model"]) {
       for (NSInteger i = 0; i < 4; i++) if ([val isEqualToString:kFsrModels[i]]) [popFsrModel selectItemAtIndex:i];
     }
@@ -592,6 +604,8 @@ static const int kFpsCaps[7] = {0, 30, 40, 45, 60, 90, 120};
   [out appendString:@"model=open-ane6\n"];
   [out appendFormat:@"upscaler=%@\n", upscaler];
   [out appendFormat:@"fsr_model=%@\n", kFsrModels[MIN(3, MAX(0, popFsrModel.indexOfSelectedItem))]];
+  [out appendFormat:@"spatial_upscale=%@\n", @[@"off", @"metalfx", @"cas"][(NSUInteger)MAX(0, MIN(2, segSpatial.selectedSegment))]];
+  [out appendFormat:@"spatial_sharpness=%.2f\n", slSpatialSharp.doubleValue];
   [out appendFormat:@"fg_engine=%@\n", fgEng];
   [out appendFormat:@"fg=%@\n", fgOn ? @"on" : @"off"];
   [out appendFormat:@"mako_factor=%d\n", mfactor];
@@ -729,6 +743,7 @@ static const int kFpsCaps[7] = {0, 30, 40, 45, 60, 90, 120};
 - (NSArray<NSArray *> *)phoneRows {
   return @[
     @[@"upscaler", @"Upscaler", segUpscaler, segUpscaler], @[@"fsr_model", @"FSR 4 model", popFsrModel, rowFsrModel],
+    @[@"spatial_upscale", @"Spatial upscale", segSpatial, segSpatial], @[@"spatial_sharpness", @"Sharpness", slSpatialSharp, rowSpatialSharp],
     @[@"fg", @"Frame gen", popFg, popFg], @[@"warp_factor", @"Frames", segWarpFactor, rowWarp], @[@"mako_factor", @"Frames", segMakoFactor, rowsMako], @[@"mako_res", @"Resolution", segMakoRes, rowsMako],
     @[@"mako_flow", @"Motion detail", segMakoFlow, rowsMako], @[@"mako_period", @"Mode", popMakoPeriod, rowsMako],
     @[@"fps_cap", @"Real FPS cap", popFpsCap, rowFpsCap],
@@ -763,7 +778,7 @@ static const int kFpsCaps[7] = {0, 30, 40, 45, 60, 90, 120};
     [rows addObject:d];
   }
   NSMutableArray *note = [NSMutableArray array];
-  for (NSTextField *l in @[lbStatus, lbFgWhy, lbAneWhy, lbMemWhy]) if (!l.hidden && l.stringValue.length) [note addObject:l.stringValue];
+  for (NSTextField *l in @[lbStatus, lbFgWhy, lbAneWhy, lbMemWhy, lbSpatialWhy]) if (!l.hidden && l.stringValue.length) [note addObject:l.stringValue];
   return @{@"game": lbGame.stringValue, @"note": [note componentsJoinedByString:@" "], @"rows": rows};
 }
 
@@ -1013,7 +1028,8 @@ static BOOL nivoLauncherRuns(void) {
   lbAneWhy = nuiCaption(@"");
   lbMemWhy = nuiCaption(@"");
   lbMemWhy.textColor = NSColor.systemOrangeColor;
-  lbFgWhy.hidden = lbAneWhy.hidden = lbMemWhy.hidden = YES;
+  lbSpatialWhy = nuiCaption(@"");
+  lbFgWhy.hidden = lbAneWhy.hidden = lbMemWhy.hidden = lbSpatialWhy.hidden = YES;
   NSStackView *(^whyRow)(NSTextField *) = ^(NSTextField *lb) {
     NSImageView *ic = [NSImageView imageViewWithImage:nuiSymbol(@"info.circle", nil)];
     ic.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:11 weight:NSFontWeightRegular];
@@ -1027,6 +1043,7 @@ static BOOL nivoLauncherRuns(void) {
   rowFgWhy = whyRow(lbFgWhy);
   rowAneWhy = whyRow(lbAneWhy);
   rowMemWhy = whyRow(lbMemWhy);
+  rowSpatialWhy = whyRow(lbSpatialWhy);
 
   // Performance
   segUpscaler = [self segments:@[@"MetalFX", @"FSR 4"]];
@@ -1035,6 +1052,10 @@ static BOOL nivoLauncherRuns(void) {
   [popFsrModel selectItemAtIndex:kFsrLite];
   popFsrModel.toolTip = @"Fastest first. Full is AMD's larger model. Reduced Grid takes less GPU time. A model that can't do the game's resolution runs as Lite. The first time you pick one, the game can pause for a few seconds.";
   rowFsrModel = [self row:@"FSR 4 model" control:popFsrModel];
+  segSpatial = [self segments:@[@"Off", @"MetalFX", @"CAS"]];
+  segSpatial.segmentDistribution = NSSegmentDistributionFit;
+  segSpatial.toolTip = @"For non-DLSS/XeSS games rendered below Retina resolution. Auto-skipped while DLSS/XeSS is active.";
+  rowSpatialSharp = [self sliderRow:@"Sharpness" min:0.0 max:1.0 val:0.5 help:@"CAS contrast-adaptive sharpening strength." slider:&slSpatialSharp label:&lbSpatialSharp];
   popFg = [self popup:@[@"Off", @"MetalFX 2×", hasMako ? @"MAKO" : makoOld ? @"MAKO (update needed)" : @"MAKO (not installed)", @"NivoFG"]];
   [popFg itemAtIndex:2].enabled = hasMako;
   [popFg itemAtIndex:3].toolTip = @"NivoFG: NivoVK's own frame generation, the cheapest on the GPU. Drivers that don't have it run MetalFX 2× instead.";
@@ -1089,7 +1110,7 @@ static BOOL nivoLauncherRuns(void) {
   NSView *l1 = [self line], *l2 = [self line];
   stack = nuiStack(NSUserInterfaceLayoutOrientationVertical, 8, @[
     head, lbStatus, rowMemWhy,
-    [self row:@"Upscaler" control:segUpscaler], rowFsrModel, [self row:@"Frame gen" control:popFg], rowWarp, rowFgWhy, rowsMako, rowFpsCap, rowTranslate, l1,
+    [self row:@"Upscaler" control:segUpscaler], rowFsrModel, [self row:@"Spatial" control:segSpatial], rowSpatialSharp, rowSpatialWhy, [self row:@"Frame gen" control:popFg], rowWarp, rowFgWhy, rowsMako, rowFpsCap, rowTranslate, l1,
     [self header:@"NivoANE" accessories:@[btnResetAne, swAne]], rowAneWhy, rowsAne, l2,
     [self header:@"Picture" accessories:@[btnReset]],
     [self sliderRow:@"Saturation" min:0.5 max:1.5 val:1.0 help:@"Colour intensity." slider:&slSat label:&lbSat],

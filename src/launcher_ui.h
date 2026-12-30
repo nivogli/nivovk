@@ -97,9 +97,9 @@ static NSToolbarItemIdentifier const kTbSteam = @"steam", kTbPanel = @"panel", k
   NSTextField *capDriver;
   BOOL gettingDriver;
   NSButton *btnGetMako;
-  NSPopUpButton *popGfx, *popCompiler, *popCpu, *popMemGuard;
+  NSPopUpButton *popGfx, *popCompiler, *popCpu, *popMemGuard, *popSpatial;
   NSString *shownAppid;   // the game whose options are on screen; the table's selection changes first
-  NSTextField *tfArgs, *lbArgsNote, *capGfx, *capCpu, *capCompiler, *capRt, *capMetal3, *capDlss, *capMako, *capHdr, *capMemGuard;
+  NSTextField *tfArgs, *lbArgsNote, *capGfx, *capCpu, *capCompiler, *capRt, *capMetal3, *capDlss, *capMako, *capHdr, *capMemGuard, *capSpatial;
   NSView *gDisplay, *gPerf, *gCompat, *gStore;
   NSTextField *secPerf, *secCompat, *secStore;
   NSStackView *tipRows;
@@ -501,6 +501,8 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   NSArray<NSString *> *mgVals = @[@"auto", @"off", @"6gb", @"8gb", @"10gb", @"12gb", @"16gb"];
   NSUInteger mgi = [mgVals indexOfObject:[(p[@"mem_guard"] ?: @"auto") lowercaseString]];
   [popMemGuard selectItemAtIndex:(mgi == NSNotFound ? 0 : (NSInteger)mgi)];
+  NSString *sp = [(p[@"spatial_upscale"] ?: @"off") lowercaseString];
+  [popSpatial selectItemAtIndex:[sp isEqualToString:@"metalfx"] ? 1 : ([sp isEqualToString:@"cas"] ? 2 : 0)];
   BOOL storeManaged = (g[@"epic"] != nil || g[@"bnet"] != nil);
   tfArgs.stringValue = storeManaged ? @"" : p[@"extra_args"] ?: @"";
   tfArgs.hidden = storeManaged;
@@ -571,6 +573,9 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
                 : (popMemGuard.indexOfSelectedItem == 0
                     ? @"Auto: off on 24 GB+ Macs; caps VRAM budget automatically on 8–16 GB Macs to prevent swap."
                     : @"Off: reports full GPU memory. Trims idle caches only under macOS memory pressure.");
+  popSpatial.enabled = !stock;
+  capSpatial.stringValue = stock ? @"Disabled with Fallback (Stock Vulkan)."
+    : @"For games without DLSS or XeSS: lower in-game resolution to upscale cleanly to Retina. Skips automatically when DLSS/XeSS runs.";
 }
 
 - (void)onOptionChanged:(id)sender {
@@ -598,6 +603,7 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
     NSInteger idx = popMemGuard.indexOfSelectedItem;
     p[@"mem_guard"] = (idx >= 0 && idx < (NSInteger)mgVals.count) ? mgVals[(NSUInteger)idx] : @"auto";
   }
+  else if (sender == popSpatial) p[@"spatial_upscale"] = @[@"off", @"metalfx", @"cas"][(NSUInteger)MAX(0, MIN(2, popSpatial.indexOfSelectedItem))];
   else if (sender == tfArgs) p[@"extra_args"] = tfArgs.stringValue ?: @"";
   nivoSaveConfig(cfg);
   [self syncOptions];
@@ -953,7 +959,9 @@ static NSDictionary *nivoProbeGameFiles(NSString *gameDir) {
         if (depth < 9 && ![skipDirs containsObject:name]) [queue addObject:@[u.path, @(depth + 1)]];
         continue;
       }
-      if ([name isEqualToString:@"nvngx_dlss.dll"] || [name isEqualToString:@"sl.dlss.dll"] || [name isEqualToString:@"sl.interposer.dll"]) dlss = YES;
+      if ([name isEqualToString:@"nvngx_dlss.dll"] || [name isEqualToString:@"sl.dlss.dll"] || [name isEqualToString:@"sl.interposer.dll"] ||
+          [name isEqualToString:@"libxess.dll"] || [name isEqualToString:@"amd_fidelityfx_vk.dll"] ||
+          [name isEqualToString:@"amd_fidelityfx_dx12.dll"] || [name isEqualToString:@"amd_fidelityfx_upscaler_dx12.dll"]) dlss = YES;
       else if ([name isEqualToString:@"d3d12.dll"] || [name isEqualToString:@"d3d12core.dll"]) dx12 = YES;
       else if ([name isEqualToString:@"vulkan-1.dll"]) vk = YES;
       else if (depth <= 3 && [name hasSuffix:@".exe"] && ![name containsString:@"crash"] && ![name containsString:@"unins"]) {
@@ -2779,10 +2787,10 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   swRt = [self makeSwitch];
   capRt = nuiCaption(@"");
   btnGetMako = [NSButton buttonWithTitle:@"Get…" target:self action:@selector(onGetMako:)];
-  capDlss = nuiCaption(@"Runs the game's DLSS option on MetalFX or FSR 4. Keep it off in games with anti-cheat.");
+  capDlss = nuiCaption(@"Answers DLSS and XeSS with MetalFX or FSR 4 (turn off for anti-cheat).");
   capMako = nuiCaption(@"Optional add-on for 2× or 4× frame generation. NivoFG and MetalFX 2× are always available in the control panel.");
   gPerf = [self groupWithRows:@[
-    [self rowTitle:@"DLSS upscaling" caption:capDlss control:swDlss],
+    [self rowTitle:@"Upscaler hook (DLSS / XeSS)" caption:capDlss control:swDlss],
     [self rowTitle:@"MAKO frame generation" caption:capMako
            control:nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 0, @[swMako, btnGetMako])],
     [self rowTitle:@"Ray tracing" caption:capRt control:swRt],
@@ -2800,6 +2808,8 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   popCpu = [self makePopup:@[@"FEX", @"CrossArch"]];
   popMemGuard = [self makePopup:@[@"Auto", @"Off", @"6 GB", @"8 GB", @"10 GB", @"12 GB", @"16 GB"]];
   popMemGuard.accessibilityLabel = @"Memory Guard";
+  popSpatial = [self makePopup:@[@"Off", @"MetalFX Spatial", @"Sharp (CAS)"]];
+  popSpatial.accessibilityLabel = @"Spatial scaling";
   capGfx = nuiCaption(@"");
   swMetal3 = [self makeSwitch];
   swNetLog = [self makeSwitch];
@@ -2807,6 +2817,7 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   capCompiler = nuiCaption(@"");
   capCpu = nuiCaption(@"");
   capMemGuard = nuiCaption(@"");
+  capSpatial = nuiCaption(@"");
   tfArgs = [[NSTextField alloc] init];
   tfArgs.placeholderString = @"-vulkan";
   tfArgs.delegate = self;
@@ -2820,6 +2831,7 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
     [self rowTitle:@"Driver version" caption:capDriver control:popDriver],
     [self rowTitle:@"Processor translation" caption:capCpu control:popCpu],
     [self rowTitle:@"Memory Guard" caption:capMemGuard control:popMemGuard],
+    [self rowTitle:@"Spatial scaling" caption:capSpatial control:popSpatial],
     [self rowTitle:@"Launch arguments" caption:nil control:nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 0, @[tfArgs, lbArgsNote])],
     [self rowTitle:@"Network log" caption:nuiCaption(@"For problem reports: which servers the game asks and what they answer, without sign-in data. Turn it off afterwards.") control:swNetLog],
   ]];

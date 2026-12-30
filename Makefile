@@ -9,7 +9,7 @@ PHONE_LIBS = -framework Network -framework Security -framework CoreImage
 
 BUILD_DIR = build
 
-.PHONY: all clean install fgwarp-test mfx-hook-test ui-test known-test home-test drivers-test phone-test report-test bottles-test stutter-test controller-test
+.PHONY: all clean install xess fgwarp-test mfx-hook-test ui-test known-test home-test drivers-test phone-test report-test bottles-test stutter-test controller-test
 
 all: $(BUILD_DIR)/nivovk $(BUILD_DIR)/nivovk-panel $(BUILD_DIR)/nivovk-translate $(BUILD_DIR)/libnivovk_d3dm_mako.dylib $(BUILD_DIR)/libnivovk_winemac.dylib $(BUILD_DIR)/libnivovk_winemetal.dylib $(BUILD_DIR)/libnivovk_loopback.dylib $(BUILD_DIR)/libnivovk_fsr4.dylib
 
@@ -64,8 +64,17 @@ $(BUILD_DIR)/libnivovk_fsr4.dylib: src/fsr4/fsr4_connector.m | $(BUILD_DIR)
 		-install_name @rpath/libnivovk_fsr4.dylib -framework Foundation -framework Metal -o $@ $<
 	codesign --force --sign - $@
 
+# Rebuild the clean-room Intel XeSS builtin stand-in (requires x86_64-w64-mingw32-clang).
+MINGW_CC ?= x86_64-w64-mingw32-clang
+xess: dlss/xess/libxess.c dlss/xess/mark_wine_builtin.py
+	$(MINGW_CC) -O2 -Wall -Werror -shared -o dlss/xess/libxess.dll dlss/xess/libxess.c
+	python3 dlss/xess/mark_wine_builtin.py dlss/xess/libxess.dll
+	mkdir -p dlss/xess/aarch64-windows dlss/xess/x86_64-windows
+	cp dlss/xess/libxess.dll dlss/xess/aarch64-windows/libxess.dll
+	cp dlss/xess/libxess.dll dlss/xess/x86_64-windows/libxess.dll
+
 install: all
-	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/share/nivovk/assets $(DESTDIR)$(PREFIX)/share/nivovk/luts $(DESTDIR)$(PREFIX)/share/nivovk/lib $(DESTDIR)$(PREFIX)/share/nivovk/gptk $(DESTDIR)$(PREFIX)/share/nivovk/dlss/nvlayer $(DESTDIR)$(PREFIX)/share/nivovk/dlss/ngxcore $(DESTDIR)$(PREFIX)/share/nivovk/dlss/nvapi
+	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/share/nivovk/assets $(DESTDIR)$(PREFIX)/share/nivovk/luts $(DESTDIR)$(PREFIX)/share/nivovk/lib $(DESTDIR)$(PREFIX)/share/nivovk/gptk $(DESTDIR)$(PREFIX)/share/nivovk/dlss/nvlayer $(DESTDIR)$(PREFIX)/share/nivovk/dlss/ngxcore $(DESTDIR)$(PREFIX)/share/nivovk/dlss/nvapi $(DESTDIR)$(PREFIX)/share/nivovk/dlss/xess
 	install -m 755 $(BUILD_DIR)/nivovk $(DESTDIR)$(PREFIX)/bin/nivovk
 	install -m 755 $(BUILD_DIR)/nivovk-panel $(DESTDIR)$(PREFIX)/bin/nivovk-panel
 	install -m 755 $(BUILD_DIR)/nivovk-translate $(DESTDIR)$(PREFIX)/bin/nivovk-translate
@@ -83,6 +92,10 @@ install: all
 	install -m 644 dlss/ngxcore/_nvngx.dll $(DESTDIR)$(PREFIX)/share/nivovk/dlss/ngxcore/
 	install -m 644 dlss/ngxcore/ngxtrust.exe $(DESTDIR)$(PREFIX)/share/nivovk/dlss/ngxcore/
 	install -m 644 dlss/nvapi/nvapi64.dll $(DESTDIR)$(PREFIX)/share/nivovk/dlss/nvapi/
+	install -m 644 dlss/xess/libxess.dll $(DESTDIR)$(PREFIX)/share/nivovk/dlss/xess/
+	mkdir -p $(DESTDIR)$(PREFIX)/share/nivovk/dlss/xess/aarch64-windows $(DESTDIR)$(PREFIX)/share/nivovk/dlss/xess/x86_64-windows
+	install -m 644 dlss/xess/libxess.dll $(DESTDIR)$(PREFIX)/share/nivovk/dlss/xess/aarch64-windows/
+	install -m 644 dlss/xess/libxess.dll $(DESTDIR)$(PREFIX)/share/nivovk/dlss/xess/x86_64-windows/
 
 # The tested games and the Ray tracing option, in an empty settings folder of its own: make known-test [OUT=<folder for pictures>]
 known-test: | $(BUILD_DIR)

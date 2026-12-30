@@ -196,7 +196,7 @@ static bool fgw_texture_locked(id<MTLTexture> *t, MTLPixelFormat f, uint32_t w, 
    return true;
 }
 
-void d3dm_fgw_upscale(id scaler, id cmdbuf)
+void d3dm_fgw_upscale(id scaler, id cmdbuf, bool output_res_mv)
 {
    if (!atomic_load(&G.active) || !cmdbuf)
       return;
@@ -210,13 +210,17 @@ void d3dm_fgw_upscale(id scaler, id cmdbuf)
       return;
    }
    uint32_t rw = (uint32_t)(s.inputContentWidth ?: col.width), rh = (uint32_t)(s.inputContentHeight ?: col.height);
+   uint32_t ow = (uint32_t)(s.outputWidth ?: (out ? out.width : rw));
+   uint32_t oh = (uint32_t)(s.outputHeight ?: (out ? out.height : rh));
+   uint32_t mw = output_res_mv ? ow : rw;
+   uint32_t mh = output_res_mv ? oh : rh;
    MTLPixelFormat df = dep.pixelFormat;
-   if (rw > dep.width || rw > mot.width || rh > dep.height || rh > mot.height ||
+   if (rw > dep.width || mw > mot.width || rh > dep.height || mh > mot.height ||
        (df != MTLPixelFormatDepth32Float_Stencil8 && df != MTLPixelFormatDepth32Float) ||
        (mot.pixelFormat != MTLPixelFormatRG16Float && mot.pixelFormat != MTLPixelFormatRG32Float)) {
       if (!G.n_fmt++)
-         fprintf(stderr, "[nivovk-fgwarp] depth fmt %lu motion fmt %lu %ux%u: no frame generation\n",
-                 (unsigned long)df, (unsigned long)mot.pixelFormat, rw, rh);
+         fprintf(stderr, "[nivovk-fgwarp] depth fmt %lu motion fmt %lu %ux%u (mv %ux%u): no frame generation\n",
+                 (unsigned long)df, (unsigned long)mot.pixelFormat, rw, rh, mw, mh);
       fgw_fifo_push_locked(-1);
       pthread_mutex_unlock(&G.mu);
       return;
@@ -230,7 +234,7 @@ void d3dm_fgw_upscale(id scaler, id cmdbuf)
    }
    struct fgw_entry *f = e >= 0 ? &G.e[e] : NULL;
    if (!f || !fgw_texture_locked(&f->dep, df, rw, rh, MTLTextureUsageShaderRead) ||
-       !fgw_texture_locked(&f->mot, mot.pixelFormat, rw, rh, MTLTextureUsageShaderRead)) {
+       !fgw_texture_locked(&f->mot, mot.pixelFormat, mw, mh, MTLTextureUsageShaderRead)) {
       G.n_busy++;
       fgw_fifo_push_locked(-1);
       pthread_mutex_unlock(&G.mu);
@@ -238,10 +242,12 @@ void d3dm_fgw_upscale(id scaler, id cmdbuf)
    }
    f->rw = rw;
    f->rh = rh;
-   f->ow = (uint32_t)(s.outputWidth ?: (out ? out.width : 0));
-   f->oh = (uint32_t)(s.outputHeight ?: (out ? out.height : 0));
-   f->mvx = s.motionVectorScaleX;
-   f->mvy = s.motionVectorScaleY;
+   f->ow = ow;
+   f->oh = oh;
+   /* mtl_fgwarp normalizes motion by content_width/height (rw, rh); when
+    * output_res_mv is true, scale motion vectors from output pixels to render pixels. */
+   f->mvx = output_res_mv && mw ? (s.motionVectorScaleX * ((float)rw / (float)mw)) : s.motionVectorScaleX;
+   f->mvy = output_res_mv && mh ? (s.motionVectorScaleY * ((float)rh / (float)mh)) : s.motionVectorScaleY;
    f->rev = mfx_depth_reversed(s);
    f->reset = s.reset;
 
@@ -253,7 +259,7 @@ void d3dm_fgw_upscale(id scaler, id cmdbuf)
             sourceSize:MTLSizeMake(rw, rh, 1) toTexture:f->dep destinationSlice:0 destinationLevel:0
      destinationOrigin:MTLOriginMake(0, 0, 0)];
    [ce copyFromTexture:mot sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
-            sourceSize:MTLSizeMake(rw, rh, 1) toTexture:f->mot destinationSlice:0 destinationLevel:0
+            sourceSize:MTLSizeMake(mw, mh, 1) toTexture:f->mot destinationSlice:0 destinationLevel:0
      destinationOrigin:MTLOriginMake(0, 0, 0)];
    /* The game's later work (the next frame's depth clear) waits for the copies. */
    [ce barrierAfterStages:MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:MTL4VisibilityOptionDevice];
@@ -456,15 +462,18 @@ bool d3dm_fgw_frame(int e, id<MTLTexture> src, id<MTLSharedEvent> kk_ev, uint64_
       G.early = 0;
       G.skip_take = true;
    }
-   if (ok && (!G.real[0] || G.W != W || G.H != H || G.fmt != src.pixelFormat)) {
+   MTLPixelFormat raw_fmt = src.pixelFormat;
+   if (raw_fmt == MTLPixelFormatBGRA8Unorm_sRGB) raw_fmt = MTLPixelFormatBGRA8Unorm;
+   else if (raw_fmt == MTLPixelFormatRGBA8Unorm_sRGB) raw_fmt = MTLPixelFormatRGBA8Unorm;
+   if (ok && (!G.real[0] || G.W != W || G.H != H || G.fmt != raw_fmt)) {
       /* Nothing of ours in flight may still use the old images. */
       fgw_wait(G.wdone, G.wdone_val, 1000);
       fgw_wait(G.pfree_real, G.frame, 1000);
       fgw_wait(G.pfree_out, G.wdone_val, 1000);
       const MTLTextureUsage u = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
-      ok = fgw_texture_locked(&G.real[0], src.pixelFormat, W, H, u) &&
-           fgw_texture_locked(&G.real[1], src.pixelFormat, W, H, u) &&
-           fgw_texture_locked(&G.out[0], src.pixelFormat, W, H, u);
+      ok = fgw_texture_locked(&G.real[0], raw_fmt, W, H, u) &&
+           fgw_texture_locked(&G.real[1], raw_fmt, W, H, u) &&
+           fgw_texture_locked(&G.out[0], raw_fmt, W, H, u);
       /* The others only when they are wanted: 3x and 4x. */
       for (unsigned g = 1; g < D3DM_FGW_MAX_GEN; g++) {
          if (G.out[g]) {
@@ -477,7 +486,7 @@ bool d3dm_fgw_frame(int e, id<MTLTexture> src, id<MTLSharedEvent> kk_ev, uint64_
          fprintf(stderr, "[nivovk-fgwarp] out of memory for %ux%u images\n", W, H);
       G.W = ok ? W : 0;
       G.H = ok ? H : 0;
-      G.fmt = src.pixelFormat;
+      G.fmt = raw_fmt;
       fgw_forget_prev_locked();
    }
    if (!ok) {
@@ -489,7 +498,7 @@ bool d3dm_fgw_frame(int e, id<MTLTexture> src, id<MTLSharedEvent> kk_ev, uint64_
    }
    unsigned gens = 1;
    while (gens < want_gens && gens < D3DM_FGW_MAX_GEN &&
-          fgw_texture_locked(&G.out[gens], src.pixelFormat, W, H,
+          fgw_texture_locked(&G.out[gens], raw_fmt, W, H,
                              MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget))
       gens++;
    pthread_mutex_unlock(&G.mu);

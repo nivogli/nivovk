@@ -23,11 +23,12 @@ LABELS = {"Game": "game", "Game ID": "id", "Rating": "rating", "Chip": "chip", "
 KNOWN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "known.json")
 # What an entry may set: options that people can see and change on the game's page. NivoVK checks the same (nivoKnownOptions).
 ON = {True: "on", False: "off"}
-SET = {"retina": ("Full Retina resolution", ON), "dlss_hook": ("DLSS upscaling", ON), "mako_fg": ("MAKO frame generation", ON), "ray_tracing": ("Ray tracing", ON),
+SET = {"retina": ("Full Retina resolution", ON), "dlss_hook": ("Upscaler hook (DLSS / XeSS)", ON), "mako_fg": ("MAKO frame generation", ON), "ray_tracing": ("Ray tracing", ON),
        "gfx_backend": ("Graphics", {"auto": "Vulkan / DX 11 & 12", "d3dmetal": "D3DMetal 4 (DX12)", "wined3d": "Legacy (WineD3D)", "mach9_kk": "Fallback (Stock Vulkan)"}),
        "shader_compiler": ("Shader compiler", {"air": "Fast (AIR)", "msl": "Standard (MSL)"}),
        "cpu_emu": ("Processor translation", {"crossarch": "CrossArch", "fex": "FEX"}),
-       "mem_guard": ("Memory Guard", {"auto": "Auto", "off": "Off", "6gb": "6 GB", "8gb": "8 GB", "10gb": "10 GB", "12gb": "12 GB", "16gb": "16 GB"})}
+       "mem_guard": ("Memory Guard", {"auto": "Auto", "off": "Off", "6gb": "6 GB", "8gb": "8 GB", "10gb": "10 GB", "12gb": "12 GB", "16gb": "16 GB"}),
+       "spatial_upscale": ("Spatial scaling", {"off": "Off", "metalfx": "MetalFX Spatial", "cas": "Sharp (CAS)"})}
 ID = r"(steam|epic|gog|bnet):[A-Za-z0-9_.-]{1,64}"
 
 

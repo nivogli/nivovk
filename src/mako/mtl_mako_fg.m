@@ -1081,7 +1081,8 @@ mako_process_job(struct mtl_mako_session *s, struct mako_job *j)
          [copy_cb encodeWaitForEvent:s->out_done value:s->out_done_val];
 
       id<MTLTexture> src_view = mako_raw_unorm_view(j->src_tex);
-      if (src_view.pixelFormat == dst_in.pixelFormat) {
+      if (src_view.pixelFormat == dst_in.pixelFormat &&
+          src_view.width >= s->width && src_view.height >= s->height) {
          id<MTLBlitCommandEncoder> blit = [copy_cb blitCommandEncoder];
          [blit copyFromTexture:src_view
                    sourceSlice:0

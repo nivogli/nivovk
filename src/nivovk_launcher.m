@@ -765,6 +765,7 @@ static NSMutableDictionary *nivoGameProfile(NSMutableDictionary *cfg, NSString *
       @"shader_compiler": @"air", // air | msl
       @"cpu_emu": @"crossarch",   // crossarch | fex (falls back to fex if GPTK 4 not installed)
       @"mem_guard": @"auto",      // auto | off | 6gb | 8gb | 10gb | 12gb | 16gb
+      @"spatial_upscale": @"off", // off | metalfx | cas
       @"extra_args": @""
     } mutableCopy];
     games[appid] = p;
@@ -1535,8 +1536,10 @@ static void nivoEnsureD3dmDxgiWrapper(void) {
      "  const char *n = getenv(\"MESA_KK_NR_GENERIC\");\n"
      "  const char *f = getenv(\"MESA_KK_FSR4\");\n"
      "  const char *v = getenv(\"NIVOVK_VRAM_BUDGET_MB\");\n"
+     "  const char *s = getenv(\"MESA_KK_SPATIAL_UPSCALE\");\n"
+     "  const char *c = getenv(\"MESA_KK_NR_CTRL\");\n"
      "  const char *p = getenv(\"NIVOVK_D3DM_MAKO_LIB\");\n"
-     "  if (((m && atoi(m) != 0) || (n && atoi(n) != 0) || (f && f[0] && strcmp(f, \"0\") != 0) || (v && atoi(v) > 0)) && p && p[0])\n"
+     "  if (((m && atoi(m) != 0) || (n && atoi(n) != 0) || (f && f[0] && strcmp(f, \"0\") != 0) || (v && atoi(v) > 0) || (s && s[0] && strcmp(s, \"0\") != 0) || (c && c[0])) && p && p[0])\n"
      "    dlopen(p, RTLD_NOW | RTLD_GLOBAL);\n"
      "}\n";
   if (![src writeToFile:srcPath atomically:YES encoding:NSUTF8StringEncoding error:nil]) return;
@@ -1815,6 +1818,22 @@ static void nivoAddCompatRule(NSMutableDictionary *env, NSString *rule) {   // o
 //   installer has such steps.
 // - GOG Galaxy crashes in Wine's own C++ runtime as it connects to its background service, and stays at "Launching GOG
 //   Galaxy…". Microsoft's runtime, which Galaxy's installer puts in the prefix, works.
+static NSString *nivoFindXessDir(void) {
+  NSString *exeDir = [[NSBundle mainBundle].executablePath stringByDeletingLastPathComponent];
+  NSString *repoDir = [exeDir stringByDeletingLastPathComponent];
+  NSString *share = nivoShareDir();
+  NSArray<NSString *> *cands = @[
+    share ? [share stringByAppendingPathComponent:@"dlss/xess"] : @"",
+    [repoDir stringByAppendingPathComponent:@"dlss/xess"],
+    [nivoSupportDir() stringByAppendingPathComponent:@"dlss/xess"],
+  ];
+  for (NSString *d in cands) {
+    if (d.length && [[NSFileManager defaultManager] fileExistsAtPath:[d stringByAppendingPathComponent:@"libxess.dll"]])
+      return d;
+  }
+  return nil;
+}
+
 static void nivoAddStoreRules(NSMutableDictionary *env) {
   if (nivoHasMono())
     nivoAddCompatRule(env, @"exe=rundll32.exe;dll_overrides=mscoree=b");
@@ -1844,10 +1863,30 @@ static void nivoDisableUbisoftOverlay(void) {
 }
 
 static NSString *const kDefaultCtrlPreset =
-  @"mode=on\nmodel=open-ane6\nupscaler=metalfx\nfsr_model=lite\nfg_engine=metalfx\nfg=off\n"
+  @"mode=on\nmodel=open-ane6\nupscaler=metalfx\nfsr_model=lite\nspatial_upscale=off\nspatial_sharpness=0.50\nfg_engine=metalfx\nfg=off\n"
   @"mako_factor=2\nmako_flow=1.00\nmako_period=1\nmako_res=full\nfps_cap=0\nfg_slow=100\nplacement=post\n"
   @"strength=1.00\nvx_tone=1.00\nvx_gi=1.00\nvx_spec=1.00\n"
   @"sat=1.00\ncontrast=1.00\ndetail=1.00\nlut=off\nlut_str=0.00\n";
+
+static void nivoSyncCtrlSpatial(NSString *spatialMode) {
+  NSString *ctrlPath = nivoCtrlPath();
+  NSString *txt = [NSString stringWithContentsOfFile:ctrlPath encoding:NSUTF8StringEncoding error:nil];
+  if (!txt.length) return;
+  NSString *want = ([spatialMode isEqualToString:@"metalfx"] || [spatialMode isEqualToString:@"cas"]) ? spatialMode : @"off";
+  NSMutableArray<NSString *> *out = [NSMutableArray array];
+  BOOL found = NO;
+  for (NSString *line in [txt componentsSeparatedByString:@"\n"]) {
+    if ([line hasPrefix:@"spatial_upscale="]) {
+      [out addObject:[@"spatial_upscale=" stringByAppendingString:want]];
+      found = YES;
+    } else if (line.length > 0) {
+      [out addObject:line];
+    }
+  }
+  if (!found) [out addObject:[@"spatial_upscale=" stringByAppendingString:want]];
+  NSString *joined = [[out componentsJoinedByString:@"\n"] stringByAppendingString:@"\n"];
+  [joined writeToFile:ctrlPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
 
 static void nivoSwitchGamePreset(NSString *appid) {
   if (!appid.length) return;
@@ -3191,6 +3230,7 @@ static NSDictionary *nivoEffectiveProfile(NSDictionary *profile) {
     p[@"hdr_linear"] = p[@"dlss_hook"] = p[@"mako_fg"] = @NO;
     p[@"shader_compiler"] = @"msl";
     p[@"mem_guard"] = @"off";
+    p[@"spatial_upscale"] = @"off";
   }
   return p;
 }
@@ -3458,6 +3498,14 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
   if (!getenv("MESA_KK_FREEZE_LOG")) env[@"MESA_KK_FREEZE_LOG"] = @"15";
   // All games share the driver's shader cache, and Mesa's 1 GB default fills up after a few games or driver
   // versions: they then push out each other's shaders. Setting MESA_SHADER_CACHE_MAX_SIZE yourself still wins.
+  NSString *spatial = [(profile[@"spatial_upscale"] ?: @"off") lowercaseString];
+  BOOL spatialOn = [spatial isEqualToString:@"metalfx"] || [spatial isEqualToString:@"cas"];
+  if (spatialOn) {
+    env[@"MESA_KK_SPATIAL_UPSCALE"] = spatial;
+  } else if (![gfx isEqualToString:@"mach9_kk"]) {
+    // Allow live 1:1 CAS toggling in the Control Panel without changing swapchain extents.
+    env[@"MESA_KK_SPATIAL_UPSCALE"] = @"ctrl";
+  }
   if (!getenv("MESA_SHADER_CACHE_MAX_SIZE")) env[@"MESA_SHADER_CACHE_MAX_SIZE"] = @"4G";
   NSString *makoHost = nivoMakoHostPath();
   BOOL makoActive = NO;
@@ -3532,6 +3580,17 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
       env[@"WINEDLLOVERRIDES"] = @"nvapi64=n";
     }
 
+    NSString *xessDir = nivoFindXessDir();
+    if (xessDir) {
+      NSString *curPath = env[@"WINEDLLPATH"];
+      env[@"WINEDLLPATH"] = curPath.length ? [NSString stringWithFormat:@"%@:%@", xessDir, curPath] : xessDir;
+      nivoAddCompatRule(env, [NSString stringWithFormat:@"exe=%@;dll_overrides=libxess=b", who]);
+      if (local) {
+        for (size_t i = 0; i < sizeof(kStoreApps) / sizeof(*kStoreApps); i++)
+          nivoAddCompatRule(env, [NSString stringWithFormat:@"exe=%s;dll_overrides=libxess=n", kStoreApps[i].exe]);
+      }
+    }
+
     NSString *fsrRoot = nivoFindFsr4Root();
     if (fsrRoot && (nivoLoadFsr4Meta() != nil || getenv("FSR4_ROOT") != nil)) {
       env[@"MESA_KK_FSR4"] = @"1";
@@ -3578,6 +3637,7 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
     [(NSString *)local[@"name"] writeToFile:[nivoSupportDir() stringByAppendingPathComponent:@"active_name"]   // for the panel
                                  atomically:YES encoding:NSUTF8StringEncoding error:nil];
     nivoSwitchGamePreset(appid);
+    nivoSyncCtrlSpatial(spatial);
     [gfx writeToFile:[nivoSupportDir() stringByAppendingPathComponent:@"active_backend"]
           atomically:YES encoding:NSUTF8StringEncoding error:nil];
     nivoLaunchPanel(NO);
@@ -3648,6 +3708,7 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
   }
   if (appid.length > 0) {
     nivoSwitchGamePreset(appid);
+    nivoSyncCtrlSpatial(spatial);
     NSString *bePath = [nivoSupportDir() stringByAppendingPathComponent:@"active_backend"];
     [gfx writeToFile:bePath atomically:YES encoding:NSUTF8StringEncoding error:nil];
     nivoLaunchPanel(NO);

@@ -179,9 +179,12 @@ mtl_fgwarp_check(struct mtl_fgwarp *warp,
    if (!color || !prev || !out || !depth || !pdepth || !motion)
       return MTL_FGWARP_SKIP;
    /* The last frame's depth from before a size change. */
+   const bool mv_matches =
+      (motion.width == depth.width && motion.height == depth.height) ||
+      (motion.width == out.width && motion.height == out.height);
    if (pdepth.width != depth.width || pdepth.height != depth.height ||
        pdepth.pixelFormat != depth.pixelFormat ||
-       motion.width != depth.width || motion.height != depth.height ||
+       !mv_matches ||
        color.width != out.width || color.height != out.height ||
        prev.width != out.width || prev.height != out.height ||
        depth.width > out.width || depth.height > out.height)

@@ -15,7 +15,7 @@
 
 /* Game threads. */
 void d3dm_fgw_set_active(bool on);              /* once a frame, from the ctrl file */
-void d3dm_fgw_upscale(id scaler, id cmdbuf);    /* after the upscale is encoded */
+void d3dm_fgw_upscale(id scaler, id cmdbuf, bool output_res_mv); /* after the upscale is encoded */
 void d3dm_fgw_commit(id queue, id const *cbs, NSUInteger n); /* after a Metal 4 commit */
 int d3dm_fgw_take(void);                        /* at a present: its upscale, or -1 */
 
