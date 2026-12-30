@@ -430,7 +430,16 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
   [sc.contentView scrollToPoint:NSMakePoint(0, sc.documentView.frame.size.height - sc.contentSize.height)]; [sc reflectScrolledClipView:sc.contentView];
   shot(win, @"launcher-bottom");
   [win setContentSize:NSMakeSize(740, 560)]; [sc.contentView scrollToPoint:NSMakePoint(0, -sc.contentInsets.top)]; shot(win, @"launcher-small"); [win setContentSize:NSMakeSize(860, 780)];
-  [self onSettings:nil]; OK(settingsWin.visible); shot(settingsWin, @"settings"); 
+  [self onSettings:nil]; OK(settingsWin.visible); shot(settingsWin, @"settings");
+  // Controller setting in Settings persists cleanly without blocking (regardless of initial TEST_HOME value)
+  OK(popController && popController.numberOfItems == 2);
+  NSString *ctrlModeWas = cfg[@"controller_mode"];
+  [popController selectItemAtIndex:1]; [self onControllerModeChanged:popController];
+  OK([nivoControllerMode(nivoLoadConfig()) isEqual:kControllerModePsUsb]);
+  [popController selectItemAtIndex:0]; [self onControllerModeChanged:popController];
+  OK([nivoControllerMode(nivoLoadConfig()) isEqual:kControllerModeCompat]);
+  if (ctrlModeWas) cfg[@"controller_mode"] = ctrlModeWas; else [cfg removeObjectForKey:@"controller_mode"];
+  nivoSaveConfig(cfg); [self refreshControllerRow];
   addonBusy[@"fsr4"] = @"Downloading about 38 MB…"; [self refreshAddons]; shot(settingsWin, @"settings-busy"); [addonBusy removeAllObjects]; [self refreshAddons];
   // An older FSR 4 package is announced, and the notice goes away once the pinned release is installed
   NSString *metaPath = [nivoSupportDir() stringByAppendingPathComponent:@"fsr4/fsr4_meta.json"];

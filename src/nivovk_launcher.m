@@ -1441,24 +1441,6 @@ static void nivoSyncCpuEmuInPrefix(NSString *wine, BOOL useCrossArch) {
   }
 }
 
-// On macOS, Wine's winebus drops clean SDL controllers in favour of raw macOS IOHID hidraw
-// ("ignoring non-hidraw device"), which inverts the left stick Y-axis and shifts RB/LB on
-// Bluetooth Xbox Series X / PlayStation controllers. Disabling hidraw once per prefix keeps
-// Wine on the properly mapped SDL GameController -> XInput path.
-static void nivoSyncControllerFixInPrefix(NSString *wine) {
-  NSFileManager *fm = [NSFileManager defaultManager];
-  if (!wine || ![fm fileExistsAtPath:[nivoPrefixDir() stringByAppendingPathComponent:@"system.reg"]]) return;
-  NSString *stampPath = [nivoPrefixDir() stringByAppendingPathComponent:@".nivovk-hidraw-fix"];
-  if ([fm fileExistsAtPath:stampPath]) return;
-  int r1 = nivoRunWine(wine, @[@"reg", @"add", @"HKLM\\System\\CurrentControlSet\\Services\\winebus",
-                               @"/v", @"DisableHidraw", @"/t", @"REG_DWORD", @"/d", @"1", @"/f"]);
-  int r2 = nivoRunWine(wine, @[@"reg", @"add", @"HKLM\\System\\CurrentControlSet\\Services\\winebus",
-                               @"/v", @"Enable SDL", @"/t", @"REG_DWORD", @"/d", @"1", @"/f"]);
-  if (r1 == 0 && r2 == 0) {
-    [@"1" writeToFile:stampPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
-  }
-}
-
 static NSString *nivoFindOwnLib(NSString *name) {
   NSString *selfDir = [[[[NSBundle mainBundle] executablePath] stringByResolvingSymlinksInPath] stringByDeletingLastPathComponent];
   NSFileManager *fm = [NSFileManager defaultManager];
@@ -2701,6 +2683,7 @@ static BOOL nivoLaunchPanel(BOOL show) {
 }
 
 static BOOL nivoStopPrefix(NSString *wine);
+static NSString *nivoWhyStillOpen(void);
 static pid_t nivoFindPrefixProc(BOOL (^match)(NSString *exe), NSDictionary * __autoreleasing *outEnv);
 
 // Every bottle has its own registry, so its own note too. The first one's stays where 0.5.0 looks for it.
@@ -2727,6 +2710,8 @@ static BOOL nivoSetRetinaMode(NSString *wine, BOOL enabled) {
   [v writeToFile:nivoRetinaStamp() atomically:YES encoding:NSUTF8StringEncoding error:nil];
   return YES;
 }
+
+#include "controller.h"
 
 static void nivoInitPrefixIfNeeded(NSString *wine) {
   NSString *sysReg = [nivoPrefixDir() stringByAppendingPathComponent:@"system.reg"];
@@ -2760,7 +2745,7 @@ static BOOL nivoInstallSteamInPrefix(NSString * __autoreleasing *outErr) {
     return NO;
   }
   nivoInitPrefixIfNeeded(wine);
-  nivoSyncControllerFixInPrefix(wine);
+  nivoSyncControllerModeInPrefix(wine, nivoControllerMode(nivoLoadConfig()), NULL);
   NSString *installer = nivoEnsureSteamSetup(outErr);
   if (!installer) return NO;
   nivoSetRetinaMode(wine, NO);   // readable text
@@ -3093,7 +3078,19 @@ static BOOL nivoStopPrefix(NSString *wine) {
     if ([t launchAndReturnError:nil]) for (int i = 0; i < 24 && t.running; i++) usleep(500000);
   }
   [NSFileManager.defaultManager removeItemAtPath:nivoStoreEnvFile() error:nil];
-  nivoRunTask([wine.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"wineserver"], @[@"-k"], env, nil);
+  NSString *ws = [wine.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"wineserver"];
+  nivoRunTask(ws, @[@"-k"], env, nil);
+  // Wait briefly for wineserver (including nivovk-wineserver, which nivoProcInfo does not list)
+  // to finish flushing system.reg before the next launch or registry update.
+  NSTask *waitWs = [[NSTask alloc] init];
+  waitWs.executableURL = [NSURL fileURLWithPath:ws];
+  waitWs.arguments = @[@"-w"];
+  waitWs.environment = env;
+  waitWs.standardOutput = waitWs.standardError = [NSFileHandle fileHandleWithNullDevice];
+  if ([waitWs launchAndReturnError:nil]) {
+    for (int i = 0; i < 20 && waitWs.running; i++) usleep(250000);
+    if (waitWs.running) [waitWs terminate];
+  }
   for (int i = 0; i < 40; i++) {
     if (!nivoFindPrefixProc(^BOOL(NSString *exe) { (void)exe; return YES; }, nil)) { usleep(500000); return YES; }
     usleep(500000);
@@ -3261,6 +3258,17 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
     return NO;
   }
 
+  // Sync controller mode before Retina so changing controller mode while Retina is unchanged does not
+  // cause nivoSetRetinaMode's `reg add` to start Wine only for controller sync to stop it again.
+  NSString *wantController = nivoControllerMode(nivoLoadConfig());
+  if (!(game && !nivoControllerNeedsRestart(wantController))) {
+    if (game) {
+      if (outErr) *outErr = @"A game is still running with another controller setting. Quit it first, then try again.";
+      return NO;
+    }
+    if (!nivoSyncControllerModeInPrefix(wine, wantController, outErr)) return NO;
+  }
+
   // Steam and the store apps draw faster without Retina, and their text is too small to read with it.
   BOOL retina = (profile[@"retina"] == nil) ? (appid.length && !store) : [profile[@"retina"] boolValue];
   if (!(game && !nivoRetinaNeedsRestart(retina))) {
@@ -3275,7 +3283,6 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
   }
   BOOL useCrossArch = [[profile[@"cpu_emu"] ?: @"crossarch" lowercaseString] isEqualToString:@"crossarch"];
   nivoSyncCpuEmuInPrefix(wine, useCrossArch);
-  nivoSyncControllerFixInPrefix(wine);
   nivoSyncGameNames();
   NSString *why = nil;   // Epic itself works without it, so a failure doesn't stop the start
   if ((epic || (store && [local[@"exe"] isEqual:nivoEpicExe()])) && !nivoEnsureMono(wine, &why)) fprintf(stderr, "nivovk: %s\n", why.UTF8String);
@@ -3999,6 +4006,13 @@ static void nivoPrintDoctor(FILE *o, BOOL listGames) {
   BOOL ngxReady = [[NSFileManager defaultManager] fileExistsAtPath:nivoNgxStampPath()];
   fprintf(o, "  DLSS stand-in:  %s%s\n", ngxReady ? "installed in prefix (locally signed, NGXPath set)" : "not installed (set on first DLSS-enabled launch)",
          osc ? "" : " — osslsigncode MISSING (brew install osslsigncode)");
+  NSString *wantCtrl = nivoControllerMode(nivoLoadConfig()), *activeCtrl = nivoActiveControllerMode();
+  NSString *ctrls = nivoControllersSummary(nivoConnectedControllers(), YES);
+  fprintf(o, "  Controller:     %s%s%s\n",
+         nivoControllerModeLabel(wantCtrl).UTF8String,
+         (activeCtrl && ![activeCtrl isEqualToString:wantCtrl])
+             ? [NSString stringWithFormat:@" (prefix active: %@)", nivoControllerModeLabel(activeCtrl)].UTF8String : "",
+         ctrls ? [NSString stringWithFormat:@" — %@", ctrls].UTF8String : " — none connected");
   if (!listGames) return;
   NSArray *games = nivoScanGames();
   fprintf(o, "  Games:          %lu detected\n", (unsigned long)games.count);

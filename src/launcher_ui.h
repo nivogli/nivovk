@@ -110,9 +110,12 @@ static NSToolbarItemIdentifier const kTbSteam = @"steam", kTbPanel = @"panel", k
   NSStackView *addonList;
   NSSwitch *swAutoUpdate;
   NSButton *btnUpdate;
-  NSTextField *capUpdate, *capShaders;
-  NSButton *btnOldShaders;
-  BOOL deletingShaders;
+  NSTextField *capUpdate, *capShaders, *capController;
+  NSButton *btnOldShaders, *btnControllerRestart;
+  NSPopUpButton *popController;
+  BOOL deletingShaders, restartingController;
+  NSUInteger controllerScan;
+  NSArray<NSDictionary *> *connectedControllers;
   NSMutableDictionary<NSString *, NSString *> *addonBusy;   // add-on id -> what it is doing
 
   // Add-ons sheet shown at start while something is missing
@@ -178,6 +181,7 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
     [text.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
     [text.trailingAnchor constraintLessThanOrEqualToAnchor:control.leadingAnchor constant:-16],
     [control.trailingAnchor constraintEqualToAnchor:row.trailingAnchor constant:-12],
+    [control.topAnchor constraintGreaterThanOrEqualToAnchor:row.topAnchor constant:9],
     [control.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
     [row.heightAnchor constraintGreaterThanOrEqualToConstant:40],
   ]];
@@ -614,9 +618,10 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
 - (void)refreshState {
   NSString *sel = [self selectedAppId];
   BOOL selRunning = sel && [sel isEqualToString:runningAppid ?: @""];
-  BOOL busy = gettingWine || launching || stopping || startingAppid != nil;
+  BOOL busy = gettingWine || launching || stopping || restartingController || startingAppid != nil;
   NSString *text = @"";
   if (stopping) text = @"Stopping Steam and games…";
+  else if (restartingController) text = @"Applying controller setting…";
   else if (gettingWine) text = @"Downloading Wine…";
   else if (launching && !startingAppid) text = nivoSteamInstalled() ? @"Opening Steam…" : @"Preparing the Steam installer…";
   else if (startingAppid) text = [startingAppid isEqualToString:sel ?: @""]
@@ -636,6 +641,7 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   if (!sel) [self refreshEmpty];
   [self refreshImport];
   [win.toolbar validateVisibleItems];
+  if (btnControllerRestart) btnControllerRestart.enabled = ![self wineBusyForController];
 }
 
 - (void)refreshImport {
@@ -755,12 +761,17 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
       if ([g[@"appid"] isEqualToString:starting] && nivoIsStoreApp(g)) opened = nivoFindStoreApp() != 0;
     BOOL ended = watch && nivoGameEndedInLog(nivoSteamProcessLog(), logStart, starting);
     BOOL steam = watch && nivoFindSteam(nil) != 0;
+    NSArray<NSDictionary *> *ctrls = nivoConnectedControllers();
     dispatch_async(dispatch_get_main_queue(), ^{
+      BOOL ctrlsChanged = ![self->connectedControllers isEqualToArray:ctrls];
+      self->connectedControllers = ctrls;
       self->runningAppid = run;
       [self notePlaying:run];
       if (run || (opened && since == self->startingSince)) { self->startingAppid = nil; self->startNote = nil; }
       else if (starting && since == self->startingSince) [self noteStartOf:starting ended:ended steam:steam];
       [self refreshState];
+      if (ctrlsChanged) [self refreshTip];
+      if (self->settingsWin.visible) [self refreshControllerRow];
     });
   });
 }
@@ -962,6 +973,9 @@ static int nivoSavedFpsCapFor(NSString *appid) {
   BOOL dlssOn = [p[@"dlss_hook"] boolValue];
   NSMutableArray<NSDictionary *> *tips = [NSMutableArray array];
 
+  NSDictionary *btTip = nivoControllerBtMismatchTip(nivoControllerMode(cfg), connectedControllers ?: @[]);
+  if (btTip && ![dis containsObject:btTip[@"id"]]) [tips addObject:btTip];
+
   NSDictionary *all = [cfg[@"last_run"] isKindOfClass:NSDictionary.class] ? cfg[@"last_run"] : nil;
   NSDictionary *l = [all[appid] isKindOfClass:NSDictionary.class] ? all[appid] : nil;
   NSString *api = [l[@"api"] isKindOfClass:NSString.class] ? l[@"api"] : @"";
@@ -1157,6 +1171,11 @@ static int nivoSavedFpsCapFor(NSString *appid) {
     nivoSaveConfig(cfg);
     [self showSelectedGame];
     [self refreshTip];
+  } else if ([act isEqualToString:@"controller_compat"]) {
+    cfg[@"controller_mode"] = kControllerModeCompat;
+    nivoSaveConfig(cfg);
+    [self refreshTip];
+    if (settingsWin.visible) [self refreshControllerRow];
   } else if ([act isEqualToString:@"report"]) {
     [self dismissTipId:tip[@"id"] forApp:appid];
     [self reportGame:[self selectedGame]];
@@ -1275,7 +1294,7 @@ static int nivoSavedFpsCapFor(NSString *appid) {
 }
 
 - (void)launch:(NSString *)appid {
-  if (launching || gettingWine) return;
+  if (launching || gettingWine || restartingController) return;
   [win makeFirstResponder:tblGames];
   if (!nivoFindWine()) { [self getWineThenLaunch:appid]; return; }
   BOOL installer = !appid && !nivoSteamInstalled();
@@ -1304,6 +1323,7 @@ static int nivoSavedFpsCapFor(NSString *appid) {
       }
       else [self showMonoProblem:@"Epic can't install games yet"];
       [self refreshState];
+      if (self->settingsWin.visible) [self refreshControllerRow];
     });
   });
 }
@@ -1336,13 +1356,14 @@ static int nivoSavedFpsCapFor(NSString *appid) {
       self->runningAppid = nil;
       if (!ok) [self showError:msg title:@"Steam could not be stopped" in:self->win];
       [self refreshState];
+      if (self->settingsWin.visible) [self refreshControllerRow];
     });
   });
 }
 
 - (void)onQuitWine:(id)sender {
   (void)sender;
-  if (askingStop || stopping) return;
+  if (askingStop || stopping || restartingController) return;
   askingStop = YES;
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
     BOOL game = nivoFindGame(@"") != 0 || nivoInstallerOpen || nivoOpenProgram();
@@ -1510,7 +1531,7 @@ static int nivoSavedFpsCapFor(NSString *appid) {
   NSDictionary *g = [self selectedGame];
   NSString *appid = g[@"appid"];
   if (!g || !nivoIsStoreApp(g) || win.attachedSheet) return;
-  if (runningAppid || launching || installing || updating) {
+  if (runningAppid || launching || installing || updating || restartingController) {
     [self showError:@"Close any running game or installer first." title:@"NivoVK is busy" in:win];
     return;
   }
@@ -1738,6 +1759,7 @@ static int nivoSavedFpsCapFor(NSString *appid) {
   NSMutableArray<NSString *> *now = [NSMutableArray array];
   if (updating) [now addObject:@"Updating…"];
   if (gettingWine) [now addObject:@"Downloading Wine…"];
+  if (restartingController) [now addObject:@"Applying controller setting…"];
   BOOL gettingMono = atomic_load(&nivoGettingMono);
   NSString *storeDl = nivoStoreDownloadName();
   if (gettingMono) [now addObject:@"Getting Wine Mono (.NET), about 170 MB…"];
@@ -2347,6 +2369,91 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   }];
 }
 
+- (BOOL)wineBusyForController {
+  return restartingController || runningAppid != nil || launching || stopping || askingStop || installing ||
+         updating || gettingWine || addonBusy[@"steam"] != nil || addonBusy[@"mono"] != nil;
+}
+
+- (void)applyControllerRowWithControllers:(NSArray<NSDictionary *> *)ctrls active:(NSString *)active
+                              wineRunning:(BOOL)wineRunning openGame:(NSString *)openGame {
+  if (!popController || restartingController) return;
+  NSString *curWant = nivoControllerMode(cfg);
+  NSString *gameName = runningAppid ? [self nameFor:runningAppid] : openGame;
+  BOOL pending = nivoControllerModePending(curWant, active, wineRunning);
+  NSString *nextCap = nivoControllerCaption(curWant, active, wineRunning, gameName, ctrls);
+  if (![capController.stringValue isEqualToString:nextCap]) {
+    capController.stringValue = nextCap;
+    popController.accessibilityHelp = nextCap;
+  }
+  btnControllerRestart.hidden = !pending || gameName.length > 0;
+  btnControllerRestart.enabled = ![self wineBusyForController];
+  popController.enabled = YES;
+}
+
+- (void)refreshControllerRow {
+  if (!popController) return;
+  NSString *want = nivoControllerMode(cfg);
+  [popController selectItemAtIndex:[want isEqualToString:kControllerModePsUsb] ? 1 : 0];
+  popController.enabled = !restartingController;
+  btnControllerRestart.enabled = ![self wineBusyForController];
+  if (restartingController) {
+    NSString *busyText = @"Closing Steam to apply controller setting…";
+    if (![capController.stringValue isEqualToString:busyText]) {
+      capController.stringValue = busyText;
+      popController.accessibilityHelp = busyText;
+    }
+    btnControllerRestart.hidden = NO;
+    return;
+  }
+  NSUInteger scan = ++controllerScan;
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    NSArray<NSDictionary *> *ctrls = nivoConnectedControllers();
+    NSString *active = nivoActiveControllerMode();
+    BOOL wineRunning = nivoFindPrefixProc(^BOOL(NSString *exe) { (void)exe; return YES; }, nil) != 0;
+    NSString *openGame = wineRunning ? nivoOpenProgram() : nil;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      if (!self->popController || scan != self->controllerScan || self->restartingController) return;
+      BOOL ctrlsChanged = ![self->connectedControllers isEqualToArray:ctrls];
+      self->connectedControllers = ctrls;
+      [self applyControllerRowWithControllers:ctrls active:active wineRunning:wineRunning openGame:openGame];
+      if (ctrlsChanged) [self refreshTip];
+    });
+  });
+}
+
+- (void)onControllerModeChanged:(NSPopUpButton *)sender {
+  NSString *mode = (sender.indexOfSelectedItem == 1) ? kControllerModePsUsb : kControllerModeCompat;
+  cfg[@"controller_mode"] = mode;
+  nivoSaveConfig(cfg);
+  [self refreshControllerRow];
+  [self refreshTip];
+}
+
+- (void)onRestartWineForController:(id)sender {
+  (void)sender;
+  if ([self wineBusyForController]) return;
+  NSString *wine = nivoFindWine();
+  if (!wine) return;
+  NSString *want = nivoControllerMode(cfg);
+  restartingController = YES;
+  ++controllerScan;   // invalidate any in-flight utility scan before closing Steam
+  [self refreshState];
+  [self refreshSubtitle];
+  [self refreshControllerRow];
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    NSString *err = nil;
+    BOOL ok = nivoSyncControllerModeInPrefix(wine, want, &err);
+    dispatch_async(dispatch_get_main_queue(), ^{
+      self->restartingController = NO;
+      if (!ok) [self showError:err ?: @"Controller setting could not be applied." title:@"Controller setting could not be applied yet" in:self->settingsWin ?: self->win];
+      [self refreshState];
+      [self refreshSubtitle];
+      [self refreshControllerRow];
+      [self refreshTip];
+    });
+  });
+}
+
 - (void)onSettings:(id)sender {
   (void)sender;
   if (!settingsWin) {
@@ -2367,9 +2474,28 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
     btnOldShaders.hidden = YES;
     NSStackView *shaders = nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 8, @[
       btnOldShaders, [NSButton buttonWithTitle:@"Show in Finder" target:self action:@selector(onShowShaders:)]]);
+    popController = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    popController.autoenablesItems = NO;
+    [popController addItemsWithTitles:@[nivoControllerModeLabel(kControllerModeCompat), nivoControllerModeLabel(kControllerModePsUsb)]];
+    popController.target = self;
+    popController.action = @selector(onControllerModeChanged:);
+    popController.accessibilityLabel = @"Controller";
+    [popController.widthAnchor constraintEqualToConstant:160].active = YES;
+    [popController selectItemAtIndex:[nivoControllerMode(cfg) isEqualToString:kControllerModePsUsb] ? 1 : 0];
+    // Populate initial controller caption synchronously (<2 ms IORegistry scan) so Settings opens at its real height.
+    if (!connectedControllers) connectedControllers = nivoConnectedControllers();
+    capController = nuiCaption(nivoControllerCaption(nivoControllerMode(cfg), nivoActiveControllerMode(), NO, nil, connectedControllers));
+    popController.accessibilityHelp = capController.stringValue;
+    btnControllerRestart = [NSButton buttonWithTitle:@"Close Steam & Apply" target:self action:@selector(onRestartWineForController:)];
+    btnControllerRestart.hidden = YES;
+    NSStackView *ctrlCol = nuiStack(NSUserInterfaceLayoutOrientationVertical, 6, @[popController, btnControllerRestart]);
+    ctrlCol.alignment = NSLayoutAttributeTrailing;
+    NSView *ctrlRow = [self rowTitle:@"Controller" caption:capController control:ctrlCol];
+    ctrlCol.accessibilityHelp = nil;   // keep VoiceOver help on popController itself, never stale on the stack view
     addonList = nuiStack(NSUserInterfaceLayoutOrientationVertical, 0, @[]);
 
     NSView *general = [self groupWithRows:@[
+      ctrlRow,
       [self rowTitle:[NSString stringWithFormat:@"NivoVK %@", kNivoVKVersion] caption:capUpdate control:btnUpdate],
       [self rowTitle:@"Check for updates daily" caption:nuiCaption(@"Asks GitHub for the newest version and the list of how games run. Sends nothing about you.") control:swAutoUpdate],
       [self rowTitle:@"NivoVK's files" caption:nuiCaption(@"Steam, games, presets and LUTs.") control:show],
@@ -2398,6 +2524,7 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   }
   [self refreshUpdateRow];
   [self refreshShaderRow];
+  [self refreshControllerRow];
   [settingsWin makeKeyAndOrderFront:nil];
 }
 
@@ -2454,7 +2581,7 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
 }
 
 - (BOOL)canDo:(SEL)a {
-  BOOL busy = gettingWine || launching || stopping || askingStop;
+  BOOL busy = gettingWine || launching || stopping || askingStop || restartingController;
   if (a == @selector(onImportGame:)) return !importing && !scanningCrossOver && nivoSteamInstalled();   // the copy goes into Steam's folder
   if (a == @selector(onRunInstaller:) || a == @selector(onGetEpic:) || a == @selector(onGetGog:) || a == @selector(onGetBattleNet:)) return !busy && !installing && !updating && nivoFindWine() != nil;
   if (a == @selector(onRemoveGame:)) return nivoIsCustomGame(cfg, [self selectedAppId]);
@@ -2499,7 +2626,7 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   } else if ([k isEqualToString:kTbSettings]) {
     i.label = @"Settings";
     i.image = nuiSymbol(@"gearshape", @"Settings");
-    i.toolTip = @"NivoVK settings: Steam, add-ons and updates";
+    i.toolTip = @"NivoVK settings: add-ons, controller, Steam and updates";
     i.action = @selector(onSettings:);
   } else if ([k isEqualToString:kTbSupport]) {
     i.label = @"Support";
@@ -2876,14 +3003,16 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   if (!nivoFindPrefixProc(^BOOL(NSString *exe) { (void)exe; return YES; }, nil)) nivoEndMakoHelper();
 }
 
-- (BOOL)hasUnfinishedWork { return updating || gettingWine || importing || installing || addonBusy.count; }
+- (BOOL)hasUnfinishedWork { return updating || gettingWine || importing || installing || restartingController || addonBusy.count; }
 
 // Quitting kills a download or an import half way: ask first.
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)app {
   (void)app;
   if (![self hasUnfinishedWork]) return NSTerminateNow;
   NSAlert *al = [[NSAlert alloc] init];
-  al.messageText = importing ? @"A game is still being imported" : @"An installation is still running";
+  al.messageText = importing ? @"A game is still being imported"
+                 : restartingController ? @"Applying a controller setting"
+                 : @"An installation is still running";
   al.informativeText = @"If you quit now, you have to start it again.";
   [al addButtonWithTitle:@"Keep Open"];
   [al addButtonWithTitle:@"Quit"].hasDestructiveAction = YES;

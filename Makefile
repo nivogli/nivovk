@@ -9,14 +9,14 @@ PHONE_LIBS = -framework Network -framework Security -framework CoreImage
 
 BUILD_DIR = build
 
-.PHONY: all clean install fgwarp-test mfx-hook-test ui-test known-test home-test drivers-test phone-test report-test bottles-test stutter-test
+.PHONY: all clean install fgwarp-test mfx-hook-test ui-test known-test home-test drivers-test phone-test report-test bottles-test stutter-test controller-test
 
 all: $(BUILD_DIR)/nivovk $(BUILD_DIR)/nivovk-panel $(BUILD_DIR)/nivovk-translate $(BUILD_DIR)/libnivovk_d3dm_mako.dylib $(BUILD_DIR)/libnivovk_winemac.dylib $(BUILD_DIR)/libnivovk_winemetal.dylib $(BUILD_DIR)/libnivovk_loopback.dylib $(BUILD_DIR)/libnivovk_fsr4.dylib
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-$(BUILD_DIR)/nivovk: src/nivovk_launcher.m src/launcher_ui.h src/stutter.h src/report.h src/compat.h src/store_apps.h src/mako_pin.h src/nivo_ui_kit.h | $(BUILD_DIR)
+$(BUILD_DIR)/nivovk: src/nivovk_launcher.m src/launcher_ui.h src/stutter.h src/controller.h src/report.h src/compat.h src/store_apps.h src/mako_pin.h src/nivo_ui_kit.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $<
 	codesign --force --sign - $@
 
@@ -99,6 +99,11 @@ stutter-test: | $(BUILD_DIR)
 report-test: | $(BUILD_DIR)
 	$(CC) -fobjc-arc -O1 -Wno-unused-function -mmacosx-version-min=15.0 $(LDFLAGS) -o $(BUILD_DIR)/report_test tests/report_test.m
 	$(BUILD_DIR)/report_test
+
+# Controller classification, caption states, registry commands and prefix stamp migration: make controller-test
+controller-test: | $(BUILD_DIR)
+	$(CC) -fobjc-arc -O1 -Wno-unused-function -mmacosx-version-min=15.0 $(LDFLAGS) -o $(BUILD_DIR)/controller_test tests/controller_test.m
+	$(BUILD_DIR)/controller_test
 
 # The choice of an older driver, in a folder of its own: make drivers-test [GET=1 to try the real download too]
 drivers-test: | $(BUILD_DIR)
