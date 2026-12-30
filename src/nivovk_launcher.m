@@ -1652,6 +1652,26 @@ static void nivoFixWineMacDriver(void) {
   }
 }
 
+// Stops winegstreamer's video decoder from handing a D3D11 device manager to its sample allocator
+// (MFT_MESSAGE_SET_D3D_MANAGER -> SetDirectXManager(NULL) while still setting MFT_OUTPUT_STREAM_PROVIDES_SAMPLES).
+// Neither DXMT nor D3DMetal supports DXGI_FORMAT_NV12 (103) D3D11 textures, which makes UE5 ElectraPlayer fail
+// ProcessOutput with E_INVALIDARG / MF_E_UNEXPECTED (black menu background and cutscenes). With a NULL manager,
+// mfplat's sample allocator uses MFCreate2DMediaBuffer (system-memory IMF2DBuffer), which ElectraPlayer locks and
+// uploads as standard R8/R8G8 textures on all backends.
+static void nivoFixWineGstreamer(void) {
+  // ARM64:   ldr x0, [x19, #0xd0]; mov x1, x20; ldr x8, [x0]; ldr x8, [x8, #0x18]
+  static const uint32_t arm64[] = {0xf9406a60, 0xaa1403e1, 0xf9400008, 0xf9400d08};
+  // ARM64EC: ldr x8, [x21, #0xa0]; blr x8; mov x1, x20; blr x11
+  static const uint32_t arm64ec[] = {0xf94052a8, 0xd63f0100, 0xaa1403e1, 0xd63f0160};
+  static const uint32_t movNull = 0xaa1f03e1;   // mov x1, xzr
+  NSString *dll = [nivoInstalledWineDir() stringByAppendingPathComponent:@"lib/wine/aarch64-windows/winegstreamer.dll"];
+  NSMutableData *d = [NSMutableData dataWithContentsOfFile:dll];
+  if (!d) return;
+  BOOL changed = nivoPatchCode(d, arm64, sizeof arm64, 4, &movNull);
+  if (nivoPatchCode(d, arm64ec, sizeof arm64ec, 8, &movNull)) changed = YES;
+  if (changed) nivoReplaceWineFile(dll, d, NO);
+}
+
 // A part of Wine that NivoVK builds itself (wine-patches/ says which and why), or nil when there is none for the
 // installed Wine: they only fit the Mach9 release that their folder is named after.
 static NSString *nivoFindWinePart(NSString *name) {
@@ -1683,6 +1703,7 @@ static void nivoStartWineServer(NSString *wine) {
   if (![wine hasPrefix:[nivoInstalledWineDir() stringByAppendingString:@"/"]]) return;
   nivoFixWineNtdll();
   nivoFixWineMacDriver();
+  nivoFixWineGstreamer();
   nivoSyncNcrypt();
   NSString *lib = nivoFindOwnLib(@"libnivovk_loopback.dylib");
   if (!lib) return;
