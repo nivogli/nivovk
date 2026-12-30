@@ -1810,6 +1810,19 @@ static void nivoBlockEpicOverlay(NSMutableDictionary *env) {
   env[@"WINEDLLOVERRIDES"] = old.length ? [old stringByAppendingFormat:@";%@", rule] : rule;
 }
 
+// Ubisoft Connect's in-game overlay injects into child games on launch, which breaks VMProtect/DRM-protected titles.
+static void nivoDisableUbisoftOverlay(void) {
+  NSString *user = NSUserName() ?: @"crossover";
+  NSString *rel = [NSString stringWithFormat:@"drive_c/users/%@/AppData/Local/Ubisoft Game Launcher/settings.yaml", user];
+  NSString *path = [nivoPrefixDir() stringByAppendingPathComponent:rel];
+  NSString *txt = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+  if (!txt.length) return;
+  NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"(overlay:\\r?\\n  enabled: )true" options:0 error:nil];
+  NSString *out = [re stringByReplacingMatchesInString:txt options:0 range:NSMakeRange(0, txt.length) withTemplate:@"$1false"];
+  if (![out isEqualToString:txt])
+    [out writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
+
 static NSString *const kDefaultCtrlPreset =
   @"mode=on\nmodel=open-ane6\nupscaler=metalfx\nfsr_model=lite\nfg_engine=metalfx\nfg=off\n"
   @"mako_factor=2\nmako_flow=1.00\nmako_period=1\nmako_res=full\nfps_cap=0\nfg_slow=100\nplacement=post\n"
@@ -1879,7 +1892,17 @@ static void nivoSyncD3dMetalSlot(BOOL useD3dMetal) {
     [fm moveItemAtPath:slot toPath:orig error:nil];
   }
   if (![fm fileExistsAtPath:orig]) return;
-  if (useD3dMetal && nivoHasGptk4D3DMetal()) nivoEnsureD3dmDxgiWrapper();
+  if (useD3dMetal && nivoHasGptk4D3DMetal()) {
+    nivoEnsureD3dmDxgiWrapper();
+    // D3DMetal is 64-bit only; point i386-windows at Mach9's DXMT so 32-bit child launchers
+    // (Ubisoft Connect, EA, Rockstar…) don't fall back to raw WineD3D when inheriting SteamAppId.
+    NSString *dxmt32 = [dxgiDir stringByAppendingPathComponent:@"dxmt/i386-windows"];
+    NSString *d3dm32 = [nivoGptk4Dir() stringByAppendingPathComponent:@"d3dmetal/i386-windows"];
+    if ([fm fileExistsAtPath:dxmt32]) {
+      [fm removeItemAtPath:d3dm32 error:nil];
+      [fm createSymbolicLinkAtPath:d3dm32 withDestinationPath:dxmt32 error:nil];
+    }
+  }
   NSString *target = (useD3dMetal && nivoHasGptk4D3DMetal())
     ? [nivoGptk4Dir() stringByAppendingPathComponent:@"d3dmetal"]
     : orig;
@@ -3246,6 +3269,11 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
       ? [NSString stringWithFormat:@"exe=%@;dxgi=wined3d;dll_overrides=nvapi64,nvngx,_nvngx=b", who]
       : [NSString stringWithFormat:@"exe=%@;dxgi=wined3d;dll_overrides=nvapi64=b", who];
   }
+  // Keep store & secondary launchers (Ubisoft Connect, EA, Rockstar…) on Mach9's DXMT even when
+  // launched by Steam with SteamAppId=<appid> inherited in their environment.
+  if (wantD3dMetal || [gfx isEqualToString:@"wined3d"])
+    for (size_t i = 0; i < sizeof(kStoreApps) / sizeof(*kStoreApps); i++)
+      nivoAddCompatRule(env, [NSString stringWithFormat:@"exe=%s;dxgi=dxmt", kStoreApps[i].exe]);
   env[@"NIVOVK_HOME"] = nivoSupportDir();
   env[@"NIVOVK_LUTS_DIR"] = nivoLutsDir();
   env[@"MESA_KK_NR_CTRL"] = nivoCtrlPath();
@@ -3390,12 +3418,10 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
   }
 
   nivoBlockEpicOverlay(env);
+  nivoDisableUbisoftOverlay();
   if (local) {
     env[@"NIVOVK_GAME"] = @"1";   // see nivoEnsureDxmtWrapper
     nivoAddStoreRules(env);
-    if (wantD3dMetal || [gfx isEqualToString:@"wined3d"])   // the store apps themselves stay on Mach9's DirectX
-      for (size_t i = 0; i < sizeof(kStoreApps) / sizeof(*kStoreApps); i++)
-        nivoAddCompatRule(env, [NSString stringWithFormat:@"exe=%s;dxgi=dxmt", kStoreApps[i].exe]);
     BOOL bnetWasRunning = NO;
     if (store || epic || bnetCode) {
       // Like Steam, an open store app hands its own settings to every game it starts.

@@ -62,6 +62,29 @@
     "date": "2026-12-25"
    },
    "source": "own"
+  },
+  {
+   "name": "Steep",
+   "ids": [
+    "steam:460920"
+   ],
+   "rev": 1,
+   "verdict": "ok",
+   "set": {
+    "gfx_backend": "d3dmetal",
+    "cpu_emu": "fex",
+    "dlss_hook": false,
+    "mako_fg": false
+   },
+   "note": "Needs FEX (CrossArch triggers Steep's DRM). No DLSS/FSR in-game; leave Open NivoANE off for snow scenes.",
+   "min_nivovk": "0.5.6",
+   "tested": {
+    "nivovk": "0.5.6",
+    "chip": "M5 Pro",
+    "macos": "27.2",
+    "date": "2026-12-30"
+   },
+   "source": "own"
   }
  ]
 }
