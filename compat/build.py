@@ -26,7 +26,8 @@ ON = {True: "on", False: "off"}
 SET = {"retina": ("Full Retina resolution", ON), "dlss_hook": ("DLSS upscaling", ON), "mako_fg": ("MAKO frame generation", ON), "ray_tracing": ("Ray tracing", ON),
        "gfx_backend": ("Graphics", {"auto": "Vulkan / DX 11 & 12", "d3dmetal": "D3DMetal 4 (DX12)", "wined3d": "Legacy (WineD3D)", "mach9_kk": "Fallback (Stock Vulkan)"}),
        "shader_compiler": ("Shader compiler", {"air": "Fast (AIR)", "msl": "Standard (MSL)"}),
-       "cpu_emu": ("Processor translation", {"crossarch": "CrossArch", "fex": "FEX"})}
+       "cpu_emu": ("Processor translation", {"crossarch": "CrossArch", "fex": "FEX"}),
+       "mem_guard": ("Memory Guard", {"auto": "Auto", "off": "Off", "6gb": "6 GB", "8gb": "8 GB", "10gb": "10 GB", "12gb": "12 GB", "16gb": "16 GB"})}
 ID = r"(steam|epic|gog|bnet):[A-Za-z0-9_.-]{1,64}"
 
 
@@ -133,6 +134,11 @@ def known_error(k):
         for o in ("ray_tracing", "shader_compiler"):
             if o in k["set"] and k["set"].get("gfx_backend", "auto") != "auto":
                 return f"sets {o}, which only works with gfx_backend auto"
+        if "mem_guard" in k["set"]:
+            if k["set"].get("gfx_backend", "auto") == "mach9_kk":
+                return "sets mem_guard, which is disabled with gfx_backend mach9_kk"
+            if not k.get("min_nivovk"):
+                return "sets mem_guard without min_nivovk"
     return None
 
 

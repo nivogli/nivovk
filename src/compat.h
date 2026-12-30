@@ -76,6 +76,7 @@ static NSArray<NSArray *> *nivoKnownOptions(void) {
     @[@"metal3", @"Metal 3 for D3DMetal", sw, @NO],
     @[@"shader_compiler", @"Shader compiler", @{@"air": @"Fast (AIR)", @"msl": @"Standard (MSL)"}, @"air"],
     @[@"cpu_emu", @"Processor translation", @{@"crossarch": @"CrossArch", @"fex": @"FEX"}, @"crossarch"],
+    @[@"mem_guard", @"Memory Guard", @{@"auto": @"Auto", @"off": @"Off", @"6gb": @"6 GB", @"8gb": @"8 GB", @"10gb": @"10 GB", @"12gb": @"12 GB", @"16gb": @"16 GB"}, @"auto"],
   ];
 }
 
@@ -222,6 +223,9 @@ static NSString *nivoCompatSettings(NSDictionary *p, NSString *ctrl) {
   if ([p[@"gfx_backend"] ?: @"auto" isEqual:@"auto"] && [p[@"driver"] isKindOfClass:NSString.class] && [p[@"driver"] length])
     [a addObject:[@"Driver " stringByAppendingString:p[@"driver"]]];
   if ([p[@"dlss_hook"] boolValue]) [a addObject:@"DLSS on"];
+  NSString *mg = [(p[@"mem_guard"] ?: @"auto") description].lowercaseString;
+  if (![p[@"gfx_backend"] ?: @"auto" isEqual:@"mach9_kk"] && ![mg isEqual:@"auto"])
+    [a addObject:[@"Memory Guard: " stringByAppendingString:mg]];
   if ([p[@"mako_fg"] boolValue]) [a addObject:@"MAKO frame generation"];
   else if (on && c[@"fg"] && ![c[@"fg"] isEqual:@"off"]) [a addObject:@"Frame generation"];
   return [a componentsJoinedByString:@", "];

@@ -123,6 +123,20 @@ static void setShaderCache(NSString *line) {
     setPath(dir);
 }
 
+static BOOL isSteamProcess(NSString *line) {
+  NSString *low = [line stringByReplacingOccurrencesOfString:@"/" withString:@"\\"].lowercaseString;
+  for (NSString *exe in @[@"\\steam.exe", @"\\steamwebhelper.exe", @"\\steamservice.exe", @"\\gameoverlayui.exe"]) {
+    NSRange r = [low rangeOfString:exe];
+    if (r.location != NSNotFound) {
+      NSUInteger after = NSMaxRange(r);
+      if (after >= low.length) return YES;
+      unichar c = [low characterAtIndex:after];
+      if (c == ' ' || c == '"' || c == '\t') return YES;
+    }
+  }
+  return NO;
+}
+
 // Runs while Windows code is still loading its libraries, so it only queues the work: the main queue starts
 // to run once Wine has handed the main thread to Cocoa.
 __attribute__((constructor)) static void nivovk_game_name_init(void) {
@@ -134,6 +148,17 @@ __attribute__((constructor)) static void nivovk_game_name_init(void) {
       if (hud && *hud) {
         setenv("MTL_HUD_ENABLED", "1", 1);
         if (!strcmp(hud, "slim")) setenv("MTL_HUD_ELEMENTS", "fps", 1);
+      }
+      if (!isSteamProcess(line)) {
+        const char *vram = getenv("NIVOVK_VRAM_BUDGET_MB");
+        if (vram && *vram && strcmp(vram, "0") != 0 && !getenv("MESA_KK_VRAM_BUDGET_MB"))
+          setenv("MESA_KK_VRAM_BUDGET_MB", vram, 1);
+        const char *vheap = getenv("NIVOVK_VRAM_REPORT_HEAP");
+        if (vheap && *vheap && !getenv("MESA_KK_VRAM_REPORT_HEAP"))
+          setenv("MESA_KK_VRAM_REPORT_HEAP", vheap, 1);
+        const char *mstat = getenv("NIVOVK_MEM_STATUS");
+        if (mstat && *mstat && !getenv("MESA_KK_MEM_STATUS"))
+          setenv("MESA_KK_MEM_STATUS", mstat, 1);
       }
       setShaderCache(line);
       if (needsRayTracing(line)) unsetenv("MESA_KK_RT");   // the driver is loaded later

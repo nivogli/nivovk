@@ -284,14 +284,15 @@ static NSString *nivoLineShape(NSString *l) {
 static BOOL nivoTellingLine(NSString *l) {
   static NSRegularExpression *re;
   if (!re) re = [NSRegularExpression regularExpressionWithPattern:
-    @"\\berr(?:or)?\\b|\\bseh:|exception|crash|unhandled|fatal|assert|abort|\\bfail|VK_ERROR|vkCreateDevice|device lost|kk-watch|not supported|exit code|^compatdb: \\S|^\\[(?:nivo|kk)|^MESA"
+    @"\\berr(?:or)?\\b|\\bseh:|exception|crash|unhandled|fatal|assert|abort|\\bfail|VK_ERROR|vkCreateDevice|device lost|kk-watch|\\[kk-mem\\]|\\[nivovk-mem\\]|not supported|exit code|^compatdb: \\S|^\\[(?:nivo|kk)|^MESA"
     options:NSRegularExpressionCaseInsensitive error:nil];
   return [re firstMatchInString:l options:0 range:NSMakeRange(0, l.length)] != nil;
 }
 
-// What the driver says about a freeze or a GPU error. These lines differ only in their numbers, so none is a repeat.
+// What the driver says about a freeze, a GPU error, or memory pressure. These lines differ only in their numbers, so none is a repeat.
 static BOOL nivoDriverVerdict(NSString *l) {
-  return [l containsString:@"kk-watch: "] || [l containsString:@"GPU error "] || [l rangeOfString:@"device lost" options:NSCaseInsensitiveSearch].location != NSNotFound;
+  return [l containsString:@"kk-watch: "] || [l containsString:@"GPU error "] || [l containsString:@"[kk-mem] "] || [l containsString:@"[nivovk-mem] "] ||
+         [l rangeOfString:@"device lost" options:NSCaseInsensitiveSearch].location != NSNotFound;
 }
 
 static BOOL nivoIsTimeLine(NSString *l) { return [l hasPrefix:kLogTime]; }

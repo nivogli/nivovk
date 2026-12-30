@@ -16,6 +16,8 @@
 #import <Cocoa/Cocoa.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <CommonCrypto/CommonDigest.h>
+#include <dlfcn.h>
+#include <objc/message.h>
 #include "mako_pin.h"
 #include <stdatomic.h>
 #include <stdio.h>
@@ -762,6 +764,7 @@ static NSMutableDictionary *nivoGameProfile(NSMutableDictionary *cfg, NSString *
       @"metal3": @NO,             // YES: D3DMetal draws with Metal 3 instead of Metal 4 (gfx_backend d3dmetal only)
       @"shader_compiler": @"air", // air | msl
       @"cpu_emu": @"crossarch",   // crossarch | fex (falls back to fex if GPTK 4 not installed)
+      @"mem_guard": @"auto",      // auto | off | 6gb | 8gb | 10gb | 12gb | 16gb
       @"extra_args": @""
     } mutableCopy];
     games[appid] = p;
@@ -1501,7 +1504,7 @@ static void nivoEnsureD3dmDxgiWrapper(void) {
   NSString *gptk4 = nivoGptk4Dir();
   NSString *shared = [gptk4 stringByAppendingPathComponent:@"external/libd3dshared.dylib"];
   NSString *dxgiSo = [gptk4 stringByAppendingPathComponent:@"d3dmetal/aarch64-unix/dxgi.so"];
-  NSString *stamp = [gptk4 stringByAppendingPathComponent:@"d3dmetal/aarch64-unix/.dxgi-wrap-v3"];
+  NSString *stamp = [gptk4 stringByAppendingPathComponent:@"d3dmetal/aarch64-unix/.dxgi-wrap-v4"];
   if (![fm fileExistsAtPath:shared]) return;
 
   // Expose Apple's nvngx-on-metalfx.dll as builtin nvngx.dll / _nvngx.dll inside d3dmetal/ so
@@ -1531,8 +1534,9 @@ static void nivoEnsureD3dmDxgiWrapper(void) {
      "  const char *m = getenv(\"MESA_KK_MAKO_FG\");\n"
      "  const char *n = getenv(\"MESA_KK_NR_GENERIC\");\n"
      "  const char *f = getenv(\"MESA_KK_FSR4\");\n"
+     "  const char *v = getenv(\"NIVOVK_VRAM_BUDGET_MB\");\n"
      "  const char *p = getenv(\"NIVOVK_D3DM_MAKO_LIB\");\n"
-     "  if (((m && atoi(m) != 0) || (n && atoi(n) != 0) || (f && f[0] && strcmp(f, \"0\") != 0)) && p && p[0])\n"
+     "  if (((m && atoi(m) != 0) || (n && atoi(n) != 0) || (f && f[0] && strcmp(f, \"0\") != 0) || (v && atoi(v) > 0)) && p && p[0])\n"
      "    dlopen(p, RTLD_NOW | RTLD_GLOBAL);\n"
      "}\n";
   if (![src writeToFile:srcPath atomically:YES encoding:NSUTF8StringEncoding error:nil]) return;
@@ -3186,6 +3190,7 @@ static NSDictionary *nivoEffectiveProfile(NSDictionary *profile) {
   if ([p[@"gfx_backend"] isEqual:@"mach9_kk"]) {
     p[@"hdr_linear"] = p[@"dlss_hook"] = p[@"mako_fg"] = @NO;
     p[@"shader_compiler"] = @"msl";
+    p[@"mem_guard"] = @"off";
   }
   return p;
 }
@@ -3194,6 +3199,51 @@ static void nivoPrintDoctor(FILE *o, BOOL listGames);
 static NSComparisonResult nivoCompareSemver(NSString *a, NSString *b);
 #include "report.h"
 #include "compat.h"
+
+static uint64_t nivoRecommendedWorkingSetMB(void) {
+  static dispatch_once_t once;
+  static uint64_t wsMB = 0;
+  dispatch_once(&once, ^{
+    void *metal = dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_LAZY);
+    typedef CFTypeRef (*create_dev_fn)(void);
+    create_dev_fn fn = metal ? (create_dev_fn)dlsym(metal, "MTLCreateSystemDefaultDevice") : NULL;
+    if (fn) {
+      id dev = CFBridgingRelease(fn());
+      if (dev) {
+        uint64_t bytes = ((uint64_t (*)(id, SEL))objc_msgSend)(dev, @selector(recommendedMaxWorkingSetSize));
+        wsMB = bytes >> 20;
+      }
+    }
+    if (wsMB == 0) {
+      uint64_t ramMB = NSProcessInfo.processInfo.physicalMemory >> 20;
+      wsMB = (ramMB * 67) / 100;
+    }
+  });
+  return wsMB;
+}
+
+static uint64_t nivoMemoryGuardBudgetMB(NSDictionary *profile) {
+  if ([profile[@"gfx_backend"] isEqual:@"mach9_kk"]) return 0;
+  uint64_t ramMB = NSProcessInfo.processInfo.physicalMemory >> 20;
+  uint64_t wsMB = nivoRecommendedWorkingSetMB();
+  NSString *mode = [(profile[@"mem_guard"] ?: @"auto") lowercaseString];
+  if ([mode isEqualToString:@"off"]) return 0;
+  uint64_t capMB = 0;
+  if ([mode isEqualToString:@"auto"]) {
+    if (ramMB >= 20480) return 0; // Off by default on >=24 GB Macs
+    // 85% of Metal's recommended working set keeps 8–16 GB Macs out of swap.
+    capMB = (wsMB * 85) / 100;
+    if (capMB < 2048) capMB = MIN(wsMB, 2048ULL);
+    return capMB;
+  }
+  if ([mode isEqualToString:@"6gb"]) capMB = 6144;
+  else if ([mode isEqualToString:@"8gb"]) capMB = 8192;
+  else if ([mode isEqualToString:@"10gb"]) capMB = 10240;
+  else if ([mode isEqualToString:@"12gb"]) capMB = 12288;
+  else if ([mode isEqualToString:@"16gb"]) capMB = 16384;
+  if (capMB > 0 && wsMB > 0 && capMB >= wsMB) capMB = wsMB;
+  return capMB;
+}
 
 static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSString * __autoreleasing *outErr) {
   NSString *wine = nivoFindWine();
@@ -3365,6 +3415,31 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
     env[@"MTL_HUD_ELEMENTS"] = @"fps";
   } else if ([hud isEqualToString:@"full"]) {
     env[@"MTL_HUD_ENABLED"] = @"1";
+  }
+
+  for (NSString *k in @[@"MESA_KK_VRAM_BUDGET_MB", @"MESA_KK_MEM_STATUS",
+                        @"NIVOVK_VRAM_BUDGET_MB", @"NIVOVK_MEM_STATUS"])
+    [env removeObjectForKey:k];
+  if ([gfx isEqualToString:@"mach9_kk"]) {
+    [env removeObjectForKey:@"MESA_KK_VRAM_REPORT_HEAP"];
+    [env removeObjectForKey:@"NIVOVK_VRAM_REPORT_HEAP"];
+  } else {
+    NSString *memStatusPath = [nivoSupportDir() stringByAppendingPathComponent:@"mem.txt"];
+    uint64_t memBudgetMB = nivoMemoryGuardBudgetMB(profile);
+    BOOL viaStore = (!local || store || epic || bnetCode);
+    if (viaStore) {
+      // Defer promotion to game_name.m so Steam / store helpers are never VRAM-capped or clobber mem.txt.
+      if (memBudgetMB > 0) env[@"NIVOVK_VRAM_BUDGET_MB"] = [NSString stringWithFormat:@"%llu", (unsigned long long)memBudgetMB];
+      env[@"NIVOVK_MEM_STATUS"] = memStatusPath;
+    } else {
+      if (memBudgetMB > 0) {
+        NSString *mbStr = [NSString stringWithFormat:@"%llu", (unsigned long long)memBudgetMB];
+        env[@"NIVOVK_VRAM_BUDGET_MB"] = mbStr;
+        env[@"MESA_KK_VRAM_BUDGET_MB"] = mbStr;
+      }
+      env[@"NIVOVK_MEM_STATUS"] = memStatusPath;
+      env[@"MESA_KK_MEM_STATUS"] = memStatusPath;
+    }
   }
   // Hides ray tracing from the game. Only NivoVK's own Vulkan driver has this switch.
   // Also for Steam and the store apps, whose own windows can start any game. src/winemac/game_name.m gives it back to

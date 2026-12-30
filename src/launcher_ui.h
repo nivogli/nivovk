@@ -97,9 +97,9 @@ static NSToolbarItemIdentifier const kTbSteam = @"steam", kTbPanel = @"panel", k
   NSTextField *capDriver;
   BOOL gettingDriver;
   NSButton *btnGetMako;
-  NSPopUpButton *popGfx, *popCompiler, *popCpu;
+  NSPopUpButton *popGfx, *popCompiler, *popCpu, *popMemGuard;
   NSString *shownAppid;   // the game whose options are on screen; the table's selection changes first
-  NSTextField *tfArgs, *lbArgsNote, *capGfx, *capCpu, *capCompiler, *capRt, *capMetal3, *capDlss, *capMako, *capHdr;
+  NSTextField *tfArgs, *lbArgsNote, *capGfx, *capCpu, *capCompiler, *capRt, *capMetal3, *capDlss, *capMako, *capHdr, *capMemGuard;
   NSView *gDisplay, *gPerf, *gCompat, *gStore;
   NSTextField *secPerf, *secCompat, *secStore;
   NSStackView *tipRows;
@@ -498,6 +498,9 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   [popCompiler selectItemAtIndex:[[p[@"shader_compiler"] ?: @"air" lowercaseString] isEqualToString:@"msl"] ? 0 : 1];
   BOOL ca = [[p[@"cpu_emu"] ?: @"crossarch" lowercaseString] isEqualToString:@"crossarch"] && nivoHasGptk4CrossArch();
   [popCpu selectItemAtIndex:ca ? 1 : 0];
+  NSArray<NSString *> *mgVals = @[@"auto", @"off", @"6gb", @"8gb", @"10gb", @"12gb", @"16gb"];
+  NSUInteger mgi = [mgVals indexOfObject:[(p[@"mem_guard"] ?: @"auto") lowercaseString]];
+  [popMemGuard selectItemAtIndex:(mgi == NSNotFound ? 0 : (NSInteger)mgi)];
   BOOL storeManaged = (g[@"epic"] != nil || g[@"bnet"] != nil);
   tfArgs.stringValue = storeManaged ? @"" : p[@"extra_args"] ?: @"";
   tfArgs.hidden = storeManaged;
@@ -558,6 +561,16 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
     : (popCompiler.indexOfSelectedItem == 1
         ? @"Default. Prepares Vulkan shaders faster for shorter first loads."
         : @"Fallback compiler if a Vulkan game has visual glitches with Fast (AIR).");
+  uint64_t wsMB = nivoRecommendedWorkingSetMB();
+  static const uint64_t kMgCapsMB[] = {0, 0, 6144, 8192, 10240, 12288, 16384};
+  for (NSInteger i = 2; i < 7; i++) [popMemGuard itemAtIndex:i].enabled = (wsMB > kMgCapsMB[i]);
+  popMemGuard.enabled = !stock;
+  uint64_t effMB = nivoMemoryGuardBudgetMB([self profile]);
+  capMemGuard.stringValue = stock ? @"Disabled with Fallback (Stock Vulkan)."
+    : effMB > 0 ? [NSString stringWithFormat:@"Reports a %.1f GB soft VRAM budget (of %.1f GB GPU working set) and trims idle caches on macOS memory pressure.", effMB / 1024.0, wsMB / 1024.0]
+                : (popMemGuard.indexOfSelectedItem == 0
+                    ? @"Auto: off on 24 GB+ Macs; caps VRAM budget automatically on 8–16 GB Macs to prevent swap."
+                    : @"Off: reports full GPU memory. Trims idle caches only under macOS memory pressure.");
 }
 
 - (void)onOptionChanged:(id)sender {
@@ -580,6 +593,11 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
     p[@"driver"] = v;
   }
   else if (sender == popCpu) p[@"cpu_emu"] = popCpu.indexOfSelectedItem == 1 ? @"crossarch" : @"fex";
+  else if (sender == popMemGuard) {
+    NSArray<NSString *> *mgVals = @[@"auto", @"off", @"6gb", @"8gb", @"10gb", @"12gb", @"16gb"];
+    NSInteger idx = popMemGuard.indexOfSelectedItem;
+    p[@"mem_guard"] = (idx >= 0 && idx < (NSInteger)mgVals.count) ? mgVals[(NSUInteger)idx] : @"auto";
+  }
   else if (sender == tfArgs) p[@"extra_args"] = tfArgs.stringValue ?: @"";
   nivoSaveConfig(cfg);
   [self syncOptions];
@@ -2780,12 +2798,15 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   popDriver.accessibilityLabel = @"Driver version";
   capDriver = nuiCaption(@"");
   popCpu = [self makePopup:@[@"FEX", @"CrossArch"]];
+  popMemGuard = [self makePopup:@[@"Auto", @"Off", @"6 GB", @"8 GB", @"10 GB", @"12 GB", @"16 GB"]];
+  popMemGuard.accessibilityLabel = @"Memory Guard";
   capGfx = nuiCaption(@"");
   swMetal3 = [self makeSwitch];
   swNetLog = [self makeSwitch];
   capMetal3 = nuiCaption(@"");
   capCompiler = nuiCaption(@"");
   capCpu = nuiCaption(@"");
+  capMemGuard = nuiCaption(@"");
   tfArgs = [[NSTextField alloc] init];
   tfArgs.placeholderString = @"-vulkan";
   tfArgs.delegate = self;
@@ -2798,6 +2819,7 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
     [self rowTitle:@"Shader compiler" caption:capCompiler control:popCompiler],
     [self rowTitle:@"Driver version" caption:capDriver control:popDriver],
     [self rowTitle:@"Processor translation" caption:capCpu control:popCpu],
+    [self rowTitle:@"Memory Guard" caption:capMemGuard control:popMemGuard],
     [self rowTitle:@"Launch arguments" caption:nil control:nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 0, @[tfArgs, lbArgsNote])],
     [self rowTitle:@"Network log" caption:nuiCaption(@"For problem reports: which servers the game asks and what they answer, without sign-in data. Turn it off afterwards.") control:swNetLog],
   ]];

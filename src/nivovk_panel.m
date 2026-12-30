@@ -191,7 +191,8 @@
 
 @interface NivoPanelController : NSObject <NSApplicationDelegate, NSWindowDelegate> {
   NSPanel *win;
-  NSStackView *stack, *rowFsrModel, *rowsMako, *rowWarp, *rowFpsCap, *rowTranslate, *rowsAne, *rowLutStr, *rowFgWhy, *rowAneWhy;
+  NSStackView *stack, *rowFsrModel, *rowsMako, *rowWarp, *rowFpsCap, *rowTranslate, *rowsAne, *rowLutStr, *rowFgWhy, *rowAneWhy, *rowMemWhy;
+  NSString *savedVramBudgetMB;
   NSTextField *lbGame;
   NSImageView *ivGame;
   NSButton *btnReset, *btnResetAne;
@@ -221,7 +222,7 @@
   NSTask *translator;
 
   NSTextField *lbStr, *lbTone, *lbGi, *lbSpec;
-  NSTextField *lbSat, *lbCon, *lbDet, *lbLutStr, *lbSplit, *lbStatus, *lbFgWhy, *lbAneWhy;
+  NSTextField *lbSat, *lbCon, *lbDet, *lbLutStr, *lbSplit, *lbStatus, *lbFgWhy, *lbAneWhy, *lbMemWhy;
 
   NSTimer *syncTimer;
   ino_t lastIno;
@@ -477,11 +478,21 @@ static const int kFpsCaps[7] = {0, 30, 40, 45, 60, 90, 120};
                 : [lines containsObject:@"nr=failed"] ? nuiAneWhyText(@"failed") : nil;
     if (w) ane = [@"Not running: " stringByAppendingString:w];
   }
-  if ([fg isEqualToString:lbFgWhy.stringValue] && [ane isEqualToString:lbAneWhy.stringValue]) return;
+  NSString *mem = @"";
+  NSString *memPath = [ctrlPath.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"mem.txt"];
+  if (stat(memPath.fileSystemRepresentation, &st) == 0 && time(NULL) - st.st_mtimespec.tv_sec <= 6) {
+    NSString *mtxt = [NSString stringWithContentsOfFile:memPath encoding:NSUTF8StringEncoding error:nil];
+    NSArray *mlines = [mtxt componentsSeparatedByString:@"\n"];
+    if ([mlines containsObject:@"pressure=critical"]) mem = @"Memory pressure: Critical — lowering VRAM budget and trimming idle caches.";
+    else if ([mlines containsObject:@"pressure=warn"]) mem = @"Memory pressure: High — trimming idle caches.";
+  }
+  if ([fg isEqualToString:lbFgWhy.stringValue] && [ane isEqualToString:lbAneWhy.stringValue] && [mem isEqualToString:lbMemWhy.stringValue]) return;
   lbFgWhy.stringValue = fg;
   lbAneWhy.stringValue = ane;
+  lbMemWhy.stringValue = mem;
   rowFgWhy.hidden = lbFgWhy.hidden = !fg.length;
   rowAneWhy.hidden = lbAneWhy.hidden = !ane.length;
+  rowMemWhy.hidden = lbMemWhy.hidden = !mem.length;
   [self fitWindow];
 }
 
@@ -498,6 +509,7 @@ static const int kFpsCaps[7] = {0, 30, 40, 45, 60, 90, 120};
   [popFsrModel selectItemAtIndex:kFsrLite];   // a file from before the model choice: what the driver uses then
   [popFpsCap selectItemAtIndex:0];
   segMakoRes.selectedSegment = 0;
+  savedVramBudgetMB = nil;
   BOOL fgOn = NO;
   NSInteger warpFactor = 2;
   NSString *fgEngVal = @"metalfx";
@@ -539,7 +551,11 @@ static const int kFpsCaps[7] = {0, 30, 40, 45, 60, 90, 120};
       [popLut selectItemAtIndex:(idx == NSNotFound ? 0 : (NSInteger)idx)];
     } else if ([k isEqualToString:@"lut_str"]) {
       slLutStr.doubleValue = MIN(1.0, MAX(0.0, val.doubleValue));
-    } else if ([k isEqualToString:@"split"]) slSplit.doubleValue = MIN(1.0, MAX(0.0, val.doubleValue));
+    } else if ([k isEqualToString:@"split"]) {
+      slSplit.doubleValue = MIN(1.0, MAX(0.0, val.doubleValue));
+    } else if ([k isEqualToString:@"vram_budget_mb"]) {
+      savedVramBudgetMB = val.length ? val : nil;
+    }
   }
   segWarpFactor.selectedSegment = warpFactor - 2;
   if (!fgOn) [popFg selectItemAtIndex:0];
@@ -596,6 +612,7 @@ static const int kFpsCaps[7] = {0, 30, 40, 45, 60, 90, 120};
   [out appendFormat:@"lut=%@\n", lval];
   [out appendFormat:@"lut_str=%.2f\n", (li > 0) ? slLutStr.doubleValue : 0.0];
   [out appendFormat:@"split=%.3f\n", slSplit.doubleValue];
+  if (savedVramBudgetMB.length) [out appendFormat:@"vram_budget_mb=%@\n", savedVramBudgetMB];
 
   NSString *tmp = [ctrlPath stringByAppendingString:@".tmp"];
   if ([out writeToFile:tmp atomically:NO encoding:NSUTF8StringEncoding error:nil]) {
@@ -746,7 +763,7 @@ static const int kFpsCaps[7] = {0, 30, 40, 45, 60, 90, 120};
     [rows addObject:d];
   }
   NSMutableArray *note = [NSMutableArray array];
-  for (NSTextField *l in @[lbStatus, lbFgWhy, lbAneWhy]) if (!l.hidden && l.stringValue.length) [note addObject:l.stringValue];
+  for (NSTextField *l in @[lbStatus, lbFgWhy, lbAneWhy, lbMemWhy]) if (!l.hidden && l.stringValue.length) [note addObject:l.stringValue];
   return @{@"game": lbGame.stringValue, @"note": [note componentsJoinedByString:@" "], @"rows": rows};
 }
 
@@ -994,7 +1011,9 @@ static BOOL nivoLauncherRuns(void) {
   lbStatus.textColor = NSColor.systemOrangeColor;
   lbFgWhy = nuiCaption(@"");
   lbAneWhy = nuiCaption(@"");
-  lbFgWhy.hidden = lbAneWhy.hidden = YES;
+  lbMemWhy = nuiCaption(@"");
+  lbMemWhy.textColor = NSColor.systemOrangeColor;
+  lbFgWhy.hidden = lbAneWhy.hidden = lbMemWhy.hidden = YES;
   NSStackView *(^whyRow)(NSTextField *) = ^(NSTextField *lb) {
     NSImageView *ic = [NSImageView imageViewWithImage:nuiSymbol(@"info.circle", nil)];
     ic.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:11 weight:NSFontWeightRegular];
@@ -1007,6 +1026,7 @@ static BOOL nivoLauncherRuns(void) {
   };
   rowFgWhy = whyRow(lbFgWhy);
   rowAneWhy = whyRow(lbAneWhy);
+  rowMemWhy = whyRow(lbMemWhy);
 
   // Performance
   segUpscaler = [self segments:@[@"MetalFX", @"FSR 4"]];
@@ -1068,7 +1088,7 @@ static BOOL nivoLauncherRuns(void) {
 
   NSView *l1 = [self line], *l2 = [self line];
   stack = nuiStack(NSUserInterfaceLayoutOrientationVertical, 8, @[
-    head, lbStatus,
+    head, lbStatus, rowMemWhy,
     [self row:@"Upscaler" control:segUpscaler], rowFsrModel, [self row:@"Frame gen" control:popFg], rowWarp, rowFgWhy, rowsMako, rowFpsCap, rowTranslate, l1,
     [self header:@"NivoANE" accessories:@[btnResetAne, swAne]], rowAneWhy, rowsAne, l2,
     [self header:@"Picture" accessories:@[btnReset]],

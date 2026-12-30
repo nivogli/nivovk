@@ -207,9 +207,15 @@ static int chosenModel(void) {
   int wanted;             // the choice `failed` belongs to
   uint32_t uw, uh;
   unsigned failed;        // models that could not do this size, one bit each
-  CFAbsoluteTime used;
+  double used;
 }
 @end
+
+static double fsr4_monotonic_s(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
 
 @implementation NivoFsrStream
 - (instancetype)init {
@@ -226,6 +232,7 @@ static int chosenModel(void) {
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static NSMutableDictionary<NSValue *, NivoFsrStream *> *g_streams;
+static NSValue *g_last_stream_key;
 
 static NSValue *keyFor(void *device, void *owner) {
   struct { void *device, *owner; } k = { device, owner };
@@ -234,12 +241,14 @@ static NSValue *keyFor(void *device, void *owner) {
 
 // The D3DMetal hook never says that a scaler is gone, and each one holds full-size textures. One that was not used for
 // half a minute is dropped; should the game come back to it, the picture starts from a clean frame.
-static void dropIdleStreams(CFAbsoluteTime now) {
-  static CFAbsoluteTime next;
+static void dropIdleStreams(double now) {
+  static double next;
   if (now < next) return;
-  next = now + 10;
-  for (NSValue *k in g_streams.allKeys)
-    if (now - g_streams[k]->used > 30) [g_streams removeObjectForKey:k];
+  next = now + 10.0;
+  for (NSValue *k in g_streams.allKeys) {
+    if (g_last_stream_key && [k isEqual:g_last_stream_key]) continue;
+    if (now - g_streams[k]->used > 30.0) [g_streams removeObjectForKey:k];
+  }
 }
 
 static bool encodeWith(NivoFsrStream *s, int m, const PluginFrame *frame) {
@@ -261,12 +270,13 @@ EXPORT int fsr4_encode_live_frame_v2(const NivoFrame *v2) {
   int done = 0;
   pthread_mutex_lock(&g_lock);
   @autoreleasepool {
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    double now = fsr4_monotonic_s();
     if (!g_streams) g_streams = [NSMutableDictionary dictionary];
     NSValue *key = keyFor(f->device, f->owner);
     NivoFsrStream *s = g_streams[key];
     if (!s) g_streams[key] = s = [NivoFsrStream new];
     s->used = now;
+    g_last_stream_key = key;
     dropIdleStreams(now);
 
     // Lite does every size the others do, so it steps in when the picked model cannot.
@@ -342,9 +352,36 @@ EXPORT int fsr4_encode_live_frame_v2(const NivoFrame *v2) {
 
 EXPORT void fsr4_release_live_owner(void *device, void *owner) {
   pthread_mutex_lock(&g_lock);
-  @autoreleasepool { [g_streams removeObjectForKey:keyFor(device, owner)]; }
+  @autoreleasepool {
+    NSValue *k = keyFor(device, owner);
+    [g_streams removeObjectForKey:k];
+    if (g_last_stream_key && [g_last_stream_key isEqual:k]) g_last_stream_key = nil;
+  }
   pthread_mutex_unlock(&g_lock);
 }
 
 // The caller went back to MetalFX. The next FSR 4 frame starts a new history.
 EXPORT void fsr4_invalidate_live_owner(void *device, void *owner) { fsr4_release_live_owner(device, owner); }
+
+// Drop only non-active streams that have been idle for at least max_idle_s (clamped >= 5 s
+// so an active or in-flight stream on Metal 4 can never be freed while executing on the GPU).
+EXPORT uint32_t fsr4_trim_idle_streams(double max_idle_s) {
+  if (max_idle_s < 5.0) max_idle_s = 5.0;
+  uint32_t freed = 0;
+  pthread_mutex_lock(&g_lock);
+  @autoreleasepool {
+    if (g_streams.count > 0) {
+      double now = fsr4_monotonic_s();
+      for (NSValue *k in g_streams.allKeys) {
+        if (g_last_stream_key && [k isEqual:g_last_stream_key]) continue;
+        NivoFsrStream *s = g_streams[k];
+        if (s && (now - s->used) >= max_idle_s) {
+          [g_streams removeObjectForKey:k];
+          freed++;
+        }
+      }
+    }
+  }
+  pthread_mutex_unlock(&g_lock);
+  return freed;
+}

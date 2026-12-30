@@ -54,10 +54,15 @@ static bool on(const char *name) {
   return v && atoi(v) != 0;
 }
 
+static bool pos_int(const char *name) {
+  const char *v = getenv(name);
+  return v && atoi(v) > 0;
+}
+
 __attribute__((constructor)) static void nivovk_dxmt_hook_init(void) {
   const char *lib = getenv("NIVOVK_D3DM_MAKO_LIB");
   const char *ctrl = getenv("MESA_KK_NR_CTRL");
-  if (!lib || !lib[0] || !(on("MESA_KK_MAKO_FG") || on("MESA_KK_NR_GENERIC") || (ctrl && ctrl[0]))) return;
+  if (!lib || !lib[0] || !(on("MESA_KK_MAKO_FG") || on("MESA_KK_NR_GENERIC") || pos_int("NIVOVK_VRAM_BUDGET_MB") || (ctrl && ctrl[0]))) return;
   if (!in_game()) return;
   setenv("NIVOVK_DXMT_HOOK", "1", 1);   // the hook leaves Vulkan games to KosmicKrisp
   dlopen(lib, RTLD_NOW | RTLD_GLOBAL);

@@ -23,6 +23,7 @@
 #import <MetalFX/MetalFX.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <dlfcn.h>
+#include <errno.h>
 #import <math.h>
 #import <objc/runtime.h>
 #import <pthread.h>
@@ -30,9 +31,11 @@
 #import <stdio.h>
 #import <stdlib.h>
 #import <string.h>
+#include <sys/sysctl.h>
 #import <time.h>
 #import <unistd.h>
 
+#include "../store_apps.h"
 #include "d3dm_fg_probe.h"
 #include "d3dm_fgwarp.h"
 #include "mfx_depth.h"
@@ -80,9 +83,11 @@ _Static_assert(sizeof(struct d3dm_fsr4_live_frame_v2) == 216, "fsr4 live frame v
 
 typedef int (*d3dm_fsr4_encode_v2_fn)(const struct d3dm_fsr4_live_frame_v2 *);
 typedef void (*d3dm_fsr4_invalidate_fn)(void *, void *);
+typedef uint32_t (*d3dm_fsr4_trim_idle_fn)(double);
 
 static d3dm_fsr4_encode_v2_fn g_fsr4_encode_v2 = NULL;
 static d3dm_fsr4_invalidate_fn g_fsr4_invalidate = NULL;
+static _Atomic(d3dm_fsr4_trim_idle_fn) g_fsr4_trim_idle = NULL;
 static bool g_fsr4_loaded = false;
 static IMP g_orig_fx_new_mtl4 = NULL;
 static IMP g_orig_fx4_encode = NULL;
@@ -352,6 +357,7 @@ static NSUInteger g_next_drawable_id = 1;
 static bool g_hooked = false;
 
 static IMP g_orig_layer_next_drawable = NULL;
+static _Atomic(IMP) g_orig_dev_working_set = NULL;
 static IMP g_orig_q4_wait_drawable = NULL;
 static IMP g_orig_q4_signal_drawable = NULL;
 static IMP g_orig_cb3_present = NULL;
@@ -493,6 +499,29 @@ static void d3dm_fps_cap_wait(CAMetalLayer *layer, int cap) {
   pthread_mutex_unlock(&g_pacer_mu);
 }
 
+static bool d3dm_parse_u64_strict(const char *s, uint64_t *out) {
+  if (!s) return false;
+  while (*s == ' ' || *s == '\t') s++;
+  if (*s < '0' || *s > '9') return false;
+  errno = 0;
+  char *end = NULL;
+  unsigned long long v = strtoull(s, &end, 10);
+  if (end == s || errno == ERANGE) return false;
+  while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') end++;
+  if (*end != '\0') return false;
+  *out = (uint64_t)v;
+  return true;
+}
+
+static _Atomic uint32_t g_d3dm_pressure_level = 0;
+static _Atomic uint32_t g_d3dm_pressure_last_hi_lvl = 0;
+static _Atomic uint64_t g_d3dm_pressure_last_high_ns = 0;
+static _Atomic uint32_t g_d3dm_warn_count = 0;
+static _Atomic uint32_t g_d3dm_crit_count = 0;
+static _Atomic uint64_t g_d3dm_vram_budget_mb = 0;
+static _Atomic uint64_t g_d3dm_vram_env_budget_mb = 0;
+static char g_d3dm_mem_status_path[1024] = {0};
+
 static void d3dm_poll_ctrl_flags(bool *out_mako, bool *out_nr, bool *out_fsr4) {
   static pthread_mutex_t ctrl_mu = PTHREAD_MUTEX_INITIALIZER;
   static _Atomic bool c_mako = false, c_nr = false, c_fsr4 = false;
@@ -546,6 +575,7 @@ static void d3dm_poll_ctrl_flags(bool *out_mako, bool *out_nr, bool *out_fsr4) {
   }
   bool fg_on = false, eng_mako = false, eng_warp = false, ane_on = false, color_mod = false, want_fsr4 = false;
   int fps_cap = 0;
+  uint64_t vram_ctrl_mb = atomic_load_explicit(&g_d3dm_vram_env_budget_mb, memory_order_relaxed);
   char line[256];
   while (fgets(line, sizeof(line), fp)) {
     char *eq = strchr(line, '=');
@@ -561,6 +591,10 @@ static void d3dm_poll_ctrl_flags(bool *out_mako, bool *out_nr, bool *out_fsr4) {
     }
     else if (strcmp(line, "mode") == 0) ane_on = (strcmp(v, "on") == 0);
     else if (strcmp(line, "upscaler") == 0) want_fsr4 = (strcmp(v, "fsr4") == 0);
+    else if (strcmp(line, "vram_budget_mb") == 0) {
+      uint64_t parsed_mb = 0;
+      if (d3dm_parse_u64_strict(v, &parsed_mb)) vram_ctrl_mb = parsed_mb;
+    }
     else if (strcmp(line, "fps_cap") == 0) {
       int fv = atoi(v);
       fps_cap = (fv > 0) ? (fv > 1000 ? 1000 : fv) : 0;
@@ -570,6 +604,7 @@ static void d3dm_poll_ctrl_flags(bool *out_mako, bool *out_nr, bool *out_fsr4) {
     else if (strcmp(line, "detail") == 0 && fabs(atof(v) - 1.0) > 0.01) color_mod = true;
   }
   fclose(fp);
+  atomic_store_explicit(&g_d3dm_vram_budget_mb, vram_ctrl_mb, memory_order_relaxed);
   atomic_store_explicit(&g_fps_cap, fps_cap, memory_order_relaxed);
   bool want_warp = mtl_mako_enabled() && fg_on && eng_warp;
   atomic_store_explicit(&g_want_warp, want_warp, memory_order_relaxed);
@@ -604,6 +639,9 @@ static void d3dm_fsr4_ensure_loaded(void) {
     }
     g_fsr4_encode_v2 = (d3dm_fsr4_encode_v2_fn)dlsym(h, "fsr4_encode_live_frame_v2");
     g_fsr4_invalidate = (d3dm_fsr4_invalidate_fn)dlsym(h, "fsr4_invalidate_live_owner");
+    atomic_store_explicit(&g_fsr4_trim_idle,
+                          (d3dm_fsr4_trim_idle_fn)dlsym(h, "fsr4_trim_idle_streams"),
+                          memory_order_release);
     if (g_fsr4_encode_v2) {
       g_fsr4_loaded = true;
       fprintf(stderr, "[nivovk-d3dm-fsr4] loaded %s\n", path);
@@ -1072,8 +1110,9 @@ static struct d3dm_layer_slot *get_or_init_slot(CAMetalLayer *layer,
 static bool d3dm_caller_is_kosmickrisp(void *ra) {
   if (!ra) return false;
   static pthread_mutex_t ra_mu = PTHREAD_MUTEX_INITIALIZER;
-  static struct { void *ra; bool is_kk; } cache[8];
+  static struct { void *ra; bool is_kk; } cache[16];
   static int count = 0;
+  static int next_evict = 0;
   pthread_mutex_lock(&ra_mu);
   for (int i = 0; i < count; i++) {
     if (cache[i].ra == ra) {
@@ -1086,13 +1125,40 @@ static bool d3dm_caller_is_kosmickrisp(void *ra) {
   Dl_info info;
   bool is_kk = (dladdr(ra, &info) != 0 && info.dli_fname && strstr(info.dli_fname, "libvulkan_kosmickrisp") != NULL);
   pthread_mutex_lock(&ra_mu);
-  if (count < 8) {
-    bool dup = false;
-    for (int i = 0; i < count; i++) if (cache[i].ra == ra) { dup = true; break; }
-    if (!dup) { cache[count].ra = ra; cache[count].is_kk = is_kk; count++; }
+  bool dup = false;
+  for (int i = 0; i < count; i++) if (cache[i].ra == ra) { dup = true; break; }
+  if (!dup) {
+    int idx = (count < 16) ? count++ : (next_evict++ & 15);
+    cache[idx].ra = ra;
+    cache[idx].is_kk = is_kk;
   }
   pthread_mutex_unlock(&ra_mu);
   return is_kk;
+}
+
+static bool d3dm_caller_is_kosmickrisp_stack(void *const *fp) {
+  if (!fp) return false;
+  pthread_t self = pthread_self();
+  uintptr_t hi = (uintptr_t)pthread_get_stackaddr_np(self);
+  size_t sz = pthread_get_stacksize_np(self);
+  uintptr_t lo = (hi >= sz) ? (hi - sz) : 0;
+  uintptr_t fp_addr = (uintptr_t)fp;
+  if ((fp_addr & 7u) != 0) return false;
+  if (hi == 0 || fp_addr < lo || fp_addr + 2 * sizeof(void *) > hi) {
+    /* Custom/fiber stack: inspect direct return address only. */
+    return d3dm_caller_is_kosmickrisp(fp[1]);
+  }
+  void *const *cur = fp;
+  for (int depth = 0; depth < 4 && cur; depth++) {
+    uintptr_t p = (uintptr_t)cur;
+    if ((p & 7u) != 0 || p < lo || p + 2 * sizeof(void *) > hi) break;
+    void *ra = cur[1];
+    if (d3dm_caller_is_kosmickrisp(ra)) return true;
+    void *const *up = (void *const *)cur[0];
+    if (!up || up <= cur) break;
+    cur = up;
+  }
+  return false;
 }
 
 /* Who asked for the drawable. Wine's own layer class (WineMetalLayer) overrides nextDrawable and passes the call on, so for
@@ -1133,6 +1199,227 @@ static struct d3dm_layer_slot *get_or_init_nr_slot(CAMetalLayer *layer) {
   return sl;
 }
 
+static bool d3dm_is_steam_cmdline(const char *p) {
+  if (!p) return false;
+  static const char *const kSteam[] = {"\\steam.exe", "\\steamwebhelper.exe", "\\steamservice.exe", "\\gameoverlayui.exe"};
+  for (size_t i = 0; i < sizeof(kSteam) / sizeof(*kSteam); i++) {
+    const char *m = strcasestr(p, kSteam[i]);
+    if (m) {
+      char c = m[strlen(kSteam[i])];
+      if (c == '\0' || c == ' ' || c == '"' || c == '\t') return true;
+    }
+  }
+  return false;
+}
+
+static bool d3dm_is_store_process(void) {
+  static dispatch_once_t once;
+  static bool is_store = false;
+  dispatch_once(&once, ^{
+    int mib[] = {CTL_KERN, KERN_PROCARGS2, getpid()};
+    size_t sz = 0;
+    if (sysctl(mib, 3, NULL, &sz, NULL, 0) != 0 || sz <= sizeof(int)) return;
+    char *buf = calloc(1, sz + 1);
+    if (!buf) return;
+    if (sysctl(mib, 3, buf, &sz, NULL, 0) == 0 && sz > sizeof(int)) {
+      char *p = buf + sizeof(int), *end = buf + sz;
+      while (p < end && *p) p++;
+      while (p < end && !*p) p++;
+      if (p < end) {
+        for (char *c = p; c < end && *c; c++) if (*c == '/') *c = '\\';
+        is_store = nivo_is_store_app(p) || d3dm_is_steam_cmdline(p);
+      }
+    }
+    free(buf);
+  });
+  return is_store;
+}
+
+static void d3dm_mem_pressure_init(void) {
+  static dispatch_once_t once;
+  static dispatch_queue_t q;
+  static dispatch_source_t src;
+  dispatch_once(&once, ^{
+    const char *env = getenv("NIVOVK_VRAM_BUDGET_MB");
+    uint64_t parsed_mb = 0;
+    if (env && d3dm_parse_u64_strict(env, &parsed_mb) && parsed_mb > 0) {
+      atomic_store_explicit(&g_d3dm_vram_env_budget_mb, parsed_mb, memory_order_relaxed);
+      atomic_store_explicit(&g_d3dm_vram_budget_mb, parsed_mb, memory_order_relaxed);
+    }
+    const char *mstat = getenv("NIVOVK_MEM_STATUS");
+    if (mstat && mstat[0] && strlen(mstat) < sizeof(g_d3dm_mem_status_path))
+      strncpy(g_d3dm_mem_status_path, mstat, sizeof(g_d3dm_mem_status_path) - 1);
+
+    dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+    q = dispatch_queue_create("io.nivovk.d3dm.mempressure", attr);
+    if (!q) return;
+    src = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
+      DISPATCH_MEMORYPRESSURE_NORMAL | DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL, q);
+    if (!src) return;
+    static uint32_t prev_lvl = 0;
+    dispatch_source_set_event_handler(src, ^{
+      unsigned long flags = dispatch_source_get_data(src);
+      uint32_t lvl = 0;
+      if (flags & DISPATCH_MEMORYPRESSURE_CRITICAL) lvl = 2;
+      else if (flags & DISPATCH_MEMORYPRESSURE_WARN) lvl = 1;
+      uint64_t t = now_ns();
+      uint32_t prev = prev_lvl;
+      prev_lvl = lvl;
+      if (lvl != 0) {
+        atomic_store_explicit(&g_d3dm_pressure_last_high_ns, t, memory_order_relaxed);
+        atomic_store_explicit(&g_d3dm_pressure_last_hi_lvl, lvl, memory_order_relaxed);
+        if (lvl == 2) atomic_fetch_add_explicit(&g_d3dm_crit_count, 1u, memory_order_relaxed);
+        else atomic_fetch_add_explicit(&g_d3dm_warn_count, 1u, memory_order_relaxed);
+      } else if (prev != 0) {
+        atomic_store_explicit(&g_d3dm_pressure_last_high_ns, t, memory_order_relaxed);
+        atomic_store_explicit(&g_d3dm_pressure_last_hi_lvl, prev, memory_order_relaxed);
+      }
+      atomic_store_explicit(&g_d3dm_pressure_level, lvl, memory_order_release);
+      if (lvl != prev) {
+        fprintf(stderr, "[nivovk-mem] pressure=%s\n", lvl == 2 ? "critical" : (lvl == 1 ? "warn" : "normal"));
+      }
+    });
+    dispatch_resume(src);
+  });
+}
+
+static uint64_t d3dm_effective_budget_bytes(uint64_t orig) {
+  uint64_t cap_mb = atomic_load_explicit(&g_d3dm_vram_budget_mb, memory_order_relaxed);
+  uint64_t orig_mb = orig >> 20;
+  uint64_t eff = (cap_mb > 0 && cap_mb < orig_mb) ? (cap_mb << 20) : orig;
+  uint32_t p = atomic_load_explicit(&g_d3dm_pressure_level, memory_order_acquire);
+  if (p == 2) {
+    eff = (eff / 100u) * 75u;
+  } else if (p == 1) {
+    eff = (eff / 100u) * 85u;
+  } else {
+    uint64_t last_hi = atomic_load_explicit(&g_d3dm_pressure_last_high_ns, memory_order_relaxed);
+    if (last_hi > 0) {
+      uint64_t t = now_ns();
+      uint64_t dt = (t > last_hi) ? (t - last_hi) : 0;
+      const uint64_t ramp = 10ull * 1000000000ull;
+      if (dt < ramp) {
+        uint32_t start_pct = (atomic_load_explicit(&g_d3dm_pressure_last_hi_lvl, memory_order_relaxed) == 2) ? 75u : 85u;
+        eff = (eff / 100u) * (start_pct + ((100u - start_pct) * dt) / ramp);
+      }
+    }
+  }
+  const uint64_t min_b = 1024ull << 20;
+  if (eff < min_b) eff = orig < min_b ? orig : min_b;
+  return eff < orig ? eff : orig;
+}
+
+static uint64_t hook_dev_working_set(id self, SEL _cmd) {
+  IMP orig_imp = atomic_load_explicit(&g_orig_dev_working_set, memory_order_acquire);
+  uint64_t orig = orig_imp ? ((uint64_t (*)(id, SEL))orig_imp)(self, _cmd) : 0;
+  if (d3dm_caller_is_kosmickrisp_stack(__builtin_frame_address(0)) || d3dm_is_store_process())
+    return orig;
+  return d3dm_effective_budget_bytes(orig);
+}
+
+static void d3dm_mem_guard_frame_tick(CAMetalLayer *layer, bool want_mako, bool want_nr) {
+  static _Atomic uint64_t last_tick_ns = 0;
+  uint64_t t = now_ns();
+  uint64_t prev = atomic_load_explicit(&last_tick_ns, memory_order_relaxed);
+  if (t < prev + 1000000000ull) return;
+  if (!atomic_compare_exchange_strong_explicit(&last_tick_ns, &prev, t, memory_order_relaxed, memory_order_relaxed))
+    return;
+
+  uint32_t p = atomic_load_explicit(&g_d3dm_pressure_level, memory_order_acquire);
+  if (p != 0) {
+    d3dm_fsr4_trim_idle_fn trim_fn = atomic_load_explicit(&g_fsr4_trim_idle, memory_order_acquire);
+    if (trim_fn) {
+      uint32_t n = trim_fn(5.0);
+      if (n > 0) fprintf(stderr, "[nivovk-mem] trim fsr4=%u\n", n);
+    }
+    if (!want_mako && !want_nr) {
+      id<MTLTexture> drop_tex[D3DM_MAX_LAYERS * D3DM_RING_COUNT];
+      struct mtl_mako_session *drop_sess[D3DM_MAX_LAYERS] = {NULL};
+      struct d3dm_nr_state drop_nr[D3DM_MAX_LAYERS];
+      bool has_drop_nr[D3DM_MAX_LAYERS] = {false};
+      bool count_nr_freed[D3DM_MAX_LAYERS] = {false};
+      int drop_tex_n = 0;
+      pthread_mutex_lock(&g_mu);
+      for (int i = 0; i < D3DM_MAX_LAYERS; i++) {
+        struct d3dm_layer_slot *sl = &g_slots[i];
+        if (!sl->layer_key) continue;
+        if (sl->last_ns > 0 && t > sl->last_ns + 5000000000ull) {
+          bool busy = false;
+          if (sl->session) {
+            for (uint32_t k = 0; k < D3DM_RING_COUNT; k++)
+              if (mtl_mako_image_busy(sl->session, k)) { busy = true; break; }
+          }
+          if (!busy) {
+            pthread_mutex_lock(&sl->nr_mu);
+            bool nr_idle = (!sl->nr.done_ev || d3dm_nr_wait_idle(&sl->nr, sl->nr.done_seq, 0)) &&
+                           (!sl->nr.game_ev || sl->nr.game_seq == 0 || sl->nr.game_ev.signaledValue >= sl->nr.game_seq);
+            if (nr_idle) {
+              bool no_direct = sl->nr.direct_nr_unsupported;
+              drop_nr[i] = sl->nr;
+              has_drop_nr[i] = (sl->nr.tried || sl->nr.lib != NULL || sl->nr.ctx != NULL ||
+                                sl->nr.done_ev != nil || sl->nr.fp16_tex != nil ||
+                                sl->nr.conv_rs != nil || sl->nr.own_q4 != nil ||
+                                sl->nr.game_ev != nil || sl->nr.own_rs != nil);
+              count_nr_freed[i] = (sl->nr.ctx != NULL || sl->nr.fp16_tex != nil || sl->nr.own_q4 != nil);
+              memset(&sl->nr, 0, sizeof(sl->nr));
+              sl->nr.direct_nr_unsupported = no_direct;
+              drop_sess[i] = sl->session;
+              sl->session = NULL;
+              for (uint32_t k = 0; k < D3DM_RING_COUNT; k++) {
+                if (sl->offscreen[k]) {
+                  drop_tex[drop_tex_n++] = sl->offscreen[k];
+                  sl->offscreen[k] = nil;
+                }
+              }
+              sl->width = sl->height = 0;
+            }
+            pthread_mutex_unlock(&sl->nr_mu);
+          }
+        }
+      }
+      pthread_mutex_unlock(&g_mu);
+      uint32_t nr_freed = 0, sess_freed = 0;
+      for (int i = 0; i < D3DM_MAX_LAYERS; i++) {
+        if (drop_sess[i]) { mtl_mako_destroy(drop_sess[i]); sess_freed++; }
+        if (has_drop_nr[i]) { d3dm_nr_destroy_state(&drop_nr[i]); if (count_nr_freed[i]) nr_freed++; }
+      }
+      for (int k = 0; k < drop_tex_n; k++) [drop_tex[k] release];
+      if (drop_tex_n > 0 || nr_freed > 0 || sess_freed > 0)
+        fprintf(stderr, "[nivovk-mem] trim offscreen=%d nr_ctx=%u mako=%u\n", drop_tex_n, nr_freed, sess_freed);
+    }
+  }
+
+  if (g_d3dm_mem_status_path[0]) {
+    id<MTLDevice> dev = layer.device;
+    uint64_t used_mb = dev ? ((uint64_t)dev.currentAllocatedSize >> 20) : 0;
+    uint64_t orig_ws = 0;
+    if (dev) {
+      IMP orig_imp = atomic_load_explicit(&g_orig_dev_working_set, memory_order_acquire);
+      orig_ws = orig_imp ? ((uint64_t (*)(id, SEL))orig_imp)(dev, @selector(recommendedMaxWorkingSetSize))
+                         : (uint64_t)dev.recommendedMaxWorkingSetSize;
+    }
+    uint64_t eff_mb = orig_ws > 0 ? (d3dm_effective_budget_bytes(orig_ws) >> 20)
+                                  : atomic_load_explicit(&g_d3dm_vram_budget_mb, memory_order_relaxed);
+    static _Atomic uint32_t mem_seq = 0;
+    uint32_t seq = atomic_fetch_add_explicit(&mem_seq, 1u, memory_order_relaxed) + 1u;
+    char tmp[1088];
+    int len = snprintf(tmp, sizeof(tmp), "%s.%d.%u", g_d3dm_mem_status_path, (int)getpid(), seq);
+    if (len > 0 && (size_t)len < sizeof(tmp)) {
+      FILE *f = fopen(tmp, "w");
+      if (f) {
+        int wr = fprintf(f, "pressure=%s\nused_mb=%llu\nbudget_mb=%llu\nwarn_count=%u\ncrit_count=%u\n",
+                         p == 2 ? "critical" : (p == 1 ? "warn" : "normal"),
+                         (unsigned long long)used_mb, (unsigned long long)eff_mb,
+                         atomic_load_explicit(&g_d3dm_warn_count, memory_order_relaxed),
+                         atomic_load_explicit(&g_d3dm_crit_count, memory_order_relaxed));
+        int cl = fclose(f);
+        if (wr <= 0 || cl != 0 || rename(tmp, g_d3dm_mem_status_path) != 0)
+          unlink(tmp);
+      }
+    }
+  }
+}
+
 static id<CAMetalDrawable> hook_layer_next_drawable(CAMetalLayer *self, SEL _cmd) {
   if (g_nivovk_mako_internal_thread) {
     return ((id<CAMetalDrawable> (*)(id, SEL))g_orig_layer_next_drawable)(self, _cmd);
@@ -1145,6 +1432,8 @@ static id<CAMetalDrawable> hook_layer_next_drawable(CAMetalLayer *self, SEL _cmd
   if (d3dm_caller_is_kosmickrisp(d3dm_drawable_caller(__builtin_frame_address(0)))) {
     return ((id<CAMetalDrawable> (*)(id, SEL))g_orig_layer_next_drawable)(self, _cmd);
   }
+
+  d3dm_mem_guard_frame_tick(self, want_mako, want_nr);
 
   CGSize sz = self.drawableSize;
   uint32_t w = (uint32_t)sz.width;
@@ -1436,6 +1725,7 @@ static void hook_cb3_present_min_dur(id self, SEL _cmd, id<MTLDrawable> drawable
 
 __attribute__((visibility("default")))
 void nivovk_d3dm_mako_init(void) {
+  if (d3dm_is_store_process()) return;
   const char *nrLib = getenv("MESA_KK_NR_LIB");
   const char *nrGen = getenv("MESA_KK_NR_GENERIC");
   bool nrAvail = (nrLib && nrLib[0] && nrGen && atoi(nrGen) != 0);
@@ -1446,7 +1736,10 @@ void nivovk_d3dm_mako_init(void) {
   bool probe = (probeEnv && probeEnv[0] && strcmp(probeEnv, "0") != 0) || (capEnv && capEnv[0]);
   const char *ctrlEnv = getenv("MESA_KK_NR_CTRL");
   bool ctrlAvail = (ctrlEnv && ctrlEnv[0]);
-  if (!mtl_mako_enabled() && !nrAvail && !fsrAvail && !probe && !ctrlAvail) return;
+  const char *vramEnv = getenv("NIVOVK_VRAM_BUDGET_MB");
+  const char *mgEnv = getenv("NIVOVK_MEM_GUARD");
+  bool vramAvail = (vramEnv && vramEnv[0] && atoi(vramEnv) > 0) || (mgEnv && mgEnv[0] && atoi(mgEnv) != 0);
+  if (!mtl_mako_enabled() && !nrAvail && !fsrAvail && !probe && !ctrlAvail && !vramAvail) return;
   pthread_mutex_lock(&g_mu);
   if (g_hooked) {
     pthread_mutex_unlock(&g_mu);
@@ -1454,6 +1747,8 @@ void nivovk_d3dm_mako_init(void) {
   }
   g_hooked = true;
   pthread_mutex_unlock(&g_mu);
+
+  d3dm_mem_pressure_init();
 
   @autoreleasepool {
     Class layerCls = [CAMetalLayer class];
@@ -1466,6 +1761,15 @@ void nivovk_d3dm_mako_init(void) {
 
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
     if (!dev) return;
+
+    const char *swizEnv = getenv("NIVOVK_D3DM_SWIZZLE_VRAM");
+    if (vramAvail && (!swizEnv || strcmp(swizEnv, "0") != 0) && !d3dm_is_store_process()) {
+      Method mws = class_getInstanceMethod(object_getClass(dev), @selector(recommendedMaxWorkingSetSize));
+      if (mws) {
+        atomic_store_explicit(&g_orig_dev_working_set, method_getImplementation(mws), memory_order_release);
+        method_setImplementation(mws, (IMP)hook_dev_working_set);
+      }
+    }
 
     const char *q4Name = "none";
     if ([dev respondsToSelector:@selector(newMTL4CommandQueue)]) {
