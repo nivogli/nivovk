@@ -1053,7 +1053,7 @@ static BOOL nivoLauncherRuns(void) {
   popFsrModel.toolTip = @"Fastest first. Full is AMD's larger model. Reduced Grid takes less GPU time. A model that can't do the game's resolution runs as Lite. The first time you pick one, the game can pause for a few seconds.";
   rowFsrModel = [self row:@"FSR 4 model" control:popFsrModel];
   segSpatial = [self segments:@[@"Off", @"MetalFX", @"CAS"]];
-  segSpatial.segmentDistribution = NSSegmentDistributionFit;
+  segSpatial.segmentDistribution = NSSegmentDistributionFillProportionally;
   segSpatial.toolTip = @"For non-DLSS/XeSS games rendered below Retina resolution. Auto-skipped while DLSS/XeSS is active.";
   rowSpatialSharp = [self sliderRow:@"Sharpness" min:0.0 max:1.0 val:0.5 help:@"CAS contrast-adaptive sharpening strength." slider:&slSpatialSharp label:&lbSpatialSharp];
   popFg = [self popup:@[@"Off", @"MetalFX 2×", hasMako ? @"MAKO" : makoOld ? @"MAKO (update needed)" : @"MAKO (not installed)", @"NivoFG"]];

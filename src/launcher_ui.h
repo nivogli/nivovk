@@ -2516,7 +2516,9 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
     btnControllerRestart.hidden = YES;
     NSStackView *ctrlCol = nuiStack(NSUserInterfaceLayoutOrientationVertical, 6, @[popController, btnControllerRestart]);
     ctrlCol.alignment = NSLayoutAttributeTrailing;
+    [ctrlCol setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationVertical];
     NSView *ctrlRow = [self rowTitle:@"Controller" caption:capController control:ctrlCol];
+    [ctrlRow setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationVertical];
     ctrlCol.accessibilityHelp = nil;   // keep VoiceOver help on popController itself, never stale on the stack view
     addonList = nuiStack(NSUserInterfaceLayoutOrientationVertical, 0, @[]);
 
