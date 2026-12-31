@@ -16,7 +16,22 @@
 
 On top of these come upscaling (**MetalFX** or **FSR 4**), frame generation (**NivoFG 2×/3×/4×**, **MetalFX 2×** or **MAKO FG**), **Open NivoANE v1.0** and a cap on real FPS. The [compatibility matrix](#feature-compatibility-matrix) shows what works with which. Windows itself comes from **Mach9 Wine**, with **FEX** or Apple's **CrossArchitecture** for the processor. D3DMetal 4 and CrossArchitecture (both from Apple's **Game Porting Toolkit 4**), FSR 4 and MAKO FG are optional 1-click downloads.
 
-> **Status: `v0.5.5`**
+> **Status: `v0.5.6`**
+> **What’s new in `v0.5.6`:**
+>
+> **Vulkan & DirectX 12 (KosmicKrisp driver)**
+> - **DirectX 12 / Shader Model 6.6 on Vulkan:** Full SM 6.6 and `VK_EXT_device_generated_commands` support, fixing DirectX 12 games that require feature level 12_0 on `Vulkan / DX 11 & 12` (such as Path of Exile 2 DX12 and Gears 5).
+> - **DOOM: The Dark Ages freeze fix on M3 (Apple9):** Auto-activates `KK_WORKAROUND_25` on M3-family Macs and fixes Metal 4 `ResourceAlias` barriers in NivoANE and the Metal hook.
+> - **Anti-Lag, ICB reuse & stutter diagnostics:** `VK_AMD_anti_lag` (Reflex layer support), ICB reuse, and slow-frame tracking for post-session stutter summaries.
+> - **Driver version:** `0.5.5` is in the list if a game runs worse with the new driver. **After this update, games on this driver compile their shaders once more.**
+>
+> **Memory Guard & Non-DLSS Upscaling (Vulkan and D3DMetal)**
+> - **Memory Guard:** Optional on/off toggle (**Off by default** on all Macs). When turned on, trims idle caches and lowers the reported VRAM budget under macOS memory pressure, shows a live Control Panel warning, and lets you choose a VRAM limit (`No cap (trim only)`, `Auto`, or `6–16 GB`).
+> - **Spatial scaling (MetalFX Spatial & CAS):** Clean upscaling for games without DLSS or XeSS, plus a clean-room `libxess.dll` stand-in.
+>
+> **Launcher, Settings & Diagnostics**
+> - **Bottles, Controller mode, Live on-screen translation, Watch & Logs tab, Storage manager, External Steam Libraries, Gears 5 Xbox sign-in fix (`advapi32.dll`), and reorganized UI.**
+>
 > **What’s new in `v0.5.5`** (a bug fix release)**:**
 >
 > **Vulkan** (our KosmicKrisp driver: Vulkan games, and DirectX 12 games on `Vulkan / DX 11 & 12`)

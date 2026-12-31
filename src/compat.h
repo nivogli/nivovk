@@ -76,7 +76,7 @@ static NSArray<NSArray *> *nivoKnownOptions(void) {
     @[@"metal3", @"Metal 3 for D3DMetal", sw, @NO],
     @[@"shader_compiler", @"Shader compiler", @{@"air": @"Fast (AIR)", @"msl": @"Standard (MSL)"}, @"air"],
     @[@"cpu_emu", @"Processor translation", @{@"crossarch": @"CrossArch", @"fex": @"FEX"}, @"crossarch"],
-    @[@"mem_guard", @"Memory Guard", @{@"off": @"Off", @"auto": @"Auto", @"6gb": @"6 GB", @"8gb": @"8 GB", @"10gb": @"10 GB", @"12gb": @"12 GB", @"16gb": @"16 GB"}, @"off"],
+    @[@"mem_guard", @"Memory Guard", @{@"off": @"Off", @"trim": @"On (trim only)", @"auto": @"Auto", @"6gb": @"6 GB", @"8gb": @"8 GB", @"10gb": @"10 GB", @"12gb": @"12 GB", @"16gb": @"16 GB"}, @"off"],
     @[@"spatial_upscale", @"Spatial scaling", @{@"off": @"Off", @"metalfx": @"MetalFX Spatial", @"cas": @"Sharp (CAS)"}, @"off"],
   ];
 }

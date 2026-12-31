@@ -769,7 +769,7 @@ static NSMutableDictionary *nivoGameProfile(NSMutableDictionary *cfg, NSString *
       @"metal3": @NO,             // YES: D3DMetal draws with Metal 3 instead of Metal 4 (gfx_backend d3dmetal only)
       @"shader_compiler": @"air", // air | msl
       @"cpu_emu": @"crossarch",   // crossarch | fex (falls back to fex if GPTK 4 not installed)
-      @"mem_guard": @"off",       // off | auto | 6gb | 8gb | 10gb | 12gb | 16gb
+      @"mem_guard": @"off",       // off | trim | auto | 6gb | 8gb | 10gb | 12gb | 16gb
       @"spatial_upscale": @"off", // off | metalfx | cas
       @"extra_args": @""
     } mutableCopy];
@@ -3289,7 +3289,7 @@ static uint64_t nivoMemoryGuardBudgetMB(NSDictionary *profile) {
   uint64_t ramMB = NSProcessInfo.processInfo.physicalMemory >> 20;
   uint64_t wsMB = nivoRecommendedWorkingSetMB();
   NSString *mode = [(profile[@"mem_guard"] ?: @"off") lowercaseString];
-  if ([mode isEqualToString:@"off"]) return 0;
+  if ([mode isEqualToString:@"off"] || [mode isEqualToString:@"trim"]) return 0;
   uint64_t capMB = 0;
   if ([mode isEqualToString:@"auto"]) {
     if (ramMB >= 20480) return 0; // Off by default on >=24 GB Macs
@@ -3529,10 +3529,12 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
     env[@"MTL_HUD_ENABLED"] = @"1";
   }
 
-  for (NSString *k in @[@"MESA_KK_VRAM_BUDGET_MB", @"MESA_KK_MEM_STATUS",
-                        @"NIVOVK_VRAM_BUDGET_MB", @"NIVOVK_MEM_STATUS"])
+  for (NSString *k in @[@"MESA_KK_MEM_GUARD", @"MESA_KK_VRAM_BUDGET_MB", @"MESA_KK_MEM_STATUS",
+                        @"NIVOVK_MEM_GUARD", @"NIVOVK_VRAM_BUDGET_MB", @"NIVOVK_MEM_STATUS"])
     [env removeObjectForKey:k];
-  if ([gfx isEqualToString:@"mach9_kk"]) {
+  NSString *mgMode = [(profile[@"mem_guard"] ?: @"off") lowercaseString];
+  BOOL mgEnabled = ![gfx isEqualToString:@"mach9_kk"] && ![mgMode isEqualToString:@"off"];
+  if (!mgEnabled) {
     [env removeObjectForKey:@"MESA_KK_VRAM_REPORT_HEAP"];
     [env removeObjectForKey:@"NIVOVK_VRAM_REPORT_HEAP"];
   } else {
@@ -3541,9 +3543,12 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
     BOOL viaStore = (!local || store || epic || bnetCode);
     if (viaStore) {
       // Defer promotion to game_name.m so Steam / store helpers are never VRAM-capped or clobber mem.txt.
+      env[@"NIVOVK_MEM_GUARD"] = @"1";
       if (memBudgetMB > 0) env[@"NIVOVK_VRAM_BUDGET_MB"] = [NSString stringWithFormat:@"%llu", (unsigned long long)memBudgetMB];
       env[@"NIVOVK_MEM_STATUS"] = memStatusPath;
     } else {
+      env[@"NIVOVK_MEM_GUARD"] = @"1";
+      env[@"MESA_KK_MEM_GUARD"] = @"1";
       if (memBudgetMB > 0) {
         NSString *mbStr = [NSString stringWithFormat:@"%llu", (unsigned long long)memBudgetMB];
         env[@"NIVOVK_VRAM_BUDGET_MB"] = mbStr;

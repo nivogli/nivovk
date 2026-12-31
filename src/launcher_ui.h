@@ -94,7 +94,7 @@ static NSToolbarItemIdentifier const kTbSteam = @"steam", kTbPanel = @"panel", k
   BOOL setupPending, gettingWine, installerOpened;
   NSTimer *wineTimer;
   NSSegmentedControl *segHud;
-  NSSwitch *swRetina, *swHdr, *swDlss, *swMako, *swRt, *swMetal3;
+  NSSwitch *swRetina, *swHdr, *swDlss, *swMako, *swRt, *swMetal3, *swMemGuard;
   NSPopUpButton *popDriver;
   NSTextField *capDriver;
   BOOL gettingDriver;
@@ -107,7 +107,7 @@ static NSToolbarItemIdentifier const kTbSteam = @"steam", kTbPanel = @"panel", k
   NSTextField *lbAntiCheat, *capSkipLauncher, *capNextGfx, *lbAdvBadge;
   NSButton *btnAdvToggle;
   BOOL advExpanded;
-  NSView *rowHdr, *rowVDesk, *rowRes, *rowDlss, *rowMako, *rowRt, *rowMetal3, *rowCompiler, *rowDriver, *rowMemGuard, *rowSpatial, *rowSkipLauncher, *rowNextGfx;
+  NSView *rowHdr, *rowVDesk, *rowRes, *rowDlss, *rowMako, *rowRt, *rowMetal3, *rowCompiler, *rowDriver, *rowMemGuard, *rowMemLimit, *rowSpatial, *rowSkipLauncher, *rowNextGfx;
   NSView *gDisplay, *gPerf, *gCompat, *gAdv, *gStore, *secAdvRow;
   NSTextField *secPerf, *secCompat, *secStore;
   NSStackView *tipRows;
@@ -535,8 +535,11 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   [popCompiler selectItemAtIndex:[[p[@"shader_compiler"] ?: @"air" lowercaseString] isEqualToString:@"msl"] ? 0 : 1];
   BOOL ca = [[p[@"cpu_emu"] ?: @"crossarch" lowercaseString] isEqualToString:@"crossarch"] && nivoHasGptk4CrossArch();
   [popCpu selectItemAtIndex:ca ? 1 : 0];
-  NSArray<NSString *> *mgVals = @[@"off", @"auto", @"6gb", @"8gb", @"10gb", @"12gb", @"16gb"];
-  NSUInteger mgi = [mgVals indexOfObject:[(p[@"mem_guard"] ?: @"off") lowercaseString]];
+  NSString *mgMode = [(p[@"mem_guard"] ?: @"off") lowercaseString];
+  BOOL mgOn = ![mgMode isEqualToString:@"off"];
+  swMemGuard.state = mgOn ? NSControlStateValueOn : NSControlStateValueOff;
+  NSArray<NSString *> *mgVals = @[@"trim", @"auto", @"6gb", @"8gb", @"10gb", @"12gb", @"16gb"];
+  NSUInteger mgi = [mgVals indexOfObject:mgMode];
   [popMemGuard selectItemAtIndex:(mgi == NSNotFound ? 0 : (NSInteger)mgi)];
   NSString *sp = [(p[@"spatial_upscale"] ?: @"off") lowercaseString];
   [popSpatial selectItemAtIndex:[sp isEqualToString:@"metalfx"] ? 1 : ([sp isEqualToString:@"cas"] ? 2 : 0)];
@@ -630,7 +633,10 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   popCompiler.enabled = isKk;
   rowDriver.hidden = !isKk;
   rowMemGuard.hidden = stock;
-  popMemGuard.enabled = !stock;
+  swMemGuard.enabled = !stock;
+  BOOL mgOn = !stock && (swMemGuard.state == NSControlStateValueOn);
+  rowMemLimit.hidden = !mgOn;
+  popMemGuard.enabled = mgOn;
   rowSpatial.hidden = stock;
   popSpatial.enabled = !stock;
 
@@ -671,8 +677,8 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   capMemGuard.stringValue = effMB > 0
     ? [NSString stringWithFormat:@"Reports a %.1f GB soft VRAM budget (of %.1f GB GPU working set) and trims idle caches on macOS memory pressure.", effMB / 1024.0, wsMB / 1024.0]
     : (popMemGuard.indexOfSelectedItem == 1
-        ? @"Auto: caps VRAM budget automatically on 8–16 GB Macs to prevent swap; off on 24 GB+ Macs."
-        : @"Off (default): reports full GPU memory. Trims idle caches only under macOS memory pressure.");
+        ? @"Auto: caps VRAM budget automatically on 8–16 GB Macs to prevent swap; trim-only on 24 GB+ Macs."
+        : @"Trims idle caches and temporarily lowers VRAM budget only under macOS memory pressure.");
   capSpatial.stringValue = @"For games without DLSS or XeSS: lower in-game resolution to upscale cleanly to Retina. Skips automatically when DLSS/XeSS runs.";
 
   // Count non-default overrides inside Advanced & Troubleshooting for the collapsed badge.
@@ -723,10 +729,19 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
     p[@"driver"] = v;
   }
   else if (sender == popCpu) p[@"cpu_emu"] = popCpu.indexOfSelectedItem == 1 ? @"crossarch" : @"fex";
+  else if (sender == swMemGuard) {
+    if (swMemGuard.state == NSControlStateValueOff) {
+      p[@"mem_guard"] = @"off";
+    } else {
+      NSArray<NSString *> *mgVals = @[@"trim", @"auto", @"6gb", @"8gb", @"10gb", @"12gb", @"16gb"];
+      NSInteger idx = popMemGuard.indexOfSelectedItem;
+      p[@"mem_guard"] = (idx >= 0 && idx < (NSInteger)mgVals.count) ? mgVals[(NSUInteger)idx] : @"trim";
+    }
+  }
   else if (sender == popMemGuard) {
-    NSArray<NSString *> *mgVals = @[@"off", @"auto", @"6gb", @"8gb", @"10gb", @"12gb", @"16gb"];
+    NSArray<NSString *> *mgVals = @[@"trim", @"auto", @"6gb", @"8gb", @"10gb", @"12gb", @"16gb"];
     NSInteger idx = popMemGuard.indexOfSelectedItem;
-    p[@"mem_guard"] = (idx >= 0 && idx < (NSInteger)mgVals.count) ? mgVals[(NSUInteger)idx] : @"off";
+    p[@"mem_guard"] = (idx >= 0 && idx < (NSInteger)mgVals.count) ? mgVals[(NSUInteger)idx] : @"trim";
   }
   else if (sender == popSpatial) p[@"spatial_upscale"] = @[@"off", @"metalfx", @"cas"][(NSUInteger)MAX(0, MIN(2, popSpatial.indexOfSelectedItem))];
   else if (sender == swVirtualDesktop) p[@"window_mode"] = (swVirtualDesktop.state == NSControlStateValueOn) ? @"windowed" : @"game";
@@ -3118,8 +3133,10 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   btnGetMako = [NSButton buttonWithTitle:@"Get…" target:self action:@selector(onGetMako:)];
   capDlss = nuiCaption(@"Answers DLSS and XeSS with MetalFX or FSR 4 (turn off for anti-cheat).");
   capMako = nuiCaption(@"Optional add-on for 2× or 4× frame generation. NivoFG and MetalFX 2× are always available in the control panel.");
-  popMemGuard = [self makePopup:@[@"Off", @"Auto", @"6 GB", @"8 GB", @"10 GB", @"12 GB", @"16 GB"]];
-  popMemGuard.accessibilityLabel = @"Memory Guard";
+  swMemGuard = [self makeSwitch];
+  swMemGuard.accessibilityLabel = @"Memory Guard";
+  popMemGuard = [self makePopup:@[@"No cap (trim only)", @"Auto (8–16 GB Macs)", @"6 GB", @"8 GB", @"10 GB", @"12 GB", @"16 GB"]];
+  popMemGuard.accessibilityLabel = @"VRAM limit";
   popSpatial = [self makePopup:@[@"Off", @"MetalFX Spatial", @"Sharp (CAS)"]];
   popSpatial.accessibilityLabel = @"Spatial scaling";
   capMemGuard = nuiCaption(@"");
@@ -3129,8 +3146,9 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   rowMako = [self rowTitle:@"MAKO frame generation" caption:capMako
                   control:nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 0, @[swMako, btnGetMako])];
   rowRt = [self rowTitle:@"Ray tracing" caption:capRt control:swRt];
-  rowMemGuard = [self rowTitle:@"Memory Guard" caption:capMemGuard control:popMemGuard];
-  gPerf = [self groupWithRows:@[rowDlss, rowSpatial, rowMako, rowRt, rowMemGuard]];
+  rowMemGuard = [self rowTitle:@"Memory Guard" caption:nuiCaption(@"Trims idle caches and lowers VRAM budget under macOS memory pressure. Turn on if a game runs out of memory.") control:swMemGuard];
+  rowMemLimit = [self rowTitle:@"VRAM limit" caption:capMemGuard control:popMemGuard];
+  gPerf = [self groupWithRows:@[rowDlss, rowSpatial, rowMako, rowRt, rowMemGuard, rowMemLimit]];
   swMako.accessibilityLabel = @"MAKO frame generation";
 
   // Engine & Compatibility (always-visible essentials)

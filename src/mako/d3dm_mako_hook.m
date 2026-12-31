@@ -1753,6 +1753,10 @@ static void d3dm_mem_pressure_init(void) {
     if (mstat && mstat[0] && strlen(mstat) < sizeof(g_d3dm_mem_status_path))
       strncpy(g_d3dm_mem_status_path, mstat, sizeof(g_d3dm_mem_status_path) - 1);
 
+    const char *mg = getenv("NIVOVK_MEM_GUARD");
+    bool mg_on = (parsed_mb > 0) || (mstat && mstat[0]) || (mg && mg[0] && atoi(mg) != 0);
+    if (!mg_on) return;
+
     dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
     q = dispatch_queue_create("io.nivovk.d3dm.mempressure", attr);
     if (!q) return;

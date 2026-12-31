@@ -150,6 +150,9 @@ __attribute__((constructor)) static void nivovk_game_name_init(void) {
         if (!strcmp(hud, "slim")) setenv("MTL_HUD_ELEMENTS", "fps", 1);
       }
       if (!isSteamProcess(line)) {
+        const char *mg = getenv("NIVOVK_MEM_GUARD");
+        if (mg && *mg && strcmp(mg, "0") != 0 && !getenv("MESA_KK_MEM_GUARD"))
+          setenv("MESA_KK_MEM_GUARD", mg, 1);
         const char *vram = getenv("NIVOVK_VRAM_BUDGET_MB");
         if (vram && *vram && strcmp(vram, "0") != 0 && !getenv("MESA_KK_VRAM_BUDGET_MB"))
           setenv("MESA_KK_VRAM_BUDGET_MB", vram, 1);
