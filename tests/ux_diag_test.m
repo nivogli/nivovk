@@ -174,8 +174,7 @@ static void testGameRules(NSString *tmp) {
 
   NSMutableDictionary<NSString *, NSString *> *env = [NSMutableDictionary dictionary];
   const NivoGameRule *gow = nivoFindGameRule(@"2322010", nil);
-  nivoApplyCompatAndRuleEnv(env, @{@"fps_limit": @60, @"cpu_cores": @8, @"window_mode": @"windowed", @"resolution": @"1600x900"}, gow);
-  CHECK([env[@"DXVK_FRAME_RATE"] isEqualToString:@"60"] && [env[@"VKD3D_FRAME_RATE"] isEqualToString:@"60"], "FPS cap env");
+  nivoApplyCompatAndRuleEnv(env, @{@"cpu_cores": @8, @"window_mode": @"windowed", @"resolution": @"1600x900"}, gow);
   CHECK([env[@"WINE_CPU_TOPOLOGY"] isEqualToString:@"8:0,1,2,3,4,5,6,7"], "CPU topology env");
   CHECK([env[@"WINE_VIRTUAL_DESKTOP"] isEqualToString:@"1600x900"], "windowed virtual desktop env");
   CHECK([env[@"WINEDLLOVERRIDES"] containsString:@"gameoverlayrenderer64=d"], "rule DLL override applied");

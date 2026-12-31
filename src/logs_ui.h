@@ -638,6 +638,11 @@ static NSView *nivoCardRow(NSString *title, NSView *caption, NSView *control) {
     nivoCardRow(@"Logs", capLogs, btnOpenLogs),
   ]);
 
+  NSButton *btnShowData = [NSButton buttonWithTitle:@"Show in Finder" target:self action:@selector(onShowNivoFiles:)];
+  NSBox *filesCard = nivoCardBox(@[
+    nivoCardRow(@"NivoVK's files", nuiCaption(@"Steam, games, presets, LUTs, and settings."), btnShowData),
+  ]);
+
   NSButton *btnBottles = [NSButton buttonWithTitle:@"Manage Bottles…" target:self action:@selector(onManageBottlesClicked:)];
   NSView *bottlesHead = nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 8, @[
     nuiLabel(@"Prefix & Bottles", 13, NSFontWeightSemibold, nil),
@@ -648,9 +653,12 @@ static NSView *nivoCardRow(NSString *title, NSView *caption, NSView *control) {
 
   NSStackView *root = nuiStack(NSUserInterfaceLayoutOrientationVertical, 8, @[
     nuiLabel(@"Caches", 13, NSFontWeightSemibold, nil), cachesCard,
+    nuiLabel(@"Files", 13, NSFontWeightSemibold, nil), filesCard,
     bottlesHead, bottlesBox,
   ]);
   [root setCustomSpacing:18 afterView:cachesCard];
+  [root setCustomSpacing:18 afterView:filesCard];
+  [filesCard.widthAnchor constraintEqualToAnchor:root.widthAnchor].active = YES;
   [bottlesHead.widthAnchor constraintEqualToAnchor:root.widthAnchor].active = YES;
 
   NivoFlippedView *doc = [[NivoFlippedView alloc] init];
@@ -744,6 +752,7 @@ static NSView *nivoCardRow(NSString *title, NSView *caption, NSView *control) {
 - (void)onClearArtwork:(id)sender { (void)sender; [self confirmClearDir:[self artworkCacheDir] allowed:@[[self artworkCacheDir]] title:@"Clear Game Artwork Cache?"]; }
 - (void)onShowShaders:(id)sender { (void)sender; [NSWorkspace.sharedWorkspace selectFile:nil inFileViewerRootedAtPath:nivoShaderCacheDir()]; }
 - (void)onShowOldShaders:(id)sender { (void)sender; [NSWorkspace.sharedWorkspace selectFile:nil inFileViewerRootedAtPath:nivoOldShaderCacheDir()]; }
+- (void)onShowNivoFiles:(id)sender { (void)sender; [NSWorkspace.sharedWorkspace selectFile:nil inFileViewerRootedAtPath:nivoSupportDir()]; }
 - (void)onOpenLogsClicked:(id)sender { (void)sender; if (self.onOpenLogs) self.onOpenLogs(); }
 - (void)onManageBottlesClicked:(id)sender { (void)sender; if (self.onManageBottles) self.onManageBottles(); }
 - (void)onRevealPath:(NSButton *)sender {

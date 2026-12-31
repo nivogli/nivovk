@@ -225,31 +225,17 @@ static void nivoApplyCompatAndRuleEnv(NSMutableDictionary<NSString *, NSString *
 
   if (!profile) return;
 
-  // FPS cap
-  NSInteger fps = [profile[@"fps_limit"] integerValue];
-  if (fps >= kMinFpsLimit && fps <= kMaxFpsLimit) {
-    NSString *fpsStr = @(fps).stringValue;
-    env[@"DXVK_FRAME_RATE"] = fpsStr;
-    env[@"VKD3D_FRAME_RATE"] = fpsStr;
-    env[@"MESA_KK_FPS_LIMIT"] = fpsStr;
-  }
-
   // Processor core cap
   NSInteger cores = [profile[@"cpu_cores"] integerValue];
   NSString *topo = nivoCpuTopologyString(cores);
   if (topo) env[@"WINE_CPU_TOPOLOGY"] = topo;
 
-  // Window mode & resolution
+  // Virtual desktop (windowed mode for direct/local executables)
   NSString *wmode = [profile[@"window_mode"] isKindOfClass:NSString.class] ? profile[@"window_mode"] : @"game";
   NSString *res = [profile[@"resolution"] isKindOfClass:NSString.class] ? profile[@"resolution"] : @"";
   if ([wmode isEqualToString:@"windowed"]) {
     env[@"NIVOVK_WINDOW_MODE"] = @"windowed";
     env[@"WINE_VIRTUAL_DESKTOP"] = nivoIsValidResolution(res) ? res : @"1280x720";
-  } else if ([wmode isEqualToString:@"fullscreen"]) {
-    env[@"NIVOVK_WINDOW_MODE"] = @"fullscreen";
-    if (nivoIsValidResolution(res)) env[@"NIVOVK_RESOLUTION"] = res;
-  } else if (nivoIsValidResolution(res)) {
-    env[@"NIVOVK_RESOLUTION"] = res;
   }
 }
 

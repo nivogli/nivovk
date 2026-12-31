@@ -191,11 +191,12 @@
 
 @interface NivoPanelController : NSObject <NSApplicationDelegate, NSWindowDelegate> {
   NSPanel *win;
-  NSStackView *stack, *rowFsrModel, *rowSpatialSharp, *rowSpatialWhy, *rowsMako, *rowWarp, *rowFpsCap, *rowTranslate, *rowsAne, *rowLutStr, *rowFgWhy, *rowAneWhy, *rowMemWhy;
+  NSStackView *stack, *rowFsrModel, *rowSpatialSharp, *rowSpatialWhy, *rowsMako, *rowWarp, *rowFpsCap, *rowTranslate, *rowsAne, *rowsPic, *rowLutStr, *rowFgWhy, *rowAneWhy, *rowMemWhy;
   NSString *savedVramBudgetMB;
   NSTextField *lbGame;
   NSImageView *ivGame;
-  NSButton *btnReset, *btnResetAne;
+  NSButton *btnReset, *btnResetAne, *btnAneFold, *btnPicFold;
+  BOOL aneFolded, picFolded;
   NSString *activeApp;   // app id of the game the panel controls
   NSString *ctrlPath;
   NSString *lutDir;
@@ -389,9 +390,15 @@ static const int kFpsCaps[7] = {0, 30, 40, 45, 60, 90, 120};
   rowsMako.hidden = !(popFg.indexOfSelectedItem == 2 && hasMako);
   rowWarp.hidden = popFg.indexOfSelectedItem != 3;
   rowFpsCap.hidden = [activeApp hasPrefix:@"store-"];
-  rowsAne.hidden = btnResetAne.hidden = (swAne.state != NSControlStateValueOn);
+  BOOL aneOn = (swAne.state == NSControlStateValueOn);
+  btnAneFold.hidden = !aneOn;
+  btnAneFold.image = nuiSymbol(aneFolded ? @"chevron.right" : @"chevron.down", aneFolded ? @"Expand NivoANE" : @"Collapse NivoANE");
+  rowsAne.hidden = !aneOn || aneFolded;
+  btnResetAne.hidden = !aneOn;
   if (!btnResetAne.hidden)
     btnResetAne.hidden = slStr.doubleValue == 1.0 && slTone.doubleValue == 1.0 && slGi.doubleValue == 1.0 && slSpec.doubleValue == 1.0;
+  btnPicFold.image = nuiSymbol(picFolded ? @"chevron.right" : @"chevron.down", picFolded ? @"Expand Picture" : @"Collapse Picture");
+  rowsPic.hidden = picFolded;
   btnReset.hidden = slSat.doubleValue == 1.0 && slCon.doubleValue == 1.0 && slDet.doubleValue == 1.0;
   rowLutStr.hidden = popLut.indexOfSelectedItem <= 0;
 
@@ -718,6 +725,9 @@ static const int kFpsCaps[7] = {0, 30, 40, 45, 60, 90, 120};
   if ([t launchAndReturnError:nil]) translator = t;
   else [popTranslate selectItemAtIndex:0];
 }
+
+- (void)onToggleAneFold:(id)sender { (void)sender; aneFolded = !aneFolded; [self updateLabels]; }
+- (void)onTogglePicFold:(id)sender { (void)sender; picFolded = !picFolded; [self updateLabels]; }
 
 - (void)onResetColor:(id)sender {
   (void)sender;
@@ -1086,6 +1096,7 @@ static BOOL nivoLauncherRuns(void) {
   swAne.action = @selector(onChanged:);
   swAne.accessibilityLabel = @"NivoANE";
   btnResetAne = [self iconButton:@"arrow.counterclockwise" help:@"Reset NivoANE" action:@selector(onResetAne:)];
+  btnAneFold = [self iconButton:@"chevron.down" help:@"Collapse or expand NivoANE sliders" action:@selector(onToggleAneFold:)];
   rowsAne = nuiStack(NSUserInterfaceLayoutOrientationVertical, 6, @[
     [self sliderRow:@"Strength" min:0.0 max:1.0 val:1.0 help:@"How much of the effect is mixed in." slider:&slStr label:&lbStr],
     [self sliderRow:@"Tone" min:0.0 max:1.5 val:1.0 help:@"Light and dark balance." slider:&slTone label:&lbTone],
@@ -1094,12 +1105,19 @@ static BOOL nivoLauncherRuns(void) {
 
   // Picture
   btnReset = [self iconButton:@"arrow.counterclockwise" help:@"Reset picture" action:@selector(onResetColor:)];
+  btnPicFold = [self iconButton:@"chevron.down" help:@"Collapse or expand Picture & Color settings" action:@selector(onTogglePicFold:)];
   popLut = [self popup:@[@"Off"]];
   popLut.menu.delegate = (id<NSMenuDelegate>)self;
   NSStackView *lutRow = [self row:@"LUT" control:popLut];
   [lutRow addArrangedSubview:[self iconButton:@"folder" help:@"Show the LUT folder. Put .cube files there." action:@selector(onOpenLutFolder:)]];
   rowLutStr = [self sliderRow:@"LUT strength" min:0.0 max:1.0 val:0.0 help:@"How much of the LUT is mixed in." slider:&slLutStr label:&lbLutStr];
   ((NivoSlider *)slLutStr).defaultValue = 1.0;
+  rowsPic = nuiStack(NSUserInterfaceLayoutOrientationVertical, 6, @[
+    [self sliderRow:@"Saturation" min:0.5 max:1.5 val:1.0 help:@"Colour intensity." slider:&slSat label:&lbSat],
+    [self sliderRow:@"Contrast" min:0.5 max:1.5 val:1.0 help:@"Difference between light and dark." slider:&slCon label:&lbCon],
+    [self sliderRow:@"Detail" min:0.0 max:1.5 val:1.0 help:@"Sharpness of fine detail." slider:&slDet label:&lbDet],
+    lutRow, rowLutStr,
+    [self sliderRow:@"Before / after" min:0.0 max:1.0 val:0.0 help:@"Draws a line across the game: left without NivoANE and these picture settings, right with them. All the way left is off." slider:&slSplit label:&lbSplit]]);
 
   popTranslate = [self popup:@[@"Off"]];
   popTranslate.target = self; popTranslate.action = @selector(onTranslate:);
@@ -1111,13 +1129,8 @@ static BOOL nivoLauncherRuns(void) {
   stack = nuiStack(NSUserInterfaceLayoutOrientationVertical, 8, @[
     head, lbStatus, rowMemWhy,
     [self row:@"Upscaler" control:segUpscaler], rowFsrModel, [self row:@"Spatial" control:segSpatial], rowSpatialSharp, rowSpatialWhy, [self row:@"Frame gen" control:popFg], rowWarp, rowFgWhy, rowsMako, rowFpsCap, rowTranslate, l1,
-    [self header:@"NivoANE" accessories:@[btnResetAne, swAne]], rowAneWhy, rowsAne, l2,
-    [self header:@"Picture" accessories:@[btnReset]],
-    [self sliderRow:@"Saturation" min:0.5 max:1.5 val:1.0 help:@"Colour intensity." slider:&slSat label:&lbSat],
-    [self sliderRow:@"Contrast" min:0.5 max:1.5 val:1.0 help:@"Difference between light and dark." slider:&slCon label:&lbCon],
-    [self sliderRow:@"Detail" min:0.0 max:1.5 val:1.0 help:@"Sharpness of fine detail." slider:&slDet label:&lbDet],
-    lutRow, rowLutStr,
-    [self sliderRow:@"Before / after" min:0.0 max:1.0 val:0.0 help:@"Draws a line across the game: left without NivoANE and these picture settings, right with them. All the way left is off." slider:&slSplit label:&lbSplit]]);
+    [self header:@"NivoANE" accessories:@[btnResetAne, btnAneFold, swAne]], rowAneWhy, rowsAne, l2,
+    [self header:@"Picture" accessories:@[btnReset, btnPicFold]], rowsPic]);
   stack.edgeInsets = NSEdgeInsetsMake(26, 14, 14, 14);
   [stack setCustomSpacing:12 afterView:head];
   [glass addSubview:stack];
@@ -1126,7 +1139,7 @@ static BOOL nivoLauncherRuns(void) {
     [stack.trailingAnchor constraintEqualToAnchor:glass.trailingAnchor],
     [stack.topAnchor constraintEqualToAnchor:glass.topAnchor],
   ]];
-  for (NSStackView *group in @[stack, rowsMako, rowsAne])
+  for (NSStackView *group in @[stack, rowsMako, rowsAne, rowsPic])
     for (NSView *v in group.arrangedSubviews)
       [v.widthAnchor constraintEqualToAnchor:group.widthAnchor constant:group == stack ? -28 : 0].active = YES;
   [self scanLuts];
