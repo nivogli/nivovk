@@ -68,10 +68,10 @@ EOF
 cp -R "$MESA_SRC/licenses" "$R/licenses/mesa"
 cp "$HERE/wine-patches/COPYING.LIB" "$R/licenses/Wine-LGPL-2.1.txt"
 cat > "$R/licenses/Wine.txt" <<'EOF'
-wine/<Mach9 release>/wineserver and ncrypt.dll are built from Wine (https://github.com/athei/wine, the commit that
-Mach9's Wine was built from) with NivoVK's changes on top. Wine is Copyright 1993-2026 the Wine project authors and
-is free software under the GNU Lesser General Public License, version 2.1 or later; the text is in
-Wine-LGPL-2.1.txt. The exact commit, the changes, and the script that builds both files are in
+wine/<Mach9 release>/wineserver, ncrypt.dll and advapi32*.dll are built from Wine (https://github.com/athei/wine,
+the commit that Mach9's Wine was built from) with NivoVK's changes on top. Wine is Copyright 1993-2026 the Wine project
+authors and is free software under the GNU Lesser General Public License, version 2.1 or later; the text is in
+Wine-LGPL-2.1.txt. The exact commit, the changes, and the script that builds the Wine parts are in
 https://github.com/nivogli/nivovk, in wine-patches/, src/wineserver/, src/ncrypt/ and scripts/build_wine_parts.sh.
 EOF
 {
