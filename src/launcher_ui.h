@@ -12,6 +12,8 @@
 - (BOOL)isFlipped { return YES; }
 @end
 
+#import "logs_ui.h"
+
 // The game's library artwork, scaled to fill a rounded card.
 @interface NivoArtView : NSView
 @property(nonatomic, strong) NSImage *image;
@@ -54,7 +56,7 @@ static NSString *nivoSteamArtPath(NSString *appid, NSString *name) {
   return nil;
 }
 
-static NSToolbarItemIdentifier const kTbSteam = @"steam", kTbPanel = @"panel", kTbBottles = @"bottles", kTbStop = @"stop", kTbSupport = @"support", kTbSettings = @"settings";
+static NSToolbarItemIdentifier const kTbSteam = @"steam", kTbPanel = @"panel", kTbBottles = @"bottles", kTbLogs = @"logs", kTbStop = @"stop", kTbSupport = @"support", kTbSettings = @"settings";
 
 @class NivoBottlesWindow;
 @interface NivoLauncherApp : NSObject <NSApplicationDelegate, NSTableViewDataSource, NSTableViewDelegate,
@@ -98,16 +100,24 @@ static NSToolbarItemIdentifier const kTbSteam = @"steam", kTbPanel = @"panel", k
   BOOL gettingDriver;
   NSButton *btnGetMako;
   NSPopUpButton *popGfx, *popCompiler, *popCpu, *popMemGuard, *popSpatial;
+  NSPopUpButton *popNextGfx, *popFps, *popRes, *popWinMode, *popWinVer, *popCores;
+  NSSwitch *swSkipLauncher;
   NSString *shownAppid;   // the game whose options are on screen; the table's selection changes first
   NSTextField *tfArgs, *lbArgsNote, *capGfx, *capCpu, *capCompiler, *capRt, *capMetal3, *capDlss, *capMako, *capHdr, *capMemGuard, *capSpatial;
+  NSTextField *lbAntiCheat, *capSkipLauncher, *capNextGfx;
+  NSView *rowHdr, *rowDlss, *rowMako, *rowRt, *rowMetal3, *rowCompiler, *rowDriver, *rowMemGuard, *rowSpatial, *rowSkipLauncher, *rowNextGfx;
   NSView *gDisplay, *gPerf, *gCompat, *gStore;
   NSTextField *secPerf, *secCompat, *secStore;
   NSStackView *tipRows;
   NSTextField *lbTipHead;
   NSArray<NSDictionary *> *activeTips;
 
-  // Settings window
-  NSStackView *addonList;
+  // Settings window (tabbed: General / Add-ons / Storage / Logs)
+  NSTabView *settingsTabs;
+  NSSegmentedControl *segSettingsTabs;
+  NSStackView *addonList, *steamLibsBox;
+  NivoStorageTabController *storageCtrl;
+  NivoLogsTabController *logsCtrl;
   NSSwitch *swAutoUpdate;
   NSButton *btnUpdate;
   NSTextField *capUpdate, *capShaders, *capController;
@@ -131,6 +141,7 @@ static NSToolbarItemIdentifier const kTbSteam = @"steam", kTbPanel = @"panel", k
   NSString *uninstallingStore;       // store name while uninstalling
   NSString *importing;               // name of the game being copied from CrossOver
   NSString *startingAppid, *runningAppid;
+  BOOL startingDirect;               // YES when a Steam game is launched directly via an `instead` rule
   NSDate *startingSince, *steamSeen;
   unsigned long long steamLogStart;  // size of Steam's process log when the game was started
   int endedPolls;
@@ -219,6 +230,30 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
     [s.bottomAnchor constraintEqualToAnchor:box.contentView.bottomAnchor],
   ]];
   return box;
+}
+
+// Hides separator hairlines in a group whenever adjacent rows are hidden; returns YES if any row is visible.
+- (BOOL)syncGroupHairlines:(NSView *)group {
+  NSStackView *s = (NSStackView *)((NSBox *)group).contentView.subviews.firstObject;
+  if (![s isKindOfClass:NSStackView.class]) return YES;
+  NSArray<NSView *> *views = s.arrangedSubviews;
+  BOOL seenVisibleRow = NO;
+  for (NSUInteger i = 0; i < views.count; i++) {
+    NSView *v = views[i];
+    BOOL isSep = [v isKindOfClass:NSBox.class] && ((NSBox *)v).boxType == NSBoxSeparator;
+    if (!isSep) {
+      if (!v.hidden) seenVisibleRow = YES;
+      continue;
+    }
+    BOOL hasVisibleAfter = NO;
+    for (NSUInteger j = i + 1; j < views.count; j++) {
+      NSView *nxt = views[j];
+      BOOL nxtSep = [nxt isKindOfClass:NSBox.class] && ((NSBox *)nxt).boxType == NSBoxSeparator;
+      if (!nxtSep && !nxt.hidden) { hasVisibleAfter = YES; break; }
+    }
+    v.hidden = !(seenVisibleRow && hasVisibleAfter);
+  }
+  return seenVisibleRow;
 }
 
 - (NSSwitch *)makeSwitch {
@@ -503,6 +538,45 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   [popMemGuard selectItemAtIndex:(mgi == NSNotFound ? 0 : (NSInteger)mgi)];
   NSString *sp = [(p[@"spatial_upscale"] ?: @"off") lowercaseString];
   [popSpatial selectItemAtIndex:[sp isEqualToString:@"metalfx"] ? 1 : ([sp isEqualToString:@"cas"] ? 2 : 0)];
+
+  NSInteger fps = [p[@"fps_limit"] integerValue];
+  NSUInteger fi = [@[@0, @30, @60, @90, @120] indexOfObject:@(fps)];
+  [popFps selectItemAtIndex:fi == NSNotFound ? 0 : (NSInteger)fi];
+
+  NSString *res = [p[@"resolution"] isKindOfClass:NSString.class] ? p[@"resolution"] : @"";
+  NSUInteger ri = [@[@"", @"1280x720", @"1600x900", @"1920x1080", @"2560x1440"] indexOfObject:res];
+  [popRes selectItemAtIndex:ri == NSNotFound ? 0 : (NSInteger)ri];
+
+  NSString *wmode = [p[@"window_mode"] isKindOfClass:NSString.class] ? p[@"window_mode"] : @"game";
+  [popWinMode selectItemAtIndex:[wmode isEqualToString:@"windowed"] ? 1 : ([wmode isEqualToString:@"fullscreen"] ? 2 : 0)];
+
+  NSString *wver = [p[@"win_version"] isKindOfClass:NSString.class] ? p[@"win_version"] : @"";
+  NSUInteger wi = [@[@"", @"win11", @"win10", @"win81", @"win7", @"winxp"] indexOfObject:wver];
+  [popWinVer selectItemAtIndex:wi == NSNotFound ? 0 : (NSInteger)wi];
+
+  NSInteger cores = [p[@"cpu_cores"] integerValue];
+  NSUInteger ci = [@[@0, @1, @2, @4, @6, @8, @12, @16] indexOfObject:@(cores)];
+  [popCores selectItemAtIndex:ci == NSNotFound ? 0 : (NSInteger)ci];
+
+  swSkipLauncher.state = (p[@"skip_launcher"] == nil || [p[@"skip_launcher"] boolValue]) ? NSControlStateValueOn : NSControlStateValueOff;
+
+  NSDictionary *nextOv = nivoPeekNextLaunchOverride(cfg, shownAppid);
+  NSString *nextGfx = nextOv[@"gfx_backend"] ?: @"";
+  NSUInteger ni = [@[@"", @"auto", @"d3dmetal", @"wined3d", @"mach9_kk"] indexOfObject:nextGfx];
+  [popNextGfx selectItemAtIndex:ni == NSNotFound ? 0 : (NSInteger)ni];
+
+  NivoAntiCheatState ac = isStore ? NivoAntiCheatNone : nivoDetectAntiCheat(g[@"dir"], g[@"appid"], g[@"exe"]);
+  if (ac == NivoAntiCheatBlocked) {
+    lbAntiCheat.stringValue = @"Kernel anti-cheat detected — online play or launch may be blocked on macOS.";
+    lbAntiCheat.hidden = NO;
+  } else if (ac == NivoAntiCheatOfflinePossible) {
+    lbAntiCheat.stringValue = @"Kernel anti-cheat detected — starts offline without anti-cheat when direct launch is enabled.";
+    lbAntiCheat.hidden = NO;
+  } else {
+    lbAntiCheat.stringValue = @"";
+    lbAntiCheat.hidden = YES;
+  }
+
   BOOL storeManaged = (g[@"epic"] != nil || g[@"bnet"] != nil);
   tfArgs.stringValue = storeManaged ? @"" : p[@"extra_args"] ?: @"";
   tfArgs.hidden = storeManaged;
@@ -513,30 +587,49 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   [self refreshState];
 }
 
-// Captions and availability that depend on the other choices and on the installed add-ons.
+// Captions and visibility that depend on the other choices and on the installed add-ons.
+// Non-applicable backend rows are hidden (with hairlines collapsed) instead of left grayed out.
 - (void)syncOptions {
+  NSDictionary *g = [self selectedGame];
+  BOOL isStore = g && nivoIsStoreApp(g);
   NSInteger gi = popGfx.indexOfSelectedItem;
   BOOL stock = (gi == 3);
+  BOOL legacy = (gi == 2);
+  BOOL isKk = (gi == 0);
+  BOOL isD3dm = (gi == 1);
+
   [popGfx itemAtIndex:1].enabled = nivoHasGptk4D3DMetal();
   [popGfx itemAtIndex:1].title = nivoHasGptk4D3DMetal() ? @"D3DMetal 4 (DX12)" : @"D3DMetal 4 (not installed)";
+  [popNextGfx itemAtIndex:2].enabled = nivoHasGptk4D3DMetal();
+  [popNextGfx itemAtIndex:2].title = nivoHasGptk4D3DMetal() ? @"D3DMetal 4 (DX12)" : @"D3DMetal 4 (not installed)";
   [popCpu itemAtIndex:1].enabled = nivoHasGptk4CrossArch();
-  swDlss.enabled = !stock;
-  swHdr.enabled = !stock && gi != 1;   // D3DMetal doesn't read it: there the game alone decides
-  capHdr.stringValue = gi == 1 ? @"With D3DMetal, turn HDR on or off in the game's own settings."
-                               : @"Also turn on HDR in the game's own settings.";
-  popCompiler.enabled = swRt.enabled = (gi == 0);   // only NivoVK's own Vulkan driver has them
-  swMetal3.enabled = (gi == 1);
-  capMetal3.stringValue = (gi != 1)
-    ? @"Only works for D3DMetal 4 (DX12)."
-    : @"Try it if a game crashes with D3DMetal 4. It can be slower, and some NivoVK extras may do nothing.";
-  swMako.enabled = !stock;
+
+  rowHdr.hidden = isStore || stock || isD3dm;
+  capHdr.stringValue = @"Also turn on HDR in the game's own settings.";
+
+  rowDlss.hidden = stock || legacy;
+  rowMako.hidden = stock || legacy;
+  rowRt.hidden = !isKk;
   swMako.hidden = !hasMako;
   btnGetMako.hidden = hasMako;
   btnGetMako.title = oldMako ? @"Update…" : @"Get…";
   btnGetMako.accessibilityLabel = oldMako ? @"Update MAKO FG" : @"Get MAKO FG";
+
+  rowMetal3.hidden = !isD3dm;
+  capMetal3.stringValue = @"Try it if a game crashes with D3DMetal 4. It can be slower, and some NivoVK extras may do nothing.";
+  rowCompiler.hidden = !isKk;
+  rowDriver.hidden = !isKk;
+  rowMemGuard.hidden = stock;
+  rowSpatial.hidden = stock;
+
+  const NivoGameRule *rule = g ? nivoFindGameRule(g[@"appid"], g[@"exe"]) : NULL;
+  NSString *insteadTarget = (rule && rule->insteadTo && !g[@"exe"]) ? nivoResolveInsteadTarget(g[@"dir"], rule) : nil;
+  rowSkipLauncher.hidden = (insteadTarget == nil);
+  if (insteadTarget && rule && rule->note) capSkipLauncher.stringValue = @(rule->note);
+
   NSString *gfx[] = {
     @"Default for Vulkan, DirectX 11, and DirectX 12 using NivoVK's drivers.",
-    @"Apple's DirectX 12 and 11 driver from Game Porting Toolkit 4. Often best for heavy DX12 games.",
+    @"Apple's DirectX 12 and 11 driver from Game Porting Toolkit 4. Turn HDR on or off in the game's own settings.",
     @"Legacy fallback for older DirectX 9/10/11 games. Disables NivoVK panel features.",
     @"Troubleshooting fallback using Mach9's unmodified Vulkan driver. Disables NivoVK panel features.",
   };
@@ -549,33 +642,33 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   NSUInteger di = 0;
   if (older && [popDriver itemWithTitle:older]) di = (NSUInteger)[popDriver indexOfItemWithTitle:older];
   [popDriver selectItemAtIndex:(NSInteger)di];
-  popDriver.enabled = (gi == 0) && !gettingDriver;
+  popDriver.enabled = isKk && !gettingDriver;
   capDriver.stringValue = gettingDriver ? @"Downloading…"
-    : (gi != 0) ? @"Only works for Vulkan / DX 11 & 12 (KosmicKrisp)."
     : [older hasPrefix:@"test-"] ? @"A driver to try out, from your NivoVK drivers folder."
     : older ? @"The Vulkan driver of an older NivoVK. Newer options may do nothing with it."
             : @"Choose an older driver if this game got worse after an update.";
-  capRt.stringValue = (gi != 0)
-    ? @"Only works for Vulkan / DX 11 & 12 (KosmicKrisp)."
-    : @"Slows most games down. Games that require ray tracing won't start without it.";
-  capCompiler.stringValue = (gi != 0)
-    ? @"Only works for Vulkan / DX 11 & 12 (KosmicKrisp)."
-    : (popCompiler.indexOfSelectedItem == 1
+  capRt.stringValue = @"Slows most games down. Games that require ray tracing won't start without it.";
+  capCompiler.stringValue = popCompiler.indexOfSelectedItem == 1
         ? @"Default. Prepares Vulkan shaders faster for shorter first loads."
-        : @"Fallback compiler if a Vulkan game has visual glitches with Fast (AIR).");
+        : @"Fallback compiler if a Vulkan game has visual glitches with Fast (AIR).";
+  capNextGfx.stringValue = popNextGfx.indexOfSelectedItem > 0
+    ? @"Armed for the next launch only — resets automatically after you press Play."
+    : @"Try another graphics engine once without changing this game's saved settings.";
   uint64_t wsMB = nivoRecommendedWorkingSetMB();
   static const uint64_t kMgCapsMB[] = {0, 0, 6144, 8192, 10240, 12288, 16384};
   for (NSInteger i = 2; i < 7; i++) [popMemGuard itemAtIndex:i].enabled = (wsMB > kMgCapsMB[i]);
-  popMemGuard.enabled = !stock;
   uint64_t effMB = nivoMemoryGuardBudgetMB([self profile]);
-  capMemGuard.stringValue = stock ? @"Disabled with Fallback (Stock Vulkan)."
-    : effMB > 0 ? [NSString stringWithFormat:@"Reports a %.1f GB soft VRAM budget (of %.1f GB GPU working set) and trims idle caches on macOS memory pressure.", effMB / 1024.0, wsMB / 1024.0]
-                : (popMemGuard.indexOfSelectedItem == 0
-                    ? @"Auto: off on 24 GB+ Macs; caps VRAM budget automatically on 8–16 GB Macs to prevent swap."
-                    : @"Off: reports full GPU memory. Trims idle caches only under macOS memory pressure.");
-  popSpatial.enabled = !stock;
-  capSpatial.stringValue = stock ? @"Disabled with Fallback (Stock Vulkan)."
-    : @"For games without DLSS or XeSS: lower in-game resolution to upscale cleanly to Retina. Skips automatically when DLSS/XeSS runs.";
+  capMemGuard.stringValue = effMB > 0
+    ? [NSString stringWithFormat:@"Reports a %.1f GB soft VRAM budget (of %.1f GB GPU working set) and trims idle caches on macOS memory pressure.", effMB / 1024.0, wsMB / 1024.0]
+    : (popMemGuard.indexOfSelectedItem == 0
+        ? @"Auto: off on 24 GB+ Macs; caps VRAM budget automatically on 8–16 GB Macs to prevent swap."
+        : @"Off: reports full GPU memory. Trims idle caches only under macOS memory pressure.");
+  capSpatial.stringValue = @"For games without DLSS or XeSS: lower in-game resolution to upscale cleanly to Retina. Skips automatically when DLSS/XeSS runs.";
+
+  [self syncGroupHairlines:gDisplay];
+  BOOL anyPerf = !isStore && [self syncGroupHairlines:gPerf];
+  secPerf.hidden = gPerf.hidden = !anyPerf;
+  if (!isStore) [self syncGroupHairlines:gCompat];
 }
 
 - (void)onOptionChanged:(id)sender {
@@ -590,6 +683,7 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   else if (sender == swMetal3) p[@"metal3"] = @(swMetal3.state == NSControlStateValueOn);
   else if (sender == swNetLog) p[@"net_log"] = @(swNetLog.state == NSControlStateValueOn);
   else if (sender == swRt) p[@"ray_tracing"] = @(swRt.state == NSControlStateValueOn);
+  else if (sender == swSkipLauncher) p[@"skip_launcher"] = @(swSkipLauncher.state == NSControlStateValueOn);
   else if (sender == popGfx) p[@"gfx_backend"] = @[@"auto", @"d3dmetal", @"wined3d", @"mach9_kk"][(NSUInteger)popGfx.indexOfSelectedItem];
   else if (sender == popCompiler) p[@"shader_compiler"] = popCompiler.indexOfSelectedItem == 1 ? @"air" : @"msl";
   else if (sender == popDriver) {
@@ -604,6 +698,16 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
     p[@"mem_guard"] = (idx >= 0 && idx < (NSInteger)mgVals.count) ? mgVals[(NSUInteger)idx] : @"auto";
   }
   else if (sender == popSpatial) p[@"spatial_upscale"] = @[@"off", @"metalfx", @"cas"][(NSUInteger)MAX(0, MIN(2, popSpatial.indexOfSelectedItem))];
+  else if (sender == popFps) p[@"fps_limit"] = @[@0, @30, @60, @90, @120][(NSUInteger)popFps.indexOfSelectedItem];
+  else if (sender == popRes) p[@"resolution"] = @[@"", @"1280x720", @"1600x900", @"1920x1080", @"2560x1440"][(NSUInteger)popRes.indexOfSelectedItem];
+  else if (sender == popWinMode) p[@"window_mode"] = @[@"game", @"windowed", @"fullscreen"][(NSUInteger)popWinMode.indexOfSelectedItem];
+  else if (sender == popWinVer) p[@"win_version"] = @[@"", @"win11", @"win10", @"win81", @"win7", @"winxp"][(NSUInteger)popWinVer.indexOfSelectedItem];
+  else if (sender == popCores) p[@"cpu_cores"] = @[@0, @1, @2, @4, @6, @8, @12, @16][(NSUInteger)popCores.indexOfSelectedItem];
+  else if (sender == popNextGfx) {
+    NSInteger idx = popNextGfx.indexOfSelectedItem;
+    if (idx <= 0) nivoClearNextLaunchOverride(cfg);
+    else cfg[kNextOverrideKey] = @{@"appid": shownAppid ?: @"*", @"gfx_backend": @[@"", @"auto", @"d3dmetal", @"wined3d", @"mach9_kk"][(NSUInteger)idx]};
+  }
   else if (sender == tfArgs) p[@"extra_args"] = tfArgs.stringValue ?: @"";
   nivoSaveConfig(cfg);
   [self syncOptions];
@@ -1302,7 +1406,7 @@ static int nivoSavedFpsCapFor(NSString *appid) {
     if (-startingSince.timeIntervalSinceNow > 180) note = [NSString stringWithFormat:@"%@ has not started. Check the Epic Games Launcher for a message.", name];
   } else if ([appid hasPrefix:@"bnet-"]) {
     if (-startingSince.timeIntervalSinceNow > 180) note = [NSString stringWithFormat:@"%@ has not started. Check Battle.net for a message.", name];
-  } else if (nivoIsLocalId(appid)) {   // no Steam that could still be busy with it
+  } else if (nivoIsLocalId(appid) || startingDirect) {   // no Steam that could still be busy with it
     if (-startingSince.timeIntervalSinceNow > 30) note = [NSString stringWithFormat:@"%@ did not start, or closed right away.", name];
   } else if (endedPolls >= 2) note = [NSString stringWithFormat:@"%@ closed right after it started.", name];
   else if (-steamSeen.timeIntervalSinceNow > 25) note = [NSString stringWithFormat:@"Steam closed before %@ started.", name];
@@ -1316,7 +1420,9 @@ static int nivoSavedFpsCapFor(NSString *appid) {
   cfg[@"last_run"] = all;
   nivoSaveConfig(cfg);
   startingAppid = nil;
-  startNote = note;
+  NSString *newestLog = nivoLogs().firstObject;
+  NSDictionary *parsed = newestLog ? nivoParseLaunchFailure(nivoReadLog(newestLog)) : nil;
+  startNote = parsed[@"summary"] ?: note;
 }
 
 - (void)launch:(NSString *)appid {
@@ -1324,9 +1430,14 @@ static int nivoSavedFpsCapFor(NSString *appid) {
   [win makeFirstResponder:tblGames];
   if (!nivoFindWine()) { [self getWineThenLaunch:appid]; return; }
   BOOL installer = !appid && !nivoSteamInstalled();
-  // The launch helpers wait for Wine, so they must not run on the main thread. Hand them a copy.
-  NSDictionary *p = appid ? [[NSDictionary alloc] initWithDictionary:nivoGameProfile(cfg, appid) copyItems:YES] : @{@"hud": @"off"};
+  NSDictionary *nextOv = appid ? nivoPeekNextLaunchOverride(cfg, appid) : nil;
+  NSDictionary *baseProf = appid ? nivoGameProfile(cfg, appid) : @{@"hud": @"off"};
+  NSDictionary *p = [[NSDictionary alloc] initWithDictionary:(nextOv ? nivoApplyNextLaunchOverride(baseProf, nextOv) : baseProf) copyItems:YES];
   if (appid) nivoSaveConfig(cfg);
+  NSDictionary *selGame = [self selectedGame];
+  const NivoGameRule *rule = appid ? nivoFindGameRule(appid, selGame[@"exe"]) : NULL;
+  BOOL wantSkip = (p[@"skip_launcher"] == nil || [p[@"skip_launcher"] boolValue]);
+  startingDirect = (!selGame[@"exe"] && rule && rule->insteadTo && wantSkip && nivoResolveInsteadTarget(selGame[@"dir"], rule) != nil);
   launching = YES;
   startingAppid = appid;
   startingSince = NSDate.date;
@@ -1342,6 +1453,16 @@ static int nivoSavedFpsCapFor(NSString *appid) {
       self->startingSince = self->steamSeen = NSDate.date;
       self->endedPolls = 0;
       if (ok && installer) self->installerOpened = YES;
+      if (ok) {
+        if (nextOv) {
+          nivoClearNextLaunchOverride(self->cfg);
+          nivoSaveConfig(self->cfg);
+          [self->popNextGfx selectItemAtIndex:0];
+          [self syncOptions];
+        }
+        [self refreshLogsToolbarItem];
+        if (self->logsCtrl) [self->logsCtrl refresh];
+      }
       if (!ok) {
         self->startingAppid = nil;
         [self showError:err title:appid ? [NSString stringWithFormat:@"%@ could not start", [self nameFor:appid]]
@@ -2480,13 +2601,102 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   });
 }
 
-- (void)onSettings:(id)sender {
+- (void)refreshLogsToolbarItem {
+  BOOL armed = nivoIsWatchArmed(nivoSupportDir());
+  for (NSToolbarItem *it in win.toolbar.items) {
+    if (![it.itemIdentifier isEqualToString:kTbLogs]) continue;
+    it.label = armed ? @"Watching" : @"Logs";
+    it.title = armed ? @"Watching" : @"Logs";
+    it.image = nuiSymbol(armed ? @"eye.fill" : @"doc.text.magnifyingglass", it.label);
+    it.toolTip = armed ? @"Next game launch is being watched (click to open Logs)"
+                       : @"Logs, Watch next game, and executable checker";
+  }
+}
+
+- (void)refreshSteamLibsBox {
+  if (!steamLibsBox) return;
+  for (NSView *v in steamLibsBox.arrangedSubviews.copy) [v removeFromSuperview];
+  NSArray<NSString *> *libs = nivoExtraSteamLibraries(cfg);
+  NSMutableArray<NSView *> *rows = [NSMutableArray array];
+  for (NSString *lib in libs) {
+    BOOL mounted = nivoSteamLibraryIsMounted(lib);
+    NSString *status = mounted ? @"Mounted" : @"Disconnected (kept until reconnected)";
+    NSButton *rm = [NSButton buttonWithTitle:@"Remove" target:self action:@selector(onRemoveSteamLib:)];
+    rm.identifier = lib;
+    [rows addObject:[self rowTitle:lib.lastPathComponent caption:nuiCaption([NSString stringWithFormat:@"%@ · %@", status, lib]) control:rm]];
+  }
+  NSButton *addBtn = [NSButton buttonWithTitle:@"Add Library…" target:self action:@selector(onAddSteamLibrary:)];
+  NSButton *folderBtn = [NSButton buttonWithTitle:@"Play from Folder…" target:self action:@selector(onPlayFromFolder:)];
+  [rows addObject:[self rowTitle:@"External libraries & folders"
+                         caption:nuiCaption(@"Use Steam libraries on external disks (remembered when unplugged) or play a non-Steam folder without copying.")
+                         control:nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 6, @[addBtn, folderBtn])]];
+  NSView *card = [self groupWithRows:rows];
+  [steamLibsBox addArrangedSubview:card];
+  [card.widthAnchor constraintEqualToAnchor:steamLibsBox.widthAnchor].active = YES;
+}
+
+- (void)onAddSteamLibrary:(id)sender {
   (void)sender;
+  NSOpenPanel *op = [NSOpenPanel openPanel];
+  op.title = @"Choose Steam Library Folder";
+  op.message = @"Select a Steam folder (or steamapps folder) on this Mac or an external drive.";
+  op.canChooseFiles = NO;
+  op.canChooseDirectories = YES;
+  [op beginSheetModalForWindow:(settingsWin.visible ? settingsWin : win) completionHandler:^(NSModalResponse r) {
+    if (r != NSModalResponseOK || !op.URL.path.length) return;
+    NSString *err = nil;
+    if (!nivoAddExtraSteamLibrary(self->cfg, op.URL.path, &err)) {
+      [self showError:err title:@"Could not add Steam library" in:(self->settingsWin.visible ? self->settingsWin : self->win)];
+      return;
+    }
+    nivoSaveConfig(self->cfg);
+    if (nivoFindSteam(nil) == 0) {
+      NSString *norm = nivoNormalizeSteamLibraryRoot(op.URL.path);
+      NSString *vdf = [nivoPrefixDir() stringByAppendingPathComponent:@"drive_c/Program Files (x86)/Steam/steamapps/libraryfolders.vdf"];
+      if ([NSFileManager.defaultManager fileExistsAtPath:vdf]) nivoRegisterLibraryInSteamVdf(vdf, norm, nil);
+    }
+    [self refreshSteamLibsBox];
+    [self refreshGamesSelecting:nil automatic:NO];
+  }];
+}
+
+- (void)onRemoveSteamLib:(NSButton *)sender {
+  NSString *lib = sender.identifier;
+  if (!lib.length) return;
+  nivoRemoveExtraSteamLibrary(cfg, lib);
+  nivoSaveConfig(cfg);
+  [self refreshSteamLibsBox];
+  [self refreshGamesSelecting:nil automatic:NO];
+}
+
+- (void)onPlayFromFolder:(id)sender {
+  (void)sender;
+  NSOpenPanel *op = [NSOpenPanel openPanel];
+  op.title = @"Play Game from Folder (No Copy)";
+  op.message = @"Choose a game's .exe directly (e.g. inside a CrossOver bottle or external drive). NivoVK runs it in place without copying files. For Steam-DRM games, use Add Library instead.";
+  op.allowedContentTypes = @[[UTType typeWithFilenameExtension:@"exe"]];
+  op.canChooseDirectories = NO;
+  [op beginSheetModalForWindow:(settingsWin.visible ? settingsWin : win) completionHandler:^(NSModalResponse r) {
+    if (r != NSModalResponseOK || !op.URL.path.length) return;
+    NSString *exe = op.URL.path;
+    NSString *why = nivoWhyNotAddable(exe);
+    if (why) { [self showError:why title:@"Cannot add executable" in:(self->settingsWin.visible ? self->settingsWin : self->win)]; return; }
+    NSString *name = nivoNameForExe(exe);
+    NSString *appid = nivoAddCustomGame(self->cfg, name, exe);
+    if (appid.length) {
+      nivoSaveConfig(self->cfg);
+      [self refreshGamesSelecting:appid automatic:NO];
+    }
+  }];
+}
+
+- (void)openSettingsTab:(NSInteger)tabIndex {
   if (!settingsWin) {
-    settingsWin = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 520, 10)
-                                              styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
+    settingsWin = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, kSettingsTabWidth, kSettingsTabHeight)
+                                              styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable
                                                 backing:NSBackingStoreBuffered defer:YES];
     settingsWin.title = @"Settings";
+    settingsWin.minSize = NSMakeSize(560, 480);
     settingsWin.releasedWhenClosed = NO;
 
     swAutoUpdate = [self makeSwitch];
@@ -2498,8 +2708,6 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
     capShaders = nuiCaption(@"Counting…");
     btnOldShaders = [NSButton buttonWithTitle:@"Delete Old…" target:self action:@selector(onDeleteOldShaders:)];
     btnOldShaders.hidden = YES;
-    NSStackView *shaders = nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 8, @[
-      btnOldShaders, [NSButton buttonWithTitle:@"Show in Finder" target:self action:@selector(onShowShaders:)]]);
     popController = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
     popController.autoenablesItems = NO;
     [popController addItemsWithTitles:@[nivoControllerModeLabel(kControllerModeCompat), nivoControllerModeLabel(kControllerModePsUsb)]];
@@ -2508,7 +2716,6 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
     popController.accessibilityLabel = @"Controller";
     [popController.widthAnchor constraintEqualToConstant:160].active = YES;
     [popController selectItemAtIndex:[nivoControllerMode(cfg) isEqualToString:kControllerModePsUsb] ? 1 : 0];
-    // Populate initial controller caption synchronously (<2 ms IORegistry scan) so Settings opens at its real height.
     if (!connectedControllers) connectedControllers = nivoConnectedControllers();
     capController = nuiCaption(nivoControllerCaption(nivoControllerMode(cfg), nivoActiveControllerMode(), NO, nil, connectedControllers));
     popController.accessibilityHelp = capController.stringValue;
@@ -2519,42 +2726,137 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
     [ctrlCol setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationVertical];
     NSView *ctrlRow = [self rowTitle:@"Controller" caption:capController control:ctrlCol];
     [ctrlRow setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationVertical];
-    ctrlCol.accessibilityHelp = nil;   // keep VoiceOver help on popController itself, never stale on the stack view
+    ctrlCol.accessibilityHelp = nil;
     addonList = nuiStack(NSUserInterfaceLayoutOrientationVertical, 0, @[]);
+    steamLibsBox = nuiStack(NSUserInterfaceLayoutOrientationVertical, 0, @[]);
 
     NSView *general = [self groupWithRows:@[
       ctrlRow,
       [self rowTitle:[NSString stringWithFormat:@"NivoVK %@", kNivoVKVersion] caption:capUpdate control:btnUpdate],
       [self rowTitle:@"Check for updates daily" caption:nuiCaption(@"Asks GitHub for the newest version and the list of how games run. Sends nothing about you.") control:swAutoUpdate],
       [self rowTitle:@"NivoVK's files" caption:nuiCaption(@"Steam, games, presets and LUTs.") control:show],
-      [self rowTitle:@"Shader cache" caption:capShaders control:shaders],
       [self rowTitle:@"Steam" caption:nuiCaption(@"If Steam's window stays black or Steam won't start. Keeps your games and their settings.")
              control:[NSButton buttonWithTitle:@"Reinstall…" target:self action:@selector(onReinstallSteam:)]],
     ]];
-    NSStackView *s = nuiStack(NSUserInterfaceLayoutOrientationVertical, 8, @[
-      nuiLabel(@"Add-ons", 13, NSFontWeightSemibold, nil), addonList, nuiLabel(@"General", 13, NSFontWeightSemibold, nil), general]);
-    [s setCustomSpacing:20 afterView:addonList];
+
+    NSView *(^scrollWrap)(NSStackView *) = ^NSView *(NSStackView *stack) {
+      NivoFlippedView *doc = [[NivoFlippedView alloc] init];
+      doc.translatesAutoresizingMaskIntoConstraints = NO;
+      [doc addSubview:stack];
+      NSScrollView *sc = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, kSettingsTabWidth, kSettingsTabHeight)];
+      sc.documentView = doc;
+      sc.drawsBackground = NO;
+      sc.hasVerticalScroller = YES;
+      sc.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+      [NSLayoutConstraint activateConstraints:@[
+        [doc.leadingAnchor constraintEqualToAnchor:sc.contentView.leadingAnchor],
+        [doc.trailingAnchor constraintEqualToAnchor:sc.contentView.trailingAnchor],
+        [doc.topAnchor constraintEqualToAnchor:sc.contentView.topAnchor],
+        [stack.topAnchor constraintEqualToAnchor:doc.topAnchor constant:14],
+        [stack.bottomAnchor constraintEqualToAnchor:doc.bottomAnchor constant:-18],
+        [stack.leadingAnchor constraintEqualToAnchor:doc.leadingAnchor constant:18],
+        [stack.trailingAnchor constraintEqualToAnchor:doc.trailingAnchor constant:-18],
+      ]];
+      return sc;
+    };
+
+    NSStackView *genStack = nuiStack(NSUserInterfaceLayoutOrientationVertical, 8, @[
+      nuiLabel(@"General", 13, NSFontWeightSemibold, nil), general,
+      nuiLabel(@"Steam Libraries & External Folders", 13, NSFontWeightSemibold, nil), steamLibsBox,
+    ]);
+    [genStack setCustomSpacing:18 afterView:general];
+    [general.widthAnchor constraintEqualToAnchor:genStack.widthAnchor].active = YES;
+    [steamLibsBox.widthAnchor constraintEqualToAnchor:genStack.widthAnchor].active = YES;
+
+    NSStackView *addStack = nuiStack(NSUserInterfaceLayoutOrientationVertical, 8, @[
+      nuiLabel(@"Optional Add-ons", 13, NSFontWeightSemibold, nil), addonList,
+    ]);
+    [addonList.widthAnchor constraintEqualToAnchor:addStack.widthAnchor].active = YES;
+
+    storageCtrl = [[NivoStorageTabController alloc] init];
+    storageCtrl.hostWindow = settingsWin;
+    __weak NivoLauncherApp *weakSelf = self;
+    storageCtrl.onOpenLogs = ^{ [weakSelf openSettingsTab:3]; };
+    storageCtrl.onManageBottles = ^{ [weakSelf onBottles:nil]; };
+
+    logsCtrl = [[NivoLogsTabController alloc] init];
+    logsCtrl.hostWindow = settingsWin;
+    logsCtrl.onWatchChanged = ^{ [weakSelf refreshLogsToolbarItem]; };
+    logsCtrl.selectedExeProvider = ^NSString *{
+      NSDictionary *g = [weakSelf selectedGame];
+      if (!g) return nil;
+      if ([g[@"exe"] length]) return g[@"exe"];
+      return [g[@"dir"] length] ? nivoFindMainExeInDir(g[@"dir"]) : nil;
+    };
+
+    segSettingsTabs = [NSSegmentedControl segmentedControlWithLabels:@[@"General", @"Add-ons", @"Storage", @"Logs"]
+                                                        trackingMode:NSSegmentSwitchTrackingSelectOne
+                                                              target:self action:@selector(onSettingsTabChanged:)];
+    segSettingsTabs.translatesAutoresizingMaskIntoConstraints = NO;
+
+    settingsTabs = [[NSTabView alloc] init];
+    settingsTabs.tabViewType = NSNoTabsNoBorder;
+    settingsTabs.translatesAutoresizingMaskIntoConstraints = NO;
+    NSArray<NSArray *> *defs = @[
+      @[@"general", @"General", scrollWrap(genStack)],
+      @[@"addons",  @"Add-ons", scrollWrap(addStack)],
+      @[@"storage", @"Storage", [storageCtrl buildView]],
+      @[@"logs",    @"Logs",    [logsCtrl buildView]],
+    ];
+    for (NSArray *d in defs) {
+      NSTabViewItem *item = [[NSTabViewItem alloc] initWithIdentifier:d[0]];
+      item.label = d[1];
+      item.view = d[2];
+      [settingsTabs addTabViewItem:item];
+    }
+
+    NSBox *tabSep = [[NSBox alloc] init];
+    tabSep.boxType = NSBoxSeparator;
+    tabSep.translatesAutoresizingMaskIntoConstraints = NO;
+
     NSView *v = settingsWin.contentView;
-    [v addSubview:s];
+    [v addSubview:segSettingsTabs];
+    [v addSubview:tabSep];
+    [v addSubview:settingsTabs];
     [NSLayoutConstraint activateConstraints:@[
-      [s.leadingAnchor constraintEqualToAnchor:v.leadingAnchor constant:20],
-      [s.trailingAnchor constraintEqualToAnchor:v.trailingAnchor constant:-20],
-      [s.topAnchor constraintEqualToAnchor:v.topAnchor constant:16],
-      [s.bottomAnchor constraintEqualToAnchor:v.bottomAnchor constant:-20],
-      [s.widthAnchor constraintEqualToConstant:480],
-      [addonList.widthAnchor constraintEqualToAnchor:s.widthAnchor],
-      [general.widthAnchor constraintEqualToAnchor:s.widthAnchor],
+      [segSettingsTabs.topAnchor constraintEqualToAnchor:v.topAnchor constant:12],
+      [segSettingsTabs.centerXAnchor constraintEqualToAnchor:v.centerXAnchor],
+      [tabSep.topAnchor constraintEqualToAnchor:segSettingsTabs.bottomAnchor constant:10],
+      [tabSep.leadingAnchor constraintEqualToAnchor:v.leadingAnchor],
+      [tabSep.trailingAnchor constraintEqualToAnchor:v.trailingAnchor],
+      [settingsTabs.topAnchor constraintEqualToAnchor:tabSep.bottomAnchor],
+      [settingsTabs.leadingAnchor constraintEqualToAnchor:v.leadingAnchor],
+      [settingsTabs.trailingAnchor constraintEqualToAnchor:v.trailingAnchor],
+      [settingsTabs.bottomAnchor constraintEqualToAnchor:v.bottomAnchor],
     ]];
     [self refreshAddons];
     [self refreshUpdateRow];
-    [settingsWin layoutIfNeeded];
+    [self refreshSteamLibsBox];
     [settingsWin center];
   }
+  if (tabIndex >= 0 && tabIndex < settingsTabs.numberOfTabViewItems) {
+    [settingsTabs selectTabViewItemAtIndex:tabIndex];
+    segSettingsTabs.selectedSegment = tabIndex;
+  }
   [self refreshUpdateRow];
-  [self refreshShaderRow];
   [self refreshControllerRow];
+  [self refreshSteamLibsBox];
+  [storageCtrl refresh];
+  [logsCtrl refresh];
   [settingsWin makeKeyAndOrderFront:nil];
 }
+
+- (void)onSettingsTabChanged:(NSSegmentedControl *)sender {
+  NSInteger idx = sender.selectedSegment;
+  if (idx >= 0 && idx < settingsTabs.numberOfTabViewItems) {
+    [settingsTabs selectTabViewItemAtIndex:idx];
+    if (idx == 2) [storageCtrl refresh];
+    else if (idx == 3) [logsCtrl refresh];
+  }
+}
+
+- (void)onSettings:(id)sender { (void)sender; [self openSettingsTab:0]; }
+- (void)onOpenLogs:(id)sender { (void)sender; [self openSettingsTab:3]; }
 
 // ---- Menus and toolbar ----------------------------------------------------------------------
 
@@ -2578,6 +2880,8 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   nuiItem(m, @"Get GOG Galaxy…", @selector(onGetGog:), nil, 0, self);
   nuiItem(m, @"Get Battle.net…", @selector(onGetBattleNet:), nil, 0, self);
   nuiItem(m, @"Import from CrossOver…", @selector(onImportGame:), @"i", cmd | shift, self);
+  nuiItem(m, @"Add External Steam Library…", @selector(onAddSteamLibrary:), nil, 0, self);
+  nuiItem(m, @"Play from Folder (No Copy)…", @selector(onPlayFromFolder:), nil, 0, self);
   nuiItem(m, @"Refresh Games", @selector(onRefresh:), @"r", cmd, self);
   [m addItem:NSMenuItem.separatorItem];
   nuiItem(m, @"Close Window", @selector(performClose:), @"w", cmd, nil);
@@ -2596,6 +2900,8 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   nuiItem(m, @"Force Quit Steam and Games…", @selector(onQuitWine:), @".", cmd, self);
 
   m = nuiSubmenu(bar, @"Window");
+  nuiItem(m, @"Logs & Diagnostics", @selector(onOpenLogs:), @"l", cmd, self);
+  [m addItem:NSMenuItem.separatorItem];
   nuiItem(m, @"Minimize", @selector(performMiniaturize:), @"m", cmd, nil);
   nuiItem(m, @"Zoom", @selector(performZoom:), nil, 0, nil);
   NSApp.windowsMenu = m;
@@ -2629,7 +2935,7 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
 - (NSArray *)toolbarDefaultItemIdentifiers:(NSToolbar *)t {
   (void)t;
   return @[NSToolbarFlexibleSpaceItemIdentifier, NSToolbarToggleSidebarItemIdentifier, NSToolbarSidebarTrackingSeparatorItemIdentifier,
-           NSToolbarFlexibleSpaceItemIdentifier, kTbSteam, kTbPanel, kTbBottles, kTbSettings, kTbStop, kTbSupport];
+           NSToolbarFlexibleSpaceItemIdentifier, kTbSteam, kTbPanel, kTbBottles, kTbLogs, kTbSettings, kTbStop, kTbSupport];
 }
 - (NSArray *)toolbarAllowedItemIdentifiers:(NSToolbar *)t { return [self toolbarDefaultItemIdentifiers:t]; }
 
@@ -2651,6 +2957,12 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
     i.image = nuiSymbol(@"waterbottle", @"Bottles");
     i.toolTip = @"Bottles: separate Windows folders, each with its own stores and games";
     i.action = @selector(onBottles:);
+  } else if ([k isEqualToString:kTbLogs]) {
+    BOOL armed = nivoIsWatchArmed(nivoSupportDir());
+    i.label = i.title = armed ? @"Watching" : @"Logs";
+    i.image = nuiSymbol(armed ? @"eye.fill" : @"doc.text.magnifyingglass", i.label);
+    i.toolTip = @"Logs, Watch next game, and executable checker";
+    i.action = @selector(onOpenLogs:);
   } else if ([k isEqualToString:kTbSettings]) {
     i.label = @"Settings";
     i.image = nuiSymbol(@"gearshape", @"Settings");
@@ -2753,6 +3065,9 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   lbRating.lineBreakMode = NSLineBreakByTruncatingTail;
   [lbRating setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
   lbLast = nuiCaption(@"");
+  lbAntiCheat = nuiLabel(@"", 11, NSFontWeightMedium, NSColor.systemOrangeColor);
+  lbAntiCheat.lineBreakMode = NSLineBreakByWordWrapping;
+  lbAntiCheat.hidden = YES;
   btnRatings = [self linkTitle:@"See ratings" url:kCompatPageUrl];
   btnRate = [self linkTitle:@"Rate…" url:nil];
   btnRate.action = @selector(onRate:);
@@ -2768,7 +3083,7 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   NSView *gap = [[NSView alloc] init];
   [gap setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
   NSStackView *names = nuiStack(NSUserInterfaceLayoutOrientationVertical, 2,
-    @[lbGame, nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 6, @[spin, lbStatus, btnReport]), ratingRow, lbLast]);
+    @[lbGame, nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 6, @[spin, lbStatus, btnReport]), lbAntiCheat, ratingRow, lbLast]);
   NSStackView *head = nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 12, @[names, gap, btnPlay]);
 
   // Display
@@ -2777,9 +3092,10 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   swRetina = [self makeSwitch];
   swHdr = [self makeSwitch];
   capHdr = nuiCaption(@"");
+  rowHdr = [self rowTitle:@"HDR" caption:capHdr control:swHdr];
   gDisplay = [self groupWithRows:@[
     [self rowTitle:@"Full Retina resolution" caption:nuiCaption(@"Lets the game use every pixel. Turn it off for more speed.") control:swRetina],
-    [self rowTitle:@"HDR" caption:capHdr control:swHdr],
+    rowHdr,
     [self rowTitle:@"Performance overlay" caption:nuiCaption(@"Shift-F9 shows or hides it while you play.") control:segHud],
   ]];
 
@@ -2791,16 +3107,17 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   btnGetMako = [NSButton buttonWithTitle:@"Get…" target:self action:@selector(onGetMako:)];
   capDlss = nuiCaption(@"Answers DLSS and XeSS with MetalFX or FSR 4 (turn off for anti-cheat).");
   capMako = nuiCaption(@"Optional add-on for 2× or 4× frame generation. NivoFG and MetalFX 2× are always available in the control panel.");
-  gPerf = [self groupWithRows:@[
-    [self rowTitle:@"Upscaler hook (DLSS / XeSS)" caption:capDlss control:swDlss],
-    [self rowTitle:@"MAKO frame generation" caption:capMako
-           control:nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 0, @[swMako, btnGetMako])],
-    [self rowTitle:@"Ray tracing" caption:capRt control:swRt],
-  ]];
+  rowDlss = [self rowTitle:@"Upscaler hook (DLSS / XeSS)" caption:capDlss control:swDlss];
+  rowMako = [self rowTitle:@"MAKO frame generation" caption:capMako
+                  control:nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 0, @[swMako, btnGetMako])];
+  rowRt = [self rowTitle:@"Ray tracing" caption:capRt control:swRt];
+  gPerf = [self groupWithRows:@[rowDlss, rowMako, rowRt]];
   swMako.accessibilityLabel = @"MAKO frame generation";
 
   // Compatibility
   popGfx = [self makePopup:@[@"Vulkan / DX 11 & 12", @"D3DMetal 4 (DX12)", @"Legacy (WineD3D)", @"Fallback (Stock Vulkan)"]];
+  popNextGfx = [self makePopup:@[@"Normal (use saved)", @"Vulkan / DX 11 & 12", @"D3DMetal 4 (DX12)", @"Legacy (WineD3D)", @"Fallback (Stock Vulkan)"]];
+  capNextGfx = nuiCaption(@"");
   popCompiler = [self makePopup:@[@"Standard (MSL)", @"Fast (AIR)"]];
   NSMutableArray<NSString *> *driverItems = [NSMutableArray arrayWithObject:[NSString stringWithFormat:@"Newest (%@)", kNivoVKVersion]];
   [driverItems addObjectsFromArray:nivoOtherDrivers()];
@@ -2812,28 +3129,49 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   popMemGuard.accessibilityLabel = @"Memory Guard";
   popSpatial = [self makePopup:@[@"Off", @"MetalFX Spatial", @"Sharp (CAS)"]];
   popSpatial.accessibilityLabel = @"Spatial scaling";
+  popFps = [self makePopup:@[@"No limit", @"30 FPS", @"60 FPS", @"90 FPS", @"120 FPS"]];
+  popRes = [self makePopup:@[@"Display default", @"1280×720", @"1600×900", @"1920×1080", @"2560×1440"]];
+  popWinMode = [self makePopup:@[@"Game's choice", @"Windowed", @"Fullscreen"]];
+  popWinVer = [self makePopup:@[@"Default (Win 10)", @"Windows 11", @"Windows 10", @"Windows 8.1", @"Windows 7", @"Windows XP"]];
+  popCores = [self makePopup:@[@"All", @"1", @"2", @"4", @"6", @"8", @"12", @"16"]];
   capGfx = nuiCaption(@"");
   swMetal3 = [self makeSwitch];
   swNetLog = [self makeSwitch];
+  swSkipLauncher = [self makeSwitch];
   capMetal3 = nuiCaption(@"");
   capCompiler = nuiCaption(@"");
   capCpu = nuiCaption(@"");
   capMemGuard = nuiCaption(@"");
   capSpatial = nuiCaption(@"");
+  capSkipLauncher = nuiCaption(@"");
   tfArgs = [[NSTextField alloc] init];
   tfArgs.placeholderString = @"-vulkan";
   tfArgs.delegate = self;
   [tfArgs.widthAnchor constraintEqualToConstant:190].active = YES;
   lbArgsNote = nuiLabel(@"Set in Epic", 13, NSFontWeightRegular, NSColor.secondaryLabelColor);
   lbArgsNote.hidden = YES;
+  rowMetal3 = [self rowTitle:@"Metal 3 for D3DMetal" caption:capMetal3 control:swMetal3];
+  rowCompiler = [self rowTitle:@"Shader compiler" caption:capCompiler control:popCompiler];
+  rowDriver = [self rowTitle:@"Driver version" caption:capDriver control:popDriver];
+  rowMemGuard = [self rowTitle:@"Memory Guard" caption:capMemGuard control:popMemGuard];
+  rowSpatial = [self rowTitle:@"Spatial scaling" caption:capSpatial control:popSpatial];
+  rowSkipLauncher = [self rowTitle:@"Direct launch (skip launcher)" caption:capSkipLauncher control:swSkipLauncher];
+  rowNextGfx = [self rowTitle:@"Only for the next game" caption:capNextGfx control:popNextGfx];
   gCompat = [self groupWithRows:@[
     [self rowTitle:@"Graphics" caption:capGfx control:popGfx],
-    [self rowTitle:@"Metal 3 for D3DMetal" caption:capMetal3 control:swMetal3],
-    [self rowTitle:@"Shader compiler" caption:capCompiler control:popCompiler],
-    [self rowTitle:@"Driver version" caption:capDriver control:popDriver],
+    rowNextGfx,
+    rowMetal3,
+    rowCompiler,
+    rowDriver,
+    rowSkipLauncher,
     [self rowTitle:@"Processor translation" caption:capCpu control:popCpu],
-    [self rowTitle:@"Memory Guard" caption:capMemGuard control:popMemGuard],
-    [self rowTitle:@"Spatial scaling" caption:capSpatial control:popSpatial],
+    rowMemGuard,
+    rowSpatial,
+    [self rowTitle:@"Frame rate limit" caption:nuiCaption(@"Caps frame rate via DXVK, VKD3D, and KosmicKrisp.") control:popFps],
+    [self rowTitle:@"Window mode" caption:nuiCaption(@"Windowed runs inside a virtual desktop at the chosen screen size.") control:popWinMode],
+    [self rowTitle:@"Screen resolution" caption:nuiCaption(@"Overrides the game's window/display size when supported.") control:popRes],
+    [self rowTitle:@"Windows version" caption:nuiCaption(@"Per-game Wine version for older titles that reject Windows 10/11.") control:popWinVer],
+    [self rowTitle:@"Processor cores" caption:nuiCaption(@"Limits visible CPU cores for older games that crash on high core counts.") control:popCores],
     [self rowTitle:@"Launch arguments" caption:nil control:nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 0, @[tfArgs, lbArgsNote])],
     [self rowTitle:@"Network log" caption:nuiCaption(@"For problem reports: which servers the game asks and what they answer, without sign-in data. Turn it off afterwards.") control:swNetLog],
   ]];

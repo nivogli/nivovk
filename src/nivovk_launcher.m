@@ -29,6 +29,11 @@
 #include <unistd.h>
 
 #include "store_apps.h"
+#include "libraries.h"
+#include "watch.h"
+#include "game_rules.h"
+#include "pe_check.h"
+#include "storage.h"
 
 static NSString *const kNivoVKVersion = @"0.5.5";
 
@@ -2052,6 +2057,13 @@ static NSArray<NSDictionary *> *nivoScanSteamGames(void) {
     }
   }
 
+  // Include any user-added external Steam libraries that are currently mounted.
+  for (NSString *extraRoot in nivoExtraSteamLibraries(nivoLoadConfig())) {
+    if (!nivoSteamLibraryIsMounted(extraRoot)) continue;
+    NSString *sa = [extraRoot stringByAppendingPathComponent:@"steamapps"];
+    if (![steamDirs containsObject:sa]) [steamDirs addObject:sa];
+  }
+
   NSMutableSet<NSString *> *seen = [NSMutableSet set];
   NSFileManager *fm = [NSFileManager defaultManager];
   for (NSString *dir in steamDirs) {
@@ -3042,7 +3054,9 @@ static BOOL nivoIsManagedEnvKey(NSString *k) {
     if ([k hasPrefix:pre]) return YES;
   return [@[@"VK_DRIVER_FILES", @"VK_LAYER_PATH", @"VK_INSTANCE_LAYERS", @"WINE_COMPATDB",
             @"DXMT_CONFIG", @"WINEDLLOVERRIDES", @"WINEDLLPATH", @"D3DM_MTL4", @"D3DM_ENABLE_METALFX",
-            @"NIVOVK_D3DM_MAKO_LIB", @"MESA_SHADER_CACHE_MAX_SIZE", @"WINEDEBUG"] containsObject:k];
+            @"NIVOVK_D3DM_MAKO_LIB", @"MESA_SHADER_CACHE_MAX_SIZE", @"WINEDEBUG",
+            @"VK_LOADER_DEBUG", @"DXVK_LOG_LEVEL", @"VKD3D_DEBUG",
+            @"DXVK_FRAME_RATE", @"VKD3D_FRAME_RATE", @"WINE_CPU_TOPOLOGY", @"WINE_VIRTUAL_DESKTOP"] containsObject:k];
 }
 
 static NSArray<NSString *> *nivoManagedEnvDiff(NSDictionary *running, NSDictionary *wanted) {
@@ -3232,11 +3246,13 @@ static NSDictionary *nivoEffectiveProfile(NSDictionary *profile) {
   NSMutableDictionary *p = [profile ?: @{} mutableCopy];
   if ([p[@"gfx_backend"] isEqual:@"d3dmetal"] && !nivoHasGptk4D3DMetal()) p[@"gfx_backend"] = @"auto";
   if ([[p[@"cpu_emu"] ?: @"crossarch" lowercaseString] isEqualToString:@"crossarch"] && !nivoHasGptk4CrossArch()) p[@"cpu_emu"] = @"fex";
-  if ([p[@"gfx_backend"] isEqual:@"mach9_kk"]) {
+  if ([p[@"gfx_backend"] isEqual:@"mach9_kk"] || [p[@"gfx_backend"] isEqual:@"wined3d"]) {
     p[@"hdr_linear"] = p[@"dlss_hook"] = p[@"mako_fg"] = @NO;
-    p[@"shader_compiler"] = @"msl";
-    p[@"mem_guard"] = @"off";
-    p[@"spatial_upscale"] = @"off";
+    if ([p[@"gfx_backend"] isEqual:@"mach9_kk"]) {
+      p[@"shader_compiler"] = @"msl";
+      p[@"mem_guard"] = @"off";
+      p[@"spatial_upscale"] = @"off";
+    }
   }
   return p;
 }
@@ -3291,6 +3307,24 @@ static uint64_t nivoMemoryGuardBudgetMB(NSDictionary *profile) {
   return capMB;
 }
 
+// Sets or clears per-executable Windows version in HKCU\Software\Wine\AppDefaults\<exe>\Version.
+// Avoids spawning `wine reg` when the exe already has the default (no custom AppDefaults entry).
+static void nivoSyncWinVersionInPrefix(NSString *wine, NSString *exeName, NSString *winVer) {
+  NSString *safeExe = nivoSanitizeExeName(exeName);
+  if (!wine.length || !safeExe.length) return;
+  NSString *userReg = [nivoPrefixDir() stringByAppendingPathComponent:@"user.reg"];
+  NSString *section = [NSString stringWithFormat:@"[Software\\\\Wine\\\\AppDefaults\\\\%@]", safeExe];
+  NSString *key = [NSString stringWithFormat:@"HKCU\\Software\\Wine\\AppDefaults\\%@", safeExe];
+  if (nivoIsValidWinVersion(winVer)) {
+    nivoRunWine(wine, @[@"reg", @"add", key, @"/v", @"Version", @"/t", @"REG_SZ", @"/d", winVer, @"/f"]);
+  } else {
+    NSString *regTxt = [NSString stringWithContentsOfFile:userReg encoding:NSUTF8StringEncoding error:nil];
+    if (regTxt && [regTxt rangeOfString:section options:NSCaseInsensitiveSearch].location != NSNotFound) {
+      nivoRunWine(wine, @[@"reg", @"delete", key, @"/v", @"Version", @"/f"]);
+    }
+  }
+}
+
 static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSString * __autoreleasing *outErr) {
   NSString *wine = nivoFindWine();
   NSString *icd = nivoFindKKIcd();
@@ -3315,6 +3349,29 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
       return NO;
     }
   }
+  // Resolve declarative game rule & Steam `instead` redirect BEFORE the single-game guard
+  // so redirected Steam games obey the same single-game protection as local games.
+  NSDictionary *steamMeta = nil;
+  if (!local && appid.length > 0) {
+    for (NSDictionary *g in nivoScanSteamGames()) if ([g[@"appid"] isEqualToString:appid]) { steamMeta = g; break; }
+  }
+  const NivoGameRule *rule = nivoFindGameRule(appid, local[@"exe"]);
+  NSString *insteadExe = nil;
+  BOOL wantSkipLauncher = (profile[@"skip_launcher"] == nil) ? YES : [profile[@"skip_launcher"] boolValue];
+  if (!local && steamMeta && rule && rule->insteadTo && wantSkipLauncher) {
+    insteadExe = nivoResolveInsteadTarget(steamMeta[@"dir"], rule);
+    if (insteadExe) {
+      local = @{
+        @"appid": appid,
+        @"name": steamMeta[@"name"] ?: appid,
+        @"exe": insteadExe,
+        @"dir": steamMeta[@"dir"] ?: insteadExe.stringByDeletingLastPathComponent,
+        @"workdir": insteadExe.stringByDeletingLastPathComponent,
+        @"args": @"",
+      };
+    }
+  }
+
   BOOL store = nivoIsStoreApp(local);
   BOOL game = nivoFindGame(@"") != 0;
   if (game && (local ? !store : appid.length > 0 && nivoFindLocalGame(nil) != 0)) {
@@ -3340,6 +3397,9 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
     }
     return nivoInstallSteamInPrefix(outErr);
   }
+
+  // Peek one-shot "Watch the next game" state (disarmed only after launch succeeds).
+  NSDictionary *watchOpts = nivoPeekWatchOptions(nivoSupportDir(), appid.length > 0 && !store);
 
   profile = nivoEffectiveProfile(profile);
   NSString *gfx = profile[@"gfx_backend"] ?: @"auto";
@@ -3380,6 +3440,11 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
   BOOL useCrossArch = [[profile[@"cpu_emu"] ?: @"crossarch" lowercaseString] isEqualToString:@"crossarch"];
   nivoSyncCpuEmuInPrefix(wine, useCrossArch);
   nivoSyncGameNames();
+  if (appid.length > 0 && !store && !game) {
+    NSString *targetExe = local[@"exe"] ?: (steamMeta ? nivoFindMainExeInDir(steamMeta[@"dir"]) : nil);
+    NSString *winVer = [profile[@"win_version"] isKindOfClass:NSString.class] ? profile[@"win_version"] : @"";
+    if (targetExe.length) nivoSyncWinVersionInPrefix(wine, targetExe, winVer);
+  }
   NSString *why = nil;   // Epic itself works without it, so a failure doesn't stop the start
   if ((epic || (store && [local[@"exe"] isEqual:nivoEpicExe()])) && !nivoEnsureMono(wine, &why)) fprintf(stderr, "nivovk: %s\n", why.UTF8String);
   nivoMonoProblem = why;
@@ -3583,7 +3648,7 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
       env[@"NGXSTUB_MFX"] = @"1";
       env[@"NGXSTUB_RATIO"] = @"0";
       env[@"DXMT_CONFIG"] = @"dxgi.customVendorId=10de;dxgi.customDeviceId=2704;dxgi.customDeviceDesc=NVIDIA GeForce RTX 4080";
-      env[@"WINEDLLOVERRIDES"] = @"nvapi64=n";
+      env[@"WINEDLLOVERRIDES"] = nivoMergeDllOverrides(env[@"WINEDLLOVERRIDES"], @"nvapi64=n");
     }
 
     NSString *xessDir = nivoFindXessDir();
@@ -3612,6 +3677,17 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
         if ([[NSFileManager defaultManager] fileExistsAtPath:anrRt]) env[@"FSR4_ANR_RUNTIME"] = anrRt;
       }
     }
+  }
+
+  // Apply per-game rule overrides, Compat controls (FPS, CPU cores, resolution), and one-shot Watch options.
+  nivoApplyCompatAndRuleEnv(env, profile, rule);
+  if (insteadExe && appid.length > 0) {
+    env[@"SteamAppId"] = appid;
+    env[@"SteamGameId"] = appid;
+  }
+  if (watchOpts) {
+    nivoApplyWatchEnv(env, watchOpts);
+    env[@"NIVOVK_WATCHED"] = @"1";
   }
 
   nivoBlockEpicOverlay(env);
@@ -3652,8 +3728,15 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
     g.executableURL = [NSURL fileURLWithPath:wine];
     if (epic) g.arguments = @[nivoPosixToWinePath(epicExe), epic];   // Epic adds the sign-in that its games ask for
     else if (bnetCode && bnetExe) g.arguments = @[nivoPosixToWinePath(bnetExe), [NSString stringWithFormat:@"--exec=launch %@", bnetCode]];
-    else g.arguments = [[@[nivoPosixToWinePath(local[@"exe"])] arrayByAddingObjectsFromArray:nivoSplitArgs(local[@"args"])]
+    else {
+      NSArray<NSString *> *launchArgs = [[@[nivoPosixToWinePath(local[@"exe"])] arrayByAddingObjectsFromArray:nivoSplitArgs(local[@"args"])]
                     arrayByAddingObjectsFromArray:nivoSplitArgs(profile[@"extra_args"] ?: @"")];
+      if ([env[@"NIVOVK_WINDOW_MODE"] isEqualToString:@"windowed"] && [env[@"WINE_VIRTUAL_DESKTOP"] length]) {
+        NSString *desk = [NSString stringWithFormat:@"/desktop=NivoVK,%@", env[@"WINE_VIRTUAL_DESKTOP"]];
+        launchArgs = [@[@"explorer", desk] arrayByAddingObjectsFromArray:launchArgs];
+      }
+      g.arguments = launchArgs;
+    }
     g.environment = env;
     if (!epic && !bnetCode && [[NSFileManager defaultManager] fileExistsAtPath:local[@"workdir"]])
       g.currentDirectoryURL = [NSURL fileURLWithPath:local[@"workdir"]];
@@ -3661,7 +3744,11 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
     void (^started)(void) = nivoLogTask(g, local[@"name"], appid, profile);
     BOOL ok = [g launchAndReturnError:&e];
     started();
-    if (!ok && outErr) *outErr = e.localizedDescription;
+    if (ok) {
+      if (watchOpts) nivoDisarmWatch(nivoSupportDir());
+    } else if (outErr) {
+      *outErr = e.localizedDescription;
+    }
     // A cold Battle.net often drops --exec=launch while signing in; re-send it once Battle.net is ready.
     NSString *selfExe = [[NSBundle mainBundle] executablePath];
     if (ok && bnetCode && bnetExe && !bnetWasRunning && [local[@"dir"] length] && selfExe) {
@@ -3734,6 +3821,7 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
     if (outErr) *outErr = err.localizedDescription;
     return NO;
   }
+  if (watchOpts) nivoDisarmWatch(nivoSupportDir());
 
   // A cold Steam may drop -applaunch while it is still signing in. A small detached helper
   // re-sends it until the game appears (see `nivovk __watch-launch`).

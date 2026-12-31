@@ -125,6 +125,7 @@ static BOOL nivoIsManagedEnvKey(NSString *k);
 // What really runs, for the start of its log: the choices after missing add-ons, the driver and the variables
 static NSString *nivoStartText(NSString *what, NSString *ident, NSDictionary *profile, NSDictionary<NSString *, NSString *> *env) {
   NSMutableString *s = [NSMutableString stringWithFormat:@"%@, NivoVK %@\nStarted %@\n", what, kNivoVKVersion, NSDate.date];
+  if ([env[@"NIVOVK_WATCHED"] isEqualToString:@"1"]) [s appendString:@"Watched: yes\n"];
   if (ident.length) [s appendFormat:@"%@%@\n", kLogGame, ident];
   if (profile.count) {
     NSMutableArray *a = [NSMutableArray array];
@@ -645,6 +646,40 @@ static BOOL nivoIsOurs(NSString *process, NSSet<NSString *> *programs) {
   if ([n hasPrefix:@"wine"] || [n hasPrefix:@"nivovk"] || [n hasSuffix:@".exe"]) return YES;
   for (NSString *p in programs) if (n.length >= 6 && [p hasPrefix:n]) return YES;   // macOS cuts long names
   return NO;
+}
+
+// Safe single-file summary of a macOS gpuEvent or JetsamEvent .ips report (never leaks unrelated apps or UUIDs).
+static NSString *nivoSingleSystemReportText(NSString *path, NSSet<NSString *> *programs) {
+  NSDictionary *at = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil];
+  if (!at || at.fileSize >= (8 << 20)) return @"This macOS report is too large to preview in-app.";
+  NSString *all = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+  NSRange nl = [all rangeOfString:@"\n"];
+  if (!all || nl.location == NSNotFound) return @"Could not read this macOS report.";
+  NSDictionary *d = nivoKind([NSJSONSerialization JSONObjectWithData:[[all substringFromIndex:NSMaxRange(nl)] dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil], NSDictionary.class);
+  if (!d) return @"Could not parse this macOS report.";
+  NSString *base = path.lastPathComponent;
+  if ([base hasPrefix:@"gpuEvent"]) {
+    NSString *who = nivoKind(d[@"process_name"], NSString.class) ?: @"unknown";
+    NSString *shownWho = nivoIsOurs(who, programs) ? who : @"another process (hidden)";
+    NSDictionary *a = nivoKind(d[@"analysis"], NSDictionary.class);
+    return [NSString stringWithFormat:@"macOS GPU Reset Report (%@)\nProcess: %@\nReason: %@ (%@)\nSignature: %@\n",
+            base, shownWho, a[@"restart_reason_desc"] ?: @"?", a[@"restart_reason"] ?: @"?", a[@"signature"] ?: @"?"];
+  }
+  double page = [nivoKind(nivoKind(d[@"memoryStatus"], NSDictionary.class)[@"pageSize"], NSNumber.class) doubleValue] ?: 16384;
+  NSMutableArray *ours = [NSMutableArray array];
+  NSMutableOrderedSet *reasons = [NSMutableOrderedSet orderedSet];
+  for (NSDictionary *q in nivoKind(d[@"processes"], NSArray.class)) {
+    NSString *who = nivoKind(nivoKind(q, NSDictionary.class)[@"name"], NSString.class);
+    double mb = [nivoKind(nivoKind(q, NSDictionary.class)[@"rpages"], NSNumber.class) doubleValue] * page / 1048576;
+    NSString *why = nivoKind(nivoKind(q, NSDictionary.class)[@"reason"], NSString.class);
+    if (why) [reasons addObject:why];
+    if (nivoIsOurs(who, programs) && (why || mb > 500)) {
+      [ours addObject:[NSString stringWithFormat:@"  %@ — %.0f MB%@", who, mb, why ? [@" (closed: " stringByAppendingFormat:@"%@)", why] : @""]];
+    }
+  }
+  return [NSString stringWithFormat:@"macOS Memory Event (%@)\nReasons: %@\nNivoVK/Wine processes:\n%@\n",
+          base, reasons.count ? [reasons.array componentsJoinedByString:@", "] : @"none",
+          ours.count ? [ours componentsJoinedByString:@"\n"] : @"  (none above 500 MB)"];
 }
 
 // Resets of the graphics chip and programs that were closed because memory ran out, of the last three days. Only this
