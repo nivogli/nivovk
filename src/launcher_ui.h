@@ -94,7 +94,7 @@ static NSToolbarItemIdentifier const kTbSteam = @"steam", kTbPanel = @"panel", k
   BOOL setupPending, gettingWine, installerOpened;
   NSTimer *wineTimer;
   NSSegmentedControl *segHud;
-  NSSwitch *swRetina, *swHdr, *swDlss, *swMako, *swRt, *swMetal3, *swNetLog;
+  NSSwitch *swRetina, *swHdr, *swDlss, *swMako, *swRt, *swMetal3;
   NSPopUpButton *popDriver;
   NSTextField *capDriver;
   BOOL gettingDriver;
@@ -526,7 +526,6 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   swMako.state = [p[@"mako_fg"] boolValue] && hasMako;
   swRt.state = [p[@"ray_tracing"] boolValue];
   swMetal3.state = [p[@"metal3"] boolValue];
-  swNetLog.state = [p[@"net_log"] boolValue];
   NSString *gfx = p[@"gfx_backend"] ?: @"auto";
   NSInteger gi = 0;
   if ([gfx isEqualToString:@"d3dmetal"] && nivoHasGptk4D3DMetal()) gi = 1;
@@ -680,12 +679,9 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   int advCount = 0;
   if (popNextGfx.indexOfSelectedItem > 0) advCount++;
   if (!rowMetal3.hidden && swMetal3.state == NSControlStateValueOn) advCount++;
-  if (!rowCompiler.hidden && popCompiler.indexOfSelectedItem == 0) advCount++;
   if (!rowDriver.hidden && popDriver.indexOfSelectedItem > 0) advCount++;
-  if (nivoHasGptk4CrossArch() && popCpu.indexOfSelectedItem == 0) advCount++;
   if (popWinVer.indexOfSelectedItem > 0) advCount++;
   if (popCores.indexOfSelectedItem > 0) advCount++;
-  if (swNetLog.state == NSControlStateValueOn) advCount++;
   lbAdvBadge.stringValue = advCount > 0 ? [NSString stringWithFormat:@"Set here: %d", advCount] : @"";
   lbAdvBadge.hidden = (advCount == 0);
   btnAdvToggle.image = nuiSymbol(advExpanded ? @"chevron.down" : @"chevron.right", @"Advanced & Troubleshooting");
@@ -717,7 +713,6 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   else if (sender == swDlss) p[@"dlss_hook"] = @(swDlss.state == NSControlStateValueOn);
   else if (sender == swMako) p[@"mako_fg"] = @(swMako.state == NSControlStateValueOn);
   else if (sender == swMetal3) p[@"metal3"] = @(swMetal3.state == NSControlStateValueOn);
-  else if (sender == swNetLog) p[@"net_log"] = @(swNetLog.state == NSControlStateValueOn);
   else if (sender == swRt) p[@"ray_tracing"] = @(swRt.state == NSControlStateValueOn);
   else if (sender == swSkipLauncher) p[@"skip_launcher"] = @(swSkipLauncher.state == NSControlStateValueOn);
   else if (sender == popGfx) p[@"gfx_backend"] = @[@"auto", @"d3dmetal", @"wined3d", @"mach9_kk"][(NSUInteger)popGfx.indexOfSelectedItem];
@@ -3153,7 +3148,6 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   popCores = [self makePopup:@[@"All", @"1", @"2", @"4", @"6", @"8", @"12", @"16"]];
   capGfx = nuiCaption(@"");
   swMetal3 = [self makeSwitch];
-  swNetLog = [self makeSwitch];
   swSkipLauncher = [self makeSwitch];
   capMetal3 = nuiCaption(@"");
   capCompiler = nuiCaption(@"");
@@ -3172,6 +3166,8 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   rowNextGfx = [self rowTitle:@"Only for the next game" caption:capNextGfx control:popNextGfx];
   gCompat = [self groupWithRows:@[
     [self rowTitle:@"Graphics" caption:capGfx control:popGfx],
+    rowCompiler,
+    [self rowTitle:@"Processor translation" caption:capCpu control:popCpu],
     rowSkipLauncher,
     [self rowTitle:@"Launch arguments" caption:nil control:nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 0, @[tfArgs, lbArgsNote])],
   ]];
@@ -3190,12 +3186,9 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   gAdv = [self groupWithRows:@[
     rowNextGfx,
     rowMetal3,
-    rowCompiler,
     rowDriver,
-    [self rowTitle:@"Processor translation" caption:capCpu control:popCpu],
     [self rowTitle:@"Windows version" caption:nuiCaption(@"Per-game Wine version for older titles that reject Windows 10/11.") control:popWinVer],
     [self rowTitle:@"Processor cores" caption:nuiCaption(@"Limits visible CPU cores for older games that crash on high core counts.") control:popCores],
-    [self rowTitle:@"Network log" caption:nuiCaption(@"For problem reports: which servers the game asks and what they answer, without sign-in data. Turn it off afterwards.") control:swNetLog],
   ]];
   gAdv.hidden = YES;
 

@@ -23,6 +23,7 @@ static NSString *const kWatchKeyArmed = @"armed";
 static NSString *const kWatchKeyWineLevel = @"wine_level";
 static NSString *const kWatchKeyGfxDetail = @"graphics_detail";
 static NSString *const kWatchKeyMetalHud = @"metal_hud";
+static NSString *const kWatchKeyNetLog = @"network_log";
 
 static NSString *const kNextOverrideKey = @"next_launch_override";
 
@@ -36,6 +37,7 @@ static NSDictionary *nivoDefaultWatchState(void) {
     kWatchKeyWineLevel: kWatchLevelImportant,
     kWatchKeyGfxDetail: @YES,
     kWatchKeyMetalHud: @YES,
+    kWatchKeyNetLog: @NO,
   };
 }
 
@@ -50,6 +52,7 @@ static NSDictionary *nivoLoadWatchState(NSString *supportDir) {
   }
   if ([raw[kWatchKeyGfxDetail] isKindOfClass:NSNumber.class]) d[kWatchKeyGfxDetail] = raw[kWatchKeyGfxDetail];
   if ([raw[kWatchKeyMetalHud] isKindOfClass:NSNumber.class]) d[kWatchKeyMetalHud] = raw[kWatchKeyMetalHud];
+  if ([raw[kWatchKeyNetLog] isKindOfClass:NSNumber.class]) d[kWatchKeyNetLog] = raw[kWatchKeyNetLog];
   return d;
 }
 
@@ -64,6 +67,7 @@ static BOOL nivoSaveWatchState(NSString *supportDir, NSDictionary *state) {
   }
   if ([state[kWatchKeyGfxDetail] isKindOfClass:NSNumber.class]) clean[kWatchKeyGfxDetail] = state[kWatchKeyGfxDetail];
   if ([state[kWatchKeyMetalHud] isKindOfClass:NSNumber.class]) clean[kWatchKeyMetalHud] = state[kWatchKeyMetalHud];
+  if ([state[kWatchKeyNetLog] isKindOfClass:NSNumber.class]) clean[kWatchKeyNetLog] = state[kWatchKeyNetLog];
   return [clean writeToFile:nivoWatchStatePath(supportDir) atomically:YES];
 }
 

@@ -176,7 +176,7 @@ static NSView *nivoCardRow(NSString *title, NSView *caption, NSView *control) {
 // ---- Logs Tab Controller --------------------------------------------------------------------
 
 @interface NivoLogsTabController : NSObject <NSTableViewDataSource, NSTableViewDelegate> {
-  NSSwitch *swWatch, *swWatchGfx, *swWatchHud;
+  NSSwitch *swWatch, *swWatchGfx, *swWatchHud, *swWatchNet;
   NSSegmentedControl *segWineLevel, *segCategory;
   NSBox *watchBanner;
   NSTextView *peTextView;
@@ -216,6 +216,10 @@ static NSView *nivoCardRow(NSString *title, NSView *caption, NSView *control) {
   swWatchHud.controlSize = NSControlSizeSmall;
   swWatchHud.target = self; swWatchHud.action = @selector(onWatchOptionChanged:);
 
+  swWatchNet = [[NSSwitch alloc] init];
+  swWatchNet.controlSize = NSControlSizeSmall;
+  swWatchNet.target = self; swWatchNet.action = @selector(onWatchOptionChanged:);
+
   NSBox *watchCard = nivoCardBox(@[
     nivoCardRow(@"Write down what the next game does",
                 nuiCaption(@"Captures extra diagnostic details for the next game launch, then turns off automatically."),
@@ -226,6 +230,9 @@ static NSView *nivoCardRow(NSString *title, NSView *caption, NSView *control) {
     nivoCardRow(@"Detailed graphics log",
                 nuiCaption(@"Verbose Vulkan loader, KosmicKrisp, DXVK, and VKD3D diagnostics."),
                 swWatchGfx),
+    nivoCardRow(@"Network log",
+                nuiCaption(@"Records which servers the next game contacts and their answers, without sign-in data."),
+                swWatchNet),
     nivoCardRow(@"Metal HUD",
                 nuiCaption(@"Shows FPS, frame time, and memory over the watched game."),
                 swWatchHud),
@@ -360,6 +367,7 @@ static NSView *nivoCardRow(NSString *title, NSView *caption, NSView *control) {
   segWineLevel.selectedSegment = [lvl isEqualToString:kWatchLevelErrors] ? 0 : ([lvl isEqualToString:kWatchLevelAll] ? 2 : 1);
   swWatchGfx.state = [st[kWatchKeyGfxDetail] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
   swWatchHud.state = [st[kWatchKeyMetalHud] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
+  swWatchNet.state = [st[kWatchKeyNetLog] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
   watchBanner.hidden = !armed;
 }
 
@@ -372,6 +380,7 @@ static NSView *nivoCardRow(NSString *title, NSView *caption, NSView *control) {
     kWatchKeyWineLevel: levels[idx],
     kWatchKeyGfxDetail: @(swWatchGfx.state == NSControlStateValueOn),
     kWatchKeyMetalHud: @(swWatchHud.state == NSControlStateValueOn),
+    kWatchKeyNetLog: @(swWatchNet.state == NSControlStateValueOn),
   };
   nivoSaveWatchState(nivoSupportDir(), st);
   watchBanner.hidden = ![st[kWatchKeyArmed] boolValue];
@@ -565,7 +574,7 @@ static NSView *nivoCardRow(NSString *title, NSView *caption, NSView *control) {
   [al beginSheetModalForWindow:self.hostWindow completionHandler:^(NSModalResponse r) {
     if (r != NSAlertFirstButtonReturn) return;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-      BOOL busy = nivoFindPrefixProc(^BOOL(NSString *exe) { (void)exe; return YES; }, nil) != 0;
+      BOOL busy = nivoFindWineProc(nil, ^BOOL(NSString *exe) { (void)exe; return YES; }, nil) != 0;
       NSString *err = nil;
       BOOL ok = nivoDeleteAllOwnLogs(busy, &err);
       dispatch_async(dispatch_get_main_queue(), ^{
@@ -738,7 +747,7 @@ static NSView *nivoCardRow(NSString *title, NSView *caption, NSView *control) {
   [al beginSheetModalForWindow:self.hostWindow completionHandler:^(NSModalResponse r) {
     if (r != NSAlertFirstButtonReturn) return;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-      BOOL busy = nivoFindPrefixProc(^BOOL(NSString *exe) { (void)exe; return YES; }, nil) != 0;
+      BOOL busy = nivoFindWineProc(nil, ^BOOL(NSString *exe) { (void)exe; return YES; }, nil) != 0;
       NSString *err = nil;
       BOOL ok = nivoSafeClearCacheDir(dir, allowed, busy, &err);
       dispatch_async(dispatch_get_main_queue(), ^{
