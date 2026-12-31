@@ -769,7 +769,7 @@ static NSMutableDictionary *nivoGameProfile(NSMutableDictionary *cfg, NSString *
       @"metal3": @NO,             // YES: D3DMetal draws with Metal 3 instead of Metal 4 (gfx_backend d3dmetal only)
       @"shader_compiler": @"air", // air | msl
       @"cpu_emu": @"crossarch",   // crossarch | fex (falls back to fex if GPTK 4 not installed)
-      @"mem_guard": @"auto",      // auto | off | 6gb | 8gb | 10gb | 12gb | 16gb
+      @"mem_guard": @"off",       // off | auto | 6gb | 8gb | 10gb | 12gb | 16gb
       @"spatial_upscale": @"off", // off | metalfx | cas
       @"extra_args": @""
     } mutableCopy];
@@ -3288,7 +3288,7 @@ static uint64_t nivoMemoryGuardBudgetMB(NSDictionary *profile) {
   if ([profile[@"gfx_backend"] isEqual:@"mach9_kk"]) return 0;
   uint64_t ramMB = NSProcessInfo.processInfo.physicalMemory >> 20;
   uint64_t wsMB = nivoRecommendedWorkingSetMB();
-  NSString *mode = [(profile[@"mem_guard"] ?: @"auto") lowercaseString];
+  NSString *mode = [(profile[@"mem_guard"] ?: @"off") lowercaseString];
   if ([mode isEqualToString:@"off"]) return 0;
   uint64_t capMB = 0;
   if ([mode isEqualToString:@"auto"]) {
