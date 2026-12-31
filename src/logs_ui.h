@@ -239,8 +239,11 @@ static NSView *nivoCardRow(NSString *title, NSView *caption, NSView *control) {
   watchBanner.borderColor = NSColor.controlAccentColor;
   watchBanner.fillColor = [NSColor.controlAccentColor colorWithAlphaComponent:0.10];
   watchBanner.translatesAutoresizingMaskIntoConstraints = NO;
-  NSTextField *bannerLbl = nuiLabel(@"The next game is watched — start it now. Turns off automatically after one launch.",
-                                    12, NSFontWeightMedium, NSColor.labelColor);
+  NSTextField *bannerLbl = [NSTextField wrappingLabelWithString:@"The next game is watched — start it now. Turns off automatically after one launch."];
+  bannerLbl.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
+  bannerLbl.textColor = NSColor.labelColor;
+  bannerLbl.translatesAutoresizingMaskIntoConstraints = NO;
+  [bannerLbl setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
   [watchBanner.contentView addSubview:bannerLbl];
   [NSLayoutConstraint activateConstraints:@[
     [bannerLbl.leadingAnchor constraintEqualToAnchor:watchBanner.contentView.leadingAnchor constant:12],
@@ -260,6 +263,8 @@ static NSView *nivoCardRow(NSString *title, NSView *caption, NSView *control) {
   peTextView = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 520, 120)];
   peTextView.editable = NO;
   peTextView.selectable = YES;
+  peTextView.autoresizingMask = NSViewWidthSizable;
+  peTextView.textContainer.widthTracksTextView = YES;
   peTextView.font = [NSFont monospacedSystemFontOfSize:11 weight:NSFontWeightRegular];
   peTextView.string = @"Choose a Windows .exe or click “Check Selected Game” to inspect its architecture, graphics APIs, missing DLLs, and local redistributables without launching it.";
   NSScrollView *peScroll = [[NSScrollView alloc] init];
@@ -478,6 +483,8 @@ static NSView *nivoCardRow(NSString *title, NSView *caption, NSView *control) {
   NSTextView *tv = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 620, 380)];
   tv.editable = NO;
   tv.selectable = YES;
+  tv.autoresizingMask = NSViewWidthSizable;
+  tv.textContainer.widthTracksTextView = YES;
   tv.font = [NSFont monospacedSystemFontOfSize:11 weight:NSFontWeightRegular];
   tv.string = @"Loading and redacting…";
   NSScrollView *sc = [[NSScrollView alloc] init];

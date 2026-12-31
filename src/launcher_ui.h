@@ -122,10 +122,10 @@ static NSToolbarItemIdentifier const kTbSteam = @"steam", kTbPanel = @"panel", k
   NivoLogsTabController *logsCtrl;
   NSSwitch *swAutoUpdate;
   NSButton *btnUpdate;
-  NSTextField *capUpdate, *capShaders, *capController;
-  NSButton *btnOldShaders, *btnControllerRestart;
+  NSTextField *capUpdate, *capController;
+  NSButton *btnControllerRestart;
   NSPopUpButton *popController;
-  BOOL deletingShaders, restartingController;
+  BOOL restartingController;
   NSUInteger controllerScan;
   NSArray<NSDictionary *> *connectedControllers;
   NSMutableDictionary<NSString *, NSString *> *addonBusy;   // add-on id -> what it is doing
@@ -603,8 +603,8 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   [popNextGfx itemAtIndex:2].title = nivoHasGptk4D3DMetal() ? @"D3DMetal 4 (DX12)" : @"D3DMetal 4 (not installed)";
   [popCpu itemAtIndex:1].enabled = nivoHasGptk4CrossArch();
 
-  rowHdr.hidden = isStore || stock || isD3dm;
-  swHdr.enabled = !stock && !isD3dm;
+  rowHdr.hidden = isStore || stock || legacy || isD3dm;
+  swHdr.enabled = !stock && !legacy && !isD3dm;
   capHdr.stringValue = @"Also turn on HDR in the game's own settings.";
 
   const NivoGameRule *rule = g ? nivoFindGameRule(g[@"appid"], g[@"exe"]) : NULL;
@@ -1455,9 +1455,25 @@ static int nivoSavedFpsCapFor(NSString *appid) {
   cfg[@"last_run"] = all;
   nivoSaveConfig(cfg);
   startingAppid = nil;
-  NSString *newestLog = nivoLogs().firstObject;
-  NSDictionary *parsed = newestLog ? nivoParseLaunchFailure(nivoReadLog(newestLog)) : nil;
-  startNote = parsed[@"summary"] ?: note;
+  startNote = note;
+  NSDate *launchedAt = startingSince;
+  NSString *targetAppid = appid;
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    NSString *newestLog = nivoLogs().firstObject;
+    if (!newestLog) return;
+    NSDate *mtime = [NSFileManager.defaultManager attributesOfItemAtPath:newestLog error:nil][NSFileModificationDate];
+    if (launchedAt && mtime && [mtime compare:launchedAt] == NSOrderedAscending) return;
+    NSString *txt = nivoReadLog(newestLog);
+    if (targetAppid.length && ![txt containsString:targetAppid]) return;
+    NSDictionary *parsed = nivoParseLaunchFailure(txt);
+    if (!parsed[@"summary"]) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      if (self->startNote == note) {
+        self->startNote = parsed[@"summary"];
+        [self refreshState];
+      }
+    });
+  });
 }
 
 - (void)launch:(NSString *)appid {
@@ -2486,56 +2502,6 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
 
 - (void)onSupport:(id)sender { (void)sender; [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"https://ko-fi.com/nivogli"]]; }
 - (void)openWeb:(NSMenuItem *)sender { [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:sender.representedObject]]; }
-- (void)onShowData:(id)sender { (void)sender; [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:nivoSupportDir()]]; }
-
-- (void)onShowShaders:(id)sender {
-  (void)sender;
-  NSString *dir = nivoShaderCacheDir();
-  [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-  [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:dir]];
-}
-
-- (void)refreshShaderRow {
-  if (deletingShaders) return;
-  dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-    unsigned long long now = nivoDiskUse(nivoShaderCacheDir()), old = nivoDiskUse(nivoOldShaderCacheDir());
-    dispatch_async(dispatch_get_main_queue(), ^{
-      if (self->deletingShaders) return;
-      NSString *(^text)(unsigned long long) = ^(unsigned long long n) {
-        return [NSByteCountFormatter stringFromByteCount:(long long)n countStyle:NSByteCountFormatterCountStyleFile];
-      };
-      NSString *s = [NSString stringWithFormat:@"%@. Lets games start without compiling their shaders again.", text(now)];
-      BOOL show = old >= 100000000ULL;
-      if (show) s = [s stringByAppendingFormat:@" The old cache of earlier versions still takes %@.", text(old)];
-      self->capShaders.stringValue = s;
-      self->btnOldShaders.hidden = !show;
-      self->btnOldShaders.enabled = YES;
-    });
-  });
-}
-
-- (void)onDeleteOldShaders:(id)sender {
-  (void)sender;
-  NSAlert *al = [[NSAlert alloc] init];
-  al.messageText = @"Delete the old shader cache?";
-  al.informativeText = @"Your games no longer use it. The games themselves, saves and settings stay.\n\nIf you also use Mach9 without NivoVK, its games compile their shaders once more.";
-  [al addButtonWithTitle:@"Delete"].hasDestructiveAction = YES;
-  [al addButtonWithTitle:@"Cancel"];
-  [al beginSheetModalForWindow:settingsWin completionHandler:^(NSModalResponse r) {
-    if (r != NSAlertFirstButtonReturn || self->deletingShaders) return;
-    self->deletingShaders = YES;
-    self->btnOldShaders.enabled = NO;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-      NSString *msg = nil;
-      BOOL ok = nivoDeleteOldShaderCache(nivoOldShaderCacheDir(), &msg);
-      dispatch_async(dispatch_get_main_queue(), ^{
-        self->deletingShaders = NO;
-        if (!ok) [self showError:msg title:@"The old shader cache could not be deleted" in:self->settingsWin];
-        [self refreshShaderRow];
-      });
-    });
-  }];
-}
 
 - (void)onAbout:(id)sender {
   (void)sender;
@@ -2689,6 +2655,11 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
       NSString *norm = nivoNormalizeSteamLibraryRoot(op.URL.path);
       NSString *vdf = [nivoPrefixDir() stringByAppendingPathComponent:@"drive_c/Program Files (x86)/Steam/steamapps/libraryfolders.vdf"];
       if ([NSFileManager.defaultManager fileExistsAtPath:vdf]) nivoRegisterLibraryInSteamVdf(vdf, norm, nil);
+    } else {
+      NSAlert *info = [[NSAlert alloc] init];
+      info.messageText = @"Library added";
+      info.informativeText = @"Steam is currently open. Quit Steam once and reopen it so Steam registers this library folder automatically.";
+      [info beginSheetModalForWindow:(self->settingsWin.visible ? self->settingsWin : self->win) completionHandler:nil];
     }
     [self refreshSteamLibsBox];
     [self refreshGamesSelecting:nil automatic:NO];
@@ -2739,9 +2710,6 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
     swAutoUpdate.state = (cfg[@"auto_check_updates"] == nil || [cfg[@"auto_check_updates"] boolValue]);
     btnUpdate = [NSButton buttonWithTitle:@"Check Now" target:self action:@selector(onCheckUpdates:)];
     capUpdate = nuiCaption(@"");
-    capShaders = nuiCaption(@"Counting…");
-    btnOldShaders = [NSButton buttonWithTitle:@"Delete Old…" target:self action:@selector(onDeleteOldShaders:)];
-    btnOldShaders.hidden = YES;
     popController = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
     popController.autoenablesItems = NO;
     [popController addItemsWithTitles:@[nivoControllerModeLabel(kControllerModeCompat), nivoControllerModeLabel(kControllerModePsUsb)]];
@@ -3104,8 +3072,11 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   lbRating.lineBreakMode = NSLineBreakByTruncatingTail;
   [lbRating setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
   lbLast = nuiCaption(@"");
-  lbAntiCheat = nuiLabel(@"", 11, NSFontWeightMedium, NSColor.systemOrangeColor);
-  lbAntiCheat.lineBreakMode = NSLineBreakByWordWrapping;
+  lbAntiCheat = [NSTextField wrappingLabelWithString:@""];
+  lbAntiCheat.font = [NSFont systemFontOfSize:11 weight:NSFontWeightMedium];
+  lbAntiCheat.textColor = NSColor.systemOrangeColor;
+  lbAntiCheat.translatesAutoresizingMaskIntoConstraints = NO;
+  [lbAntiCheat setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
   lbAntiCheat.hidden = YES;
   btnRatings = [self linkTitle:@"See ratings" url:kCompatPageUrl];
   btnRate = [self linkTitle:@"Rate…" url:nil];

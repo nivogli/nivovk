@@ -2961,7 +2961,7 @@ static unsigned long long nivoDiskUse(NSString *dir) {
 }
 
 // Deletes the old shared folder, unless a Windows program (NivoVK's or another Mach9's) may have it open.
-static BOOL nivoDeleteOldShaderCache(NSString *dir, NSString * __autoreleasing *outMsg) {
+__attribute__((unused)) static BOOL nivoDeleteOldShaderCache(NSString *dir, NSString * __autoreleasing *outMsg) {
   if (nivoFindWineProc(nil, ^BOOL(NSString *exe) { (void)exe; return YES; }, nil)) {
     if (outMsg) *outMsg = @"A Windows program is still running. Quit your game, Steam and the other store apps first.";
     return NO;
@@ -3808,7 +3808,16 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
   }
 
   nivoStartWineServer(wine);
-  if (!steamRunning) nivoSteamKeepGpuWebViews(wine);
+  if (!steamRunning) {
+    nivoSteamKeepGpuWebViews(wine);
+    // Register any mounted external Steam libraries in libraryfolders.vdf while Steam is closed.
+    NSString *vdf = [nivoPrefixDir() stringByAppendingPathComponent:@"drive_c/Program Files (x86)/Steam/steamapps/libraryfolders.vdf"];
+    if ([NSFileManager.defaultManager fileExistsAtPath:vdf]) {
+      for (NSString *extraRoot in nivoExtraSteamLibraries(nivoLoadConfig())) {
+        if (nivoSteamLibraryIsMounted(extraRoot)) nivoRegisterLibraryInSteamVdf(vdf, extraRoot, nil);
+      }
+    }
+  }
   NSTask *t = [[NSTask alloc] init];
   t.executableURL = [NSURL fileURLWithPath:wine];
   t.arguments = args;
