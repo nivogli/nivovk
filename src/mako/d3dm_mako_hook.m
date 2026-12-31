@@ -2133,7 +2133,28 @@ static id<CAMetalDrawable> hook_layer_next_drawable(CAMetalLayer *self, SEL _cmd
 /* Tell the panel which features that are switched on do not run here, and why: status.txt next to the ctrl file,
  * written every 2 s while the game presents. The panel ignores an old one. */
 enum d3dm_nr_why { NR_OFF, NR_OK, NR_METAL3, NR_FAILED };
+static _Atomic uint64_t g_kk_present_ns; /* last frame KosmicKrisp presented in a process that also has DXMT */
+static _Atomic bool g_status_written;
+
+/* A game can draw with KosmicKrisp and have a DXMT layer besides it (Gears 5). KosmicKrisp's frames are the game then:
+ * drop what the DXMT layer reported, the launcher knows the route of a game that reports nothing. */
+static void d3dm_note_kk_present(void) {
+  atomic_store_explicit(&g_kk_present_ns, now_ns(), memory_order_relaxed);
+  if (!atomic_exchange(&g_status_written, false)) return;
+  const char *ctrl = getenv("MESA_KK_NR_CTRL"), *slash = ctrl ? strrchr(ctrl, '/') : NULL;
+  char path[1100];
+  int n = slash ? snprintf(path, sizeof(path), "%.*s/status.txt", (int)(slash - ctrl), ctrl) : 0;
+  if (n > 0 && n < (int)sizeof(path)) unlink(path);
+}
+
+static bool d3dm_kk_is_the_game(void) {
+  const char *dxmt = getenv("NIVOVK_DXMT_HOOK");
+  uint64_t kk = atomic_load_explicit(&g_kk_present_ns, memory_order_relaxed), t = now_ns();
+  return dxmt && dxmt[0] && kk && (t < kk || t - kk < 5000000000ull);
+}
+
 static void d3dm_report_status_ex(enum d3dm_nr_why nr, bool native_mtl4, bool is_kk) {
+  if (!is_kk && d3dm_kk_is_the_game()) return;
   static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
   static uint64_t first_ns = 0, last_ns = 0;
   static uint64_t presents = 0, last_presents = 0;
@@ -2172,6 +2193,7 @@ static void d3dm_report_status_ex(enum d3dm_nr_why nr, bool native_mtl4, bool is
         bool ok = fprintf(fp, "nr=%s\nfg=%s\nroute=%s\napi=%s\nupscale=%s\nplay_s=%u\nfps=%d\n",
                           names[nr], fg, route, api, upscale, play_s, fps) > 0;
         if (fclose(fp) != 0 || !ok || rename(tmp, path) != 0) unlink(tmp);
+        else atomic_store(&g_status_written, true);
       }
     }
   }
@@ -2319,6 +2341,7 @@ static void hook_q4_signal_drawable(id self, SEL _cmd, id<MTLDrawable> drawable)
        * report Vulkan · KosmicKrisp so the Launcher suggests switching back to Vulkan / DX 11 & 12. */
       const char *dxmt = getenv("NIVOVK_DXMT_HOOK");
       if (!(dxmt && dxmt[0])) d3dm_report_status_ex(NR_OFF, true, true);
+      else d3dm_note_kk_present();
     } else {
       bool want_mako = false, want_nr = false;
       d3dm_poll_ctrl_flags(&want_mako, &want_nr, NULL);

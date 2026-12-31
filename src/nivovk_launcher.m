@@ -1689,12 +1689,18 @@ static NSString *nivoFindWinePart(NSString *name) {
   return nil;
 }
 
-// Wine's ncrypt.dll doesn't store named keys, and the Epic Games Launcher keeps its sign-in with one.
+// Wine's ncrypt.dll doesn't store named keys, and the Epic Games Launcher keeps its sign-in with one. On a Mac, its
+// advapi32.dll never finds a saved credential by name, so games can't find the sign-in they stored.
 static void nivoSyncNcrypt(void) {
-  NSString *src = nivoFindWinePart(@"ncrypt.dll");
-  NSString *dst = [nivoInstalledWineDir() stringByAppendingPathComponent:@"lib/wine/aarch64-windows/ncrypt.dll"];
-  NSData *ours = src ? [NSData dataWithContentsOfFile:src] : nil, *now = [NSData dataWithContentsOfFile:dst];
-  if (ours && now && ![ours isEqualToData:now]) nivoReplaceWineFile(dst, ours, NO);
+  static NSString *const parts[][2] = {{@"ncrypt.dll", @"aarch64-windows/ncrypt.dll"},
+                                       {@"advapi32.dll", @"aarch64-windows/advapi32.dll"},
+                                       {@"advapi32-i386.dll", @"i386-windows/advapi32.dll"}};
+  for (size_t i = 0; i < sizeof parts / sizeof *parts; i++) {
+    NSString *src = nivoFindWinePart(parts[i][0]);
+    NSString *dst = [[nivoInstalledWineDir() stringByAppendingPathComponent:@"lib/wine"] stringByAppendingPathComponent:parts[i][1]];
+    NSData *ours = src ? [NSData dataWithContentsOfFile:src] : nil, *now = [NSData dataWithContentsOfFile:dst];
+    if (ours && now && ![ours isEqualToData:now]) nivoReplaceWineFile(dst, ours, NO);
+  }
 }
 
 // Start NivoVK's own wineserver, or else a copy of Mach9's, with libnivovk_loopback.dylib in it (src/wineserver/loopback.c
