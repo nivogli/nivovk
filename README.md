@@ -256,11 +256,12 @@ Small floating window that stays above the game, shows which game it controls, a
 | **MAKO FG (2× / 4×)** | Yes | Yes | Yes | Yes | No | Not needed (works on or off) | MAKO FG + Launcher toggle ON |
 | **Real FPS Cap** | Yes | Yes | Yes | Yes | No | Not needed (works on or off) | Built-in |
 | **Fast (AIR) Shaders** | Yes *(default)* | Yes *(default)* | No *(Vulkan only)* | No *(Vulkan only)* | No | Not needed | Built-in |
-| **MetalFX Upscaling** | Yes | Yes | Yes | No | No | **DLSS upscaling ON + in-game DLSS ON** | Built-in |
-| **FSR 4 (5.1.3, 4 models)** | Yes | Yes | Yes | No | No | **DLSS upscaling ON + in-game DLSS ON** | FSR 4 |
-| **MetalFX 2× (Frame Interp)** | Yes | Yes | No *(use NivoFG or MAKO)* | No | No | **DLSS upscaling ON + in-game DLSS ON** | Built-in |
-| **NivoFG (2× / 3× / 4×)** | Yes | Yes | Yes *(needs Launcher MAKO toggle ON)* | No | No | **DLSS upscaling ON + in-game DLSS ON** | Built-in *(GPTK 4 for D3DMetal)* |
+| **MetalFX Upscaling** | Yes | No *(planned)* | Yes | No | No | **DLSS upscaling ON + in-game DLSS ON** | Built-in |
+| **FSR 4 (5.1.3, 4 models)** | Yes | No *(planned)* | Yes | No | No | **DLSS upscaling ON + in-game DLSS ON** | FSR 4 |
+| **MetalFX 2× (Frame Interp)** | Yes | No *(planned)* | No *(use NivoFG or MAKO)* | No | No | **DLSS upscaling ON + in-game DLSS ON** | Built-in |
+| **NivoFG (2× / 3× / 4×)** | Yes | No *(planned)* | Yes *(needs Launcher MAKO toggle ON)* | No | No | **DLSS upscaling ON + in-game DLSS ON** | Built-in *(GPTK 4 for D3DMetal)* |
 
+- **DX12 games with DLSS:** use **`D3DMetal 4 (DX12)`**. On `Vulkan / DX 11 & 12`, the DLSS stand-in only answers Vulkan games, so a DX12 game doesn't offer DLSS there.
 - **No DLSS in the game?** **Open NivoANE**, **MAKO FG**, and **Real FPS Cap** still work.
 - **`Legacy (WineD3D)`** or **`Fallback (Stock Vulkan)`** disables NivoVK's live panel controls.
 
