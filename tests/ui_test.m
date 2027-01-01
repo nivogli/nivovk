@@ -20,6 +20,30 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
 @interface NivoLauncherApp (Test)
 @end
 @implementation NivoLauncherApp (Test)
+// Direct launch: off until a program inside the game's folder is chosen; only for games that start through Steam
+- (void)testDirectLaunch {
+  NSString *appid = [self selectedAppId], *dir = [self selectedGame][@"dir"];
+  NSString *exe = [dir stringByAppendingPathComponent:@"DirectTest/Real.exe"], *out = [nivoSupportDir() stringByAppendingPathComponent:@"outside.exe"];
+  [NSFileManager.defaultManager createDirectoryAtPath:exe.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+  for (NSString *f in @[exe, out]) [@"MZ" writeToFile:f atomically:YES encoding:NSUTF8StringEncoding error:nil];
+  OK(!rowDirect.hidden && swDirect.state == NSControlStateValueOff && !saved(appid)[kDirectExeKey] && rowVDesk.hidden);
+  swDirect.state = NSControlStateValueOn; [self onOptionChanged:swDirect]; spinFor(0.5);
+  OK(win.attachedSheet && swDirect.state == NSControlStateValueOff && !saved(appid)[kDirectExeKey]);   // nothing is on before a file is chosen
+  if (win.attachedSheet) [win endSheet:win.attachedSheet returnCode:NSModalResponseCancel];
+  spinFor(0.5); OK(!win.attachedSheet && !saved(appid)[kDirectExeKey]);
+  [self setDirectExe:exe dir:dir for:[self profile]];
+  OK([saved(appid)[kDirectExeKey] isEqual:@"DirectTest/Real.exe"] && swDirect.state == NSControlStateValueOn && [capDirect.stringValue containsString:@"Real.exe"] && !rowVDesk.hidden);
+  shot(win, @"launcher-direct");
+  [NSFileManager.defaultManager removeItemAtPath:exe error:nil]; [self showSelectedGame];
+  OK([capDirect.stringValue containsString:@"missing"]);
+  swDirect.state = NSControlStateValueOff; [self onOptionChanged:swDirect];
+  OK(!saved(appid)[kDirectExeKey] && rowVDesk.hidden);
+  [self setDirectExe:out dir:dir for:[self profile]]; spinFor(0.5);
+  OK(!saved(appid)[kDirectExeKey] && win.attachedSheet);
+  if (win.attachedSheet) [win endSheet:win.attachedSheet returnCode:NSAlertFirstButtonReturn];
+  for (NSString *f in @[exe.stringByDeletingLastPathComponent, out]) [NSFileManager.defaultManager removeItemAtPath:f error:nil];
+  spinFor(0.5);
+}
 - (void)test {
   // Options: only the changed key is written
   NSString *appid = [self selectedAppId];
@@ -39,6 +63,7 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
   segHud.selectedSegment = 2; [self onOptionChanged:segHud];
   OK([saved(appid)[@"mako_fg"] boolValue] && [saved(appid)[@"hud"] isEqual:@"full"]);
   hasMako = YES; segHud.selectedSegment = 1; [self onOptionChanged:segHud]; [self showSelectedGame];
+  if (!rowDirect.hidden) [self testDirectLaunch];
   // Every pop-up choice round-trips
   NSArray *gfx = @[@"auto", @"d3dmetal", @"wined3d", @"mach9_kk"];
   for (NSInteger i = 0; i < 4; i++) {

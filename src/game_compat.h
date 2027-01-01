@@ -38,6 +38,31 @@ static BOOL nivoDetectAntiCheat(NSString *gameDir) {
   return NO;
 }
 
+// Direct launch: the player picks a program in the game's folder, and Play starts it without Steam's launch entry.
+static NSString *const kDirectExeKey = @"direct_exe";   // path inside the game's folder; absent = off
+
+// The path of `exe` inside `gameDir`, or nil if it is not an .exe file in there (links are followed first).
+static NSString *nivoDirectExePath(NSString *gameDir, NSString *exe) {
+  if (!gameDir.length || !exe.length || [exe.pathExtension caseInsensitiveCompare:@"exe"] != NSOrderedSame) return nil;
+  NSString *root = [gameDir.stringByResolvingSymlinksInPath stringByAppendingString:@"/"], *real = exe.stringByResolvingSymlinksInPath;
+  BOOL isDir = NO;
+  if (![real hasPrefix:root] || ![NSFileManager.defaultManager fileExistsAtPath:real isDirectory:&isDir] || isDir) return nil;
+  return [real substringFromIndex:root.length];
+}
+
+// The saved choice, nil = off.
+static NSString *nivoDirectExeChoice(NSDictionary *profile) {
+  NSString *rel = profile[kDirectExeKey];
+  return [rel isKindOfClass:NSString.class] && rel.length ? rel : nil;
+}
+
+// The program to start for a saved choice, nil if it is gone or not inside the game's folder.
+static NSString *nivoResolveDirectExe(NSString *gameDir, NSString *rel) {
+  if (!gameDir.length || !rel.length) return nil;
+  NSString *inside = nivoDirectExePath(gameDir, [gameDir stringByAppendingPathComponent:rel]);
+  return inside ? [gameDir.stringByResolvingSymlinksInPath stringByAppendingPathComponent:inside] : nil;
+}
+
 // Merges semicolon-separated Wine DLL override pairs (e.g. "nvapi64=n" + "gameoverlayrenderer64=d")
 // without duplicate keys; later entries override earlier ones for the same DLL name.
 static NSString *nivoMergeDllOverrides(NSString *existing, NSString *extra) {

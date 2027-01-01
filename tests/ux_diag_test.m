@@ -148,6 +148,18 @@ static void testGameCompat(NSString *tmp) {
   [@"x" writeToFile:[eacDir stringByAppendingPathComponent:@"EasyAntiCheat_EOS.exe"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
   CHECK(nivoDetectAntiCheat([tmp stringByAppendingPathComponent:@"eac_game"]), "detects EAC folder");
 
+  // Direct launch: only an .exe inside the game's folder
+  NSString *bin = [plain stringByAppendingPathComponent:@"Bin/Real.EXE"], *out = [tmp stringByAppendingPathComponent:@"outside.exe"];
+  [fm createDirectoryAtPath:bin.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+  for (NSString *f in @[bin, out, [plain stringByAppendingPathComponent:@"readme.txt"]]) [@"MZ" writeToFile:f atomically:YES encoding:NSUTF8StringEncoding error:nil];
+  [fm createDirectoryAtPath:[plain stringByAppendingPathComponent:@"folder.exe"] withIntermediateDirectories:YES attributes:nil error:nil];
+  [fm createSymbolicLinkAtPath:[plain stringByAppendingPathComponent:@"link.exe"] withDestinationPath:out error:nil];
+  CHECK([nivoDirectExePath(plain, bin) isEqualToString:@"Bin/Real.EXE"], "program in a subfolder");
+  CHECK([nivoResolveDirectExe(plain, @"Bin/Real.EXE") isEqualToString:bin.stringByResolvingSymlinksInPath], "saved choice found again");
+  CHECK(!nivoDirectExePath(plain, out) && !nivoResolveDirectExe(plain, @"../outside.exe") && !nivoResolveDirectExe(plain, @"link.exe"), "nothing outside the game's folder");
+  CHECK(!nivoResolveDirectExe(plain, @"readme.txt") && !nivoResolveDirectExe(plain, @"folder.exe") && !nivoResolveDirectExe(plain, @"gone.exe"), "only an existing .exe file");
+  CHECK(!nivoDirectExeChoice(@{}) && !nivoDirectExeChoice(@{kDirectExeKey: @1}) && [nivoDirectExeChoice(@{kDirectExeKey: @"a.exe"}) isEqualToString:@"a.exe"], "off without a choice");
+
   // DLL override merge & compat env
   CHECK([nivoMergeDllOverrides(@"nvapi64=n", @"gameoverlayrenderer64=d") isEqualToString:@"nvapi64=n;gameoverlayrenderer64=d"], "merges DLL overrides");
   CHECK([nivoMergeDllOverrides(@"nvapi64=n", @"nvapi64=b") isEqualToString:@"nvapi64=b"], "later override wins");

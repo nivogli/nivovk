@@ -101,13 +101,13 @@ static NSToolbarItemIdentifier const kTbSteam = @"steam", kTbPanel = @"panel", k
   NSButton *btnGetMako;
   NSPopUpButton *popGfx, *popCompiler, *popCpu, *popMemGuard, *popSpatial;
   NSPopUpButton *popNextGfx, *popRes, *popWinVer, *popCores;
-  NSSwitch *swVirtualDesktop;
+  NSSwitch *swDirect, *swVirtualDesktop;
   NSString *shownAppid;   // the game whose options are on screen; the table's selection changes first
   NSTextField *tfArgs, *lbArgsNote, *capGfx, *capCpu, *capCompiler, *capRt, *capMetal3, *capDlss, *capMako, *capHdr, *capMemGuard, *capSpatial;
-  NSTextField *lbAntiCheat, *capNextGfx, *lbAdvBadge;
+  NSTextField *lbAntiCheat, *capDirect, *capNextGfx, *lbAdvBadge;
   NSButton *btnAdvToggle;
   BOOL advExpanded;
-  NSView *rowHdr, *rowVDesk, *rowRes, *rowDlss, *rowMako, *rowRt, *rowMetal3, *rowCompiler, *rowDriver, *rowMemGuard, *rowMemLimit, *rowSpatial, *rowNextGfx;
+  NSView *rowHdr, *rowVDesk, *rowRes, *rowDlss, *rowMako, *rowRt, *rowMetal3, *rowCompiler, *rowDriver, *rowMemGuard, *rowMemLimit, *rowSpatial, *rowDirect, *rowNextGfx;
   NSView *gDisplay, *gPerf, *gCompat, *gAdv, *gStore, *secAdvRow;
   NSTextField *secPerf, *secCompat, *secStore;
   NSStackView *tipRows;
@@ -143,6 +143,7 @@ static NSToolbarItemIdentifier const kTbSteam = @"steam", kTbPanel = @"panel", k
   NSString *uninstallingStore;       // store name while uninstalling
   NSString *importing;               // name of the game being copied from CrossOver
   NSString *startingAppid, *runningAppid;
+  BOOL startingDirect;               // Direct launch: Steam does not start this game
   NSDate *startingSince, *steamSeen;
   unsigned long long steamLogStart;  // size of Steam's process log when the game was started
   int endedPolls;
@@ -558,6 +559,8 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   NSUInteger ci = [@[@0, @1, @2, @4, @6, @8, @12, @16] indexOfObject:@(cores)];
   [popCores selectItemAtIndex:ci == NSNotFound ? 0 : (NSInteger)ci];
 
+  swDirect.state = nivoDirectExeChoice(p) ? NSControlStateValueOn : NSControlStateValueOff;
+
   NSDictionary *nextOv = nivoPeekNextLaunchOverride(cfg, shownAppid);
   NSString *nextGfx = nextOv[@"gfx_backend"] ?: @"";
   NSUInteger ni = [@[@"", @"auto", @"d3dmetal", @"wined3d", @"mach9_kk"] indexOfObject:nextGfx];
@@ -598,7 +601,13 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   swHdr.enabled = !stock && !legacy && !isD3dm;
   capHdr.stringValue = @"Also turn on HDR in the game's own settings.";
 
-  BOOL isDirectExe = (g[@"exe"] != nil && !g[@"epic"] && !g[@"bnet"]);
+  BOOL steamGame = g && !isStore && !g[@"exe"] && !g[@"epic"] && !g[@"bnet"] && [g[@"dir"] length];
+  NSString *direct = steamGame ? nivoDirectExeChoice([self profile]) : nil;
+  rowDirect.hidden = !steamGame;
+  capDirect.stringValue = !direct ? @"Starts an .exe you choose, without the game's launcher. Open Steam first if the game needs it."
+    : nivoResolveDirectExe(g[@"dir"], direct) ? [NSString stringWithFormat:@"Starts %@. Open Steam first if the game needs it. Some games go back to their launcher anyway, and online play may not work.", direct]
+    : [NSString stringWithFormat:@"%@ is missing. Turn this off and on to choose another file.", direct];
+  BOOL isDirectExe = (g[@"exe"] != nil && !g[@"epic"] && !g[@"bnet"]) || direct;
   rowVDesk.hidden = isStore || !isDirectExe;
   rowRes.hidden = rowVDesk.hidden || (swVirtualDesktop.state != NSControlStateValueOn);
 
@@ -727,6 +736,10 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
     p[@"mem_guard"] = (idx >= 0 && idx < (NSInteger)mgVals.count) ? mgVals[(NSUInteger)idx] : @"trim";
   }
   else if (sender == popSpatial) p[@"spatial_upscale"] = @[@"off", @"metalfx", @"cas"][(NSUInteger)MAX(0, MIN(2, popSpatial.indexOfSelectedItem))];
+  else if (sender == swDirect) {
+    if (swDirect.state == NSControlStateValueOn) { [self chooseDirectExe]; return; }
+    [p removeObjectForKey:kDirectExeKey];
+  }
   else if (sender == swVirtualDesktop) p[@"window_mode"] = (swVirtualDesktop.state == NSControlStateValueOn) ? @"windowed" : @"game";
   else if (sender == popRes) p[@"resolution"] = @[@"1280x720", @"1600x900", @"1920x1080", @"2560x1440"][(NSUInteger)popRes.indexOfSelectedItem];
   else if (sender == popWinVer) p[@"win_version"] = @[@"", @"win11", @"win10", @"win81", @"win7", @"winxp"][(NSUInteger)popWinVer.indexOfSelectedItem];
@@ -741,6 +754,26 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   [self syncOptions];
   [self refreshTip];
   [self refreshState];
+}
+
+// Direct launch turns on only once a program in the game's folder is chosen.
+- (void)chooseDirectExe {
+  swDirect.state = NSControlStateValueOff;
+  NSDictionary *g = [self selectedGame];
+  NSMutableDictionary *p = [self profile];
+  NSString *dir = g[@"dir"];
+  if (!p || !dir.length) return;
+  [self pickFile:[NSString stringWithFormat:@"Choose the program that starts %@.", g[@"name"]] type:@"exe" from:dir in:win then:^(NSString *path) {
+    [self setDirectExe:path dir:dir for:p];
+  }];
+}
+
+- (void)setDirectExe:(NSString *)path dir:(NSString *)dir for:(NSMutableDictionary *)p {
+  NSString *rel = nivoDirectExePath(dir, path);
+  if (!rel) { [self showError:@"Choose an .exe file inside the game's own folder." title:@"This file can't be used" in:win]; return; }
+  p[kDirectExeKey] = rel;
+  nivoSaveConfig(cfg);
+  [self showSelectedGame];
 }
 
 // Older drivers are downloaded when a game first uses them. The choice is saved once the driver is there.
@@ -1434,7 +1467,7 @@ static int nivoSavedFpsCapFor(NSString *appid) {
     if (-startingSince.timeIntervalSinceNow > 180) note = [NSString stringWithFormat:@"%@ has not started. Check the Epic Games Launcher for a message.", name];
   } else if ([appid hasPrefix:@"bnet-"]) {
     if (-startingSince.timeIntervalSinceNow > 180) note = [NSString stringWithFormat:@"%@ has not started. Check Battle.net for a message.", name];
-  } else if (nivoIsLocalId(appid)) {   // no Steam that could still be busy with it
+  } else if (nivoIsLocalId(appid) || startingDirect) {   // no Steam that could still be busy with it
     if (-startingSince.timeIntervalSinceNow > 30) note = [NSString stringWithFormat:@"%@ did not start, or closed right away.", name];
   } else if (endedPolls >= 2) note = [NSString stringWithFormat:@"%@ closed right after it started.", name];
   else if (-steamSeen.timeIntervalSinceNow > 25) note = [NSString stringWithFormat:@"Steam closed before %@ started.", name];
@@ -1479,6 +1512,7 @@ static int nivoSavedFpsCapFor(NSString *appid) {
   NSDictionary *p = [[NSDictionary alloc] initWithDictionary:(nextOv ? nivoApplyNextLaunchOverride(baseProf, nextOv) : baseProf) copyItems:YES];
   if (appid) nivoSaveConfig(cfg);
   launching = YES;
+  startingDirect = appid && !nivoIsLocalId(appid) && nivoDirectExeChoice(p);
   startingAppid = appid;
   startingSince = NSDate.date;
   startNote = nil;
@@ -3145,9 +3179,11 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   popCores = [self makePopup:@[@"All", @"1", @"2", @"4", @"6", @"8", @"12", @"16"]];
   capGfx = nuiCaption(@"");
   swMetal3 = [self makeSwitch];
+  swDirect = [self makeSwitch];
   capMetal3 = nuiCaption(@"");
   capCompiler = nuiCaption(@"");
   capCpu = nuiCaption(@"");
+  capDirect = nuiCaption(@"");
   tfArgs = [[NSTextField alloc] init];
   tfArgs.placeholderString = @"-vulkan";
   tfArgs.delegate = self;
@@ -3157,11 +3193,13 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   rowMetal3 = [self rowTitle:@"Metal 3 for D3DMetal" caption:capMetal3 control:swMetal3];
   rowCompiler = [self rowTitle:@"Shader compiler" caption:capCompiler control:popCompiler];
   rowDriver = [self rowTitle:@"Driver version" caption:capDriver control:popDriver];
+  rowDirect = [self rowTitle:@"Direct launch (skip launcher)" caption:capDirect control:swDirect];
   rowNextGfx = [self rowTitle:@"Only for the next game" caption:capNextGfx control:popNextGfx];
   gCompat = [self groupWithRows:@[
     [self rowTitle:@"Graphics" caption:capGfx control:popGfx],
     rowCompiler,
     [self rowTitle:@"Processor translation" caption:capCpu control:popCpu],
+    rowDirect,
     [self rowTitle:@"Launch arguments" caption:nil control:nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 0, @[tfArgs, lbArgsNote])],
   ]];
 

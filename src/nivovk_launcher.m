@@ -3353,6 +3353,18 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
   if (!local && appid.length > 0) {
     for (NSDictionary *g in nivoScanSteamGames()) if ([g[@"appid"] isEqualToString:appid]) { steamMeta = g; break; }
   }
+  // Direct launch: from here on the Steam game is started like a game without Steam.
+  NSString *directRel = steamMeta ? nivoDirectExeChoice(profile) : nil;
+  if (directRel) {
+    NSString *exe = nivoResolveDirectExe(steamMeta[@"dir"], directRel);
+    if (!exe) {
+      if (outErr) *outErr = [NSString stringWithFormat:@"%@ is not in the game's folder any more. Choose it again under Direct launch, or turn Direct launch off.", directRel];
+      return NO;
+    }
+    local = @{@"appid": appid, @"name": steamMeta[@"name"] ?: appid, @"exe": exe, @"dir": steamMeta[@"dir"],
+              @"workdir": exe.stringByDeletingLastPathComponent, @"args": @""};
+  }
+
 
   BOOL store = nivoIsStoreApp(local);
   BOOL game = nivoFindGame(@"") != 0;
@@ -3669,6 +3681,7 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
 
   // Apply Compat controls (CPU cores, resolution) and one-shot Watch options.
   nivoApplyCompatEnv(env, profile);
+  if (directRel) env[@"SteamAppId"] = env[@"SteamGameId"] = appid;   // Steam's own names: the game then knows which one it is
   if (watchOpts) {
     nivoApplyWatchEnv(env, watchOpts);
     env[@"NIVOVK_WATCHED"] = @"1";
