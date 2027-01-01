@@ -63,8 +63,19 @@ static NSString *nivoResolveDirectExe(NSString *gameDir, NSString *rel) {
   return inside ? [gameDir.stringByResolvingSymlinksInPath stringByAppendingPathComponent:inside] : nil;
 }
 
+static NSString *const kDllSuffix = @".dll";
+
+static NSString *nivoNormalizeDllKey(NSString *name) {
+  NSString *key = name.lowercaseString;
+  if ([key hasSuffix:kDllSuffix] && key.length > kDllSuffix.length) {
+    key = [key substringToIndex:key.length - kDllSuffix.length];
+  }
+  return key;
+}
+
 // Merges semicolon-separated Wine DLL override pairs (e.g. "nvapi64=n" + "gameoverlayrenderer64=d")
-// without duplicate keys; later entries override earlier ones for the same DLL name.
+// without duplicate keys; later entries override earlier ones for the same DLL name, including
+// comma-separated LHS lists (e.g. "a,b=n,b" followed by "a=b").
 static NSString *nivoMergeDllOverrides(NSString *existing, NSString *extra) {
   if (!extra.length) return existing ?: @"";
   if (!existing.length) return extra;
@@ -75,14 +86,86 @@ static NSString *nivoMergeDllOverrides(NSString *existing, NSString *extra) {
       NSString *t = [tok stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
       if (!t.length) continue;
       NSRange eq = [t rangeOfString:@"="];
-      NSString *key = eq.location != NSNotFound ? [t substringToIndex:eq.location].lowercaseString : t.lowercaseString;
-      if (!map[key]) [order addObject:key];
-      map[key] = t;
+      if (eq.location == NSNotFound) {
+        NSString *key = nivoNormalizeDllKey(t);
+        if (!map[key]) [order addObject:key];
+        map[key] = t;
+        continue;
+      }
+      NSString *lhs = [t substringToIndex:eq.location];
+      NSString *rhs = [[t substringFromIndex:eq.location + 1] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+      for (NSString *name in [lhs componentsSeparatedByString:@","]) {
+        NSString *n = [name stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (!n.length) continue;
+        NSString *key = nivoNormalizeDllKey(n);
+        if (!map[key]) [order addObject:key];
+        map[key] = [NSString stringWithFormat:@"%@=%@", n, rhs];
+      }
     }
   }
   NSMutableArray<NSString *> *out = [NSMutableArray arrayWithCapacity:order.count];
   for (NSString *k in order) [out addObject:map[k]];
   return [out componentsJoinedByString:@";"];
+}
+
+// Sanitizes a user-entered WINEDLLOVERRIDES string (e.g. "winhttp=n,b;*=b").
+// Allows comma-separated DLL names ([A-Za-z0-9_.-]+ or "*") and valid Wine modes
+// (empty/disabled, n, b, d, native, builtin, disabled; at most 2 distinct modes per entry).
+// Drops malformed or degenerate tokens safely.
+static NSString *nivoSanitizeDllOverrides(NSString *raw) {
+  if (![raw isKindOfClass:NSString.class] || !raw.length) return @"";
+  NSCharacterSet *ws = NSCharacterSet.whitespaceAndNewlineCharacterSet;
+  NSCharacterSet *badNameChars = [[NSCharacterSet characterSetWithCharactersInString:
+    @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-"] invertedSet];
+  static NSSet<NSString *> *validModes;
+  static const NSUInteger kMaxWineOverrideModes = 2;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    validModes = [NSSet setWithArray:@[@"n", @"b", @"d", @"native", @"builtin", @"disabled"]];
+  });
+
+  NSMutableArray<NSString *> *clean = [NSMutableArray array];
+  for (NSString *tok in [raw componentsSeparatedByString:@";"]) {
+    NSString *t = [tok stringByTrimmingCharactersInSet:ws];
+    if (!t.length) continue;
+    NSRange eq = [t rangeOfString:@"="];
+    if (eq.location == NSNotFound || eq.location == 0) continue;
+    NSString *lhs = [t substringToIndex:eq.location];
+    NSString *rhs = [[t substringFromIndex:eq.location + 1] stringByTrimmingCharactersInSet:ws];
+
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    BOOL lhsOk = YES;
+    for (NSString *part in [lhs componentsSeparatedByString:@","]) {
+      NSString *n = [part stringByTrimmingCharactersInSet:ws];
+      if (!n.length) { lhsOk = NO; break; }
+      if (![n isEqualToString:@"*"]) {
+        NSString *low = n.lowercaseString;
+        if ([n hasPrefix:@"-"] || [n hasPrefix:@"."] || [low isEqualToString:kDllSuffix] ||
+            [n containsString:@".."] || [n rangeOfCharacterFromSet:badNameChars].location != NSNotFound) {
+          lhsOk = NO;
+          break;
+        }
+      }
+      [names addObject:n];
+    }
+    if (!lhsOk || !names.count) continue;
+
+    NSMutableArray<NSString *> *modes = [NSMutableArray array];
+    BOOL rhsOk = YES;
+    if (rhs.length > 0) {
+      for (NSString *mp in [rhs componentsSeparatedByString:@","]) {
+        NSString *m = [[mp stringByTrimmingCharactersInSet:ws] lowercaseString];
+        if (!m.length || ![validModes containsObject:m]) { rhsOk = NO; break; }
+        if (![modes containsObject:m]) [modes addObject:m];
+      }
+      if (modes.count > kMaxWineOverrideModes) rhsOk = NO;
+    }
+    if (!rhsOk) continue;
+
+    NSString *modeStr = [modes componentsJoinedByString:@","];
+    [clean addObject:[NSString stringWithFormat:@"%@=%@", [names componentsJoinedByString:@","], modeStr]];
+  }
+  return [clean componentsJoinedByString:@";"];
 }
 
 // Builds Wine's WINE_CPU_TOPOLOGY value ("N:0,1,...,N-1") for 1 <= cores <= kMaxCpuCoreCap, else nil.
@@ -127,6 +210,12 @@ static NSString *nivoSanitizeExeName(NSString *name) {
 // Applies per-game DLL overrides & compat controls (FPS cap, CPU topology, resolution/window mode) to `env`.
 static void nivoApplyCompatEnv(NSMutableDictionary<NSString *, NSString *> *env, NSDictionary *profile) {
   if (!env || !profile) return;
+
+  // User per-game DLL overrides (e.g. "winhttp=n,b" for BepInEx / Risk of Rain 2 mods)
+  NSString *userDlls = nivoSanitizeDllOverrides(profile[@"dll_overrides"]);
+  if (userDlls.length) {
+    env[@"WINEDLLOVERRIDES"] = nivoMergeDllOverrides(env[@"WINEDLLOVERRIDES"], userDlls);
+  }
 
   // Processor core cap
   NSInteger cores = [profile[@"cpu_cores"] integerValue];

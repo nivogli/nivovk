@@ -205,8 +205,8 @@ static NSString *nivoPrefixDir(void);
 #include "stutter.h"
 
 static NSString *nivoPrefixDir(void) {
-  const char *env = getenv("NIVOVK_PREFIX");
-  if (env && env[0]) return @(env);
+  NSString *override = nivoPrefixEnvOverride();
+  if (override) return override;
   return nivoBottleDir(nivoActiveBottle()) ?: nivoMainBottleDir();
 }
 
@@ -716,8 +716,11 @@ static void nivoInstallDefaultLuts(void) {
 
 static void nivoEnsureDirs(void) {
   NSFileManager *fm = [NSFileManager defaultManager];
-  for (NSString *d in @[nivoSupportDir(), nivoFsr4Dir(), nivoLutsDir(), nivoPrefixDir()]) {
+  for (NSString *d in @[nivoSupportDir(), nivoFsr4Dir(), nivoLutsDir()]) {
     [fm createDirectoryAtPath:d withIntermediateDirectories:YES attributes:nil error:nil];
+  }
+  if (nivoPrefixAvailable(nil)) {
+    [fm createDirectoryAtPath:nivoPrefixDir() withIntermediateDirectories:YES attributes:nil error:nil];
   }
   nivoInstallDefaultLuts();
 }
@@ -771,7 +774,8 @@ static NSMutableDictionary *nivoGameProfile(NSMutableDictionary *cfg, NSString *
       @"cpu_emu": @"crossarch",   // crossarch | fex (falls back to fex if GPTK 4 not installed)
       @"mem_guard": @"off",       // off | trim | auto | 6gb | 8gb | 10gb | 12gb | 16gb
       @"spatial_upscale": @"off", // off | metalfx | cas
-      @"extra_args": @""
+      @"extra_args": @"",
+      @"dll_overrides": @""
     } mutableCopy];
     games[appid] = p;
   }
@@ -1856,8 +1860,7 @@ static void nivoAddStoreRules(NSMutableDictionary *env) {
 // d3d11 is ARM code, so the first call after that crashes the program (EXCEPTION_ILLEGAL_INSTRUCTION). Block it even
 // before the EOS folder exists, because Epic installs EOS and restarts itself in the same session.
 static void nivoBlockEpicOverlay(NSMutableDictionary *env) {
-  NSString *rule = @"EOSOVH-Win64-Shipping,EOSOVH-Win32-Shipping=", *old = env[@"WINEDLLOVERRIDES"];
-  env[@"WINEDLLOVERRIDES"] = old.length ? [old stringByAppendingFormat:@";%@", rule] : rule;
+  env[@"WINEDLLOVERRIDES"] = nivoMergeDllOverrides(env[@"WINEDLLOVERRIDES"], @"EOSOVH-Win64-Shipping,EOSOVH-Win32-Shipping=");
 }
 
 // Ubisoft Connect's in-game overlay injects into child games on launch, which breaks VMProtect/DRM-protected titles.
@@ -2670,6 +2673,7 @@ static int nivoClonePathAPFS(NSString *src, NSString *dst) {
 }
 
 static BOOL nivoImportGameFromCrossOver(NSDictionary *g, NSString * __autoreleasing *outMsg) {
+  if (!nivoPrefixAvailable(outMsg)) return NO;
   nivoEnsureDirs();
   NSString *dstSa = [nivoPrefixDir() stringByAppendingPathComponent:@"drive_c/Program Files (x86)/Steam/steamapps"];
   NSString *dstCommon = [dstSa stringByAppendingPathComponent:@"common"];
@@ -2775,6 +2779,7 @@ static BOOL nivoSetRetinaMode(NSString *wine, BOOL enabled) {
 #include "controller.h"
 
 static void nivoInitPrefixIfNeeded(NSString *wine) {
+  if (!nivoPrefixAvailable(nil)) return;
   NSString *sysReg = [nivoPrefixDir() stringByAppendingPathComponent:@"system.reg"];
   if ([[NSFileManager defaultManager] fileExistsAtPath:sysReg]) return;
   if ([wine hasPrefix:[nivoInstalledWineDir() stringByAppendingString:@"/"]]) {
@@ -2799,6 +2804,7 @@ static void nivoInitPrefixIfNeeded(NSString *wine) {
 static NSString *nivoEnsureSteamSetup(NSString * __autoreleasing *outErr);
 
 static BOOL nivoInstallSteamInPrefix(NSString * __autoreleasing *outErr) {
+  if (!nivoPrefixAvailable(outErr)) return NO;
   nivoEnsureDirs();
   NSString *wine = nivoFindWine();
   if (!wine) {
@@ -2987,6 +2993,26 @@ static pid_t nivoFindSteam(NSDictionary * __autoreleasing *outEnv) {
 // An open store app other than Steam.
 static pid_t nivoFindStoreApp(void) {
   return nivoFindPrefixProc(^BOOL(NSString *exe) { return nivo_is_store_app(exe.UTF8String); }, nil);
+}
+
+// Exact executable match for a custom local .exe (used for companion apps that may live inside
+// another running game's directory, where nivoFindLocalGame's folder-prefix match would collide).
+static pid_t nivoFindLocalExeExact(NSString *exePath) {
+  if (![exePath isKindOfClass:NSString.class] || !exePath.length) return 0;
+  NSString *wantWin = nivoPosixToWinePath(exePath).lowercaseString.precomposedStringWithCanonicalMapping;
+  if (!wantWin.length) return 0;
+  return nivoFindPrefixProc(^BOOL(NSString *exe) {
+    NSString *e = exe.lowercaseString.precomposedStringWithCanonicalMapping;
+    return [e isEqualToString:wantWin];
+  }, nil);
+}
+
+// Only user-added custom .exe entries (local-*, never GOG/store/Epic/Battle.net) may launch
+// as companion apps alongside an already-running game.
+static BOOL nivoCanLaunchAsCompanion(NSString *appid, NSDictionary *local) {
+  return [appid hasPrefix:@"local-"] && local &&
+         [local[@"exe"] isKindOfClass:NSString.class] && [local[@"exe"] length] &&
+         !nivoIsStoreApp(local) && !local[@"epic"] && !local[@"bnet"];
 }
 
 // A game without Steam: any program in its folder, so a game that its own launcher starts counts too.
@@ -3187,6 +3213,7 @@ static void nivoSteamKeepGpuWebViews(NSString *wine) {
 // HKCU\Software\Valve\Steam), so Steam asks to sign in again. The old client stays in
 // "Steam.before-reinstall" until the next reinstall; if the installer fails, everything is put back.
 static BOOL nivoReinstallSteam(NSString * __autoreleasing *outErr) {
+  if (!nivoPrefixAvailable(outErr)) return NO;
   NSString *wine = nivoFindWine();
   if (!wine) {
     if (outErr) *outErr = @"Mach9 Wine not found. Run `nivovk setup` first.";
@@ -3325,7 +3352,68 @@ static void nivoSyncWinVersionInPrefix(NSString *wine, NSString *exeName, NSStri
   }
 }
 
+// Minimal, allowlisted companion-app launcher: starts a local .exe inside the already-running
+// bottle's wineserver without mutating the prefix (Retina/controller/CPU/system32/DXMT/NGX),
+// without restarting Steam, without touching active_name/active_backend/ctrl.txt, and without
+// attaching heavy game-only hooks (MAKO FG, FSR 4, Memory Guard, HUD, Watch).
+static BOOL nivoLaunchCompanionLocalGame(NSString *appid, NSDictionary *local, NSDictionary *profile,
+                                         NSString * __autoreleasing *outErr) {
+  NSString *wine = nivoFindWine();
+  NSString *icd = nivoFindKKIcd();
+  if (!wine) { if (outErr) *outErr = @"Mach9 Wine not found. Run `nivovk setup` first."; return NO; }
+  if (!icd) { if (outErr) *outErr = @"KosmicKrisp ICD not found. Reinstall nivovk via Homebrew."; return NO; }
+  if (nivoFindLocalExeExact(local[@"exe"]) != 0) {
+    if (outErr) *outErr = [NSString stringWithFormat:@"%@ is already running.", local[@"name"] ?: @"This app"];
+    return NO;
+  }
+
+  profile = nivoEffectiveProfile(profile);
+  NSString *gfx = profile[@"gfx_backend"] ?: @"auto";
+  NSString *activeIcd = [gfx isEqualToString:@"mach9_kk"] ? nivoFindMach9KKIcd() : icd;
+  if (!activeIcd) activeIcd = icd;
+
+  NSMutableDictionary<NSString *, NSString *> *env = [NSMutableDictionary dictionary];
+  NSDictionary<NSString *, NSString *> *base = NSProcessInfo.processInfo.environment;
+  static NSArray<NSString *> *kCompanionBaseEnvKeys;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    kCompanionBaseEnvKeys = @[@"HOME", @"USER", @"LOGNAME", @"PATH", @"TMPDIR", @"LANG", @"LC_ALL", @"LC_CTYPE", @"SHELL",
+                              @"WINEESYNC", @"WINEMSYNC", @"WINEFSYNC"];
+  });
+  for (NSString *k in kCompanionBaseEnvKeys) {
+    if (base[k]) env[k] = base[k];
+  }
+  env[@"WINEPREFIX"] = nivoPrefixDir();
+  env[@"VK_DRIVER_FILES"] = activeIcd;
+  env[@"NIVOVK_HOME"] = nivoSupportDir();
+  if ([gfx isEqualToString:@"auto"] &&
+      [[profile[@"shader_compiler"] ?: @"air" lowercaseString] isEqualToString:@"air"])
+    env[@"MESA_KK_AIR"] = @"1";
+
+  NSString *userDlls = nivoSanitizeDllOverrides(profile[@"dll_overrides"]);
+  if (userDlls.length) {
+    env[@"WINEDLLOVERRIDES"] = nivoMergeDllOverrides(env[@"WINEDLLOVERRIDES"], userDlls);
+  }
+  nivoBlockEpicOverlay(env);
+
+  NSTask *g = [[NSTask alloc] init];
+  g.executableURL = [NSURL fileURLWithPath:wine];
+  g.arguments = [[@[nivoPosixToWinePath(local[@"exe"])] arrayByAddingObjectsFromArray:nivoSplitArgs(local[@"args"])]
+                 arrayByAddingObjectsFromArray:nivoSplitArgs(profile[@"extra_args"] ?: @"")];
+  g.environment = env;
+  NSString *workdir = [local[@"workdir"] isKindOfClass:NSString.class] ? local[@"workdir"] : nil;
+  if (workdir.length && [[NSFileManager defaultManager] fileExistsAtPath:workdir])
+    g.currentDirectoryURL = [NSURL fileURLWithPath:workdir];
+  NSError *e = nil;
+  void (^started)(void) = nivoLogTask(g, local[@"name"], appid, profile);
+  BOOL ok = [g launchAndReturnError:&e];
+  started();
+  if (!ok && outErr) *outErr = e.localizedDescription;
+  return ok;
+}
+
 static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSString * __autoreleasing *outErr) {
+  if (!nivoPrefixAvailable(outErr)) return NO;
   NSString *wine = nivoFindWine();
   NSString *icd = nivoFindKKIcd();
   if (!wine) {
@@ -3365,9 +3453,11 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
               @"workdir": exe.stringByDeletingLastPathComponent, @"args": @""};
   }
 
-
   BOOL store = nivoIsStoreApp(local);
   BOOL game = nivoFindGame(@"") != 0;
+  if (game && nivoCanLaunchAsCompanion(appid, local)) {
+    return nivoLaunchCompanionLocalGame(appid, local, profile, outErr);
+  }
   if (game && (local ? !store : appid.length > 0 && nivoFindLocalGame(nil) != 0)) {
     if (outErr) *outErr = @"Another game is still running. Quit it first, then press Play again.";
     return NO;
@@ -3679,16 +3769,18 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
     }
   }
 
-  // Apply Compat controls (CPU cores, resolution) and one-shot Watch options.
+  // Apply user DLL overrides, Compat controls, and Watch options,
+  // then always enforce the Epic overlay block last so user overrides cannot re-enable the crash.
   nivoApplyCompatEnv(env, profile);
+  nivoBlockEpicOverlay(env);
   if (directRel) env[@"SteamAppId"] = env[@"SteamGameId"] = appid;   // Steam's own names: the game then knows which one it is
   if (watchOpts) {
     nivoApplyWatchEnv(env, watchOpts);
     env[@"NIVOVK_WATCHED"] = @"1";
   }
 
-  nivoBlockEpicOverlay(env);
   nivoDisableUbisoftOverlay();
+  nivoWriteActivePrefix();
   if (local) {
     env[@"NIVOVK_GAME"] = @"1";   // see nivoEnsureDxmtWrapper
     nivoAddStoreRules(env);
@@ -4005,6 +4097,7 @@ static void nivoUninstallEpicMsi(NSString *wine) {
 // Only deletes installed games when deleteGames is YES (and only paths inside drive_c).
 static BOOL nivoUninstallStore(NSString *appid, BOOL deleteGames, NSString * __autoreleasing *outErr) {
   if (![appid hasPrefix:@"store-"]) return NO;
+  if (!nivoPrefixAvailable(outErr)) return NO;
   NSFileManager *fm = [NSFileManager defaultManager];
   NSString *c = [[nivoPrefixDir() stringByAppendingPathComponent:@"drive_c"] stringByResolvingSymlinksInPath];
   NSString *cPrefix = [c stringByAppendingString:@"/"];
@@ -4079,6 +4172,7 @@ static BOOL nivoUninstallStore(NSString *appid, BOOL deleteGames, NSString * __a
 
 // Runs a Windows installer in the prefix and waits until its window is closed.
 static BOOL nivoRunInstaller(NSString *exe, NSString * __autoreleasing *outErr) {
+  if (!nivoPrefixAvailable(outErr)) return NO;
   NSString *wine = nivoFindWine();
   if (!wine) {
     if (outErr) *outErr = @"Mach9 Wine not found. Run `nivovk setup` first.";

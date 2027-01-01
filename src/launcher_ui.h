@@ -103,11 +103,11 @@ static NSToolbarItemIdentifier const kTbSteam = @"steam", kTbPanel = @"panel", k
   NSPopUpButton *popNextGfx, *popRes, *popWinVer, *popCores;
   NSSwitch *swDirect, *swVirtualDesktop;
   NSString *shownAppid;   // the game whose options are on screen; the table's selection changes first
-  NSTextField *tfArgs, *lbArgsNote, *capGfx, *capCpu, *capCompiler, *capRt, *capMetal3, *capDlss, *capMako, *capHdr, *capMemGuard, *capSpatial;
+  NSTextField *tfArgs, *tfDllOverrides, *lbArgsNote, *capGfx, *capCpu, *capCompiler, *capRt, *capMetal3, *capDlss, *capMako, *capHdr, *capMemGuard, *capSpatial;
   NSTextField *lbAntiCheat, *capDirect, *capNextGfx, *lbAdvBadge;
   NSButton *btnAdvToggle;
   BOOL advExpanded;
-  NSView *rowHdr, *rowVDesk, *rowRes, *rowDlss, *rowMako, *rowRt, *rowMetal3, *rowCompiler, *rowDriver, *rowMemGuard, *rowMemLimit, *rowSpatial, *rowDirect, *rowNextGfx;
+  NSView *rowHdr, *rowVDesk, *rowRes, *rowDlss, *rowMako, *rowRt, *rowMetal3, *rowCompiler, *rowDriver, *rowMemGuard, *rowMemLimit, *rowSpatial, *rowDirect, *rowNextGfx, *rowDllOverrides;
   NSView *gDisplay, *gPerf, *gCompat, *gAdv, *gStore, *secAdvRow;
   NSTextField *secPerf, *secCompat, *secStore;
   NSStackView *tipRows;
@@ -143,6 +143,9 @@ static NSToolbarItemIdentifier const kTbSteam = @"steam", kTbPanel = @"panel", k
   NSString *uninstallingStore;       // store name while uninstalling
   NSString *importing;               // name of the game being copied from CrossOver
   NSString *startingAppid, *runningAppid;
+  NSSet<NSString *> *runningLocalAppids;
+  BOOL prefixStateKnown, prefixAvailable, mainPrefixEmpty;
+  NSString *prefixUnavailableErr, *cachedMainPrefixDir;
   BOOL startingDirect;               // Direct launch: Steam does not start this game
   NSDate *startingSince, *steamSeen;
   unsigned long long steamLogStart;  // size of Steam's process log when the game was started
@@ -575,6 +578,8 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   tfArgs.hidden = storeManaged;
   lbArgsNote.hidden = !storeManaged;   // Epic / Battle.net start their games, with arguments set there
   if (storeManaged) lbArgsNote.stringValue = g[@"bnet"] ? @"Set in Battle.net" : @"Set in Epic";
+  tfDllOverrides.stringValue = [p[@"dll_overrides"] isKindOfClass:NSString.class] ? p[@"dll_overrides"] : @"";
+  rowDllOverrides.hidden = isStore;
   [self syncOptions];
   [self refreshSteamItem];
   [self refreshState];
@@ -750,6 +755,11 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
     else cfg[kNextOverrideKey] = @{@"appid": shownAppid ?: @"*", @"gfx_backend": @[@"", @"auto", @"d3dmetal", @"wined3d", @"mach9_kk"][(NSUInteger)idx]};
   }
   else if (sender == tfArgs) p[@"extra_args"] = tfArgs.stringValue ?: @"";
+  else if (sender == tfDllOverrides) {
+    NSString *norm = nivoSanitizeDllOverrides(tfDllOverrides.stringValue ?: @"");
+    p[@"dll_overrides"] = norm;
+    if (![tfDllOverrides.stringValue isEqualToString:norm]) tfDllOverrides.stringValue = norm;
+  }
   nivoSaveConfig(cfg);
   [self syncOptions];
   [self refreshTip];
@@ -795,6 +805,7 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
 
 - (void)controlTextDidEndEditing:(NSNotification *)n {
   if (n.object == tfArgs && ![tfArgs.stringValue isEqualToString:[self profile][@"extra_args"] ?: @""]) [self onOptionChanged:tfArgs];
+  if (n.object == tfDllOverrides && ![tfDllOverrides.stringValue isEqualToString:[self profile][@"dll_overrides"] ?: @""]) [self onOptionChanged:tfDllOverrides];
 }
 
 // ---- Running state --------------------------------------------------------------------------
@@ -806,16 +817,22 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
 
 - (void)refreshState {
   NSString *sel = [self selectedAppId];
-  BOOL selRunning = sel && [sel isEqualToString:runningAppid ?: @""];
+  NSDictionary *selGame = [self selectedGame];
+  BOOL selRunning = sel && ([sel isEqualToString:runningAppid ?: @""] || [runningLocalAppids containsObject:sel]);
+  BOOL selCanCompanion = runningAppid && sel && !selRunning && nivoCanLaunchAsCompanion(sel, selGame);
+  BOOL prefixOk = !prefixStateKnown || prefixAvailable;
+  NSString *prefixErr = prefixUnavailableErr;
   BOOL busy = gettingWine || launching || stopping || restartingController || startingAppid != nil;
   NSString *text = @"";
   if (stopping) text = @"Stopping Steam and games…";
   else if (restartingController) text = @"Applying controller setting…";
   else if (gettingWine) text = @"Downloading Wine…";
+  else if (!prefixOk) text = prefixErr ?: @"The external drive for your Windows folder is not connected.";
   else if (launching && !startingAppid) text = nivoSteamInstalled() ? @"Opening Steam…" : @"Preparing the Steam installer…";
   else if (startingAppid) text = [startingAppid isEqualToString:sel ?: @""]
     ? @"Starting…" : [NSString stringWithFormat:@"Starting %@…", [self nameFor:startingAppid]];
   else if (selRunning) text = @"Running. Changes apply the next time you start it.";
+  else if (selCanCompanion) text = [NSString stringWithFormat:@"%@ is running. You can run this app alongside it.", [self nameFor:runningAppid]];
   else if (runningAppid) text = [NSString stringWithFormat:@"%@ is running.", [self nameFor:runningAppid]];
   else if (startNote) text = startNote;
   lbStatus.stringValue = text;
@@ -824,9 +841,9 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   [self refreshRating];
   spin.hidden = !busy;
   if (busy) [spin startAnimation:nil]; else [spin stopAnimation:nil];
-  btnPlay.enabled = sel && !busy && !runningAppid;
-  btnPlay.title = selRunning ? @"Playing" : @"Play";
-  btnEmpty.enabled = !busy && !updating;
+  btnPlay.enabled = sel && !busy && prefixOk && (!runningAppid || selCanCompanion);
+  btnPlay.title = selRunning ? @"Playing" : (selCanCompanion ? @"Run Alongside" : @"Play");
+  btnEmpty.enabled = !busy && !updating && prefixOk;
   if (!sel) [self refreshEmpty];
   [self refreshImport];
   [win.toolbar validateVisibleItems];
@@ -876,7 +893,9 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
     [self refreshSteamItem];
     [self performSelector:@selector(offerAddons) withObject:nil afterDelay:0.4];
   }
-  NSString *now = [NSString stringWithFormat:@"%d%d%d%d%d", wine, steam, gettingWine, steamBusy, installerOpened];
+  NSString *prefixLoc = cachedMainPrefixDir.length ? cachedMainPrefixDir : nivoDefaultMainBottleDir();
+  BOOL canLoc = prefixStateKnown && mainPrefixEmpty && !nivoPrefixEnvOverride();
+  NSString *now = [NSString stringWithFormat:@"%d%d%d%d%d|%@|%d", wine, steam, gettingWine, steamBusy, installerOpened, prefixLoc, canLoc];
   if (!setupPending || [now isEqualToString:setupShown ?: @""]) return;
   setupShown = now;
   for (NSView *v in setupList.arrangedSubviews.copy) [v removeFromSuperview];
@@ -885,12 +904,89 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   NSString *st = steam ? @"Installed." : steamBusy ? @"Preparing Steam's installer. This can take a minute."
     : installerOpened ? @"Follow the steps in Steam's installer window, then sign in."
     : @"Valve's own installer opens after that. Sign in with your Steam account.";
-  NSView *g = [self groupWithRows:@[
+  NSMutableArray<NSView *> *setupRows = [@[
     [self setupRow:@"Wine" caption:capWine done:wine busy:gettingWine],
     [self setupRow:@"Steam" caption:nuiCaption(st) done:steam busy:steamBusy],
-  ]];
+  ] mutableCopy];
+  if (canLoc) {
+    NSButton *btnLoc = [NSButton buttonWithTitle:@"Choose location…" target:self action:@selector(onChoosePrefixLocationFromWelcome:)];
+    [setupRows addObject:[self rowTitle:@"Windows folder" caption:nuiCaption(prefixLoc) control:btnLoc]];
+  }
+  NSView *g = [self groupWithRows:setupRows];
   [setupList addArrangedSubview:g];
   [g.widthAnchor constraintEqualToAnchor:setupList.widthAnchor].active = YES;
+}
+
+- (void)onChoosePrefixLocationFromWelcome:(id)sender {
+  (void)sender;
+  [self choosePrefixLocationInWindow:win];
+}
+
+- (void)choosePrefixLocationInWindow:(NSWindow *)sheetWin {
+  NSOpenPanel *p = [NSOpenPanel openPanel];
+  p.canChooseFiles = NO;
+  p.canChooseDirectories = YES;
+  p.canCreateDirectories = YES;
+  p.allowsMultipleSelection = NO;
+  p.message = @"Choose an empty folder on an APFS drive for NivoVK's Windows folder (Steam and games).";
+  p.prompt = @"Choose Location";
+  [p beginSheetModalForWindow:sheetWin ?: win completionHandler:^(NSModalResponse r) {
+    if (r != NSModalResponseOK || !p.URL.path.length) return;
+    NSString *chosen = p.URL.path.stringByStandardizingPath;
+    // If user selected a bare external volume root (/Volumes/<Drive>), place the prefix in a subfolder.
+    if (nivoIsVolumeRoot(chosen)) {
+      chosen = [chosen stringByAppendingPathComponent:kDefaultExternalFolderName];
+    }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      NSString *err = nil;
+      BOOL ok = nivoSetMainPrefixLocation(chosen, &err);
+      NSString *availErr = nil;
+      BOOL avail = nivoPrefixAvailable(&availErr);
+      BOOL empty = nivoMainPrefixIsEmpty();
+      NSString *mainDir = nivoMainBottleDir();
+      dispatch_async(dispatch_get_main_queue(), ^{
+        if (!ok) {
+          [self showError:err ?: @"Could not use this location." title:@"Location could not be set" in:sheetWin ?: self->win];
+          return;
+        }
+        self->prefixStateKnown = YES;
+        self->prefixAvailable = avail;
+        self->prefixUnavailableErr = availErr;
+        self->mainPrefixEmpty = empty;
+        self->cachedMainPrefixDir = mainDir;
+        self->setupShown = nil;
+        [self refreshEmpty];
+        [self refreshState];
+        if (self->storageCtrl) [self->storageCtrl refresh];
+      });
+    });
+  }];
+}
+
+- (void)resetPrefixLocationInWindow:(NSWindow *)sheetWin {
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    NSString *err = nil;
+    BOOL ok = nivoSetMainPrefixLocation(nil, &err);
+    NSString *availErr = nil;
+    BOOL avail = nivoPrefixAvailable(&availErr);
+    BOOL empty = nivoMainPrefixIsEmpty();
+    NSString *mainDir = nivoMainBottleDir();
+    dispatch_async(dispatch_get_main_queue(), ^{
+      if (!ok) {
+        [self showError:err ?: @"Could not reset location." title:@"Location could not be reset" in:sheetWin ?: self->win];
+        return;
+      }
+      self->prefixStateKnown = YES;
+      self->prefixAvailable = avail;
+      self->prefixUnavailableErr = availErr;
+      self->mainPrefixEmpty = empty;
+      self->cachedMainPrefixDir = mainDir;
+      self->setupShown = nil;
+      [self refreshEmpty];
+      [self refreshState];
+      if (self->storageCtrl) [self->storageCtrl refresh];
+    });
+  });
 }
 
 - (NSString *)wineProgress {
@@ -940,23 +1036,50 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   NSString *starting = launching ? nil : startingAppid;   // nothing to judge until Steam has been asked
   NSDate *since = startingSince;
   unsigned long long logStart = steamLogStart;
+  NSString *prevRun = runningAppid;
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    NSString *availErr = nil;
+    BOOL avail = nivoPrefixAvailable(&availErr);
+    BOOL empty = avail && nivoMainPrefixIsEmpty();
+    NSString *mainDir = nivoMainBottleDir();
     NSString *run = nil;
-    if (nivoFindGame(@""))
-      for (NSDictionary *g in list)
-        if (!nivoIsStoreApp(g) && (g[@"exe"] ? nivoFindLocalGame(g) : [g[@"installdir"] length] && nivoFindGame(g[@"installdir"]))) { run = g[@"appid"]; break; }
-    BOOL watch = starting && !run, opened = NO;
+    NSMutableSet<NSString *> *localRuns = [NSMutableSet set];
+    if (avail && nivoFindGame(@"")) {
+      for (NSDictionary *g in list) {
+        if (nivoIsStoreApp(g)) continue;
+        NSString *gid = g[@"appid"];
+        if (nivoCanLaunchAsCompanion(gid, g)) {
+          if (nivoFindLocalExeExact(g[@"exe"]) != 0) [localRuns addObject:gid];
+          continue;   // companion apps stay in runningLocalAppids so primary games remain launchable
+        }
+        BOOL isRunning = g[@"exe"] ? (nivoFindLocalGame(g) != 0)
+                                   : ([g[@"installdir"] length] && nivoFindGame(g[@"installdir"]) != 0);
+        if (isRunning) {
+          if (prevRun && [gid isEqualToString:prevRun]) run = gid;
+          else if (!run) run = gid;
+        }
+      }
+    }
+    BOOL startingIsRunning = starting && ([starting isEqualToString:run ?: @""] || [localRuns containsObject:starting]);
+    BOOL watch = starting && !startingIsRunning, opened = NO;
     for (NSDictionary *g in watch ? list : @[])   // a store app never counts as a running game
       if ([g[@"appid"] isEqualToString:starting] && nivoIsStoreApp(g)) opened = nivoFindStoreApp() != 0;
-    BOOL ended = watch && nivoGameEndedInLog(nivoSteamProcessLog(), logStart, starting);
+    BOOL startingIsSteam = starting && !nivoIsLocalId(starting);
+    BOOL ended = watch && startingIsSteam && !run && nivoGameEndedInLog(nivoSteamProcessLog(), logStart, starting);
     BOOL steam = watch && nivoFindSteam(nil) != 0;
     NSArray<NSDictionary *> *ctrls = nivoConnectedControllers();
     dispatch_async(dispatch_get_main_queue(), ^{
       BOOL ctrlsChanged = ![self->connectedControllers isEqualToArray:ctrls];
       self->connectedControllers = ctrls;
+      self->prefixStateKnown = YES;
+      self->prefixAvailable = avail;
+      self->prefixUnavailableErr = availErr;
+      self->mainPrefixEmpty = empty;
+      self->cachedMainPrefixDir = mainDir;
       self->runningAppid = run;
+      self->runningLocalAppids = localRuns.copy;
       [self notePlaying:run];
-      if (run || (opened && since == self->startingSince)) { self->startingAppid = nil; self->startNote = nil; }
+      if (startingIsRunning || (opened && since == self->startingSince)) { self->startingAppid = nil; self->startNote = nil; }
       else if (starting && since == self->startingSince) [self noteStartOf:starting ended:ended steam:steam];
       [self refreshState];
       if (ctrlsChanged) [self refreshTip];
@@ -1575,6 +1698,7 @@ static int nivoSavedFpsCapFor(NSString *appid) {
     dispatch_async(dispatch_get_main_queue(), ^{
       self->stopping = NO;
       self->runningAppid = nil;
+      self->runningLocalAppids = nil;
       if (!ok) [self showError:msg title:@"Steam could not be stopped" in:self->win];
       [self refreshState];
       if (self->settingsWin.visible) [self refreshControllerRow];
@@ -2808,6 +2932,8 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
     __weak NivoLauncherApp *weakSelf = self;
     storageCtrl.onOpenLogs = ^{ [weakSelf openSettingsTab:3]; };
     storageCtrl.onManageBottles = ^{ [weakSelf onBottles:nil]; };
+    storageCtrl.onChoosePrefixLocation = ^(NSWindow *sw) { [weakSelf choosePrefixLocationInWindow:sw]; };
+    storageCtrl.onResetPrefixLocation = ^(NSWindow *sw) { [weakSelf resetPrefixLocationInWindow:sw]; };
 
     logsCtrl = [[NivoLogsTabController alloc] init];
     logsCtrl.hostWindow = settingsWin;
@@ -3190,6 +3316,11 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   [tfArgs.widthAnchor constraintEqualToConstant:190].active = YES;
   lbArgsNote = nuiLabel(@"Set in Epic", 13, NSFontWeightRegular, NSColor.secondaryLabelColor);
   lbArgsNote.hidden = YES;
+  tfDllOverrides = [[NSTextField alloc] init];
+  tfDllOverrides.placeholderString = @"winhttp=n,b";
+  tfDllOverrides.delegate = self;
+  [tfDllOverrides.widthAnchor constraintEqualToConstant:190].active = YES;
+  rowDllOverrides = [self rowTitle:@"DLL overrides" caption:nuiCaption(@"Semicolon-separated Wine overrides (e.g. winhttp=n,b for BepInEx mods).") control:tfDllOverrides];
   rowMetal3 = [self rowTitle:@"Metal 3 for D3DMetal" caption:capMetal3 control:swMetal3];
   rowCompiler = [self rowTitle:@"Shader compiler" caption:capCompiler control:popCompiler];
   rowDriver = [self rowTitle:@"Driver version" caption:capDriver control:popDriver];
@@ -3201,6 +3332,7 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
     [self rowTitle:@"Processor translation" caption:capCpu control:popCpu],
     rowDirect,
     [self rowTitle:@"Launch arguments" caption:nil control:nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 0, @[tfArgs, lbArgsNote])],
+    rowDllOverrides,
   ]];
 
   // Advanced & Troubleshooting (collapsed by default; shows "Set here: N" badge when non-default)
