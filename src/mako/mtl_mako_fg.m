@@ -36,10 +36,14 @@
 #define KK_VK_FORMAT_R8G8B8A8_SRGB              43u
 #define KK_VK_FORMAT_B8G8R8A8_UNORM             44u
 #define KK_VK_FORMAT_B8G8R8A8_SRGB              50u
+#define KK_VK_FORMAT_A2R10G10B10_UNORM_PACK32   58u
 #define KK_VK_FORMAT_A2B10G10R10_UNORM_PACK32   64u
 #define KK_VK_FORMAT_R16G16B16A16_SFLOAT        97u
+#define KK_VK_COLOR_SPACE_SRGB_NONLINEAR        0u
 #define KK_VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR  1000104002u
+#define KK_VK_COLOR_SPACE_BT709_NONLINEAR       1000104006u
 #define KK_VK_COLOR_SPACE_HDR10_ST2084          1000104008u
+#define KK_VK_COLOR_SPACE_PASS_THROUGH          1000104013u
 
 /* MAKO FG wire protocol (public XPC ABI). */
 typedef NS_ENUM(uint32_t, MAKOFGEncoding) {
@@ -360,12 +364,25 @@ mako_map_format(uint32_t vk_format, uint32_t vk_colorspace,
       *fmt = MTLPixelFormatRGBA8Unorm;
       *bpp = 4;
       return true;
+   case KK_VK_FORMAT_A2R10G10B10_UNORM_PACK32:
    case KK_VK_FORMAT_A2B10G10R10_UNORM_PACK32:
       if (vk_colorspace == KK_VK_COLOR_SPACE_HDR10_ST2084) {
          *enc = MAKOFGHDR10Packed;
          *fourcc = 'l10r';
          *fmt = MTLPixelFormatBGR10A2Unorm;
          *bpp = 4;
+         return true;
+      }
+      /* MAKOFGEncoding has no packed 10-bit SDR wire format, so allowlisted
+       * 10-bit SDR swapchains route through high-precision SDR FP16 for MAKO;
+       * warp frame generation still runs natively in the swapchain format. */
+      if (vk_colorspace == KK_VK_COLOR_SPACE_SRGB_NONLINEAR ||
+          vk_colorspace == KK_VK_COLOR_SPACE_BT709_NONLINEAR ||
+          vk_colorspace == KK_VK_COLOR_SPACE_PASS_THROUGH) {
+         *enc = MAKOFGSDRHighPrecision;
+         *fourcc = 'RGhA';
+         *fmt = MTLPixelFormatRGBA16Float;
+         *bpp = 8;
          return true;
       }
       return false;
