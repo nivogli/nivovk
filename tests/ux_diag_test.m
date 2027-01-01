@@ -1,9 +1,9 @@
-// NivoVK — Unit tests for watch.h, game_rules.h, pe_check.h, libraries.h, and storage.h
+// NivoVK — Unit tests for watch.h, game_compat.h, pe_check.h, libraries.h, and storage.h
 // Copyright 2026 Sercan Firat (Nivogli) · SPDX-License-Identifier: Apache-2.0
 
 #import <Foundation/Foundation.h>
 #include "../src/watch.h"
-#include "../src/game_rules.h"
+#include "../src/game_compat.h"
 #include "../src/pe_check.h"
 #include "../src/libraries.h"
 #include "../src/storage.h"
@@ -136,33 +136,17 @@ static void testWatch(NSString *tmp) {
   CHECK(nivoParseLaunchFailure(@"Everything ran fine.\n") == nil, "clean log yields nil");
 }
 
-static void testGameRules(NSString *tmp) {
-  const NivoGameRule *er = nivoFindGameRule(@"1245620", nil);
-  CHECK(er && er->offlineOnly && er->insteadTo && strcmp(er->insteadTo, "Game/eldenring.exe") == 0, "Elden Ring rule");
-  const NivoGameRule *fg = nivoFindGameRule(@"1097150", nil);
-  CHECK(fg && fg->antiCheatBlocked, "Fall Guys anti-cheat rule");
-
-  // instead target resolution + symlink escape rejection
+static void testGameCompat(NSString *tmp) {
   NSFileManager *fm = NSFileManager.defaultManager;
-  NSString *gdir = [tmp stringByAppendingPathComponent:@"er_game"];
-  NSString *sub = [gdir stringByAppendingPathComponent:@"Game"];
-  [fm createDirectoryAtPath:sub withIntermediateDirectories:YES attributes:nil error:nil];
-  NSString *target = [sub stringByAppendingPathComponent:@"eldenring.exe"];
-  [@"MZ" writeToFile:target atomically:YES encoding:NSUTF8StringEncoding error:nil];
-  CHECK(nivoResolveInsteadTarget(gdir, er) != nil, "resolves valid instead target");
-
-  NSString *outside = [tmp stringByAppendingPathComponent:@"outside.exe"];
-  [@"MZ" writeToFile:outside atomically:YES encoding:NSUTF8StringEncoding error:nil];
-  [fm removeItemAtPath:target error:nil];
-  [fm createSymbolicLinkAtPath:target withDestinationPath:outside error:nil];
-  CHECK(nivoResolveInsteadTarget(gdir, er) == nil, "rejects symlink escaping gameDir");
-
   // Anti-cheat folder scan
-  CHECK(nivoDetectAntiCheat(gdir, @"1245620", nil) == NivoAntiCheatOfflinePossible, "Elden Ring offline-possible AC");
+  NSString *plain = [tmp stringByAppendingPathComponent:@"plain_game"];
+  [fm createDirectoryAtPath:plain withIntermediateDirectories:YES attributes:nil error:nil];
+  [@"MZ" writeToFile:[plain stringByAppendingPathComponent:@"game.exe"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+  CHECK(!nivoDetectAntiCheat(plain) && !nivoDetectAntiCheat(nil), "no anti-cheat in a plain game folder");
   NSString *eacDir = [tmp stringByAppendingPathComponent:@"eac_game/EasyAntiCheat"];
   [fm createDirectoryAtPath:eacDir withIntermediateDirectories:YES attributes:nil error:nil];
   [@"x" writeToFile:[eacDir stringByAppendingPathComponent:@"EasyAntiCheat_EOS.exe"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
-  CHECK(nivoDetectAntiCheat([tmp stringByAppendingPathComponent:@"eac_game"], @"999999", nil) == NivoAntiCheatBlocked, "detects EAC folder");
+  CHECK(nivoDetectAntiCheat([tmp stringByAppendingPathComponent:@"eac_game"]), "detects EAC folder");
 
   // DLL override merge & compat env
   CHECK([nivoMergeDllOverrides(@"nvapi64=n", @"gameoverlayrenderer64=d") isEqualToString:@"nvapi64=n;gameoverlayrenderer64=d"], "merges DLL overrides");
@@ -173,20 +157,9 @@ static void testGameRules(NSString *tmp) {
   CHECK(nivoSanitizeExeName(@"game.exe") != nil && nivoSanitizeExeName(@"..\\evil.exe") == nil && nivoSanitizeExeName(@"bad\nname.exe") == nil && nivoSanitizeExeName(@"notexe.txt") == nil, "exe name sanitization");
 
   NSMutableDictionary<NSString *, NSString *> *env = [NSMutableDictionary dictionary];
-  const NivoGameRule *gow = nivoFindGameRule(@"2322010", nil);
-  nivoApplyCompatAndRuleEnv(env, @{@"cpu_cores": @8, @"window_mode": @"windowed", @"resolution": @"1600x900"}, gow);
+  nivoApplyCompatEnv(env, @{@"cpu_cores": @8, @"window_mode": @"windowed", @"resolution": @"1600x900"});
   CHECK([env[@"WINE_CPU_TOPOLOGY"] isEqualToString:@"8:0,1,2,3,4,5,6,7"], "CPU topology env");
   CHECK([env[@"WINE_VIRTUAL_DESKTOP"] isEqualToString:@"1600x900"], "windowed virtual desktop env");
-  CHECK([env[@"WINEDLLOVERRIDES"] containsString:@"gameoverlayrenderer64=d"], "rule DLL override applied");
-
-  // Safe INI patch
-  NSString *iniDir = [tmp stringByAppendingPathComponent:@"ini_root"];
-  [fm createDirectoryAtPath:iniDir withIntermediateDirectories:YES attributes:nil error:nil];
-  NSString *ini = [iniDir stringByAppendingPathComponent:@"settings.ini"];
-  [@"NVIDIAStreamlineLog=Off\n" writeToFile:ini atomically:YES encoding:NSUTF8StringEncoding error:nil];
-  CHECK(!nivoPatchIniFileSafely(ini, [tmp stringByAppendingPathComponent:@"other_root"], @"Off", @"Default"), "refuses INI outside allowedRoot");
-  CHECK(nivoPatchIniFileSafely(ini, iniDir, @"NVIDIAStreamlineLog=Off", @"NVIDIAStreamlineLog=Default"), "patches INI inside allowedRoot");
-  CHECK([[NSString stringWithContentsOfFile:ini encoding:NSUTF8StringEncoding error:nil] containsString:@"Default"], "INI updated");
 }
 
 static void testPeCheck(NSString *tmp) {
@@ -283,7 +256,7 @@ int main(void) {
     NSString *tmp = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"nivovk-ux-test-%d", getpid()]];
     [NSFileManager.defaultManager createDirectoryAtPath:tmp withIntermediateDirectories:YES attributes:nil error:nil];
     testWatch(tmp);
-    testGameRules(tmp);
+    testGameCompat(tmp);
     testPeCheck(tmp);
     testLibraries(tmp);
     testStorage(tmp);

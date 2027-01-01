@@ -101,13 +101,13 @@ static NSToolbarItemIdentifier const kTbSteam = @"steam", kTbPanel = @"panel", k
   NSButton *btnGetMako;
   NSPopUpButton *popGfx, *popCompiler, *popCpu, *popMemGuard, *popSpatial;
   NSPopUpButton *popNextGfx, *popRes, *popWinVer, *popCores;
-  NSSwitch *swSkipLauncher, *swVirtualDesktop;
+  NSSwitch *swVirtualDesktop;
   NSString *shownAppid;   // the game whose options are on screen; the table's selection changes first
   NSTextField *tfArgs, *lbArgsNote, *capGfx, *capCpu, *capCompiler, *capRt, *capMetal3, *capDlss, *capMako, *capHdr, *capMemGuard, *capSpatial;
-  NSTextField *lbAntiCheat, *capSkipLauncher, *capNextGfx, *lbAdvBadge;
+  NSTextField *lbAntiCheat, *capNextGfx, *lbAdvBadge;
   NSButton *btnAdvToggle;
   BOOL advExpanded;
-  NSView *rowHdr, *rowVDesk, *rowRes, *rowDlss, *rowMako, *rowRt, *rowMetal3, *rowCompiler, *rowDriver, *rowMemGuard, *rowMemLimit, *rowSpatial, *rowSkipLauncher, *rowNextGfx;
+  NSView *rowHdr, *rowVDesk, *rowRes, *rowDlss, *rowMako, *rowRt, *rowMetal3, *rowCompiler, *rowDriver, *rowMemGuard, *rowMemLimit, *rowSpatial, *rowNextGfx;
   NSView *gDisplay, *gPerf, *gCompat, *gAdv, *gStore, *secAdvRow;
   NSTextField *secPerf, *secCompat, *secStore;
   NSStackView *tipRows;
@@ -143,7 +143,6 @@ static NSToolbarItemIdentifier const kTbSteam = @"steam", kTbPanel = @"panel", k
   NSString *uninstallingStore;       // store name while uninstalling
   NSString *importing;               // name of the game being copied from CrossOver
   NSString *startingAppid, *runningAppid;
-  BOOL startingDirect;               // YES when a Steam game is launched directly via an `instead` rule
   NSDate *startingSince, *steamSeen;
   unsigned long long steamLogStart;  // size of Steam's process log when the game was started
   int endedPolls;
@@ -559,24 +558,14 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   NSUInteger ci = [@[@0, @1, @2, @4, @6, @8, @12, @16] indexOfObject:@(cores)];
   [popCores selectItemAtIndex:ci == NSNotFound ? 0 : (NSInteger)ci];
 
-  swSkipLauncher.state = (p[@"skip_launcher"] == nil || [p[@"skip_launcher"] boolValue]) ? NSControlStateValueOn : NSControlStateValueOff;
-
   NSDictionary *nextOv = nivoPeekNextLaunchOverride(cfg, shownAppid);
   NSString *nextGfx = nextOv[@"gfx_backend"] ?: @"";
   NSUInteger ni = [@[@"", @"auto", @"d3dmetal", @"wined3d", @"mach9_kk"] indexOfObject:nextGfx];
   [popNextGfx selectItemAtIndex:ni == NSNotFound ? 0 : (NSInteger)ni];
 
-  NivoAntiCheatState ac = isStore ? NivoAntiCheatNone : nivoDetectAntiCheat(g[@"dir"], g[@"appid"], g[@"exe"]);
-  if (ac == NivoAntiCheatBlocked) {
-    lbAntiCheat.stringValue = @"Kernel anti-cheat detected — online play or launch may be blocked on macOS.";
-    lbAntiCheat.hidden = NO;
-  } else if (ac == NivoAntiCheatOfflinePossible) {
-    lbAntiCheat.stringValue = @"Kernel anti-cheat detected — starts offline without anti-cheat when direct launch is enabled.";
-    lbAntiCheat.hidden = NO;
-  } else {
-    lbAntiCheat.stringValue = @"";
-    lbAntiCheat.hidden = YES;
-  }
+  BOOL antiCheat = !isStore && nivoDetectAntiCheat(g[@"dir"]);
+  lbAntiCheat.stringValue = antiCheat ? @"Kernel anti-cheat detected — online play or launch may be blocked on macOS." : @"";
+  lbAntiCheat.hidden = !antiCheat;
 
   BOOL storeManaged = (g[@"epic"] != nil || g[@"bnet"] != nil);
   tfArgs.stringValue = storeManaged ? @"" : p[@"extra_args"] ?: @"";
@@ -609,9 +598,7 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   swHdr.enabled = !stock && !legacy && !isD3dm;
   capHdr.stringValue = @"Also turn on HDR in the game's own settings.";
 
-  const NivoGameRule *rule = g ? nivoFindGameRule(g[@"appid"], g[@"exe"]) : NULL;
-  NSString *insteadTarget = (rule && rule->insteadTo && !g[@"exe"]) ? nivoResolveInsteadTarget(g[@"dir"], rule) : nil;
-  BOOL isDirectExe = (g[@"exe"] != nil && !g[@"epic"] && !g[@"bnet"]) || (insteadTarget != nil && swSkipLauncher.state == NSControlStateValueOn);
+  BOOL isDirectExe = (g[@"exe"] != nil && !g[@"epic"] && !g[@"bnet"]);
   rowVDesk.hidden = isStore || !isDirectExe;
   rowRes.hidden = rowVDesk.hidden || (swVirtualDesktop.state != NSControlStateValueOn);
 
@@ -639,9 +626,6 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   popMemGuard.enabled = mgOn;
   rowSpatial.hidden = stock;
   popSpatial.enabled = !stock;
-
-  rowSkipLauncher.hidden = (insteadTarget == nil);
-  if (insteadTarget && rule && rule->note) capSkipLauncher.stringValue = @(rule->note);
 
   NSString *gfx[] = {
     @"Default for Vulkan, DirectX 11, and DirectX 12 using NivoVK's drivers.",
@@ -720,7 +704,6 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   else if (sender == swMako) p[@"mako_fg"] = @(swMako.state == NSControlStateValueOn);
   else if (sender == swMetal3) p[@"metal3"] = @(swMetal3.state == NSControlStateValueOn);
   else if (sender == swRt) p[@"ray_tracing"] = @(swRt.state == NSControlStateValueOn);
-  else if (sender == swSkipLauncher) p[@"skip_launcher"] = @(swSkipLauncher.state == NSControlStateValueOn);
   else if (sender == popGfx) p[@"gfx_backend"] = @[@"auto", @"d3dmetal", @"wined3d", @"mach9_kk"][(NSUInteger)popGfx.indexOfSelectedItem];
   else if (sender == popCompiler) p[@"shader_compiler"] = popCompiler.indexOfSelectedItem == 1 ? @"air" : @"msl";
   else if (sender == popDriver) {
@@ -1451,7 +1434,7 @@ static int nivoSavedFpsCapFor(NSString *appid) {
     if (-startingSince.timeIntervalSinceNow > 180) note = [NSString stringWithFormat:@"%@ has not started. Check the Epic Games Launcher for a message.", name];
   } else if ([appid hasPrefix:@"bnet-"]) {
     if (-startingSince.timeIntervalSinceNow > 180) note = [NSString stringWithFormat:@"%@ has not started. Check Battle.net for a message.", name];
-  } else if (nivoIsLocalId(appid) || startingDirect) {   // no Steam that could still be busy with it
+  } else if (nivoIsLocalId(appid)) {   // no Steam that could still be busy with it
     if (-startingSince.timeIntervalSinceNow > 30) note = [NSString stringWithFormat:@"%@ did not start, or closed right away.", name];
   } else if (endedPolls >= 2) note = [NSString stringWithFormat:@"%@ closed right after it started.", name];
   else if (-steamSeen.timeIntervalSinceNow > 25) note = [NSString stringWithFormat:@"Steam closed before %@ started.", name];
@@ -1495,10 +1478,6 @@ static int nivoSavedFpsCapFor(NSString *appid) {
   NSDictionary *baseProf = appid ? nivoGameProfile(cfg, appid) : @{@"hud": @"off"};
   NSDictionary *p = [[NSDictionary alloc] initWithDictionary:(nextOv ? nivoApplyNextLaunchOverride(baseProf, nextOv) : baseProf) copyItems:YES];
   if (appid) nivoSaveConfig(cfg);
-  NSDictionary *selGame = [self selectedGame];
-  const NivoGameRule *rule = appid ? nivoFindGameRule(appid, selGame[@"exe"]) : NULL;
-  BOOL wantSkip = (p[@"skip_launcher"] == nil || [p[@"skip_launcher"] boolValue]);
-  startingDirect = (!selGame[@"exe"] && rule && rule->insteadTo && wantSkip && nivoResolveInsteadTarget(selGame[@"dir"], rule) != nil);
   launching = YES;
   startingAppid = appid;
   startingSince = NSDate.date;
@@ -3166,11 +3145,9 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   popCores = [self makePopup:@[@"All", @"1", @"2", @"4", @"6", @"8", @"12", @"16"]];
   capGfx = nuiCaption(@"");
   swMetal3 = [self makeSwitch];
-  swSkipLauncher = [self makeSwitch];
   capMetal3 = nuiCaption(@"");
   capCompiler = nuiCaption(@"");
   capCpu = nuiCaption(@"");
-  capSkipLauncher = nuiCaption(@"");
   tfArgs = [[NSTextField alloc] init];
   tfArgs.placeholderString = @"-vulkan";
   tfArgs.delegate = self;
@@ -3180,13 +3157,11 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   rowMetal3 = [self rowTitle:@"Metal 3 for D3DMetal" caption:capMetal3 control:swMetal3];
   rowCompiler = [self rowTitle:@"Shader compiler" caption:capCompiler control:popCompiler];
   rowDriver = [self rowTitle:@"Driver version" caption:capDriver control:popDriver];
-  rowSkipLauncher = [self rowTitle:@"Direct launch (skip launcher)" caption:capSkipLauncher control:swSkipLauncher];
   rowNextGfx = [self rowTitle:@"Only for the next game" caption:capNextGfx control:popNextGfx];
   gCompat = [self groupWithRows:@[
     [self rowTitle:@"Graphics" caption:capGfx control:popGfx],
     rowCompiler,
     [self rowTitle:@"Processor translation" caption:capCpu control:popCpu],
-    rowSkipLauncher,
     [self rowTitle:@"Launch arguments" caption:nil control:nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 0, @[tfArgs, lbArgsNote])],
   ]];
 

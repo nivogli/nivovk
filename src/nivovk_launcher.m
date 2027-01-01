@@ -31,7 +31,7 @@
 #include "store_apps.h"
 #include "libraries.h"
 #include "watch.h"
-#include "game_rules.h"
+#include "game_compat.h"
 #include "pe_check.h"
 #include "storage.h"
 
@@ -3349,27 +3349,9 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
       return NO;
     }
   }
-  // Resolve declarative game rule & Steam `instead` redirect BEFORE the single-game guard
-  // so redirected Steam games obey the same single-game protection as local games.
   NSDictionary *steamMeta = nil;
   if (!local && appid.length > 0) {
     for (NSDictionary *g in nivoScanSteamGames()) if ([g[@"appid"] isEqualToString:appid]) { steamMeta = g; break; }
-  }
-  const NivoGameRule *rule = nivoFindGameRule(appid, local[@"exe"]);
-  NSString *insteadExe = nil;
-  BOOL wantSkipLauncher = (profile[@"skip_launcher"] == nil) ? YES : [profile[@"skip_launcher"] boolValue];
-  if (!local && steamMeta && rule && rule->insteadTo && wantSkipLauncher) {
-    insteadExe = nivoResolveInsteadTarget(steamMeta[@"dir"], rule);
-    if (insteadExe) {
-      local = @{
-        @"appid": appid,
-        @"name": steamMeta[@"name"] ?: appid,
-        @"exe": insteadExe,
-        @"dir": steamMeta[@"dir"] ?: insteadExe.stringByDeletingLastPathComponent,
-        @"workdir": insteadExe.stringByDeletingLastPathComponent,
-        @"args": @"",
-      };
-    }
   }
 
   BOOL store = nivoIsStoreApp(local);
@@ -3685,12 +3667,8 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
     }
   }
 
-  // Apply per-game rule overrides, Compat controls (FPS, CPU cores, resolution), and one-shot Watch options.
-  nivoApplyCompatAndRuleEnv(env, profile, rule);
-  if (insteadExe && appid.length > 0) {
-    env[@"SteamAppId"] = appid;
-    env[@"SteamGameId"] = appid;
-  }
+  // Apply Compat controls (CPU cores, resolution) and one-shot Watch options.
+  nivoApplyCompatEnv(env, profile);
   if (watchOpts) {
     nivoApplyWatchEnv(env, watchOpts);
     env[@"NIVOVK_WATCHED"] = @"1";
