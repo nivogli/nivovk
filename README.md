@@ -42,6 +42,7 @@ On top of these come upscaling (**MetalFX** or **FSR 4**), frame generation (**N
 > **Driver**
 > - **After this update, games on the Vulkan driver compile their shaders once more.** Later updates keep them, as long as the shader compiler hasn't changed.
 > - **Driver version:** `0.5.6` is in the list if a game runs worse with the new driver.
+> - **Known problem:** some DirectX 12 games look washed out with HDR on `Vulkan / DX 11 & 12`, for example The Last Caretaker. This was already so in 0.5.6. Use `D3DMetal 4 (DX12)` there, or turn HDR off in the game.
 >
 > This was only tested on an M5 Pro.
 >
