@@ -122,6 +122,10 @@ struct d3dm_nr_params_abi_v2 {
 _Static_assert(sizeof(struct d3dm_nr_params_abi) == 68, "nr_params_abi size");
 _Static_assert(sizeof(struct d3dm_nr_params_abi_v2) == 104, "nr_params_abi_v2 size");
 
+/* nrmetal.h: what an integer-format picture holds, for models that work on it directly. */
+#define D3DM_NR_FLAG_TRANSFER_SRGB (1u << 2)
+#define D3DM_NR_FLAG_TRANSFER_PQ10 (1u << 3)
+
 typedef void *(*d3dm_nr_create_fn)(id<MTLDevice>, const char *, int, int, char *, int);
 typedef int (*d3dm_nr_encode_fn)(void *, id<MTL4CommandBuffer>, id<MTLTexture>,
                                  id<MTLTexture>, const struct d3dm_nr_params_abi *);
@@ -139,6 +143,7 @@ struct d3dm_nr_state {
   d3dm_nr_encode_v2_fn encode_v2;
   d3dm_nr_destroy_fn destroy;
   void *ctx;
+  uint32_t ctx_w, ctx_h; /* the largest picture ctx takes */
   id<MTL4CommandAllocator> alloc[4];
   id<MTL4CommandBuffer> cb[4];
   id<MTLSharedEvent> done_ev;
@@ -152,9 +157,9 @@ struct d3dm_nr_state {
   id<MTL4ArgumentTable> arg_to[4];
   id<MTL4ArgumentTable> arg_from[4];
   id<MTLResidencySet> conv_rs;
-  id<MTLBuffer> nr_scratch;
   void *rs_tex[16];
   int rs_count;
+  uint32_t rs_w, rs_h;
   unsigned seed;
   uint32_t direct_idx;
   bool direct_nr_unsupported;
@@ -895,6 +900,12 @@ static id<MTL4FXTemporalScaler> hook_fx_new_mtl4(MTLFXTemporalScalerDescriptor *
 
 /* Metal 4 command buffers do not retain what they use: true once the GPU is done with every
  * NivoANE pass committed so far, so its allocators and textures can be reset or freed. */
+/* How long a present waits for the GPU before it shows the picture unfiltered. */
+#define D3DM_NR_FRAME_WAIT_MS 200
+/* Smallest context after the window grew: 4K. */
+#define D3DM_NR_GROWN_W 3840u
+#define D3DM_NR_GROWN_H 2160u
+
 static bool d3dm_nr_wait_idle(struct d3dm_nr_state *nr, uint64_t value, uint64_t timeout_ms) {
   if (!nr->done_ev || value == 0 || nr->done_ev.signaledValue >= value) return true;
   return [nr->done_ev waitUntilSignaledValue:value timeoutMS:timeout_ms];
@@ -927,7 +938,6 @@ static void d3dm_nr_destroy_state(struct d3dm_nr_state *nr) {
     [nr->arg_from[i] release]; nr->arg_from[i] = nil;
   }
   [nr->conv_rs release]; nr->conv_rs = nil;
-  [nr->nr_scratch release]; nr->nr_scratch = nil;
   nr->rs_count = 0;
   [nr->own_q4 release]; nr->own_q4 = nil;
   [nr->game_ev release]; nr->game_ev = nil;
@@ -959,6 +969,75 @@ static void d3dm_nr_destroy_state(struct d3dm_nr_state *nr) {
   nr->failed = false;
 }
 
+static bool d3dm_nr_create_ctx(struct d3dm_nr_state *nr, id<MTLDevice> dev, uint32_t w, uint32_t h) {
+  char err[512] = "";
+  nr->ctx = nr->create(dev, getenv("MESA_KK_NR_DIR"), (int)w, (int)h, err, sizeof(err));
+  if (!nr->ctx) {
+    fprintf(stderr, "[nivovk-d3dm-nr] create failed: %s\n", err);
+    nr->failed = true;
+    return false;
+  }
+  nr->ctx_w = w;
+  nr->ctx_h = h;
+  return true;
+}
+
+/* The RGBA16F copy for models and settings that can't work on the game's picture directly. */
+static bool d3dm_nr_ensure_fp16(struct d3dm_nr_state *nr, id<MTLDevice> dev, uint32_t w, uint32_t h) {
+  if (nr->fp16_tex) return true; /* dropped on a size change */
+  MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                                width:w height:h mipmapped:NO];
+  td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+  td.storageMode = MTLStorageModePrivate;
+  nr->fp16_tex = [dev newTextureWithDescriptor:td];
+  if (!nr->fp16_tex) return false;
+  [nr->conv_rs addAllocation:nr->fp16_tex];
+  [nr->conv_rs commit];
+  return true;
+}
+
+static void d3dm_nr_convert(id<MTL4CommandBuffer> cb, id<MTLComputePipelineState> pso, id<MTL4ArgumentTable> args,
+                            id<MTLTexture> src, id<MTLTexture> dst) {
+  id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+  /* Metal 4 does not implicitly serialize separate commits on MTL4CommandQueue:
+   * wait for D3DMetal's prior render into tex AND any prior frame's NivoANE pass. */
+  [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch
+            visibilityOptions:MTL4VisibilityOptionDevice];
+  [ce setComputePipelineState:pso];
+  [args setTexture:src.gpuResourceID atIndex:0];
+  [args setTexture:dst.gpuResourceID atIndex:1];
+  [ce setArgumentTable:args];
+  [ce dispatchThreadgroups:MTLSizeMake((dst.width + 15) / 16, (dst.height + 15) / 16, 1)
+      threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+  [ce barrierAfterStages:MTLStageDispatch beforeQueueStages:MTLStageAll
+       visibilityOptions:MTL4VisibilityOptionDevice];
+  [ce endEncoding];
+}
+
+static int d3dm_nr_encode(struct d3dm_nr_state *nr, id<MTL4CommandBuffer> cb, id<MTLTexture> tex,
+                          const struct d3dm_nr_params_abi *base, uint32_t flags) {
+  if (!nr->encode_v2) return flags ? 0 : nr->encode(nr->ctx, cb, tex, nil, base);
+  const struct d3dm_nr_params_abi_v2 p2 = {
+    .size = (uint32_t)sizeof(struct d3dm_nr_params_abi_v2),
+    .version = 2u,
+    .flags = flags,
+    .content_width = (uint32_t)tex.width,
+    .content_height = (uint32_t)tex.height,
+    .base = *base,
+  };
+  return nr->encode_v2(nr->ctx, cb, tex, nil, nil, &p2);
+}
+
+static MTLPixelFormat d3dm_strip_srgb(MTLPixelFormat f) {
+  if (f == MTLPixelFormatBGRA8Unorm_sRGB) return MTLPixelFormatBGRA8Unorm;
+  if (f == MTLPixelFormatRGBA8Unorm_sRGB) return MTLPixelFormatRGBA8Unorm;
+  return f;
+}
+
+static bool d3dm_is_pq10_fmt(MTLPixelFormat f) {
+  return f == MTLPixelFormatRGB10A2Unorm || f == MTLPixelFormatBGR10A2Unorm;
+}
+
 static void d3dm_nr_run_mtl4(struct d3dm_nr_state *nr, id<MTL4CommandQueue> q4,
                              id<MTLTexture> tex, uint32_t idx, bool is_hdr) {
   if (!nr || !q4 || !tex || nr->failed || idx >= D3DM_RING_COUNT) return;
@@ -979,15 +1058,7 @@ static void d3dm_nr_run_mtl4(struct d3dm_nr_state *nr, id<MTL4CommandQueue> q4,
       nr->failed = true;
       return;
     }
-    uint32_t cw = tex.width > 3840 ? (uint32_t)tex.width : 3840;
-    uint32_t ch = tex.height > 2160 ? (uint32_t)tex.height : 2160;
-    char err[512] = "";
-    nr->ctx = nr->create(dev, dir, (int)cw, (int)ch, err, sizeof(err));
-    if (!nr->ctx) {
-      fprintf(stderr, "[nivovk-d3dm-nr] create failed: %s\n", err);
-      nr->failed = true;
-      return;
-    }
+    if (!d3dm_nr_create_ctx(nr, dev, (uint32_t)tex.width, (uint32_t)tex.height)) return;
     for (int i = 0; i < D3DM_RING_COUNT; i++) {
       if (!nr->alloc[i]) nr->alloc[i] = [dev newCommandAllocator];
       if (!nr->cb[i]) nr->cb[i] = [dev newCommandBuffer];
@@ -1024,98 +1095,52 @@ static void d3dm_nr_run_mtl4(struct d3dm_nr_state *nr, id<MTL4CommandQueue> q4,
   if (nr->failed || !nr->ctx) return;
 
   /* alloc[idx] is reset below: if the GPU still uses it, show this frame unfiltered. */
-  if (!d3dm_nr_wait_idle(nr, nr->slot_val[idx], 200)) return;
+  if (!d3dm_nr_wait_idle(nr, nr->slot_val[idx], D3DM_NR_FRAME_WAIT_MS)) return;
 
-  bool is_fp16 = (tex.pixelFormat == MTLPixelFormatRGBA16Float || tex.pixelFormat == MTLPixelFormatRGBA32Float);
-  bool need_conv = !is_fp16;
-  bool is_pq = need_conv && is_hdr &&
-               (tex.pixelFormat == MTLPixelFormatRGB10A2Unorm || tex.pixelFormat == MTLPixelFormatBGR10A2Unorm);
-  id<MTLComputePipelineState> to_pso = is_pq ? nr->pq_to_fp16_pso : nr->to_fp16_pso;
-  id<MTLComputePipelineState> from_pso = is_pq ? nr->fp16_to_pq_pso : nr->from_fp16_pso;
-  id<MTLTexture> nr_tex = tex;
-  if (need_conv) {
-    if (!to_pso || !from_pso || !nr->arg_to[idx] || !nr->arg_from[idx]) return;
-    if (!nr->fp16_tex || nr->fp16_tex.width != tex.width || nr->fp16_tex.height != tex.height) {
-      /* Earlier frames may still use the old size's texture and residency set. */
-      if (!d3dm_nr_wait_idle(nr, nr->done_seq, 200)) return;
-      [nr->fp16_tex release];
-      MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
-                                                                                    width:tex.width
-                                                                                   height:tex.height
-                                                                                mipmapped:NO];
-      td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-      td.storageMode = MTLStorageModePrivate;
-      nr->fp16_tex = [dev newTextureWithDescriptor:td];
-      if (!nr->fp16_tex) return;
-      [nr->conv_rs release]; nr->conv_rs = nil;
-      nr->rs_count = 0;
-    }
-    nr_tex = nr->fp16_tex;
+  const uint32_t w = (uint32_t)tex.width, h = (uint32_t)tex.height;
+  if (w > nr->ctx_w || h > nr->ctx_h) {
+    /* The window grew. Make room for a large one at once: a new context restarts the Neural Engine
+     * helper, and dragging a window edge would do that at every step. */
+    if (!d3dm_nr_wait_idle(nr, nr->done_seq, D3DM_NR_FRAME_WAIT_MS)) return;
+    nr->destroy(nr->ctx);
+    nr->ctx = NULL;
+    if (!d3dm_nr_create_ctx(nr, dev, MAX(w, D3DM_NR_GROWN_W), MAX(h, D3DM_NR_GROWN_H))) return;
+    fprintf(stderr, "[nivovk-d3dm-nr] picture grew to %ux%u\n", w, h);
   }
-  /* Always maintain conv_rs so both offscreen[] and spatial_out[] are resident
-   * on nr->cb[idx] in Metal 4 (including scRGB FP16 HDR where !need_conv). */
+  if (nr->conv_rs && (nr->rs_w != w || nr->rs_h != h)) {
+    /* Earlier frames may still use the old size's textures and residency set. */
+    if (!d3dm_nr_wait_idle(nr, nr->done_seq, D3DM_NR_FRAME_WAIT_MS)) return;
+    [nr->fp16_tex release]; nr->fp16_tex = nil;
+    [nr->conv_rs release]; nr->conv_rs = nil;
+    nr->rs_count = 0;
+  }
+  /* Keeps both offscreen[] and spatial_out[] resident on nr->cb[idx] in Metal 4. */
   if (!nr->conv_rs) {
     MTLResidencySetDescriptor *rsd = [[MTLResidencySetDescriptor alloc] init];
     rsd.initialCapacity = 24;
-    NSError *rerr = nil;
-    nr->conv_rs = [dev newResidencySetWithDescriptor:rsd error:&rerr];
+    nr->conv_rs = [dev newResidencySetWithDescriptor:rsd error:nil];
     [rsd release];
-    if (nr->conv_rs) {
-      if (nr->fp16_tex) [nr->conv_rs addAllocation:nr->fp16_tex];
-      if (nr->nr_scratch) [nr->conv_rs addAllocation:nr->nr_scratch];
-      [nr->conv_rs commit];
-    }
+    if (!nr->conv_rs) return;
+    nr->rs_w = w;
+    nr->rs_h = h;
   }
-  if (!nr->nr_scratch && nr->conv_rs) {
-    nr->nr_scratch = [dev newBufferWithLength:4 options:MTLResourceStorageModePrivate];
-    if (nr->nr_scratch) {
-      [nr->conv_rs addAllocation:nr->nr_scratch];
-      [nr->conv_rs commit];
-    }
+  /* Only register each ring/drawable texture once (avoids a per-frame residency commit). */
+  void *tp = (__bridge void *)tex;
+  bool seen = false;
+  for (int k = 0; k < nr->rs_count; k++) {
+    if (nr->rs_tex[k] == tp) { seen = true; break; }
   }
-  if (nr->conv_rs) {
-    /* Only register each ring/drawable texture once (avoids a per-frame residency commit). */
-    void *tp = (__bridge void *)tex;
-    bool seen = false;
-    for (int k = 0; k < nr->rs_count; k++) {
-      if (nr->rs_tex[k] == tp) { seen = true; break; }
-    }
-    if (!seen) {
-      if (nr->rs_count < 16) nr->rs_tex[nr->rs_count++] = tp;
-      [nr->conv_rs addAllocation:tex];
-      [nr->conv_rs commit];
-    }
+  if (!seen) {
+    if (nr->rs_count < 16) nr->rs_tex[nr->rs_count++] = tp;
+    [nr->conv_rs addAllocation:tex];
+    [nr->conv_rs commit];
   }
 
   id<MTL4CommandAllocator> al = nr->alloc[idx];
   id<MTL4CommandBuffer> cb = nr->cb[idx];
   [al reset];
   [cb beginCommandBufferWithAllocator:al];
-  if (nr->conv_rs) [cb useResidencySet:nr->conv_rs];
-
-  if (need_conv) {
-    id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
-    /* Metal 4 does not implicitly serialize separate commits on MTL4CommandQueue:
-     * wait for D3DMetal's prior render into tex AND any prior frame's NivoANE pass. */
-    [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch
-              visibilityOptions:MTL4VisibilityOptionDevice];
-    [ce setComputePipelineState:to_pso];
-    [nr->arg_to[idx] setTexture:tex.gpuResourceID atIndex:0];
-    [nr->arg_to[idx] setTexture:nr_tex.gpuResourceID atIndex:1];
-    [ce setArgumentTable:nr->arg_to[idx]];
-    MTLSize tg = MTLSizeMake(16, 16, 1);
-    MTLSize grid = MTLSizeMake((tex.width + 15) / 16, (tex.height + 15) / 16, 1);
-    [ce dispatchThreadgroups:grid threadsPerThreadgroup:tg];
-    [ce barrierAfterStages:MTLStageDispatch beforeQueueStages:MTLStageAll
-         visibilityOptions:MTL4VisibilityOptionDevice];
-    [ce endEncoding];
-  } else {
-    id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
-    [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch | MTLStageBlit
-              visibilityOptions:MTL4VisibilityOptionDevice];
-    if (nr->nr_scratch) [ce fillBuffer:nr->nr_scratch range:NSMakeRange(0, 4) value:0];
-    [ce endEncoding];
-  }
+  [cb useResidencySet:nr->conv_rs];
 
   const struct d3dm_nr_params_abi base = {
     .paper_white = (is_hdr ? 2.5f : 1.0f),
@@ -1132,35 +1157,21 @@ static void d3dm_nr_run_mtl4(struct d3dm_nr_state *nr, id<MTL4CommandQueue> q4,
     .reset = (nr->seed == 1) ? 1 : 0,
     .pre_exposure = 1.0f,
   };
-  int rc = 0;
-  if (nr->encode_v2) {
-    const struct d3dm_nr_params_abi_v2 p2 = {
-      .size = (uint32_t)sizeof(struct d3dm_nr_params_abi_v2),
-      .version = 2u,
-      .flags = 0u,
-      .content_width = (uint32_t)nr_tex.width,
-      .content_height = (uint32_t)nr_tex.height,
-      .base = base,
-    };
-    rc = nr->encode_v2(nr->ctx, cb, nr_tex, nil, nil, &p2);
-  } else {
-    rc = nr->encode(nr->ctx, cb, nr_tex, nil, &base);
-  }
-
-  if (need_conv && rc != 0) {
-    id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
-    [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch
-              visibilityOptions:MTL4VisibilityOptionDevice];
-    [ce setComputePipelineState:from_pso];
-    [nr->arg_from[idx] setTexture:nr_tex.gpuResourceID atIndex:0];
-    [nr->arg_from[idx] setTexture:tex.gpuResourceID atIndex:1];
-    [ce setArgumentTable:nr->arg_from[idx]];
-    MTLSize tg = MTLSizeMake(16, 16, 1);
-    MTLSize grid = MTLSizeMake((tex.width + 15) / 16, (tex.height + 15) / 16, 1);
-    [ce dispatchThreadgroups:grid threadsPerThreadgroup:tg];
-    [ce barrierAfterStages:MTLStageDispatch beforeQueueStages:MTLStageAll
-         visibilityOptions:MTL4VisibilityOptionDevice];
-    [ce endEncoding];
+  /* Every model starts and ends with its own queue barriers, so none are needed here. */
+  const bool is_fp16 = tex.pixelFormat == MTLPixelFormatRGBA16Float || tex.pixelFormat == MTLPixelFormatRGBA32Float;
+  const bool is_pq = is_hdr && d3dm_is_pq10_fmt(tex.pixelFormat);
+  if (is_fp16) {
+    d3dm_nr_encode(nr, cb, tex, &base, 0);
+  } else if (d3dm_strip_srgb(tex.pixelFormat) != tex.pixelFormat ||
+             d3dm_nr_encode(nr, cb, tex, &base, is_pq ? D3DM_NR_FLAG_TRANSFER_PQ10 : D3DM_NR_FLAG_TRANSFER_SRGB) == 0) {
+    /* An older library, another model or the color settings: through an RGBA16F copy. */
+    id<MTLComputePipelineState> to_pso = is_pq ? nr->pq_to_fp16_pso : nr->to_fp16_pso;
+    id<MTLComputePipelineState> from_pso = is_pq ? nr->fp16_to_pq_pso : nr->from_fp16_pso;
+    if (to_pso && from_pso && nr->arg_to[idx] && nr->arg_from[idx] && d3dm_nr_ensure_fp16(nr, dev, w, h)) {
+      d3dm_nr_convert(cb, to_pso, nr->arg_to[idx], tex, nr->fp16_tex);
+      if (d3dm_nr_encode(nr, cb, nr->fp16_tex, &base, 0) != 0)
+        d3dm_nr_convert(cb, from_pso, nr->arg_from[idx], nr->fp16_tex, tex);
+    }
   }
   [cb endCommandBuffer];
   id<MTL4CommandBuffer> cbs[1] = { cb };
@@ -1170,16 +1181,6 @@ static void d3dm_nr_run_mtl4(struct d3dm_nr_state *nr, id<MTL4CommandQueue> q4,
     [q4 signalEvent:nr->done_ev value:v];
     nr->slot_val[idx] = v;
   }
-}
-
-static MTLPixelFormat d3dm_strip_srgb(MTLPixelFormat f) {
-  if (f == MTLPixelFormatBGRA8Unorm_sRGB) return MTLPixelFormatBGRA8Unorm;
-  if (f == MTLPixelFormatRGBA8Unorm_sRGB) return MTLPixelFormatRGBA8Unorm;
-  return f;
-}
-
-static bool d3dm_is_pq10_fmt(MTLPixelFormat f) {
-  return f == MTLPixelFormatRGB10A2Unorm || f == MTLPixelFormatBGR10A2Unorm;
 }
 
 static bool d3dm_spatial_ensure_common(struct d3dm_nr_state *nr, id<MTLDevice> dev) {
@@ -1259,7 +1260,7 @@ static bool d3dm_spatial_run_mtl4(struct d3dm_nr_state *nr, id<MTL4CommandQueue>
   uint32_t out_w = (uint32_t)dst.width, out_h = (uint32_t)dst.height;
   if (in_w < 64 || in_h < 64 || out_w < in_w || out_h < in_h) return false;
 
-  if (!d3dm_nr_wait_idle(nr, nr->sp_slot_val[idx], 200)) return false;
+  if (!d3dm_nr_wait_idle(nr, nr->sp_slot_val[idx], D3DM_NR_FRAME_WAIT_MS)) return false;
 
   bool rs_dirty = false;
   if (![nr->sp_rs containsAllocation:src]) { [nr->sp_rs addAllocation:src]; rs_dirty = true; }
