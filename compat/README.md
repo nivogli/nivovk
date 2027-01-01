@@ -9,7 +9,7 @@ Every change to an issue rebuilds the list (`build.py`, run by `.github/workflow
 
 **For maintainers:** closing an issue as "not planned", or giving it the label `hidden`, takes it out of the list.
 
-`known.json` holds the games NivoVK's maintainers tested, with the settings to use. NivoVK shows them as "Tested by NivoVK" and offers the settings. An entry needs a test with exactly those settings: a cold start, ten minutes of play with one load, and a normal quit. Raise `rev` when the advice changes. Entries state only what our own test showed. A mistake in the file stops the build, and the old list stays up.
+`known.json` holds the games NivoVK's maintainers tested, with the settings to use. NivoVK shows them as "Tested by NivoVK" and offers the settings. An entry needs a test with exactly those settings: a cold start, ten minutes of play with one load, and a normal quit. Raise `rev` when the advice changes. Entries state only what the maintainers' own test showed. A mistake in the file stops the build, and the old list stays up.
 
 ```json
 {"known": [

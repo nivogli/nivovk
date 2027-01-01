@@ -1,0 +1,693 @@
+From 5b68c3173a90ffa2add53e58ef810f11450ca0c9 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 21:28:03 +0300
+Subject: [PATCH 153/177] kk: Avoid ResourceAlias barriers for DOOM on Apple9
+ (KK_WORKAROUND_25)
+
+MTL_VISIBILITY_OPTION_RESOURCE_ALIAS on Metal 4 barriers is the likely
+trigger of GPU freezes in DOOM: The Dark Ages on Apple family 9 (M3/M4),
+though whether the fault is in Metal is not proven.
+
+Add a per-device avoid_resource_alias flag enabled by driconf option
+kk_avoid_resource_alias (set for DOOMTheDarkAges only) on Apple family 9.
+When active, replace ResourceAlias with Device on all barriers except
+occlusion query results (occlusion query pool barriers and the pending
+barrier after ending an occlusion query).
+
+Force on or off with MESA_KK_AVOID_RESOURCE_ALIAS, or disable with
+MESA_KK_DISABLE_WORKAROUNDS=25. Log one status line at device creation.
+
+Assisted-by: LLM
+---
+ docs/drivers/kosmickrisp.rst               |  1 +
+ docs/drivers/kosmickrisp/workarounds.rst   | 25 ++++++++++
+ src/kosmickrisp/vulkan/00-kk-defaults.conf |  5 ++
+ src/kosmickrisp/vulkan/kk_cmd_buffer.c     | 34 ++++++-------
+ src/kosmickrisp/vulkan/kk_cmd_buffer.h     | 11 +++++
+ src/kosmickrisp/vulkan/kk_cmd_copy.c       |  2 +-
+ src/kosmickrisp/vulkan/kk_cmd_dispatch.c   |  2 +-
+ src/kosmickrisp/vulkan/kk_cmd_draw.c       | 56 +++++++++++-----------
+ src/kosmickrisp/vulkan/kk_cmd_xfb.c        | 12 ++---
+ src/kosmickrisp/vulkan/kk_device.c         | 32 +++++++++++++
+ src/kosmickrisp/vulkan/kk_device.h         |  3 ++
+ src/kosmickrisp/vulkan/kk_drirc_gen.py     |  3 ++
+ src/kosmickrisp/vulkan/kk_query_pool.c     | 29 +++++++----
+ 13 files changed, 154 insertions(+), 61 deletions(-)
+
+diff --git a/docs/drivers/kosmickrisp.rst b/docs/drivers/kosmickrisp.rst
+index 9af34477d1e..ee8b66d2e42 100644
+--- a/docs/drivers/kosmickrisp.rst
++++ b/docs/drivers/kosmickrisp.rst
+@@ -80,6 +80,7 @@ KosmicKrisp specific environment variables:
+ - ``MESA_KK_GPU_CAPTURE_IMMEDIATELY``: Starts Metal capture at device creation and ends it at device destruction. Set to ``1`` to activate.
+ - ``MESA_KK_GPU_CAPTURE_DIRECTORY``: Metal capture will be saved to the specified directory. Defaults to Xcode if no path is provided.
+ - ``MESA_KK_DISABLE_WORKAROUNDS``: Provide ``all`` to disable all workarounds. Otherwise, provide a comma separated list to disable wanted workarounds e.g. ``1,3,4`` to disable workaround 1, 3 and 4.
++- ``MESA_KK_AVOID_RESOURCE_ALIAS``: Set to ``1`` to force ``KK_WORKAROUND_25`` (replace ``MTL_VISIBILITY_OPTION_RESOURCE_ALIAS`` with ``Device`` on all barriers except occlusion query results) on any application and GPU family, or ``0`` to force it off. ``MESA_KK_DISABLE_WORKAROUNDS=25`` always disables it.
+ - ``MESA_KK_HDR_LINEAR``: Set to ``1`` to present swapchains using ``VK_COLOR_SPACE_HDR10_ST2084_EXT`` with a 10-bit UNORM or ``VK_FORMAT_R16G16B16A16_SFLOAT`` format as linear light: the PQ signal is decoded during presentation into an FP16 extended-linear BT.2020 layer, which macOS composites with EDR. ``vkSetHdrMetadataEXT`` metadata is ignored for these swapchains.
+ - ``MESA_KK_EDR_WHITE``: With ``MESA_KK_HDR_LINEAR``, the PQ level in nits (1 to 10000) that is shown at the SDR reference white, 1.0 on the layer. Defaults to ``200``.
+ - ``MESA_KK_EXPERIMENTAL``: Enables advertising experimental features which may not provide full correctness or may negatively impact performance when enabled. Provide ``all`` to advertise all listed features.
+diff --git a/docs/drivers/kosmickrisp/workarounds.rst b/docs/drivers/kosmickrisp/workarounds.rst
+index 8d6e446c0bc..0224d064776 100644
+--- a/docs/drivers/kosmickrisp/workarounds.rst
++++ b/docs/drivers/kosmickrisp/workarounds.rst
+@@ -49,6 +49,31 @@ info on what was updated.
+ Workarounds
+ ===========
+ 
++KK_WORKAROUND_25
++----------------
++| macOS version: 26.x
++| Metal ticket: Unreported
++| Metal ticket status:
++| CTS test crash: N/A (reproduced in DOOM: The Dark Ages on Apple family 9)
++| Comments:
++
++``MTL_VISIBILITY_OPTION_RESOURCE_ALIAS`` on Metal 4 barriers is the likely
++trigger of GPU freezes in DOOM: The Dark Ages on Apple family 9 (M3/M4),
++though whether the root cause is in Metal is not proven.
++
++When ``kk_avoid_resource_alias`` is enabled in ``00-kk-defaults.conf`` (set
++for ``DOOMTheDarkAges`` only) on Apple family 9, replace
++``MTL_VISIBILITY_OPTION_RESOURCE_ALIAS`` with
++``MTL_VISIBILITY_OPTION_DEVICE`` on all barriers except occlusion query
++results (occlusion query pool barriers and the pending barrier after an
++occlusion query ends), which still require ``ResourceAlias``.
++
++Can be forced on or off via ``MESA_KK_AVOID_RESOURCE_ALIAS`` and disabled
++via ``MESA_KK_DISABLE_WORKAROUNDS=25``.
++
++| Log:
++| 2026-12-30: Workaround implemented for DOOM: The Dark Ages on Apple family 9
++
+ KK_WORKAROUND_24
+ ----------------
+ | macOS version: 26.x
+diff --git a/src/kosmickrisp/vulkan/00-kk-defaults.conf b/src/kosmickrisp/vulkan/00-kk-defaults.conf
+index 0dbe11d731d..4f1b340e5b9 100644
+--- a/src/kosmickrisp/vulkan/00-kk-defaults.conf
++++ b/src/kosmickrisp/vulkan/00-kk-defaults.conf
+@@ -29,6 +29,11 @@
+               Expects FClamp(x, 0.0, 1.0) to remove NaNs, which only NClamp has to do.
+            -->
+            <option name="kk_force_nan_preserve_min_max" value="true" />
++           <!--
++              KK_WORKAROUND_25: ResourceAlias barriers are the likely trigger of
++              GPU freezes on Apple family 9 (M3/M4).
++           -->
++           <option name="kk_avoid_resource_alias" value="true" />
+         </application>
+     </device>
+ </driconf>
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index 4bd1a28845b..67ea8c79714 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -124,11 +124,11 @@ end_recording(struct kk_cmd_buffer *cmd, bool flush_ts_resolves)
+       if (cmd->metal.compute != NULL) {
+          mtl_barrier_after_stages(cmd->metal.compute, chained_stages_after,
+                                   enabled_stages,
+-                                  MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++                                  kk_cmd_barrier_visibility(cmd));
+       } else if (cmd->metal.render != NULL) {
+          mtl_barrier_after_stages(cmd->metal.render, chained_stages_after,
+                                   enabled_stages,
+-                                  MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++                                  kk_cmd_barrier_visibility(cmd));
+       } else {
+          /* Start a new compute encoder which will flush the pending barrier. */
+          cmd->barrier.pending.after = chained_stages_after;
+@@ -260,6 +260,7 @@ kk_reset_cmd_buffer_internal(struct kk_cmd_buffer *cmd)
+ 
+    cmd->barrier.pending.after = 0u;
+    cmd->barrier.pending.before = 0u;
++   cmd->barrier.pending.occlusion = false;
+    memset(cmd->barrier.chained_stages, 0, sizeof(cmd->barrier.chained_stages));
+    memset(cmd->barrier.needs_consumer_barrier, 0,
+           sizeof(cmd->barrier.needs_consumer_barrier));
+@@ -388,9 +389,11 @@ kk_cmd_flush_pending_barriers(struct kk_cmd_buffer *cmd,
+    cmd->barrier.pending.before &= enabled_stages;
+ 
+    if (cmd->barrier.pending.before != 0u && cmd->barrier.pending.after != 0u) {
+-      mtl_barrier_after_queue_stages(encoder, cmd->barrier.pending.after,
+-                                     cmd->barrier.pending.before,
+-                                     MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++      mtl_barrier_after_queue_stages(
++         encoder, cmd->barrier.pending.after, cmd->barrier.pending.before,
++         cmd->barrier.pending.occlusion ? MTL_VISIBILITY_OPTION_RESOURCE_ALIAS
++                                        : kk_cmd_barrier_visibility(cmd));
++      cmd->barrier.pending.occlusion = false;
+ 
+       u_foreach_bit(i, (uint32_t)cmd->barrier.pending.before) {
+          /* We won't need consumer barriers for these stages in the future. */
+@@ -500,7 +503,7 @@ cs_get_compute(struct kk_cmd_buffer *cmd)
+       kk_apply_attachment_store_ops(cmd, true);
+       mtl_barrier_after_stages(cmd->metal.render, MTL_STAGE_FRAGMENT,
+                                MTL_STAGE_FRAGMENT,
+-                               MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++                               kk_cmd_barrier_visibility(cmd));
+       cs_end(cmd);
+       kk_cmd_buffer_dirty_all_gfx(cmd);
+       cmd->state.gfx.need_to_start_render_pass = true;
+@@ -534,7 +537,7 @@ end_encoder(struct kk_cmd_buffer *cmd, mtl_command_encoder *encoder)
+    /* Resolving the counter heap is part of MTL_STAGE_BLIT. */
+    if (util_dynarray_num_elements(&cmd->ts_resolves, struct kk_ts_resolve) > 0u)
+       mtl_barrier_after_stages(encoder, kk_enabled_stages(dev), MTL_STAGE_BLIT,
+-                               MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++                               kk_cmd_barrier_visibility(cmd));
+ 
+    mtl_end_encoding(encoder);
+    mtl_release(encoder);
+@@ -635,7 +638,7 @@ kk_cmd_barrier(struct kk_cmd_buffer *cmd, enum mtl_stages after_stages,
+           * and subsequent encoders. */
+          mtl_barrier_after_queue_stages(
+             cmd->metal.compute, consumer_after_stages, consumer_before_stages,
+-            MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++            kk_cmd_barrier_visibility(cmd));
+       }
+ 
+       if (producer_after_stages) {
+@@ -643,7 +646,7 @@ kk_cmd_barrier(struct kk_cmd_buffer *cmd, enum mtl_stages after_stages,
+           * encoders. */
+          mtl_barrier_after_stages(cmd->metal.compute, producer_after_stages,
+                                   before_stages,
+-                                  MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++                                  kk_cmd_barrier_visibility(cmd));
+ 
+          if (before_stages & MTL_STAGES_ALL_COMPUTE_ENCODER) {
+             /* Make work from this encoder available for future commands in this
+@@ -866,10 +869,9 @@ kk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
+       if (cmd->state.gfx.render.samples > 1 ||
+           kk_barrier_requires_encoder_split(cmd, pDependencyInfo)) {
+          kk_apply_attachment_store_ops(cmd, true);
+-         mtl_barrier_after_stages(cmd->metal.render,
+-                                  after_stages | MTL_STAGE_FRAGMENT,
+-                                  before_stages | MTL_STAGE_FRAGMENT,
+-                                  MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++         mtl_barrier_after_stages(
++            cmd->metal.render, after_stages | MTL_STAGE_FRAGMENT,
++            before_stages | MTL_STAGE_FRAGMENT, kk_cmd_barrier_visibility(cmd));
+          cs_end(cmd);
+          cs_start_render(cmd);
+       } else {
+@@ -883,7 +885,7 @@ kk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
+              * render passes. So we can just use the intra-encoder barrier here.
+              */
+             enum mtl_visibility_options visibility =
+-               MTL_VISIBILITY_OPTION_RESOURCE_ALIAS;
++               kk_cmd_barrier_visibility(cmd);
+ 
+             /* kk_draw_icb reads the count and indirect commands from a vertex
+              * shader in this encoder, so the writes must be made visible to
+@@ -1509,10 +1511,10 @@ kk_CmdWriteMarkerToMemoryAMD(VkCommandBuffer commandBuffer,
+    if (used_stages & marker_stages)
+       mtl_barrier_after_encoder_stages(
+          enc, marker_stages & MTL_STAGES_ALL_COMPUTE_ENCODER,
+-         MTL_STAGE_DISPATCH, MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++         MTL_STAGE_DISPATCH, kk_cmd_barrier_visibility(cmd));
+ 
+    mtl_barrier_after_queue_stages(enc, marker_stages, MTL_STAGE_DISPATCH,
+-                                  MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++                                  kk_cmd_barrier_visibility(cmd));
+ 
+    write.value = pInfo->marker;
+    write.address = pInfo->dstRange.address;
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+index a33519132b9..54fcb98013d 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -409,6 +409,8 @@ struct kk_cmd_buffer {
+       struct {
+          enum mtl_stages before;
+          enum mtl_stages after;
++         /* An occlusion query ended: its result needs ResourceAlias. */
++         bool occlusion;
+       } pending;
+       enum mtl_stages needs_consumer_barrier[10];
+       enum mtl_stages chained_stages[10];
+@@ -430,6 +432,15 @@ kk_cmd_buffer_device(struct kk_cmd_buffer *cmd)
+    return (struct kk_device *)cmd->vk.base.device;
+ }
+ 
++/* KK_WORKAROUND_25 */
++static inline enum mtl_visibility_options
++kk_cmd_barrier_visibility(struct kk_cmd_buffer *cmd)
++{
++   return kk_cmd_buffer_device(cmd)->avoid_resource_alias
++             ? MTL_VISIBILITY_OPTION_DEVICE
++             : MTL_VISIBILITY_OPTION_RESOURCE_ALIAS;
++}
++
+ static inline struct kk_cmd_pool *
+ kk_cmd_buffer_pool(struct kk_cmd_buffer *cmd)
+ {
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_copy.c b/src/kosmickrisp/vulkan/kk_cmd_copy.c
+index 9f7ada9efe9..d52f6c95af1 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_copy.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_copy.c
+@@ -252,7 +252,7 @@ copy_through_buffer(struct kk_cmd_buffer *cmd, struct kk_image *src,
+       mtl_copy_from_texture_to_buffer(encoder, &info.mtl_data);
+ 
+       mtl_barrier_after_encoder_stages(encoder, MTL_STAGE_BLIT, MTL_STAGE_BLIT,
+-                                       MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++                                       kk_cmd_barrier_visibility(cmd));
+ 
+       info.mtl_data.image = dst_plane->mtl_handle;
+       info.mtl_data.image_size = dst_size;
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_dispatch.c b/src/kosmickrisp/vulkan/kk_cmd_dispatch.c
+index abee921c98c..ce43db16151 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_dispatch.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_dispatch.c
+@@ -112,7 +112,7 @@ kk_predicate_compute(struct kk_cmd_buffer *cmd, uint64_t indirect_addr_out,
+    /* Make indirect count visible. */
+    mtl_barrier_after_encoder_stages(cmd->metal.compute, MTL_STAGE_DISPATCH,
+                                     MTL_STAGE_DISPATCH,
+-                                    MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++                                    kk_cmd_barrier_visibility(cmd));
+ }
+ 
+ static void
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index 978379ca3c6..a365f27ca22 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -338,7 +338,7 @@ kk_count_draws_begin(struct kk_cmd_buffer *cmd, const VkRenderingInfo *info)
+    /* Later kernels read the patched commands to unroll the draws. */
+    mtl_barrier_after_stages(cmd->metal.compute, MTL_STAGE_DISPATCH,
+                             MTL_STAGE_VERTEX | MTL_STAGE_DISPATCH,
+-                            MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++                            kk_cmd_barrier_visibility(cmd));
+ 
+    cmd->state.gfx.count_draws.group_count = groups;
+    cmd->state.gfx.count_draws.chunks = chunks.cpu;
+@@ -750,7 +750,7 @@ kk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
+        * some point which will make this barrier obsolete. */
+       mtl_barrier_after_stages(cmd->metal.render, MTL_STAGE_FRAGMENT,
+                                MTL_STAGE_FRAGMENT,
+-                               MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++                               kk_cmd_barrier_visibility(cmd));
+    }
+ 
+    /* Clean up previous encoder */
+@@ -1135,7 +1135,7 @@ kk_flush_render_pass(struct kk_cmd_buffer *cmd)
+ 
+       mtl_barrier_after_stages(cmd->metal.render, MTL_STAGE_FRAGMENT,
+                                MTL_STAGE_FRAGMENT,
+-                               MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++                               kk_cmd_barrier_visibility(cmd));
+       cs_end(cmd);
+       kk_cmd_buffer_dirty_all_gfx(cmd);
+       cmd->state.gfx.need_to_start_render_pass = true;
+@@ -1235,13 +1235,13 @@ kk_heap(struct kk_cmd_buffer *cmd)
+       struct mtl_compute_encoder *enc = cs_get_compute(cmd);
+       mtl_barrier_after_queue_stages(enc, MTL_STAGE_DISPATCH | MTL_STAGE_VERTEX,
+                                      MTL_STAGE_DISPATCH,
+-                                     MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++                                     kk_cmd_barrier_visibility(cmd));
+ 
+       enum mtl_stages used_stages = mtl_compute_used_stages(cmd->metal.compute);
+       if (used_stages & MTL_STAGE_DISPATCH)
+          mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
+                                           MTL_STAGE_DISPATCH,
+-                                          MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++                                          kk_cmd_barrier_visibility(cmd));
+ 
+       uint64_t addr = dev->heap->gpu;
+ 
+@@ -1253,12 +1253,12 @@ kk_heap(struct kk_cmd_buffer *cmd)
+ 
+       mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
+                                        MTL_STAGE_DISPATCH,
+-                                       MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++                                       kk_cmd_barrier_visibility(cmd));
+ 
+       /* Ensure heap is set to 0 before we allocate anything. */
+       mtl_barrier_after_stages(enc, MTL_STAGE_DISPATCH,
+                                MTL_STAGE_DISPATCH | MTL_STAGE_VERTEX,
+-                               MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++                               kk_cmd_barrier_visibility(cmd));
+ 
+       cmd->uses_heap = true;
+    }
+@@ -1914,7 +1914,7 @@ kk_predicate_draws(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+        * stage. */
+       mtl_barrier_after_encoder_stages(cmd->metal.compute, MTL_STAGE_DISPATCH,
+                                        MTL_STAGE_DISPATCH,
+-                                       MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++                                       kk_cmd_barrier_visibility(cmd));
+    }
+ 
+    data->indirect_command.addr = patched.gpu;
+@@ -1984,7 +1984,7 @@ kk_unroll_geometry(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+     * this. */
+    mtl_barrier_after_encoder_stages(cmd->metal.compute, MTL_STAGE_DISPATCH,
+                                     MTL_STAGE_DISPATCH,
+-                                    MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++                                    kk_cmd_barrier_visibility(cmd));
+ 
+    return true;
+ }
+@@ -2025,7 +2025,7 @@ kk_unroll_adjacency(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+     * this. */
+    mtl_barrier_after_encoder_stages(cmd->metal.compute, MTL_STAGE_DISPATCH,
+                                     MTL_STAGE_DISPATCH,
+-                                    MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++                                    kk_cmd_barrier_visibility(cmd));
+ 
+    return true;
+ }
+@@ -2439,7 +2439,7 @@ kk_launch_tess(struct kk_cmd_buffer *cmd, struct kk_draw_data draw)
+       libkk_tess_setup_indirect_struct(cmd, kk_grid_1d(1), true, args);
+       mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
+                                        MTL_STAGE_DISPATCH,
+-                                       MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++                                       kk_cmd_barrier_visibility(cmd));
+ 
+       uint64_t grids = gfx->tess.indirect_ptr.gpu;
+       grid_vs = kk_grid_indirect_local(grids);
+@@ -2465,7 +2465,7 @@ kk_launch_tess(struct kk_cmd_buffer *cmd, struct kk_draw_data draw)
+       kk_dispatch_compute(enc, grid_vs, local_size);
+       mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
+                                        MTL_STAGE_DISPATCH,
+-                                       MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++                                       kk_cmd_barrier_visibility(cmd));
+    }
+    {
+       mtl_compute_pipeline_state *pipeline = vs->pipeline.gfx.pre_render[1];
+@@ -2479,18 +2479,18 @@ kk_launch_tess(struct kk_cmd_buffer *cmd, struct kk_draw_data draw)
+       kk_dispatch_compute(enc, grid_tcs, local_size);
+       mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
+                                        MTL_STAGE_DISPATCH,
+-                                       MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++                                       kk_cmd_barrier_visibility(cmd));
+    }
+ 
+    /* First generate counts, then prefix sum them, and then tessellate. */
+    libkk_tessellate(cmd, grid_tess, true, info.mode, POLY_TESS_MODE_COUNT,
+                     state);
+    mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH, MTL_STAGE_DISPATCH,
+-                                    MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++                                    kk_cmd_barrier_visibility(cmd));
+ 
+    libkk_prefix_sum_tess(cmd, kk_grid_1d(1024u), true, state);
+    mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH, MTL_STAGE_DISPATCH,
+-                                    MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++                                    kk_cmd_barrier_visibility(cmd));
+ 
+    libkk_tessellate(cmd, grid_tess, true, info.mode, POLY_TESS_MODE_WITH_COUNTS,
+                     state);
+@@ -2561,7 +2561,7 @@ kk_launch_gs_prerast(struct kk_cmd_buffer *cmd,
+ 
+       mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
+                                        MTL_STAGE_DISPATCH,
+-                                       MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++                                       kk_cmd_barrier_visibility(cmd));
+    }
+ 
+    if (kk_grid_is_indirect(draw.grid)) {
+@@ -2609,7 +2609,7 @@ kk_launch_gs_prerast(struct kk_cmd_buffer *cmd,
+       mtl_set_threadgroup_memory_length(enc, 16u, 0u);
+ 
+    mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH, MTL_STAGE_DISPATCH,
+-                                    MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++                                    kk_cmd_barrier_visibility(cmd));
+ 
+    mtl_compute_set_pipeline_state(
+       enc, vs->pipeline.gfx.pre_render[pre_render_count - 2u]);
+@@ -2618,13 +2618,13 @@ kk_launch_gs_prerast(struct kk_cmd_buffer *cmd,
+    if (gs->prefix_sum) {
+       mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
+                                        MTL_STAGE_DISPATCH,
+-                                       MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++                                       kk_cmd_barrier_visibility(cmd));
+       mtl_compute_set_pipeline_state(enc, vs->pipeline.gfx.gs_count);
+       kk_dispatch_compute(enc, grid_gs, local_size);
+ 
+       mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
+                                        MTL_STAGE_DISPATCH,
+-                                       MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++                                       kk_cmd_barrier_visibility(cmd));
+       libkk_prefix_sum_geom(cmd, kk_grid_1d(1024u * gs->count_words), true,
+                             geometry_params);
+    }
+@@ -2632,13 +2632,13 @@ kk_launch_gs_prerast(struct kk_cmd_buffer *cmd,
+    if (gs->xfb) {
+       mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
+                                        MTL_STAGE_DISPATCH,
+-                                       MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++                                       kk_cmd_barrier_visibility(cmd));
+       mtl_compute_set_pipeline_state(enc, vs->pipeline.gfx.gs_pre);
+       kk_dispatch_compute(enc, kk_grid_1d(1u), (struct mtl_size){1, 1, 1});
+    }
+ 
+    mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH, MTL_STAGE_DISPATCH,
+-                                    MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++                                    kk_cmd_barrier_visibility(cmd));
+    mtl_compute_set_pipeline_state(
+       enc, vs->pipeline.gfx.pre_render[pre_render_count - 1u]);
+    kk_dispatch_compute(enc, grid_gs, local_size);
+@@ -2955,7 +2955,7 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+          MTL_STAGE_VERTEX |
+          cmd->barrier.chained_stages[mtl_stage_to_index(MTL_STAGE_VERTEX)];
+       mtl_barrier_after_queue_stages(enc, stages, MTL_STAGE_DISPATCH,
+-                                     MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++                                     kk_cmd_barrier_visibility(cmd));
+ 
+       enum mtl_stages used_stages = mtl_compute_used_stages(cmd->metal.compute);
+       if (stages & used_stages) {
+@@ -2963,7 +2963,7 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+           * work in the encoder. */
+          mtl_barrier_after_encoder_stages(enc, stages & used_stages,
+                                           MTL_STAGE_DISPATCH,
+-                                          MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++                                          kk_cmd_barrier_visibility(cmd));
+       }
+    }
+ 
+@@ -2983,11 +2983,11 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+       struct mtl_compute_encoder *enc = cs_get_compute(cmd);
+       mtl_barrier_after_stages(enc, MTL_STAGE_DISPATCH,
+                                MTL_STAGE_VERTEX | MTL_STAGE_DISPATCH,
+-                               MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++                               kk_cmd_barrier_visibility(cmd));
+       /* There might be more compute work because of tess or geometry shaders. */
+       mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
+                                        MTL_STAGE_DISPATCH,
+-                                       MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++                                       kk_cmd_barrier_visibility(cmd));
+    }
+ 
+    /* Patch lists do not restart, so only a GS fed by the input assembly needs
+@@ -3019,7 +3019,7 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+          mtl_compute_encoder *enc = cs_get_compute(cmd);
+          mtl_barrier_after_stages(enc, MTL_STAGE_DISPATCH,
+                                   kk_enabled_stages(dev),
+-                                  MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++                                  kk_cmd_barrier_visibility(cmd));
+       }
+ 
+       /* TODO_KOSMICKRISP Remove this once unroll, tess and any compute does not
+@@ -3269,10 +3269,10 @@ kk_CmdDrawIndirectByteCountEXT(VkCommandBuffer commandBuffer,
+     * that predicates, unrolls or emulates it. */
+    mtl_compute_encoder *enc = cs_get_compute(cmd);
+    mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH, MTL_STAGE_DISPATCH,
+-                                    MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++                                    kk_cmd_barrier_visibility(cmd));
+    mtl_barrier_after_stages(enc, MTL_STAGE_DISPATCH,
+                             MTL_STAGE_VERTEX | MTL_STAGE_DISPATCH,
+-                            MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++                            kk_cmd_barrier_visibility(cmd));
+ 
+    const struct vk_dynamic_graphics_state *dyn =
+       &cmd->vk.dynamic_graphics_state;
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_xfb.c b/src/kosmickrisp/vulkan/kk_cmd_xfb.c
+index 50aabfa5f65..d3a3c544bae 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_xfb.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_xfb.c
+@@ -36,9 +36,9 @@ kk_xfb_barrier_after_copy(struct kk_cmd_buffer *cmd)
+ {
+    mtl_compute_encoder *enc = cs_get_compute(cmd);
+    mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH, MTL_STAGE_DISPATCH,
+-                                    MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++                                    kk_cmd_barrier_visibility(cmd));
+    mtl_barrier_after_stages(enc, MTL_STAGE_DISPATCH, MTL_STAGE_DISPATCH,
+-                            MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++                            kk_cmd_barrier_visibility(cmd));
+ }
+ 
+ static uint64_t
+@@ -124,11 +124,11 @@ kk_CmdEndTransformFeedbackEXT(VkCommandBuffer commandBuffer,
+          mtl_compute_encoder *enc = cs_get_compute(cmd);
+          mtl_barrier_after_queue_stages(enc, MTL_STAGE_DISPATCH,
+                                         MTL_STAGE_DISPATCH,
+-                                        MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++                                        kk_cmd_barrier_visibility(cmd));
+          if (mtl_compute_used_stages(enc) & MTL_STAGE_DISPATCH)
+-            mtl_barrier_after_encoder_stages(
+-               enc, MTL_STAGE_DISPATCH, MTL_STAGE_DISPATCH,
+-               MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++            mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
++                                             MTL_STAGE_DISPATCH,
++                                             kk_cmd_barrier_visibility(cmd));
+          barrier = false;
+       }
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index 5b57dacd33e..bf014ee38a7 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -807,6 +807,38 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+    if (result != VK_SUCCESS)
+       goto fail_atomic64_locks;
+ 
++   /* KK_WORKAROUND_25: ResourceAlias barriers are the likely trigger of GPU
++    * freezes in DOOM: The Dark Ages on Apple family 9 (M3/M4). Activated via
++    * driconf on Apple family 9, forceable via MESA_KK_AVOID_RESOURCE_ALIAS,
++    * and always disabled by MESA_KK_DISABLE_WORKAROUNDS=25. */
++   {
++      struct kk_instance *instance = kk_physical_device_instance(pdev);
++      const bool wa25_disabled =
++         (pdev->settings.disabled_workarounds & BITFIELD64_BIT(25)) != 0;
++      const bool driconf_on = instance->drirc.misc.avoid_resource_alias;
++      const bool default_on =
++         pdev->info.gpu_apple_family == 9 && driconf_on && !wa25_disabled;
++      const bool forced_env = getenv("MESA_KK_AVOID_RESOURCE_ALIAS") != NULL;
++      dev->avoid_resource_alias =
++         wa25_disabled
++            ? false
++            : debug_get_bool_option("MESA_KK_AVOID_RESOURCE_ALIAS", default_on);
++      const char *reason =
++         wa25_disabled ? "disabled by MESA_KK_DISABLE_WORKAROUNDS=25"
++         : forced_env  ? (dev->avoid_resource_alias
++                             ? "forced on by MESA_KK_AVOID_RESOURCE_ALIAS"
++                             : "forced off by MESA_KK_AVOID_RESOURCE_ALIAS")
++         : default_on  ? "driconf kk_avoid_resource_alias on Apple family 9"
++         : driconf_on  ? "driconf matched, inactive on non-Apple9"
++                       : "default";
++      mesa_logi("kosmickrisp: KK_WORKAROUND_25 (avoid ResourceAlias): %s (%s, "
++                "app=%s, Apple family %u)",
++                dev->avoid_resource_alias ? "active" : "inactive", reason,
++                instance->vk.app_info.app_name ? instance->vk.app_info.app_name
++                                               : "(none)",
++                pdev->info.gpu_apple_family);
++   }
++
+    if (dev->vk.enabled_features.accelerationStructure) {
+       result = kk_device_init_null_blas(dev);
+       if (result != VK_SUCCESS)
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+index 70d6ebecfec..579c27540c3 100644
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -323,6 +323,9 @@ struct kk_device {
+ 
+    struct kk_as_pool as_pool;
+ 
++   /* KK_WORKAROUND_25: replace ResourceAlias with Device (except occlusion). */
++   bool avoid_resource_alias;
++
+    /* Metadata retired by command buffers that were reset without submission.
+     * The next real queue submission adopts these buffers and releases them
+     * from its Metal completion callback. */
+diff --git a/src/kosmickrisp/vulkan/kk_drirc_gen.py b/src/kosmickrisp/vulkan/kk_drirc_gen.py
+index a5907c4cdd7..2219cc32b3a 100644
+--- a/src/kosmickrisp/vulkan/kk_drirc_gen.py
++++ b/src/kosmickrisp/vulkan/kk_drirc_gen.py
+@@ -31,6 +31,9 @@ def declare_options():
+         B("kk_expose_device_local_only_memory_type", False,
+           "Expose an extra DEVICE_LOCAL-only memory type. Its presence makes vkd3d-proton treat the device as non-UMA",
+           c_name="expose_device_local_only_memory_type"),
++        B("kk_avoid_resource_alias", False,
++          "Replace MTL4VisibilityOptionResourceAlias with Device on Apple9 (except occlusion queries)",
++          c_name="avoid_resource_alias"),
+     ]
+     debug_options = []
+     features_options = []
+diff --git a/src/kosmickrisp/vulkan/kk_query_pool.c b/src/kosmickrisp/vulkan/kk_query_pool.c
+index 9084689dbe9..da2cb37e2b6 100644
+--- a/src/kosmickrisp/vulkan/kk_query_pool.c
++++ b/src/kosmickrisp/vulkan/kk_query_pool.c
+@@ -76,6 +76,16 @@ kk_pool_is_oq(struct kk_query_pool *pool)
+    return pool->vk.query_type == VK_QUERY_TYPE_OCCLUSION;
+ }
+ 
++/* Metal writes occlusion results through another address of the memory than
++ * the one the driver reads them from, so occlusion pools keep ResourceAlias
++ * even when KK_WORKAROUND_25 is active. */
++static inline enum mtl_visibility_options
++kk_query_visibility(struct kk_cmd_buffer *cmd, struct kk_query_pool *pool)
++{
++   return kk_pool_is_oq(pool) ? MTL_VISIBILITY_OPTION_RESOURCE_ALIAS
++                              : kk_cmd_barrier_visibility(cmd);
++}
++
+ static inline bool
+ kk_pool_is_ts(struct kk_query_pool *pool)
+ {
+@@ -360,12 +370,12 @@ kk_CmdResetQueryPool(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
+    enum mtl_stages query_stages = kk_query_stages(pool);
+ 
+    mtl_barrier_after_queue_stages(encoder, query_stages, MTL_STAGE_DISPATCH,
+-                                  MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++                                  kk_query_visibility(cmd, pool));
+ 
+    if (query_stages & used_stages) {
+       mtl_barrier_after_encoder_stages(encoder, query_stages & used_stages,
+                                        MTL_STAGE_DISPATCH,
+-                                       MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++                                       kk_query_visibility(cmd, pool));
+    }
+ 
+    emit_zero_queries(cmd, pool, firstQuery, queryCount, false);
+@@ -374,11 +384,11 @@ kk_CmdResetQueryPool(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
+       mtl_barrier_after_encoder_stages(
+          encoder, MTL_STAGE_DISPATCH,
+          query_stages & MTL_STAGES_ALL_COMPUTE_ENCODER,
+-         MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++         kk_query_visibility(cmd, pool));
+    }
+ 
+    mtl_barrier_after_stages(encoder, MTL_STAGE_DISPATCH, query_stages,
+-                            MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++                            kk_query_visibility(cmd, pool));
+ }
+ 
+ typedef struct {
+@@ -624,6 +634,8 @@ kk_CmdEndQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
+    } else {
+       cmd->state.gfx.occlusion.mode = MTL_VISIBILITY_RESULT_MODE_DISABLED;
+       cmd->state.gfx.dirty |= KK_DIRTY_OCCLUSION;
++      /* The pending barrier before the availability write needs ResourceAlias. */
++      cmd->barrier.pending.occlusion = true;
+    }
+ 
+    /* Make the query available. The Vulkan spec states:
+@@ -777,13 +789,13 @@ kk_CmdCopyQueryPoolResultsToMemoryKHR(
+    /* We have no way to check availability of query results, so always sync. */
+    mtl_compute_encoder *encoder = cs_get_compute(cmd);
+    mtl_barrier_after_queue_stages(encoder, after_stages, MTL_STAGE_DISPATCH,
+-                                  MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++                                  kk_query_visibility(cmd, pool));
+ 
+    enum mtl_stages used_stages = mtl_compute_used_stages(cmd->metal.compute);
+    if (used_stages & after_stages)
+       mtl_barrier_after_encoder_stages(
+          encoder, after_stages & MTL_STAGES_ALL_COMPUTE_ENCODER,
+-         MTL_STAGE_DISPATCH, MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++         MTL_STAGE_DISPATCH, kk_query_visibility(cmd, pool));
+ 
+    struct kk_bo *results_bo =
+       kk_pool_is_oq(pool) ? dev->occlusion_queries.bo : pool->bo;
+@@ -804,8 +816,7 @@ kk_CmdCopyQueryPoolResultsToMemoryKHR(
+    mtl_barrier_after_encoder_stages(
+       cmd->metal.compute, MTL_STAGE_DISPATCH,
+       enabled_stages & MTL_STAGES_ALL_COMPUTE_ENCODER,
+-      MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++      kk_query_visibility(cmd, pool));
+    mtl_barrier_after_stages(cmd->metal.compute, MTL_STAGE_DISPATCH,
+-                            enabled_stages,
+-                            MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++                            enabled_stages, kk_query_visibility(cmd, pool));
+ }
+-- 
+2.52.0
+

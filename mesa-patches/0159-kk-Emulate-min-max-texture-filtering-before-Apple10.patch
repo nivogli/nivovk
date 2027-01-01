@@ -1,0 +1,887 @@
+From cad6216e69b8a195c76b644216838b3839c4ee01 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 21:31:32 +0300
+Subject: [PATCH 159/177] kk: Emulate min/max texture filtering before Apple10
+
+Metal added hardware sampler reduction modes in Apple10. On older GPUs,
+emulate VK_EXT_sampler_filter_minmax in NIR (kk_nir_lower_minmax.c) by
+sampling the texel footprint through a companion nearest sampler and
+taking the min/max across 1D, 2D, 3D, and cube textures (anisotropic
+filtering is ignored).
+
+Advertise VK_EXT_sampler_filter_minmax unconditionally on GPUs older
+than Apple10 (overridable via MESA_KK_MINMAX_EMULATION), gate lowering
+on KK_REDUCTION_MIN | KK_REDUCTION_MAX, guard reduction_hw when writing
+descriptors, and update features.txt, new_features.txt, and option docs.
+
+Assisted-by: LLM
+---
+ docs/drivers/kosmickrisp.rst                  |   1 +
+ docs/features.txt                             |   2 +-
+ docs/relnotes/new_features.txt                |   1 +
+ src/kosmickrisp/vulkan/kk_descriptor_set.c    |   6 +
+ src/kosmickrisp/vulkan/kk_descriptor_types.h  |  20 +-
+ .../vulkan/kk_nir_lower_custom_border.c       |   4 +
+ .../vulkan/kk_nir_lower_descriptors.c         |  21 +
+ src/kosmickrisp/vulkan/kk_nir_lower_minmax.c  | 382 ++++++++++++++++++
+ src/kosmickrisp/vulkan/kk_physical_device.c   |  27 +-
+ src/kosmickrisp/vulkan/kk_physical_device.h   |  11 +
+ src/kosmickrisp/vulkan/kk_sampler.c           |  68 +++-
+ src/kosmickrisp/vulkan/kk_sampler.h           |   4 +
+ src/kosmickrisp/vulkan/kk_shader.c            |  10 +-
+ src/kosmickrisp/vulkan/kk_shader.h            |  12 +
+ src/kosmickrisp/vulkan/meson.build            |   1 +
+ 15 files changed, 555 insertions(+), 15 deletions(-)
+ create mode 100644 src/kosmickrisp/vulkan/kk_nir_lower_minmax.c
+
+diff --git a/docs/drivers/kosmickrisp.rst b/docs/drivers/kosmickrisp.rst
+index e00adee2ac0..d13f2d7595c 100644
+--- a/docs/drivers/kosmickrisp.rst
++++ b/docs/drivers/kosmickrisp.rst
+@@ -83,6 +83,7 @@ KosmicKrisp specific environment variables:
+ - ``MESA_KK_AVOID_RESOURCE_ALIAS``: Set to ``1`` to force ``KK_WORKAROUND_25`` (replace ``MTL_VISIBILITY_OPTION_RESOURCE_ALIAS`` with ``Device`` on all barriers except occlusion query results) on any application and GPU family, or ``0`` to force it off. ``MESA_KK_DISABLE_WORKAROUNDS=25`` always disables it.
+ - ``MESA_KK_SPARSE_IMAGES``: Set to ``1`` or ``0`` to override driconf ``kk_sparse_images`` (placement-sparse 2D images and sparse residency on GPUs with Metal placement-sparse support; typed texel buffer views of sparse buffers read as zero).
+ - ``MESA_KK_SPARSE_STRICT``: Set to ``1`` or ``0`` to override driconf ``kk_sparse_strict`` (report ``sparseResidencyNonResidentStrict``; unbound pages redirected to spare pages are GPU-cleared between submits on the same queue, though writes to unbound pages can still be read back within the same submit or from another queue without synchronization).
++- ``MESA_KK_MINMAX_EMULATION``: Set to ``1`` or ``0`` to force shader-emulated ``VK_EXT_sampler_filter_minmax`` on or off (defaults to on for GPUs older than Apple10 and off on Apple10+, which has hardware support).
+ - ``MESA_KK_HDR_LINEAR``: Set to ``1`` to present swapchains using ``VK_COLOR_SPACE_HDR10_ST2084_EXT`` with a 10-bit UNORM or ``VK_FORMAT_R16G16B16A16_SFLOAT`` format as linear light: the PQ signal is decoded during presentation into an FP16 extended-linear BT.2020 layer, which macOS composites with EDR. ``vkSetHdrMetadataEXT`` metadata is ignored for these swapchains.
+ - ``MESA_KK_EDR_WHITE``: With ``MESA_KK_HDR_LINEAR``, the PQ level in nits (1 to 10000) that is shown at the SDR reference white, 1.0 on the layer. Defaults to ``200``.
+ - ``MESA_KK_EXPERIMENTAL``: Enables advertising experimental features which may not provide full correctness or may negatively impact performance when enabled. Provide ``all`` to advertise all listed features.
+diff --git a/docs/features.txt b/docs/features.txt
+index a5492184066..ef271a94d05 100644
+--- a/docs/features.txt
++++ b/docs/features.txt
+@@ -490,7 +490,7 @@ Vulkan 1.2 -- all DONE: anv, hk, nvk, panvk, pvr, tu, vn
+   VK_KHR_vulkan_memory_model                            DONE (anv, hasvk, kk, lvp, nvk, panvk, pvr, radv, tu, v3dv, vn)
+   VK_EXT_descriptor_indexing                            DONE (anv, dzn, kk, lvp, nvk, panvk/v9+, radv, tu, vn)
+   VK_EXT_host_query_reset                               DONE (anv, dzn, hasvk, kk, lvp, nvk, panvk, pvr, radv, tu, v3dv, vn)
+-  VK_EXT_sampler_filter_minmax                          DONE (anv, kk/apple10+, lvp, nvk, panvk/v10+, radv, tu, vn)
++  VK_EXT_sampler_filter_minmax                          DONE (anv, kk, lvp, nvk, panvk/v10+, radv, tu, vn)
+   VK_EXT_scalar_block_layout                            DONE (anv, dzn, hasvk, kk, lvp, nvk, panvk, pvr, radv, tu, vn, v3dv/vc7+)
+   VK_EXT_separate_stencil_usage                         DONE (anv, dzn, hasvk, kk, lvp, nvk, panvk, pvr, radv, tu, v3dv, vn)
+   VK_EXT_shader_viewport_index_layer                    DONE (anv, hasvk, kk, lvp, nvk, radv, tu, vn)
+diff --git a/docs/relnotes/new_features.txt b/docs/relnotes/new_features.txt
+index 5cb4b11b656..87d869aafde 100644
+--- a/docs/relnotes/new_features.txt
++++ b/docs/relnotes/new_features.txt
+@@ -1,4 +1,5 @@
+ VK_EXT_vertex_attribute_robustness on panvk
++VK_EXT_sampler_filter_minmax on kosmickrisp (pre-Apple10 emulation)
+ VK_EXT_host_image_copy on RADV/GFX9 with RADV_EXPERIMENTAL=hic
+ VK_KHR_internally_synchronized_queues on pvr
+ VK_KHR_maintenance6 on v3dv
+diff --git a/src/kosmickrisp/vulkan/kk_descriptor_set.c b/src/kosmickrisp/vulkan/kk_descriptor_set.c
+index b58b26bf848..adde99d18ea 100644
+--- a/src/kosmickrisp/vulkan/kk_descriptor_set.c
++++ b/src/kosmickrisp/vulkan/kk_descriptor_set.c
+@@ -105,6 +105,12 @@ get_sampled_image_view_desc(VkDescriptorType descriptor_type,
+          desc[plane].sampler_lod_min_fp16 = sampler->lod_min_fp16;
+          desc[plane].sampler_lod_max_fp16 = sampler->lod_max_fp16;
+          desc[plane].clamp_0_sampler_index_or_negative = -1;
++         if (sampler->reduction_flags != 0) {
++            desc[plane].sampler_reduction_flags = sampler->reduction_flags;
++            if (sampler->reduction_hw != NULL)
++               desc[plane].reduction_sampler_index =
++                  sampler->reduction_hw->index;
++         }
+       }
+ 
+       if (sampler->has_border) {
+diff --git a/src/kosmickrisp/vulkan/kk_descriptor_types.h b/src/kosmickrisp/vulkan/kk_descriptor_types.h
+index 7d1b05b26b4..986f2a7438a 100644
+--- a/src/kosmickrisp/vulkan/kk_descriptor_types.h
++++ b/src/kosmickrisp/vulkan/kk_descriptor_types.h
+@@ -9,6 +9,18 @@
+ 
+ #include "kk_private.h"
+ 
++enum kk_reduction_flags {
++   KK_REDUCTION_MIN = 1 << 0,
++   KK_REDUCTION_MAX = 1 << 1,
++   KK_REDUCTION_MIN_LINEAR = 1 << 2,
++   KK_REDUCTION_MAG_LINEAR = 1 << 3,
++   KK_REDUCTION_MIP_LINEAR = 1 << 4,
++   KK_REDUCTION_UNNORMALIZED = 1 << 5,
++
++   /* The axis shows the custom border color. The next two bits are V and W. */
++   KK_REDUCTION_BORDER_U = 1 << 6,
++};
++
+ /* TODO_KOSMICKRISP Reduce size to 32 bytes by moving border to a heap. */
+ struct kk_sampled_image_descriptor {
+    uint64_t image_gpu_resource_id;
+@@ -26,9 +38,13 @@ struct kk_sampled_image_descriptor {
+    uint16_t image_min_lod_fp16;
+    uint16_t image_min_lod_uint16;
+ 
+-   uint16_t pad_to_64_bits;
++   /* enum kk_reduction_flags, 0 unless min/max filtering is emulated */
++   uint16_t sampler_reduction_flags;
+    uint32_t border[4];
+-   uint64_t pad_to_power_2[3];
++
++   /* The sampler with nearest filters for emulated min/max filtering */
++   uint16_t reduction_sampler_index;
++   uint16_t pad_to_power_2[11];
+ };
+ 
+ static_assert(sizeof(struct kk_sampled_image_descriptor) == 64,
+diff --git a/src/kosmickrisp/vulkan/kk_nir_lower_custom_border.c b/src/kosmickrisp/vulkan/kk_nir_lower_custom_border.c
+index 232fc1d2ecb..acff342a372 100644
+--- a/src/kosmickrisp/vulkan/kk_nir_lower_custom_border.c
++++ b/src/kosmickrisp/vulkan/kk_nir_lower_custom_border.c
+@@ -42,6 +42,10 @@ lower(nir_builder *b, nir_tex_instr *tex, UNUSED void *_data)
+    if (tex->is_shadow)
+       return false;
+ 
++   /* These have done it themselves */
++   if (tex->backend_flags & KK_TEXTURE_FLAG_REDUCTION)
++      return false;
++
+    b->cursor = nir_after_instr(&tex->instr);
+    nir_def *has_custom = has_custom_border(b, tex);
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c b/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
+index f26beeb4baf..cf9c40ece92 100644
+--- a/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
++++ b/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
+@@ -560,6 +560,24 @@ lower_tex(nir_builder *b, nir_tex_instr *tex,
+       assert(tex->dest_type == nir_type_float16 ||
+              tex->dest_type == nir_type_uint16);
+ 
++      if (tex->backend_flags != 0) {
++         const unsigned sampler_offs =
++            tex->backend_flags & KK_TEXTURE_FLAG_REDUCTION
++               ? offsetof(struct kk_sampled_image_descriptor,
++                          sampler_reduction_flags)
++            : tex->backend_flags & KK_TEXTURE_FLAG_LOD_MIN
++               ? offsetof(struct kk_sampled_image_descriptor,
++                          sampler_lod_min_fp16)
++               : offsetof(struct kk_sampled_image_descriptor,
++                          sampler_lod_max_fp16);
++         nir_def *value = load_resource_deref_desc(
++            b, 1, 16, nir_src_as_deref(nir_src_for_ssa(sampler)),
++            plane_offset_B + sampler_offs, ctx);
++
++         nir_def_replace(&tex->def, value);
++         return true;
++      }
++
+       unsigned offs =
+          tex->dest_type == nir_type_float16
+             ? offsetof(struct kk_sampled_image_descriptor, image_min_lod_fp16)
+@@ -644,6 +662,9 @@ lower_tex(nir_builder *b, nir_tex_instr *tex,
+       if (clamp_to_0)
+          offs = offsetof(struct kk_sampled_image_descriptor,
+                          clamp_0_sampler_index_or_negative);
++      if (tex->backend_flags & KK_TEXTURE_FLAG_REDUCTION)
++         offs = offsetof(struct kk_sampled_image_descriptor,
++                         reduction_sampler_index);
+ 
+       nir_def *index = load_resource_deref_desc(
+          b, 1, 16, nir_src_as_deref(nir_src_for_ssa(sampler)),
+diff --git a/src/kosmickrisp/vulkan/kk_nir_lower_minmax.c b/src/kosmickrisp/vulkan/kk_nir_lower_minmax.c
+new file mode 100644
+index 00000000000..811f56b0e19
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_nir_lower_minmax.c
+@@ -0,0 +1,382 @@
++/*
++ * Copyright 2026 Sercan Firat, Nivogli
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "kk_private.h"
++
++#include "kk_descriptor_set_layout.h"
++#include "kk_descriptor_types.h"
++#include "kk_sampler.h"
++#include "kk_shader.h"
++
++#include "nir.h"
++#include "nir_builder.h"
++#include "nir_builtin_builder.h"
++
++/* Metal has sampler reduction modes since Apple10. For older GPUs, this reads
++ * every texel of the footprint through a second sampler, which has nearest
++ * filters and the same address modes, and takes the minimum or maximum.
++ *
++ * The descriptor says whether a sampler needs this. The ordinary sample stays
++ * for all other samplers, and for its residency code. Anisotropic filtering is
++ * ignored. */
++
++static nir_src *
++get_src(nir_tex_instr *tex, nir_tex_src_type type)
++{
++   const int idx = nir_tex_instr_src_index(tex, type);
++   return idx >= 0 ? &tex->src[idx].src : NULL;
++}
++
++struct lower_minmax_ctx {
++   uint32_t set_layout_count;
++   struct vk_descriptor_set_layout *const *set_layouts;
++   bool custom_border;
++   bool view_min_lod;
++};
++
++static nir_def *
++query_descriptor(nir_builder *b, nir_tex_instr *tex, nir_alu_type type,
++                 uint32_t flag)
++{
++   nir_def *def = nir_build_texture_query(b, tex, nir_texop_image_min_lod_agx,
++                                          1, type, false, false);
++   nir_def_as_tex(def)->backend_flags = flag;
++   return def;
++}
++
++/* Immutable samplers are known here, and most are ordinary ones. */
++static bool
++is_known_ordinary_sampler(nir_tex_instr *tex,
++                          const struct lower_minmax_ctx *ctx)
++{
++   const int idx = nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
++   if (idx < 0)
++      return true;
++
++   const nir_variable *var =
++      nir_deref_instr_get_variable(nir_src_as_deref(tex->src[idx].src));
++   if (var == NULL || var->data.descriptor_set >= ctx->set_layout_count ||
++       ctx->set_layouts[var->data.descriptor_set] == NULL)
++      return false;
++
++   const struct kk_descriptor_set_layout *set = vk_to_kk_descriptor_set_layout(
++      ctx->set_layouts[var->data.descriptor_set]);
++   if (var->data.binding >= set->binding_count)
++      return false;
++
++   const struct kk_descriptor_set_binding_layout *binding =
++      &set->binding[var->data.binding];
++   if (binding->immutable_samplers == NULL)
++      return false;
++
++   for (uint32_t i = 0; i < binding->array_size; i++) {
++      if (binding->immutable_samplers[i] == NULL ||
++          (binding->immutable_samplers[i]->reduction_flags &
++           (KK_REDUCTION_MIN | KK_REDUCTION_MAX)) != 0)
++         return false;
++   }
++   return true;
++}
++
++struct footprint {
++   nir_tex_instr *tex;
++   nir_def *coord;
++   nir_def *layer;
++   nir_def *offset;
++   nir_def *flags;
++   nir_def *border;
++   unsigned dims;
++};
++
++static nir_def *
++has_flag(nir_builder *b, nir_def *flags, uint32_t flag)
++{
++   return nir_test_mask(b, flags, flag);
++}
++
++static nir_def *
++sample_texel(nir_builder *b, const struct footprint *f, nir_def *coord,
++             nir_def *level)
++{
++   if (f->layer != NULL) {
++      coord = nir_pad_vector(b, coord, coord->num_components + 1);
++      coord =
++         nir_vector_insert_imm(b, coord, f->layer, coord->num_components - 1);
++   }
++
++   nir_tex_instr *tex =
++      nir_instr_as_tex(nir_instr_clone(b->shader, &f->tex->instr));
++   nir_builder_instr_insert(b, &tex->instr);
++
++   static const nir_tex_src_type unused[] = {
++      nir_tex_src_bias,    nir_tex_src_ddx,    nir_tex_src_ddy,
++      nir_tex_src_min_lod, nir_tex_src_offset, nir_tex_src_lod,
++   };
++   for (unsigned i = 0; i < ARRAY_SIZE(unused); i++)
++      nir_steal_tex_src(tex, unused[i]);
++
++   tex->op = nir_texop_txl;
++   tex->is_sparse = false;
++   tex->def.num_components = 4;
++   tex->backend_flags |= KK_TEXTURE_FLAG_REDUCTION;
++
++   nir_src_rewrite(
++      &tex->src[nir_tex_instr_src_index(tex, nir_tex_src_coord)].src, coord);
++   nir_tex_instr_add_src(tex, nir_tex_src_lod, level);
++   return &tex->def;
++}
++
++static nir_def *
++reduce(nir_builder *b, const struct footprint *f, nir_def *x, nir_def *y)
++{
++   return nir_bcsel(b, has_flag(b, f->flags, KK_REDUCTION_MAX),
++                    nir_fmax(b, x, y), nir_fmin(b, x, y));
++}
++
++/* The reduction of all texels of one level that have a weight */
++static nir_def *
++reduce_level(nir_builder *b, const struct footprint *f, nir_def *size0,
++             nir_def *level, nir_def *linear)
++{
++   const bool is_cube = f->tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
++   nir_def *size =
++      nir_i2f32(b, nir_imax_imm(b, nir_ushr(b, size0, nir_f2u32(b, level)), 1));
++   nir_def *unnormalized = has_flag(b, f->flags, KK_REDUCTION_UNNORMALIZED);
++
++   nir_def *pos, *axis[3] = {NULL}, *major = NULL;
++   if (is_cube) {
++      /* Split the direction into the major axis and two along the face. Which
++       * way they point does not matter for the footprint. A texel past the
++       * edge of the face is one of the next face. */
++      nir_def *abs = nir_fabs(b, f->coord);
++      nir_def *ax = nir_channel(b, abs, 0), *ay = nir_channel(b, abs, 1),
++              *az = nir_channel(b, abs, 2);
++      nir_def *z_major = nir_iand(b, nir_fge(b, az, ax), nir_fge(b, az, ay));
++      nir_def *y_major = nir_iand(b, nir_inot(b, z_major), nir_fge(b, ay, ax));
++      nir_def *x_unit = nir_imm_vec3(b, 1, 0, 0);
++      nir_def *y_unit = nir_imm_vec3(b, 0, 1, 0);
++      nir_def *z_unit = nir_imm_vec3(b, 0, 0, 1);
++      nir_def *length = nir_fmax(b, nir_fmax(b, ax, ay), az);
++
++      major =
++         nir_bcsel(b, z_major, z_unit, nir_bcsel(b, y_major, y_unit, x_unit));
++      axis[0] = nir_bcsel(b, nir_ior(b, z_major, y_major), x_unit, y_unit);
++      axis[1] = nir_bcsel(b, z_major, y_unit, z_unit);
++
++      nir_def *dir = nir_fdiv(b, f->coord, length);
++      major = nir_fmul(b, major, nir_fsign(b, nir_fdot3(b, dir, major)));
++      pos = nir_vec2(b, nir_fdot3(b, dir, axis[0]), nir_fdot3(b, dir, axis[1]));
++      pos = nir_fmul(b, nir_fmul_imm(b, nir_fadd_imm(b, pos, 1.0), 0.5), size);
++   } else {
++      pos = nir_bcsel(b, unnormalized, f->coord, nir_fmul(b, f->coord, size));
++   }
++
++   /* The hardware has 8 bits of precision for the weights. */
++   nir_def *centered = nir_fadd_imm(b, pos, -0.5);
++   centered = nir_fmul_imm(
++      b, nir_ffloor(b, nir_fadd_imm(b, nir_fmul_imm(b, centered, 256.0), 0.5)),
++      1.0 / 256.0);
++   nir_def *base = nir_ffloor(b, nir_bcsel(b, linear, centered, pos));
++   nir_def *step =
++      nir_b2f32(b, nir_iand(b, linear, nir_fneu(b, centered, base)));
++   if (f->offset != NULL)
++      base = nir_fadd(b, base, f->offset);
++
++   nir_def *result = NULL;
++   for (unsigned i = 0; i < (1u << f->dims); i++) {
++      nir_def *corner[3];
++      for (unsigned c = 0; c < f->dims; c++)
++         corner[c] = nir_imm_float(b, (i >> c) & 1);
++      nir_def *texel =
++         nir_fadd(b, base, nir_fmul(b, step, nir_vec(b, corner, f->dims)));
++      nir_def *coord = nir_fdiv(b, nir_fadd_imm(b, texel, 0.5), size);
++
++      if (is_cube) {
++         coord = nir_fadd_imm(b, nir_fmul_imm(b, coord, 2.0), -1.0);
++         coord =
++            nir_fadd(b, major,
++                     nir_fadd(b, nir_fmul(b, axis[0], nir_channel(b, coord, 0)),
++                              nir_fmul(b, axis[1], nir_channel(b, coord, 1))));
++      }
++
++      nir_def *value = sample_texel(b, f, coord, level);
++      if (f->border != NULL) {
++         nir_def *outside = nir_imm_false(b);
++         for (unsigned c = 0; c < f->dims; c++) {
++            nir_def *t = nir_channel(b, texel, c);
++            nir_def *out = nir_ior(b, nir_flt_imm(b, t, 0.0),
++                                   nir_fge(b, t, nir_channel(b, size, c)));
++            outside = nir_ior(
++               b, outside,
++               nir_iand(b, out,
++                        has_flag(b, f->flags, KK_REDUCTION_BORDER_U << c)));
++         }
++         value = nir_bcsel(b, outside, f->border, value);
++      }
++      result = result != NULL ? reduce(b, f, result, value) : value;
++   }
++   return result;
++}
++
++static nir_def *
++compute_lod(nir_builder *b, nir_tex_instr *tex, nir_def *size0,
++            const struct footprint *f, const struct lower_minmax_ctx *ctx)
++{
++   nir_src *lod_src = get_src(tex, nir_tex_src_lod);
++   nir_src *bias = get_src(tex, nir_tex_src_bias);
++   nir_src *min_lod = get_src(tex, nir_tex_src_min_lod);
++   nir_def *lod;
++
++   if (tex->op == nir_texop_txl) {
++      lod = nir_f2f32(b, lod_src->ssa);
++   } else if (tex->op == nir_texop_txd) {
++      nir_def *size = nir_i2f32(b, size0);
++      nir_def *dx =
++         nir_fmul(b, nir_f2f32(b, get_src(tex, nir_tex_src_ddx)->ssa), size);
++      nir_def *dy =
++         nir_fmul(b, nir_f2f32(b, get_src(tex, nir_tex_src_ddy)->ssa), size);
++      nir_def *rho2 = nir_fmax(b, nir_fdot(b, dx, dx), nir_fdot(b, dy, dy));
++      lod = nir_fmul_imm(b, nir_flog2(b, rho2), 0.5);
++   } else if (nir_shader_supports_implicit_lod(b->shader)) {
++      nir_tex_instr *query = nir_def_as_tex(nir_build_texture_query(
++         b, tex, nir_texop_lod, 2, nir_type_float32, true, false));
++
++      /* Without the layer */
++      nir_src_rewrite(get_src(query, nir_tex_src_coord), f->coord);
++      query->coord_components = f->coord->num_components;
++      lod = nir_channel(b, &query->def, 1);
++   } else {
++      lod = nir_imm_float(b, 0.0);
++   }
++   if (bias != NULL)
++      lod = nir_fadd(b, lod, nir_f2f32(b, bias->ssa));
++
++   nir_def *lo = nir_f2f32(
++      b, query_descriptor(b, tex, nir_type_float16, KK_TEXTURE_FLAG_LOD_MIN));
++   nir_def *hi = nir_f2f32(
++      b, query_descriptor(b, tex, nir_type_float16, KK_TEXTURE_FLAG_LOD_MAX));
++   lod = nir_fmin(b, nir_fmax(b, lod, lo), hi);
++   if (min_lod != NULL)
++      lod = nir_fmax(b, lod, nir_f2f32(b, min_lod->ssa));
++   if (ctx->view_min_lod)
++      lod = nir_fmax(
++         b, lod, nir_f2f32(b, query_descriptor(b, tex, nir_type_float16, 0)));
++
++   return nir_bcsel(b, has_flag(b, f->flags, KK_REDUCTION_UNNORMALIZED),
++                    nir_imm_float(b, 0.0), lod);
++}
++
++static bool
++lower(nir_builder *b, nir_tex_instr *tex, void *data)
++{
++   const struct lower_minmax_ctx *ctx = data;
++
++   if (tex->op != nir_texop_tex && tex->op != nir_texop_txb &&
++       tex->op != nir_texop_txl && tex->op != nir_texop_txd)
++      return false;
++   if (tex->is_shadow || (tex->backend_flags & KK_TEXTURE_FLAG_REDUCTION) ||
++       nir_alu_type_get_base_type(tex->dest_type) != nir_type_float)
++      return false;
++   if (tex->sampler_dim != GLSL_SAMPLER_DIM_1D &&
++       tex->sampler_dim != GLSL_SAMPLER_DIM_2D &&
++       tex->sampler_dim != GLSL_SAMPLER_DIM_3D &&
++       tex->sampler_dim != GLSL_SAMPLER_DIM_CUBE)
++      return false;
++   if (is_known_ordinary_sampler(tex, ctx))
++      return false;
++
++   b->cursor = nir_after_instr(&tex->instr);
++   nir_def *sampled = nir_mov(b, &tex->def);
++   nir_def *texel = nir_trim_vector(b, sampled, 4);
++   struct footprint f = {
++      .tex = tex,
++      .dims = tex->sampler_dim == GLSL_SAMPLER_DIM_3D   ? 3
++              : tex->sampler_dim == GLSL_SAMPLER_DIM_1D ? 1
++                                                        : 2,
++   };
++   f.flags = nir_u2u32(
++      b, query_descriptor(b, tex, nir_type_uint16, KK_TEXTURE_FLAG_REDUCTION));
++
++   nir_def *reduced;
++   nir_push_if(b, has_flag(b, f.flags, KK_REDUCTION_MIN | KK_REDUCTION_MAX));
++   {
++      nir_def *coord = nir_f2f32(b, get_src(tex, nir_tex_src_coord)->ssa);
++      const unsigned coord_size = coord->num_components - tex->is_array;
++      f.coord = nir_trim_vector(b, coord, coord_size);
++      if (tex->is_array)
++         f.layer = nir_channel(b, coord, coord_size);
++      nir_src *offset = get_src(tex, nir_tex_src_offset);
++      if (offset != NULL)
++         f.offset = nir_i2f32(b, nir_trim_vector(b, offset->ssa, f.dims));
++      if (ctx->custom_border)
++         f.border =
++            nir_build_texture_query(b, tex, nir_texop_custom_border_color_agx,
++                                    4, tex->dest_type, false, false);
++
++      nir_def *zero = nir_imm_int(b, 0);
++      nir_tex_instr *txs = nir_def_as_tex(
++         nir_build_texture_query(b, tex, nir_texop_txs, f.dims + tex->is_array,
++                                 nir_type_int32, false, false));
++      b->cursor = nir_before_instr(&txs->instr);
++      nir_tex_instr_add_src(txs, nir_tex_src_lod, zero);
++      b->cursor = nir_after_instr(&txs->instr);
++      nir_def *size0 = nir_trim_vector(b, &txs->def, f.dims);
++      nir_def *levels = nir_build_texture_query(
++         b, tex, nir_texop_query_levels, 1, nir_type_int32, false, false);
++
++      nir_def *lod = compute_lod(b, tex, size0, &f, ctx);
++      nir_def *linear =
++         nir_bcsel(b, nir_fle_imm(b, lod, 0.0),
++                   has_flag(b, f.flags, KK_REDUCTION_MAG_LINEAR),
++                   has_flag(b, f.flags, KK_REDUCTION_MIN_LINEAR));
++      nir_def *mip_linear = has_flag(b, f.flags, KK_REDUCTION_MIP_LINEAR);
++
++      lod = nir_fmin(b, nir_fmax_imm(b, lod, 0.0),
++                     nir_i2f32(b, nir_iadd_imm(b, levels, -1)));
++      lod = nir_bcsel(
++         b, mip_linear,
++         nir_fmul_imm(
++            b, nir_ffloor(b, nir_fadd_imm(b, nir_fmul_imm(b, lod, 256.0), 0.5)),
++            1.0 / 256.0),
++         nir_ffloor(b, nir_fadd_imm(b, lod, 0.5)));
++      nir_def *level = nir_ffloor(b, lod);
++
++      nir_def *first = reduce_level(b, &f, size0, level, linear);
++      nir_def *both;
++      nir_push_if(b, nir_fneu(b, lod, level));
++      {
++         both = reduce(
++            b, &f, first,
++            reduce_level(b, &f, size0, nir_fadd_imm(b, level, 1.0), linear));
++      }
++      nir_pop_if(b, NULL);
++      reduced = nir_if_phi(b, both, first);
++   }
++   nir_pop_if(b, NULL);
++   nir_def *result = nir_if_phi(b, reduced, texel);
++
++   /* The residency code is an integer. In a phi with floats, it could be
++    * flushed as a denormal. */
++   if (tex->is_sparse)
++      result = nir_vector_insert_imm(b, nir_pad_vector(b, result, 5),
++                                     nir_channel(b, sampled, 4), 4);
++
++   nir_def_rewrite_uses_after_instr(&tex->def, result, nir_def_instr(sampled));
++   return true;
++}
++
++bool
++kk_nir_lower_minmax(nir_shader *nir, uint32_t set_layout_count,
++                    struct vk_descriptor_set_layout *const *set_layouts,
++                    bool custom_border, bool view_min_lod)
++{
++   struct lower_minmax_ctx ctx = {
++      .set_layout_count = set_layout_count,
++      .set_layouts = set_layouts,
++      .custom_border = custom_border,
++      .view_min_lod = view_min_lod,
++   };
++   return nir_shader_tex_pass(nir, lower, nir_metadata_none, &ctx);
++}
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index c0f32955034..dcbedc10233 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -47,16 +47,12 @@ kk_get_vk_version()
+ }
+ 
+ /* DOOM: The Dark Ages does not start without fillModeNonSolid,
+- * samplerFilterMinmax, shaderBufferInt64Atomics, sparseBinding and
+- * sparseResidencyBuffer. We cannot support them completely, so only its engine
+- * gets them:
++ * shaderBufferInt64Atomics, sparseBinding and sparseResidencyBuffer. We cannot
++ * support them completely, so only its engine gets them:
+  *
+  * - VK_POLYGON_MODE_POINT is not implemented.
+  * - 64-bit atomics in fragment shaders are not atomic, see
+  *   kk_nir_lower_atomic64.
+- * - Metal has sampler reduction modes since Apple10. Before that, samplers
+- *   ignore VkSamplerReductionModeCreateInfo and no format reports
+- *   VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_MINMAX_BIT.
+  * - Metal has no texture views of sparse buffers, so there are no buffer views
+  *   either.
+  */
+@@ -69,6 +65,17 @@ kk_has_partial_features(const struct kk_instance *instance)
+    return debug_get_bool_option("MESA_KK_PARTIAL_FEATURES", is_idtech);
+ }
+ 
++/* Whether shaders emulate min/max filtering, see kk_nir_lower_minmax().
++ * Metal has native sampler reduction modes from Apple10 onward; older GPUs
++ * emulate them in shaders. Switched on by hand, it replaces the hardware on
++ * Apple10 and later. */
++static bool
++kk_emulates_minmax(const struct kk_device_info *info)
++{
++   return debug_get_bool_option("MESA_KK_MINMAX_EMULATION",
++                                info->gpu_apple_family < 10);
++}
++
+ static void
+ kk_get_device_extensions(const struct kk_instance *instance,
+                          const struct kk_physical_device *pdev,
+@@ -122,7 +129,8 @@ kk_get_device_extensions(const struct kk_instance *instance,
+       .EXT_buffer_device_address = true,
+       .EXT_descriptor_indexing = true,
+       .EXT_host_query_reset = true,
+-      .EXT_sampler_filter_minmax = pdev->info.gpu_apple_family >= 10,
++      .EXT_sampler_filter_minmax =
++         pdev->info.gpu_apple_family >= 10 || pdev->emulate_minmax,
+       .EXT_scalar_block_layout = true,
+       .EXT_separate_stencil_usage = true,
+       .EXT_shader_viewport_index_layer = true,
+@@ -1137,6 +1145,8 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
+    _mesa_blake3_update(&blake3_ctx, os_build, strlen(os_build));
+ 
+    /* The GPU and the debug switches pick lowering paths too */
++   const uint8_t minmax = pdev->emulate_minmax;
++   _mesa_blake3_update(&blake3_ctx, &minmax, sizeof(minmax));
+    const uint64_t debug_flags = kk_mesa_debug_flags;
+    const uint64_t experimental_flags = kk_mesa_experimental_flags;
+    _mesa_blake3_update(&blake3_ctx, &pdev->info.gpu_apple_family,
+@@ -1415,6 +1425,9 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
+       &dispatch_table, &wsi_physical_device_entrypoints, false);
+ 
+    struct vk_device_extension_table supported_extensions;
++   pdev->emulate_minmax = kk_emulates_minmax(&pdev->info);
++   if (pdev->emulate_minmax)
++      mesa_logi("kosmickrisp: min/max texture filtering in shaders");
+    kk_get_device_extensions(instance, pdev, &supported_extensions);
+ 
+    struct vk_features supported_features;
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.h b/src/kosmickrisp/vulkan/kk_physical_device.h
+index a31a831913c..94363d99ca3 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.h
++++ b/src/kosmickrisp/vulkan/kk_physical_device.h
+@@ -103,6 +103,9 @@ struct kk_physical_device {
+ 
+    /** See kk_has_sparse_images() */
+    bool sparse_images;
++
++   /** See kk_emulates_minmax() */
++   bool emulate_minmax;
+ };
+ 
+ static inline uint32_t
+@@ -124,6 +127,14 @@ kk_physical_device_instance(struct kk_physical_device *pdev)
+ VkResult kk_enumerate_physical_devices(struct vk_instance *_instance);
+ void kk_physical_device_destroy(struct vk_physical_device *vk_device);
+ 
++/** Whether shaders add the LOD bias of samplers. Emulated min/max filtering
++ * needs it there on every GPU. */
++static inline bool
++kk_lowers_sampler_lod_bias(const struct kk_physical_device *pdev)
++{
++   return pdev->info.gpu_apple_family < 10 || pdev->emulate_minmax;
++}
++
+ static inline bool
+ kk_gpu_supports_depth_bounds(const struct kk_device_info *info)
+ {
+diff --git a/src/kosmickrisp/vulkan/kk_sampler.c b/src/kosmickrisp/vulkan/kk_sampler.c
+index 15570b3859e..7e3b4bd15ff 100644
+--- a/src/kosmickrisp/vulkan/kk_sampler.c
++++ b/src/kosmickrisp/vulkan/kk_sampler.c
+@@ -7,6 +7,7 @@
+ 
+ #include "kk_sampler.h"
+ 
++#include "kk_descriptor_types.h"
+ #include "kk_entrypoints.h"
+ #include "kk_physical_device.h"
+ 
+@@ -75,11 +76,12 @@ pack_sampler_info(const struct kk_physical_device *pdev,
+          ? util_next_power_of_two(MAX2(sampler_info->maxAnisotropy, 1))
+          : 1u;
+    float lod_bias =
+-      pdev->info.gpu_apple_family >= 10 ? sampler_info->mipLodBias : 0.0f;
++      kk_lowers_sampler_lod_bias(pdev) ? 0.0f : sampler_info->mipLodBias;
+ 
+    enum mtl_sampler_reduction_mode reduction_mode =
+       MTL_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE;
+-   if (pdev->vk.supported_extensions.EXT_sampler_filter_minmax) {
++   if (pdev->vk.supported_extensions.EXT_sampler_filter_minmax &&
++       !pdev->emulate_minmax) {
+       const VkSamplerReductionModeCreateInfo *reduction_info =
+          vk_find_struct_const(sampler_info->pNext,
+                               SAMPLER_REDUCTION_MODE_CREATE_INFO);
+@@ -136,7 +138,8 @@ create_sampler_descriptor(const struct kk_device *dev,
+    if (pdev->info.gpu_apple_family >= 10)
+       mtl_sampler_descriptor_set_lod_bias(descriptor, packed->lod_bias);
+ 
+-   if (pdev->vk.supported_extensions.EXT_sampler_filter_minmax)
++   if (pdev->vk.supported_extensions.EXT_sampler_filter_minmax &&
++       !pdev->emulate_minmax)
+       mtl_sampler_descriptor_set_reduction_mode(descriptor,
+                                                 packed->reduction_mode);
+ 
+@@ -153,6 +156,55 @@ kk_sampler_create(struct kk_device *dev,
+    return sampler;
+ }
+ 
++static VkResult
++init_reduction(struct kk_device *dev, struct kk_sampler *sampler,
++               const VkSamplerCreateInfo *info,
++               struct mtl_sampler_packed packed, bool custom_border)
++{
++   if (!kk_device_physical(dev)->emulate_minmax || info->compareEnable ||
++       sampler->vk.ycbcr_conversion)
++      return VK_SUCCESS;
++
++   const VkSamplerReductionModeCreateInfo *reduction =
++      vk_find_struct_const(info->pNext, SAMPLER_REDUCTION_MODE_CREATE_INFO);
++   if (!reduction ||
++       reduction->reductionMode == VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE)
++      return VK_SUCCESS;
++
++   packed.min_filter = MTL_SAMPLER_MIN_MAG_FILTER_NEAREST;
++   packed.mag_filter = MTL_SAMPLER_MIN_MAG_FILTER_NEAREST;
++   packed.mip_filter = MTL_SAMPLER_MIP_FILTER_NEAREST;
++   packed.lod_bias = 0.0f;
++   packed.min_lod = 0.0f;
++   packed.max_lod = 1000.0f;
++   packed.max_anisotropy = 1;
++   packed.normalized_coordinates = true;
++   VkResult result = kk_sampler_heap_add(dev, packed, &sampler->reduction_hw);
++   if (result != VK_SUCCESS)
++      return result;
++
++   uint16_t flags = reduction->reductionMode == VK_SAMPLER_REDUCTION_MODE_MAX
++                       ? KK_REDUCTION_MAX
++                       : KK_REDUCTION_MIN;
++   if (info->minFilter == VK_FILTER_LINEAR)
++      flags |= KK_REDUCTION_MIN_LINEAR;
++   if (info->magFilter == VK_FILTER_LINEAR)
++      flags |= KK_REDUCTION_MAG_LINEAR;
++   if (info->mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR)
++      flags |= KK_REDUCTION_MIP_LINEAR;
++   if (info->unnormalizedCoordinates)
++      flags |= KK_REDUCTION_UNNORMALIZED;
++
++   const VkSamplerAddressMode modes[] = {info->addressModeU, info->addressModeV,
++                                         info->addressModeW};
++   for (unsigned i = 0; custom_border && i < ARRAY_SIZE(modes); i++) {
++      if (modes[i] == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER)
++         flags |= KK_REDUCTION_BORDER_U << i;
++   }
++   sampler->reduction_flags = flags;
++   return VK_SUCCESS;
++}
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ kk_CreateSampler(VkDevice device, const VkSamplerCreateInfo *pCreateInfo,
+                  const VkAllocationCallbacks *pAllocator, VkSampler *pSampler)
+@@ -180,6 +232,12 @@ kk_CreateSampler(VkDevice device, const VkSamplerCreateInfo *pCreateInfo,
+    }
+    sampler->plane_count = 1;
+ 
++   result = init_reduction(dev, sampler, pCreateInfo, packed, custom_border);
++   if (result != VK_SUCCESS) {
++      kk_DestroySampler(device, kk_sampler_to_handle(sampler), pAllocator);
++      return result;
++   }
++
+    /* In order to support CONVERSION_SEPARATE_RECONSTRUCTION_FILTER_BIT, we
+     * need multiple sampler planes: at minimum we will need one for luminance
+     * (the default), and one for chroma.  Each sampler plane needs its own
+@@ -249,7 +307,7 @@ kk_CreateSampler(VkDevice device, const VkSamplerCreateInfo *pCreateInfo,
+ 
+    /* When LOD bias is natively supported, pass 0 for any pre-compiled shaders
+     * that still lower it */
+-   sampler->lod_bias_fp16 = pdev->info.gpu_apple_family < 10
++   sampler->lod_bias_fp16 = kk_lowers_sampler_lod_bias(pdev)
+                                ? _mesa_float_to_half(pCreateInfo->mipLodBias)
+                                : 0;
+ 
+@@ -270,6 +328,8 @@ kk_DestroySampler(VkDevice device, VkSampler _sampler,
+ 
+    for (uint8_t plane = 0; plane < sampler->plane_count; plane++)
+       kk_sampler_heap_remove(dev, sampler->planes[plane].hw);
++   if (sampler->reduction_hw)
++      kk_sampler_heap_remove(dev, sampler->reduction_hw);
+ 
+    vk_sampler_destroy(&dev->vk, pAllocator, &sampler->vk);
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_sampler.h b/src/kosmickrisp/vulkan/kk_sampler.h
+index 15f3de9e582..50de70d9b82 100644
+--- a/src/kosmickrisp/vulkan/kk_sampler.h
++++ b/src/kosmickrisp/vulkan/kk_sampler.h
+@@ -29,6 +29,10 @@ struct kk_sampler {
+    uint16_t lod_min_fp16;
+    uint16_t lod_max_fp16;
+ 
++   /* For emulated min/max filtering, see kk_nir_lower_minmax() */
++   uint16_t reduction_flags;
++   struct kk_rc_sampler *reduction_hw;
++
+    struct {
+       struct kk_rc_sampler *hw;
+    } planes[2];
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index 05e6d7d16c8..8214bce8a2d 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -293,6 +293,7 @@ enum kk_feature_key {
+    KK_FEAT_CUSTOM_BORDER = BITFIELD_BIT(0),
+    KK_FEAT_NULL_DESCRIPTOR = BITFIELD_BIT(1),
+    KK_FEAT_IMAGE_VIEW_MIN_LOD_EMULATED = BITFIELD_BIT(2),
++   KK_FEAT_MINMAX_EMULATED = BITFIELD_BIT(3),
+ };
+ 
+ static enum kk_feature_key
+@@ -307,6 +308,8 @@ kk_make_feature_key(const struct vk_features *feats,
+    /* Emulated in shader on M5 and below */
+    if (feats->minLod && pdev->info.gpu_apple_family < 11)
+       key |= KK_FEAT_IMAGE_VIEW_MIN_LOD_EMULATED;
++   if (pdev->emulate_minmax)
++      key |= KK_FEAT_MINMAX_EMULATED;
+    return key;
+ }
+ 
+@@ -1227,7 +1230,7 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
+ 
+    /* Common msl texture lowering needs to happen after ycbcr lowering and
+     * before descriptor lowering. */
+-   NIR_PASS(_, nir, msl_lower_textures, pdev->info.gpu_apple_family < 10);
++   NIR_PASS(_, nir, msl_lower_textures, kk_lowers_sampler_lod_bias(pdev));
+ 
+    /* Lower push constants before lower_descriptors */
+    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const,
+@@ -1292,6 +1295,11 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
+       kk_lower_fs(dev, nir, state);
+    }
+ 
++   if (features & KK_FEAT_MINMAX_EMULATED)
++      NIR_PASS(_, nir, kk_nir_lower_minmax, set_layout_count, set_layouts,
++               features & KK_FEAT_CUSTOM_BORDER,
++               features & KK_FEAT_IMAGE_VIEW_MIN_LOD_EMULATED);
++
+    if (features & KK_FEAT_CUSTOM_BORDER)
+       NIR_PASS(_, nir, kk_nir_lower_custom_border);
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_shader.h b/src/kosmickrisp/vulkan/kk_shader.h
+index 738382c867a..e647a7bdb9a 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.h
++++ b/src/kosmickrisp/vulkan/kk_shader.h
+@@ -261,6 +261,18 @@ bool kk_nir_lower_fs_multiview(nir_shader *nir, uint32_t view_mask);
+ /* Indicates that the sampler should be overridden to clamp to 0 instead of 1 */
+ #define KK_TEXTURE_FLAG_CLAMP_TO_0 (1 << 0)
+ 
++/* On samples: use the nearest sampler for emulated min/max filtering. On
++ * nir_texop_image_min_lod_agx: return the reduction flags of the sampler. */
++#define KK_TEXTURE_FLAG_REDUCTION (1 << 1)
++
++/* On nir_texop_image_min_lod_agx: return the LOD range of the sampler */
++#define KK_TEXTURE_FLAG_LOD_MIN (1 << 2)
++#define KK_TEXTURE_FLAG_LOD_MAX (1 << 3)
++
++bool kk_nir_lower_minmax(nir_shader *nir, uint32_t set_layout_count,
++                         struct vk_descriptor_set_layout *const *set_layouts,
++                         bool custom_border, bool view_min_lod);
++
+ bool kk_nir_lower_custom_border(nir_shader *nir);
+ bool kk_nir_lower_image_view_min_lod(nir_shader *nir);
+ 
+diff --git a/src/kosmickrisp/vulkan/meson.build b/src/kosmickrisp/vulkan/meson.build
+index 9cbf38c15fd..1969cf44d43 100644
+--- a/src/kosmickrisp/vulkan/meson.build
++++ b/src/kosmickrisp/vulkan/meson.build
+@@ -103,6 +103,7 @@ kk_files = files(
+   'kk_instance.h',
+   'kk_instance.c',
+   'kk_nir_lower_custom_border.c',
++  'kk_nir_lower_minmax.c',
+   'kk_nir_lower_descriptors.c',
+   'kk_nir_lower_image_view_min_lod.c',
+   'kk_nir_lower_multiview.c',
+-- 
+2.52.0
+

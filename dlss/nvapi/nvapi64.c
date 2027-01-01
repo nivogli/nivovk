@@ -1,4 +1,4 @@
-/* NivoVK clean-room NVAPI stand-in (nvapi64.dll) for Vulkan Streamline DLSS games (e.g. PoE 2).
+/* NivoVK NVAPI stand-in (nvapi64.dll) for Vulkan Streamline DLSS games (e.g. PoE 2).
  * Copyright 2026 Sercan Firat, Nivogli. SPDX-License-Identifier: Apache-2.0
  *
  * No NVIDIA code or SDK files are included. Implements only the minimal public QueryInterface

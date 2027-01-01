@@ -1,0 +1,379 @@
+From 76c259201f6b0f894fc112cd182294f16fc2f2cf Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 21:30:37 +0300
+Subject: [PATCH 156/177] kk/compiler: Support sparse texture and image
+ operations in MSL
+
+Emit Metal sparse_sample/read/gather and sparse_read calls with a
+separate residency code variable (tN_c) alongside the 4-component value,
+handle is_sparse_texels_resident and sparse_residency_code_and, and
+preserve residency codes in kk_nir_lower_null_images.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/compiler/msl_private.h        |   8 ++
+ src/kosmickrisp/compiler/msl_type_inference.c |  25 ++++
+ src/kosmickrisp/compiler/nir_to_msl.c         | 127 ++++++++++++++++--
+ .../vulkan/kk_nir_lower_null_images.c         |  29 +++-
+ 4 files changed, 175 insertions(+), 14 deletions(-)
+
+diff --git a/src/kosmickrisp/compiler/msl_private.h b/src/kosmickrisp/compiler/msl_private.h
+index 3ded581da65..f3c7a7f354a 100644
+--- a/src/kosmickrisp/compiler/msl_private.h
++++ b/src/kosmickrisp/compiler/msl_private.h
+@@ -121,6 +121,14 @@ struct hash_table *msl_infer_types(nir_shader *shader);
+ 
+ const char *msl_type_for_def(struct hash_table *types, nir_def *def);
+ 
++/* Type of the value of a sparse result, without the residency code */
++const char *msl_sparse_value_type_for_def(struct hash_table *types,
++                                          nir_def *def);
++
++/* Type of an ALU source with this many of its components */
++const char *msl_alu_src_type(struct hash_table *types, nir_src *src,
++                             unsigned num_components);
++
+ /* True if type inference gave def a float type (AIR emitter value kinds). */
+ bool msl_def_is_float(struct hash_table *types, nir_def *def);
+ 
+diff --git a/src/kosmickrisp/compiler/msl_type_inference.c b/src/kosmickrisp/compiler/msl_type_inference.c
+index df6efb57e04..14d568123f5 100644
+--- a/src/kosmickrisp/compiler/msl_type_inference.c
++++ b/src/kosmickrisp/compiler/msl_type_inference.c
+@@ -443,6 +443,7 @@ infer_types_from_intrinsic(struct hash_table *types, nir_shader *shader,
+                ti_type_from_pipe_format(nir_intrinsic_format(instr)));
+       break;
+    case nir_intrinsic_bindless_image_load:
++   case nir_intrinsic_bindless_image_sparse_load:
+       set_type(types, &instr->def,
+                ti_type_from_nir(nir_intrinsic_dest_type(instr)));
+       set_type(types, &instr->src[1], TYPE_UINT); // coords
+@@ -451,6 +452,15 @@ infer_types_from_intrinsic(struct hash_table *types, nir_shader *shader,
+    case nir_intrinsic_bindless_image_levels:
+       set_type(types, &instr->def, TYPE_UINT);
+       break;
++   case nir_intrinsic_is_sparse_texels_resident:
++      set_type(types, &instr->src[0], TYPE_UINT);
++      set_type(types, &instr->def, TYPE_BOOL);
++      break;
++   case nir_intrinsic_sparse_residency_code_and:
++      set_type(types, &instr->src[0], TYPE_UINT);
++      set_type(types, &instr->src[1], TYPE_UINT);
++      set_type(types, &instr->def, TYPE_UINT);
++      break;
+    case nir_intrinsic_bindless_image_store:
+       set_type(types, &instr->src[1], TYPE_UINT); // coords
+       set_type(types, &instr->src[3],
+@@ -901,6 +911,21 @@ msl_type_for_def(struct hash_table *types, nir_def *def)
+    return ti_type_to_msl_type(type, def->bit_size, def->num_components);
+ }
+ 
++const char *
++msl_sparse_value_type_for_def(struct hash_table *types, nir_def *def)
++{
++   return ti_type_to_msl_type(get_type(types, def), def->bit_size,
++                              def->num_components - 1);
++}
++
++const char *
++msl_alu_src_type(struct hash_table *types, nir_src *src,
++                 unsigned num_components)
++{
++   return ti_type_to_msl_type(get_type(types, src), src->ssa->bit_size,
++                              num_components);
++}
++
+ const char *
+ msl_type_for_src(struct hash_table *types, nir_src *src)
+ {
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.c b/src/kosmickrisp/compiler/nir_to_msl.c
+index f87c778232f..004da46c509 100644
+--- a/src/kosmickrisp/compiler/nir_to_msl.c
++++ b/src/kosmickrisp/compiler/nir_to_msl.c
+@@ -328,10 +328,83 @@ src_to_msl(struct nir_to_msl_ctx *ctx, nir_src *src)
+       P(ctx, ")");
+ }
+ 
++/* NIR has the residency code as the last component of a sparse result. Up to
++ * five components do not fit a Metal vector, so it is a variable of its own,
++ * tN_c next to tN. */
++static bool
++is_sparse_result(const nir_def *def)
++{
++   const nir_instr *instr = nir_def_instr_const(def);
++   if (instr->type == nir_instr_type_tex)
++      return nir_instr_as_tex(instr)->is_sparse;
++   return instr->type == nir_instr_type_intrinsic &&
++          nir_instr_as_intrinsic(instr)->intrinsic ==
++             nir_intrinsic_bindless_image_sparse_load;
++}
++
++static void
++sparse_alu_src_to_msl(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr,
++                      int srcn)
++{
++   nir_alu_src *src = &instr->src[srcn];
++   const nir_def *def = src->src.ssa;
++   const unsigned code = def->num_components - 1;
++   const char *bits = msl_uint_type(def->bit_size, 1);
++
++   unsigned count = 0;
++   for (unsigned i = 0; i < NIR_MAX_VEC_COMPONENTS; i++)
++      count += nir_alu_instr_channel_used(instr, srcn, i);
++
++   P(ctx, "as_type<%s>(%s(", msl_alu_src_type(ctx->types, &src->src, count),
++     msl_uint_type(def->bit_size, count));
++   bool first = true;
++   for (unsigned i = 0; i < NIR_MAX_VEC_COMPONENTS; i++) {
++      if (!nir_alu_instr_channel_used(instr, srcn, i))
++         continue;
++      if (!first)
++         P(ctx, ", ");
++      first = false;
++      if (src->swizzle[i] == code) {
++         P(ctx, "t%d_c", def->index);
++      } else if (code == 1) {
++         P(ctx, "as_type<%s>(t%d)", bits, def->index);
++      } else {
++         P(ctx, "as_type<%s>(t%d.%c)", bits, def->index,
++           "xyzw"[src->swizzle[i]]);
++      }
++   }
++   P(ctx, "))");
++}
++
++/* Print "auto tN_s = texture.sparse_<op>(...);" around the call */
++static void
++begin_sparse_result(struct nir_to_msl_ctx *ctx, const nir_def *def)
++{
++   P_IND(ctx, "auto t%d_s = ", def->index);
++}
++
++static void
++end_sparse_result(struct nir_to_msl_ctx *ctx, const nir_def *def,
++                  bool is_scalar)
++{
++   P_IND(ctx, "t%d = t%d_s.value()", def->index, def->index);
++   if (!is_scalar) {
++      P(ctx, ".");
++      for (unsigned i = 0; i < def->num_components - 1; i++)
++         P(ctx, "%c", "xyzw"[i]);
++   }
++   P(ctx, ";\n");
++   P_IND(ctx, "t%d_c = t%d_s.resident() ? 0 : 1;\n", def->index, def->index);
++}
++
+ static void
+ alu_src_to_msl(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr, int srcn)
+ {
+    nir_alu_src *src = &instr->src[srcn];
++   if (is_sparse_result(src->src.ssa)) {
++      sparse_alu_src_to_msl(ctx, instr, srcn);
++      return;
++   }
+    src_to_msl(ctx, &src->src);
+    if (!nir_alu_has_trivial_src(instr, srcn) &&
+        src->src.ssa->num_components > 1) {
+@@ -842,7 +915,8 @@ instrinsic_needs_dest_type(nir_intrinsic_instr *instr)
+        /* Atomic swaps have a custom codegen */
+        op == nir_intrinsic_global_atomic_swap ||
+        op == nir_intrinsic_shared_atomic_swap ||
+-       op == nir_intrinsic_bindless_image_atomic_swap)
++       op == nir_intrinsic_bindless_image_atomic_swap ||
++       op == nir_intrinsic_bindless_image_sparse_load)
+       return false;
+    return info->has_dest;
+ }
+@@ -2044,6 +2118,27 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
+       }
+       P(ctx, ";\n");
+       break;
++   case nir_intrinsic_bindless_image_sparse_load:
++      begin_sparse_result(ctx, &instr->def);
++      src_to_msl(ctx, &instr->src[0]);
++      P(ctx, ".sparse_read(");
++      image_coord_swizzle(ctx, instr);
++      P(ctx, ", ");
++      src_to_msl(ctx, &instr->src[3]);
++      P(ctx, ");\n");
++      end_sparse_result(ctx, &instr->def, false);
++      break;
++   case nir_intrinsic_is_sparse_texels_resident:
++      src_to_msl(ctx, &instr->src[0]);
++      P(ctx, " == 0;\n");
++      break;
++   case nir_intrinsic_sparse_residency_code_and:
++      /* 0 is resident, so either code that is not stays set */
++      src_to_msl(ctx, &instr->src[0]);
++      P(ctx, " | ");
++      src_to_msl(ctx, &instr->src[1]);
++      P(ctx, ";\n");
++      break;
+    case nir_intrinsic_bindless_image_store:
+       P_INDENT(ctx);
+       src_to_msl(ctx, &instr->src[0]);
+@@ -2918,7 +3013,11 @@ tex_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
+    // Projectors have to be lowered away to regular arithmetic
+    assert(!nir_tex_get_src(tex, nir_tex_src_projector));
+ 
+-   P_IND(ctx, "t%d = ", tex->def.index);
++   const char *sparse = tex->is_sparse ? "sparse_" : "";
++   if (tex->is_sparse)
++      begin_sparse_result(ctx, &tex->def);
++   else
++      P_IND(ctx, "t%d = ", tex->def.index);
+ 
+    switch (tex->op) {
+    case nir_texop_tex:
+@@ -2934,9 +3033,9 @@ tex_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
+       nir_src *comparator = nir_tex_get_src(tex, nir_tex_src_comparator);
+       src_to_msl(ctx, texhandle);
+       if (comparator) {
+-         P(ctx, ".sample_compare(");
++         P(ctx, ".%ssample_compare(", sparse);
+       } else {
+-         P(ctx, ".sample(");
++         P(ctx, ".%ssample(", sparse);
+       }
+       src_to_msl(ctx, sampler);
+       P(ctx, ", ");
+@@ -2976,7 +3075,7 @@ tex_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
+    }
+    case nir_texop_txf: {
+       src_to_msl(ctx, texhandle);
+-      P(ctx, ".read(");
++      P(ctx, ".%sread(", sparse);
+       tex_coord_swizzle(ctx, tex);
+       nir_src *lod = nir_tex_get_src(tex, nir_tex_src_lod);
+       if (lod) {
+@@ -3043,9 +3142,9 @@ tex_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
+       nir_src *comparator = nir_tex_get_src(tex, nir_tex_src_comparator);
+       src_to_msl(ctx, texhandle);
+       if (comparator) {
+-         P(ctx, ".gather_compare(");
++         P(ctx, ".%sgather_compare(", sparse);
+       } else {
+-         P(ctx, ".gather(");
++         P(ctx, ".%sgather(", sparse);
+       }
+       src_to_msl(ctx, sampler);
+       P(ctx, ", ");
+@@ -3113,6 +3212,10 @@ tex_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
+    default:
+       assert(!"Unsupported texture op");
+    }
++
++   if (tex->is_sparse)
++      end_sparse_result(ctx, &tex->def,
++                        tex->is_shadow && tex->op != nir_texop_tg4);
+ }
+ 
+ static void
+@@ -3707,7 +3810,8 @@ predeclare_ssa_values(struct nir_to_msl_ctx *ctx, nir_function_impl *impl)
+          }
+          case nir_instr_type_intrinsic: {
+             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+-            if (!instrinsic_needs_dest_type(intr))
++            if (!instrinsic_needs_dest_type(intr) &&
++                !is_sparse_result(&intr->def))
+                continue;
+             def = &intr->def;
+             break;
+@@ -3720,7 +3824,12 @@ predeclare_ssa_values(struct nir_to_msl_ctx *ctx, nir_function_impl *impl)
+          default:
+             continue;
+          }
+-         if (msl_def_is_texture(ctx, def)) {
++         if (is_sparse_result(def)) {
++            P_IND(ctx, "%s t%u;\n",
++                  msl_sparse_value_type_for_def(ctx->types, def), def->index);
++            P_IND(ctx, "%s t%u_c;\n", msl_uint_type(def->bit_size, 1),
++                  def->index);
++         } else if (msl_def_is_texture(ctx, def)) {
+             P_INDENT(ctx);
+             msl_emit_texture_type(ctx, nir_instr_as_intrinsic(instr));
+             P(ctx, " t%u;\n", def->index);
+diff --git a/src/kosmickrisp/vulkan/kk_nir_lower_null_images.c b/src/kosmickrisp/vulkan/kk_nir_lower_null_images.c
+index 926816cc496..2b88fced8d1 100644
+--- a/src/kosmickrisp/vulkan/kk_nir_lower_null_images.c
++++ b/src/kosmickrisp/vulkan/kk_nir_lower_null_images.c
+@@ -83,7 +83,7 @@ standin_index_for_handle(const nir_intrinsic_instr *handle_intr)
+ 
+ static bool
+ lower_read_or_query(nir_builder *b, nir_instr *instr, nir_src *handle_src,
+-                    nir_def *def)
++                    nir_def *def, bool is_sparse)
+ {
+    nir_instr *parent = nir_def_instr(handle_src->ssa);
+    if (parent->type != nir_instr_type_intrinsic)
+@@ -118,6 +118,18 @@ lower_read_or_query(nir_builder *b, nir_instr *instr, nir_src *handle_src,
+    nir_src_rewrite(handle_src, &clone->def);
+ 
+    b->cursor = nir_after_instr(instr);
++   if (is_sparse) {
++      /* Keep the residency code apart from the value: the backends have no
++       * vectors of five components, copy propagation removes this one. The
++       * code of a null descriptor is 0, resident. */
++      nir_def *comps[NIR_MAX_VEC_COMPONENTS];
++      nir_def *zero = nir_imm_zero(b, 1, def->bit_size);
++      for (unsigned i = 0; i < def->num_components; i++)
++         comps[i] = nir_bcsel(b, is_null, zero, nir_channel(b, def, i));
++      nir_def *masked = nir_vec(b, comps, def->num_components);
++      nir_def_rewrite_uses_after(def, masked);
++      return true;
++   }
+    nir_def *zero = nir_imm_zero(b, def->num_components, def->bit_size);
+    nir_def *masked = nir_bcsel(b, is_null, zero, def);
+    nir_def_rewrite_uses_after(def, masked);
+@@ -181,10 +193,14 @@ lower(nir_builder *b, nir_instr *instr, UNUSED void *data)
+    nir_def *def = NULL;
+    nir_src *read_handle_src = NULL;
+    nir_def *handle = NULL;
++   bool is_sparse = false;
+ 
+    if (instr->type == nir_instr_type_intrinsic) {
+       nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+       switch (intr->intrinsic) {
++      case nir_intrinsic_bindless_image_sparse_load:
++         is_sparse = true;
++         FALLTHROUGH;
+       case nir_intrinsic_bindless_image_load:
+       case nir_intrinsic_bindless_image_size:
+       case nir_intrinsic_bindless_image_samples:
+@@ -194,7 +210,6 @@ lower(nir_builder *b, nir_instr *instr, UNUSED void *data)
+          handle = intr->src[0].ssa;
+          break;
+ 
+-      case nir_intrinsic_bindless_image_sparse_load:
+       case nir_intrinsic_bindless_image_store:
+       case nir_intrinsic_bindless_image_atomic:
+       case nir_intrinsic_bindless_image_atomic_swap:
+@@ -215,8 +230,8 @@ lower(nir_builder *b, nir_instr *instr, UNUSED void *data)
+       int idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
+       if (idx >= 0) {
+          handle = tex->src[idx].src.ssa;
+-         if (!tex->is_sparse)
+-            read_handle_src = &tex->src[idx].src;
++         read_handle_src = &tex->src[idx].src;
++         is_sparse = tex->is_sparse;
+       }
+    }
+ 
+@@ -224,9 +239,13 @@ lower(nir_builder *b, nir_instr *instr, UNUSED void *data)
+       return false;
+ 
+    if (read_handle_src && def &&
+-       lower_read_or_query(b, instr, read_handle_src, def))
++       lower_read_or_query(b, instr, read_handle_src, def, is_sparse))
+       return true;
+ 
++   /* No stand-in, and its result can't go through a phi */
++   if (is_sparse)
++      return false;
++
+    nir_def *resource_id = tex_handle_to_resource_id(b, handle);
+    nir_def *is_null = nir_ieq_imm(b, resource_id, 0);
+ 
+-- 
+2.52.0
+

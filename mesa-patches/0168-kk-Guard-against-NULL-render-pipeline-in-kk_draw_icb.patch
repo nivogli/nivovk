@@ -1,0 +1,55 @@
+From 4b125aedff2b02e449a929e1b619adf2cd17d3f9 Mon Sep 17 00:00:00 2001
+From: nivogli <224451320+nivogli@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 01:22:44 +0300
+Subject: [PATCH 168/177] kk: Guard against NULL render pipeline in kk_draw_icb
+
+Check kk_shader_get_render_pipeline() before encoding the ICB generator
+draw, record VK_ERROR_OUT_OF_HOST_MEMORY if NULL, and bail out of
+kk_draw_flushed() if kk_draw_icb() recorded a command-buffer error.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/vulkan/kk_cmd_draw.c | 13 +++++++++++--
+ 1 file changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index 76ef2490b4e..03a7ddc03bd 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -2853,6 +2853,13 @@ kk_draw_icb(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+       .inherit_buffers = inherit_buffers,
+    };
+ 
++   struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
++   mtl_render_pipeline_state *render = kk_shader_get_render_pipeline(dev, vs);
++   if (render == NULL) {
++      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
++      return true;
++   }
++
+    mtl_render_encoder *enc = cs_get_render(cmd);
+    uint32_t view_mask = gfx->render.view_mask;
+    bool multiview = util_bitcount(view_mask) > 1u;
+@@ -2899,8 +2906,7 @@ kk_draw_icb(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+    }
+ 
+    /* Restore the application's pipeline and root table */
+-   struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
+-   mtl_render_set_pipeline_state(enc, kk_shader_get_render_pipeline(dev, vs));
++   mtl_render_set_pipeline_state(enc, render);
+    mtl_set_address(cmd->argument_table, cmd->state.root_addr, 0u);
+ 
+    for (uint32_t i = 0u; i < num_icbs; i++)
+@@ -2933,6 +2939,9 @@ kk_draw_flushed(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
+        kk_draw_icb(cmd, data))
+       return;
+ 
++   if (vk_command_buffer_has_error(&cmd->vk))
++      return;
++
+    if (!roots && data->indirect && data->predicate_count > 0)
+       kk_count_draws_add(cmd, data);
+ 
+-- 
+2.52.0
+

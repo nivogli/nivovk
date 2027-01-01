@@ -1,0 +1,1565 @@
+From 3c53df779ead2635c615acc58bb2f62f9a6378aa Mon Sep 17 00:00:00 2001
+From: nivogli <224451320+nivogli@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 01:24:52 +0300
+Subject: [PATCH 171/177] kosmickrisp,wsi/metal: Add swapchain spatial
+ upscaling (MetalFX and CAS)
+
+Add opt-in swapchain spatial upscaling and sharpening for applications
+that do not use temporal DLSS/XeSS (MESA_KK_SPATIAL_UPSCALE=metalfx,
+cas, or ctrl):
+
+- Decouple CAMetalLayer presentation extent from smaller game swapchain
+  extents in wsi_common_metal.c when spatial upscaling is enabled.
+- Encode MTL4FXSpatialScaler with automatic fallback to a clean-room
+  5-tap contrast-adaptive sharpening (CAS) compute shader in
+  mtl_spatial.m.
+- Track temporal MetalFX/FSR4 activity via last_temporal_present_seq so
+  spatial upscaling is skipped automatically while temporal upscaling
+  runs, and skip raw 10-bit PQ swapchains unless MESA_KK_HDR_LINEAR=1.
+- Optionally poll spatial_upscale and spatial_sharpness from
+  MESA_KK_NR_CTRL every 30 frames when MESA_KK_SPATIAL_UPSCALE is set.
+
+No behaviour changes when MESA_KK_SPATIAL_UPSCALE is unset or 0.
+
+Assisted-by: LLM
+---
+ docs/drivers/kosmickrisp.rst               |   1 +
+ src/kosmickrisp/bridge/meson.build         |   2 +
+ src/kosmickrisp/bridge/mtl_spatial.h       |  42 ++
+ src/kosmickrisp/bridge/mtl_spatial.m       | 518 +++++++++++++++++++++
+ src/kosmickrisp/bridge/stubs/mtl_spatial.c |  33 ++
+ src/kosmickrisp/vulkan/kk_cmd_metalfx.c    |  18 +
+ src/kosmickrisp/vulkan/kk_device.h         |   6 +
+ src/kosmickrisp/vulkan/kk_wsi.c            | 275 ++++++++---
+ src/vulkan/wsi/wsi_common_metal.c          | 260 +++++++++--
+ 9 files changed, 1049 insertions(+), 106 deletions(-)
+ create mode 100644 src/kosmickrisp/bridge/mtl_spatial.h
+ create mode 100644 src/kosmickrisp/bridge/mtl_spatial.m
+ create mode 100644 src/kosmickrisp/bridge/stubs/mtl_spatial.c
+
+diff --git a/docs/drivers/kosmickrisp.rst b/docs/drivers/kosmickrisp.rst
+index 464b7c61d48..7da75cad133 100644
+--- a/docs/drivers/kosmickrisp.rst
++++ b/docs/drivers/kosmickrisp.rst
+@@ -90,6 +90,7 @@ KosmicKrisp specific environment variables:
+ - ``MESA_KK_VRAM_BUDGET_MB``: Soft cap in MiB for ``VK_EXT_memory_budget`` ``heapBudget`` (clamped between 2048 MiB and Metal's recommended working set). Reduced further during macOS memory-pressure ``warn`` (85%) and ``critical`` (current usage) events with a 10 s recovery ramp.
+ - ``MESA_KK_VRAM_REPORT_HEAP``: Set to ``1`` to also clamp reported ``VkMemoryHeap::size`` to ``MESA_KK_VRAM_BUDGET_MB`` for applications that ignore ``VK_EXT_memory_budget``.
+ - ``MESA_KK_MEM_STATUS``: Optional file path updated atomically at most once per second with current memory-pressure state, allocation size, budget, and trim counts.
++- ``MESA_KK_SPATIAL_UPSCALE``: Swapchain spatial upscaling/sharpening for apps without temporal DLSS/XeSS: ``metalfx`` (MetalFX Spatial with CAS fallback), ``cas`` (5-tap contrast-adaptive upscaling/sharpening), ``ctrl`` (keep swapchain extents unchanged and allow live 1:1 CAS via ``MESA_KK_NR_CTRL``), or ``0`` (off). Automatically skipped while temporal MetalFX/FSR4 is active.
+ - ``MESA_KK_EXPERIMENTAL``: Enables advertising experimental features which may not provide full correctness or may negatively impact performance when enabled. Provide ``all`` to advertise all listed features.
+   - ``custom_border`` to advertise ``VK_EXT_custom_border_color`` and ``VK_EXT_border_color_swizzle``.
+   - ``image_view_min_lod`` to advertise ``VK_EXT_image_view_min_lod`` for M1-M5 GPUs.
+diff --git a/src/kosmickrisp/bridge/meson.build b/src/kosmickrisp/bridge/meson.build
+index 744bd2797ce..06283bb5a5e 100644
+--- a/src/kosmickrisp/bridge/meson.build
++++ b/src/kosmickrisp/bridge/meson.build
+@@ -28,6 +28,7 @@ if host_machine.system() == 'darwin'
+     'mtl_render_state.m',
+     'mtl_residency_set.m',
+     'mtl_sampler.m',
++    'mtl_spatial.m',
+     'mtl_sync.m',
+     'mtl_texture.m',
+     'ns_process_info.m',
+@@ -51,6 +52,7 @@ else
+     'stubs/mtl_render_state.c',
+     'stubs/mtl_residency_set.c',
+     'stubs/mtl_sampler.c',
++    'stubs/mtl_spatial.c',
+     'stubs/mtl_sync.c',
+     'stubs/mtl_texture.c',
+     'stubs/ns_process_info.c',
+diff --git a/src/kosmickrisp/bridge/mtl_spatial.h b/src/kosmickrisp/bridge/mtl_spatial.h
+new file mode 100644
+index 00000000000..15970bab9cb
+--- /dev/null
++++ b/src/kosmickrisp/bridge/mtl_spatial.h
+@@ -0,0 +1,42 @@
++/*
++ * Copyright 2026 Sercan Firat, Nivogli
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef MTL_SPATIAL_H
++#define MTL_SPATIAL_H 1
++
++#include "mtl_types.h"
++
++#include <stdbool.h>
++#include <stdint.h>
++
++struct mtl_spatial_cache;
++
++enum mtl_spatial_mode {
++   MTL_SPATIAL_OFF = 0,
++   MTL_SPATIAL_METALFX = 1,
++   MTL_SPATIAL_CAS = 2,
++};
++
++/* Polls MESA_KK_SPATIAL_UPSCALE and optional MESA_KK_NR_CTRL (spatial_upscale,
++ * spatial_sharpness). Does zero file I/O when MESA_KK_SPATIAL_UPSCALE is unset.
++ */
++bool mtl_spatial_poll_mode(struct mtl_spatial_cache **cache,
++                           enum mtl_spatial_mode *mode_out,
++                           float *sharpness_out);
++
++/* Encodes MetalFX Spatial (MTL4FXSpatialScaler) or clean-room 5-tap CAS upscale
++ * / sharpen from src (in_w x in_h) into private dst (out_w x out_h).
++ * Caller must bracket with Metal 4 compute fence update/wait as in
++ * kk_cmd_metalfx.c. */
++bool mtl_spatial_encode(struct mtl_spatial_cache **cache, mtl_device *device,
++                        mtl_compiler *compiler, mtl_command_buffer *cmd_buf,
++                        mtl_fence *fence, mtl_texture *src, mtl_texture *dst,
++                        uint32_t in_w, uint32_t in_h, uint32_t out_w,
++                        uint32_t out_h, enum mtl_spatial_mode mode,
++                        bool hdr_linear, float sharpness, bool verbose);
++
++void mtl_spatial_cache_destroy(struct mtl_spatial_cache **cache);
++
++#endif /* MTL_SPATIAL_H */
+diff --git a/src/kosmickrisp/bridge/mtl_spatial.m b/src/kosmickrisp/bridge/mtl_spatial.m
+new file mode 100644
+index 00000000000..f317643e261
+--- /dev/null
++++ b/src/kosmickrisp/bridge/mtl_spatial.m
+@@ -0,0 +1,518 @@
++/*
++ * Copyright 2026 Sercan Firat, Nivogli
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "mtl_spatial.h"
++
++#define MESA_LOG_TAG "kk-spatial"
++#include "util/log.h"
++
++#include <Metal/MTL4ArgumentTable.h>
++#include <Metal/MTL4CommandBuffer.h>
++#include <Metal/MTL4ComputeCommandEncoder.h>
++#include <Metal/Metal.h>
++#include <MetalFX/MetalFX.h>
++
++#include <dlfcn.h>
++#include <math.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <objc/runtime.h>
++#include <sys/stat.h>
++
++/* Clean-room 5-tap contrast-adaptive upscaling & sharpening kernel written from
++ * first principles (MIT). Works for any scale factor (1.0x..4.0x) and serves as
++ * both the Sharp (CAS) mode and automatic fallback if MTL4FXSpatialScaler
++ * declines a scale ratio or pixel format. */
++static NSString *const kSpatialCasMSL =
++   @""
++    "#include <metal_stdlib>\n"
++    "using namespace metal;\n"
++    "struct CasParams {\n"
++    "  uint in_w, in_h, out_w, out_h;\n"
++    "  float sharpness;\n"
++    "  uint hdr;\n"
++    "};\n"
++    "static inline float3 sanitize3(float3 v) {\n"
++    "  return float3(isfinite(v.x) ? v.x : 0.0f,\n"
++    "                isfinite(v.y) ? v.y : 0.0f,\n"
++    "                isfinite(v.z) ? v.z : 0.0f);\n"
++    "}\n"
++    "kernel void kk_cas_upscale(\n"
++    "    texture2d<float, access::sample> src [[texture(0)]],\n"
++    "    texture2d<float, access::write> dst [[texture(1)]],\n"
++    "    constant CasParams &p [[buffer(0)]],\n"
++    "    uint2 gid [[thread_position_in_grid]]) {\n"
++    "  if (gid.x >= p.out_w || gid.y >= p.out_h) return;\n"
++    "  constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);\n"
++    "  float2 inv_out = 1.0f / float2(p.out_w, p.out_h);\n"
++    "  float2 inv_in  = 1.0f / float2(p.in_w, p.in_h);\n"
++    "  float2 uv = (float2(gid) + 0.5f) * inv_out;\n"
++    "  float3 c  = sanitize3(src.sample(s, uv).rgb);\n"
++    "  float3 n  = sanitize3(src.sample(s, uv + float2(0.0f, -inv_in.y)).rgb);\n"
++    "  float3 so = sanitize3(src.sample(s, uv + float2(0.0f,  inv_in.y)).rgb);\n"
++    "  float3 w  = sanitize3(src.sample(s, uv + float2(-inv_in.x, 0.0f)).rgb);\n"
++    "  float3 e  = sanitize3(src.sample(s, uv + float2( inv_in.x, 0.0f)).rgb);\n"
++    "  float3 cmin = min(c, min(min(n, so), min(w, e)));\n"
++    "  float3 cmax = max(c, max(max(n, so), max(w, e)));\n"
++    "  /* Per-channel contrast-adaptive negative-lobe sharpening: prevents chroma\n"
++    "   * ringing on isoluminant edges and preserves wide-gamut negative scRGB. */\n"
++    "  float3 amp = p.hdr\n"
++    "    ? clamp(max(cmin, 0.0f) / max(cmax, 1e-4f), 0.0f, 1.0f)\n"
++    "    : clamp(min(cmin, 1.0f - cmax) / max(cmax, 1e-4f), 0.0f, 1.0f);\n"
++    "  float sh = clamp(p.sharpness, 0.0f, 1.0f);\n"
++    "  float peak = mix(-0.125f, -0.2f, sh);\n"
++    "  float3 k = sh * sqrt(amp) * peak;\n"
++    "  float3 res = (c + k * (n + so + w + e)) / (1.0f + 4.0f * k);\n"
++    "  float3 margin = (cmax - cmin) * (0.25f * sh);\n"
++    "  res = clamp(res, cmin - margin, cmax + margin);\n"
++    "  if (!p.hdr) res = clamp(res, 0.0f, 1.0f);\n"
++    "  else res = max(res, min(cmin, 0.0f));\n"
++    "  dst.write(float4(res, 1.0f), gid);\n"
++    "}\n";
++
++struct cas_params_buf {
++   uint32_t in_w, in_h, out_w, out_h;
++   float sharpness;
++   uint32_t hdr;
++};
++
++struct mtl_spatial_key {
++   uint32_t in_w, in_h, out_w, out_h;
++   MTLPixelFormat in_fmt, out_fmt;
++   MTLFXSpatialScalerColorProcessingMode color_mode;
++};
++
++struct mtl_spatial_entry {
++   struct mtl_spatial_key key;
++   id<MTL4FXSpatialScaler> scaler;
++   bool failed;
++};
++
++/* Power-of-two ring of uniform buffers and argument tables so CPU writes
++ * stay well ahead of in-flight swapchain frames without synchronization. */
++#define MTL_SPATIAL_CAS_RING 16
++
++struct mtl_spatial_cache {
++   struct mtl_spatial_entry *entries;
++   size_t count;
++   size_t capacity;
++   id<MTLComputePipelineState> cas_pso;
++   id<MTLBuffer> cas_params[MTL_SPATIAL_CAS_RING];
++   id<MTL4ArgumentTable> cas_args[MTL_SPATIAL_CAS_RING];
++   id<MTLResidencySet> cas_rs;
++   uint32_t cas_ring;
++   bool cas_tried;
++   /* Env & ctrl.txt state */
++   bool env_checked;
++   unsigned ctrl_checks;
++   ino_t ctrl_ino;
++   time_t ctrl_sec;
++   long ctrl_nsec;
++   enum mtl_spatial_mode cached_mode;
++   float cached_sharpness;
++   uint32_t logged_encodes;
++};
++
++static Class
++metalfx_spatial_descriptor_class(void)
++{
++   static Class cls = Nil;
++   static dispatch_once_t once;
++   dispatch_once(&once, ^{
++     dlopen("/System/Library/Frameworks/MetalFX.framework/MetalFX", RTLD_LAZY);
++     cls = NSClassFromString(@"MTLFXSpatialScalerDescriptor");
++   });
++   return cls;
++}
++
++static MTLPixelFormat
++strip_srgb_format(MTLPixelFormat fmt)
++{
++   switch (fmt) {
++   case MTLPixelFormatBGRA8Unorm_sRGB:
++      return MTLPixelFormatBGRA8Unorm;
++   case MTLPixelFormatRGBA8Unorm_sRGB:
++      return MTLPixelFormatRGBA8Unorm;
++   default:
++      return fmt;
++   }
++}
++
++static struct mtl_spatial_cache *
++ensure_cache(struct mtl_spatial_cache **cache)
++{
++   if (!*cache) {
++      *cache = calloc(1, sizeof(**cache));
++      if (*cache) {
++         (*cache)->cached_mode = MTL_SPATIAL_METALFX;
++         (*cache)->cached_sharpness = 0.5f;
++      }
++   }
++   return *cache;
++}
++
++bool
++mtl_spatial_poll_mode(struct mtl_spatial_cache **cache,
++                      enum mtl_spatial_mode *mode_out, float *sharpness_out)
++{
++   /* Zero I/O and zero allocation when env is unset. */
++   const char *env = getenv("MESA_KK_SPATIAL_UPSCALE");
++   if (!env || !env[0] || strcmp(env, "0") == 0) {
++      if (mode_out)
++         *mode_out = MTL_SPATIAL_OFF;
++      if (sharpness_out)
++         *sharpness_out = 0.0f;
++      return false;
++   }
++
++   struct mtl_spatial_cache *c = ensure_cache(cache);
++   if (!c)
++      return false;
++
++   if (!c->env_checked) {
++      c->env_checked = true;
++      if (strcmp(env, "cas") == 0) {
++         c->cached_mode = MTL_SPATIAL_CAS;
++      } else if (strcmp(env, "ctrl") == 0) {
++         c->cached_mode = MTL_SPATIAL_OFF;
++      } else {
++         c->cached_mode = MTL_SPATIAL_METALFX;
++      }
++   }
++
++   const char *ctrl = getenv("MESA_KK_NR_CTRL");
++   if (ctrl && ctrl[0] && (c->ctrl_checks++ % 30u == 0u)) {
++      struct stat st;
++      if (stat(ctrl, &st) == 0 &&
++          (st.st_ino != c->ctrl_ino || st.st_mtimespec.tv_sec != c->ctrl_sec ||
++           st.st_mtimespec.tv_nsec != c->ctrl_nsec)) {
++         c->ctrl_ino = st.st_ino;
++         c->ctrl_sec = st.st_mtimespec.tv_sec;
++         c->ctrl_nsec = st.st_mtimespec.tv_nsec;
++         FILE *f = fopen(ctrl, "r");
++         if (f) {
++            enum mtl_spatial_mode want = c->cached_mode;
++            float sharp = c->cached_sharpness;
++            char line[256];
++            while (fgets(line, sizeof(line), f)) {
++               line[strcspn(line, "\r\n")] = 0;
++               if (strncmp(line, "spatial_upscale=", 16) == 0) {
++                  const char *v = line + 16;
++                  if (strcmp(v, "metalfx") == 0)
++                     want = MTL_SPATIAL_METALFX;
++                  else if (strcmp(v, "cas") == 0)
++                     want = MTL_SPATIAL_CAS;
++                  else
++                     want = MTL_SPATIAL_OFF;
++               } else if (strncmp(line, "spatial_sharpness=", 18) == 0) {
++                  float s = strtof(line + 18, NULL);
++                  if (s < 0.0f)
++                     s = 0.0f;
++                  if (s > 1.0f)
++                     s = 1.0f;
++                  sharp = s;
++               }
++            }
++            fclose(f);
++            c->cached_mode = want;
++            c->cached_sharpness = sharp;
++         }
++      }
++   }
++
++   if (mode_out)
++      *mode_out = c->cached_mode;
++   if (sharpness_out)
++      *sharpness_out = c->cached_sharpness;
++   return c->cached_mode != MTL_SPATIAL_OFF;
++}
++
++static bool
++ensure_cas_pipeline(struct mtl_spatial_cache *c, id<MTLDevice> dev)
++{
++   if (c->cas_pso)
++      return true;
++   if (c->cas_tried)
++      return false;
++   c->cas_tried = true;
++
++   NSError *err = nil;
++   id<MTLLibrary> lib = [dev newLibraryWithSource:kSpatialCasMSL
++                                          options:nil
++                                            error:&err];
++   if (!lib) {
++      mesa_loge("CAS shader compile failed: %s",
++                err ? err.localizedDescription.UTF8String : "unknown");
++      return false;
++   }
++   id<MTLFunction> fn = [lib newFunctionWithName:@"kk_cas_upscale"];
++   [lib release];
++   if (!fn)
++      return false;
++   c->cas_pso = [dev newComputePipelineStateWithFunction:fn error:&err];
++   [fn release];
++   if (!c->cas_pso) {
++      mesa_loge("CAS PSO failed: %s",
++                err ? err.localizedDescription.UTF8String : "unknown");
++      return false;
++   }
++   MTLResidencySetDescriptor *rsd = [MTLResidencySetDescriptor new];
++   rsd.initialCapacity = MTL_SPATIAL_CAS_RING;
++   c->cas_rs = [dev newResidencySetWithDescriptor:rsd error:&err];
++   [rsd release];
++   bool ok = (c->cas_rs != nil);
++   for (int i = 0; i < MTL_SPATIAL_CAS_RING && ok; i++) {
++      c->cas_params[i] = [dev newBufferWithLength:sizeof(struct cas_params_buf)
++                                          options:MTLResourceStorageModeShared];
++      MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new];
++      ad.maxTextureBindCount = 2;
++      ad.maxBufferBindCount = 1;
++      c->cas_args[i] = [dev newArgumentTableWithDescriptor:ad error:&err];
++      [ad release];
++      if (!c->cas_params[i] || !c->cas_args[i]) {
++         ok = false;
++      } else {
++         [c->cas_rs addAllocation:c->cas_params[i]];
++      }
++   }
++   if (!ok) {
++      [c->cas_pso release];
++      c->cas_pso = nil;
++      [c->cas_rs release];
++      c->cas_rs = nil;
++      for (int i = 0; i < MTL_SPATIAL_CAS_RING; i++) {
++         [c->cas_params[i] release];
++         c->cas_params[i] = nil;
++         [c->cas_args[i] release];
++         c->cas_args[i] = nil;
++      }
++      return false;
++   }
++   [c->cas_rs commit];
++   return true;
++}
++
++static bool
++encode_cas(struct mtl_spatial_cache *c, id<MTLDevice> dev,
++           id<MTL4CommandBuffer> cb, id<MTLFence> fence, id<MTLTexture> src,
++           id<MTLTexture> dst, uint32_t in_w, uint32_t in_h, uint32_t out_w,
++           uint32_t out_h, bool hdr_linear, float sharpness)
++{
++   if (!ensure_cas_pipeline(c, dev))
++      return false;
++   if (!(src.usage & MTLTextureUsageShaderRead) ||
++       !(dst.usage & MTLTextureUsageShaderWrite))
++      return false;
++
++   uint32_t slot = c->cas_ring++ & (MTL_SPATIAL_CAS_RING - 1u);
++   struct cas_params_buf *pb =
++      (struct cas_params_buf *)c->cas_params[slot].contents;
++   pb->in_w = in_w;
++   pb->in_h = in_h;
++   pb->out_w = out_w;
++   pb->out_h = out_h;
++   pb->sharpness = sharpness;
++   pb->hdr = hdr_linear ? 1u : 0u;
++
++   [cb useResidencySet:c->cas_rs];
++   [c->cas_args[slot] setTexture:src.gpuResourceID atIndex:0];
++   [c->cas_args[slot] setTexture:dst.gpuResourceID atIndex:1];
++   [c->cas_args[slot] setAddress:c->cas_params[slot].gpuAddress atIndex:0];
++
++   id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
++   if (!ce)
++      return false;
++   if (fence)
++      [ce waitForFence:fence beforeEncoderStages:MTLStageDispatch];
++   [ce setComputePipelineState:c->cas_pso];
++   [ce setArgumentTable:c->cas_args[slot]];
++   MTLSize tg = MTLSizeMake(16, 16, 1);
++   MTLSize grid = MTLSizeMake((out_w + 15) / 16, (out_h + 15) / 16, 1);
++   [ce dispatchThreadgroups:grid threadsPerThreadgroup:tg];
++   if (fence)
++      [ce updateFence:fence afterEncoderStages:MTLStageDispatch];
++   [ce endEncoding];
++   return true;
++}
++
++static struct mtl_spatial_entry *
++spatial_find(struct mtl_spatial_cache *c, const struct mtl_spatial_key *key)
++{
++   for (size_t i = 0; i < c->count; i++) {
++      if (memcmp(&c->entries[i].key, key, sizeof(*key)) == 0)
++         return &c->entries[i];
++   }
++   return NULL;
++}
++
++static struct mtl_spatial_entry *
++spatial_insert(struct mtl_spatial_cache *c, const struct mtl_spatial_key *key,
++               id<MTL4FXSpatialScaler> scaler)
++{
++   if (c->count == c->capacity) {
++      size_t ncap = c->capacity ? c->capacity * 2 : 4;
++      struct mtl_spatial_entry *n =
++         realloc(c->entries, ncap * sizeof(*c->entries));
++      if (!n)
++         return NULL;
++      c->entries = n;
++      c->capacity = ncap;
++   }
++   struct mtl_spatial_entry *e = &c->entries[c->count++];
++   e->key = *key;
++   e->scaler = scaler;
++   e->failed = (scaler == nil);
++   return e;
++}
++
++bool
++mtl_spatial_encode(struct mtl_spatial_cache **cache, mtl_device *device,
++                   mtl_compiler *compiler, mtl_command_buffer *cmd_buf,
++                   mtl_fence *fence, mtl_texture *src_h, mtl_texture *dst_h,
++                   uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h,
++                   enum mtl_spatial_mode mode, bool hdr_linear, float sharpness,
++                   bool verbose)
++{
++   if (mode == MTL_SPATIAL_OFF || !device || !cmd_buf || !src_h || !dst_h)
++      return false;
++
++   @autoreleasepool {
++      struct mtl_spatial_cache *c = ensure_cache(cache);
++      if (!c)
++         return false;
++
++      id<MTLDevice> dev = (id<MTLDevice>)device;
++      id<MTL4CommandBuffer> cb = (id<MTL4CommandBuffer>)cmd_buf;
++      id<MTLFence> f = (id<MTLFence>)fence;
++      id<MTLTexture> src = (id<MTLTexture>)src_h;
++      id<MTLTexture> dst = (id<MTLTexture>)dst_h;
++
++      if (in_w < 64 || in_h < 64 || out_w < in_w || out_h < in_h)
++         return false;
++
++      const bool upscaling = (out_w > in_w || out_h > in_h);
++
++      /* Try MetalFX Spatial when requested, upscaling, and dst is Private. */
++      if (mode == MTL_SPATIAL_METALFX && upscaling && compiler &&
++          dst.storageMode == MTLStorageModePrivate) {
++         Class cls = metalfx_spatial_descriptor_class();
++         if (cls) {
++            MTLPixelFormat in_fmt = src.pixelFormat;
++            MTLPixelFormat out_fmt = dst.pixelFormat;
++
++            MTLFXSpatialScalerColorProcessingMode cmode;
++            if (hdr_linear) {
++               cmode = MTLFXSpatialScalerColorProcessingModeHDR;
++            } else if (in_fmt == MTLPixelFormatRGBA16Float ||
++                       in_fmt == MTLPixelFormatRG11B10Float ||
++                       out_fmt == MTLPixelFormatRGBA16Float ||
++                       in_fmt != strip_srgb_format(in_fmt) ||
++                       out_fmt != strip_srgb_format(out_fmt)) {
++               /* Keep linear pipeline consistent whenever either endpoint is
++                * linear FP16 or hardware sRGB (avoids double-gamma into FP16
++                * intermediates and requires no PixelFormatView usage flag). */
++               cmode = MTLFXSpatialScalerColorProcessingModeLinear;
++            } else {
++               cmode = MTLFXSpatialScalerColorProcessingModePerceptual;
++            }
++
++            const struct mtl_spatial_key key = {
++               .in_w = in_w,
++               .in_h = in_h,
++               .out_w = out_w,
++               .out_h = out_h,
++               .in_fmt = in_fmt,
++               .out_fmt = out_fmt,
++               .color_mode = cmode,
++            };
++
++            struct mtl_spatial_entry *entry = spatial_find(c, &key);
++            if (!entry) {
++               MTLFXSpatialScalerDescriptor *d = [[cls alloc] init];
++               d.inputWidth = key.in_w;
++               d.inputHeight = key.in_h;
++               d.outputWidth = key.out_w;
++               d.outputHeight = key.out_h;
++               d.colorTextureFormat = key.in_fmt;
++               d.outputTextureFormat = key.out_fmt;
++               d.colorProcessingMode = key.color_mode;
++               id<MTL4FXSpatialScaler> sc =
++                  [d newSpatialScalerWithDevice:dev
++                                       compiler:(id<MTL4Compiler>)compiler];
++               [d release];
++               entry = spatial_insert(c, &key, sc);
++               if (!entry) {
++                  [sc release];
++                  return false;
++               }
++               if (sc) {
++                  mesa_logi(
++                     "MetalFX Spatial %ux%u -> %ux%u (fmt %lu->%lu mode=%ld): created",
++                     in_w, in_h, out_w, out_h, (unsigned long)key.in_fmt,
++                     (unsigned long)key.out_fmt, (long)cmode);
++               } else {
++                  mesa_logw(
++                     "MetalFX Spatial %ux%u -> %ux%u unsupported; falling back to CAS",
++                     in_w, in_h, out_w, out_h);
++               }
++            }
++
++            if (!entry->failed && entry->scaler) {
++               id<MTL4FXSpatialScaler> sc = entry->scaler;
++               if ((src.usage & sc.colorTextureUsage) == sc.colorTextureUsage &&
++                   (dst.usage & sc.outputTextureUsage) ==
++                      sc.outputTextureUsage) {
++                  sc.colorTexture = src;
++                  sc.outputTexture = dst;
++                  sc.inputContentWidth = in_w;
++                  sc.inputContentHeight = in_h;
++                  sc.fence = f;
++                  [sc encodeToCommandBuffer:cb];
++                  sc.colorTexture = nil;
++                  sc.outputTexture = nil;
++                  sc.fence = nil;
++                  if (verbose && c->logged_encodes++ < 3) {
++                     mesa_logi("MetalFX Spatial encoded %ux%u -> %ux%u", in_w,
++                               in_h, out_w, out_h);
++                  }
++                  return true;
++               }
++            }
++         }
++      }
++
++      /* CAS mode (or automatic fallback if MetalFX Spatial declined ratio/fmt).
++       */
++      bool ok = encode_cas(c, dev, cb, f, src, dst, in_w, in_h, out_w, out_h,
++                           hdr_linear, sharpness);
++      if (ok && verbose && c->logged_encodes++ < 3) {
++         mesa_logi("CAS Spatial encoded %ux%u -> %ux%u sharp=%.2f", in_w, in_h,
++                   out_w, out_h, sharpness);
++      }
++      return ok;
++   }
++}
++
++void
++mtl_spatial_cache_destroy(struct mtl_spatial_cache **cache)
++{
++   if (!cache || !*cache)
++      return;
++   @autoreleasepool {
++      struct mtl_spatial_cache *c = *cache;
++      for (size_t i = 0; i < c->count; i++)
++         [c->entries[i].scaler release];
++      free(c->entries);
++      [c->cas_pso release];
++      [c->cas_rs release];
++      for (int i = 0; i < MTL_SPATIAL_CAS_RING; i++) {
++         [c->cas_params[i] release];
++         [c->cas_args[i] release];
++      }
++      free(c);
++      *cache = NULL;
++   }
++}
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_spatial.c b/src/kosmickrisp/bridge/stubs/mtl_spatial.c
+new file mode 100644
+index 00000000000..692c58101bb
+--- /dev/null
++++ b/src/kosmickrisp/bridge/stubs/mtl_spatial.c
+@@ -0,0 +1,33 @@
++/*
++ * Copyright 2026 Sercan Firat, Nivogli
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "mtl_spatial.h"
++
++bool
++mtl_spatial_poll_mode(struct mtl_spatial_cache **cache,
++                      enum mtl_spatial_mode *mode_out, float *sharpness_out)
++{
++   if (mode_out)
++      *mode_out = MTL_SPATIAL_OFF;
++   if (sharpness_out)
++      *sharpness_out = 0.0f;
++   return false;
++}
++
++bool
++mtl_spatial_encode(struct mtl_spatial_cache **cache, mtl_device *device,
++                   mtl_compiler *compiler, mtl_command_buffer *cmd_buf,
++                   mtl_fence *fence, mtl_texture *src, mtl_texture *dst,
++                   uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h,
++                   enum mtl_spatial_mode mode, bool hdr_linear, float sharpness,
++                   bool verbose)
++{
++   return false;
++}
++
++void
++mtl_spatial_cache_destroy(struct mtl_spatial_cache **cache)
++{
++}
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_metalfx.c b/src/kosmickrisp/vulkan/kk_cmd_metalfx.c
+index 9e256c4c47d..72cfc86f6ef 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_metalfx.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_metalfx.c
+@@ -15,6 +15,7 @@
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+ #include "kosmickrisp/bridge/mtl_metalfx.h"
+ #include "kosmickrisp/bridge/mtl_nr.h"
++#include "kosmickrisp/bridge/mtl_spatial.h"
+ #include "kosmickrisp/bridge/mtl_sync.h"
+ 
+ #undef MESA_LOG_TAG
+@@ -218,6 +219,12 @@ kk_cmd_metalfx_intercept(struct kk_cmd_buffer *cmd,
+    /* After: wait for MetalFX, write 4-byte scratch so the encoder is non-empty,
+     * and end the encoder. The game's own barrier holds back its next work. */
+    if (encoded) {
++      /* Track temporal upscaling unconditionally (even when NivoANE is off) so
++       * swapchain spatial upscaling never double-upscales on top of DLSS/XeSS.
++       * Store present_seq + 1 so frame 1 (present_seq == 0) is recognized. */
++      p_atomic_set(&dev->mfx.last_temporal_present_seq,
++                   p_atomic_read(&dev->mfx.present_seq) + 1u);
++
+       mtl_wait_for_fence(cs_get_compute(cmd), dev->mfx.fence,
+                          MTL_STAGES_ALL_COMPUTE_ENCODER);
+       struct kk_ptr post_scratch = kk_pool_alloc(cmd, 4, 4);
+@@ -348,6 +355,17 @@ kk_device_metalfx_finish(struct kk_device *dev)
+                                         dev->mfx.gen_mem, NULL);
+       dev->mfx.gen_mem = VK_NULL_HANDLE;
+    }
++   if (dev->mfx.spatial_in_img != VK_NULL_HANDLE) {
++      dev->vk.dispatch_table.DestroyImage(kk_device_to_handle(dev),
++                                          dev->mfx.spatial_in_img, NULL);
++      dev->mfx.spatial_in_img = VK_NULL_HANDLE;
++   }
++   if (dev->mfx.spatial_in_mem != VK_NULL_HANDLE) {
++      dev->vk.dispatch_table.FreeMemory(kk_device_to_handle(dev),
++                                        dev->mfx.spatial_in_mem, NULL);
++      dev->mfx.spatial_in_mem = VK_NULL_HANDLE;
++   }
++   mtl_spatial_cache_destroy(&dev->mfx.spatial);
+    mtl_nr_destroy(&dev->mfx.nr);
+    mtl_metalfx_cache_destroy(&dev->mfx.cache);
+    if (dev->mfx.fence)
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+index 6cc5fb19710..ccc1b238b62 100644
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -39,6 +39,7 @@ struct kk_acceleration_structure;
+ struct kk_cmd_icbs;
+ struct kk_physical_device;
+ struct mtl_metalfx_cache;
++struct mtl_spatial_cache;
+ struct vk_pipeline_cache;
+ 
+ enum kk_device_lib_pipeline {
+@@ -304,11 +305,16 @@ struct kk_device {
+       struct mtl_nr *nr;
+       uint64_t present_seq;
+       uint64_t last_mfx_present_seq;
++      uint64_t last_temporal_present_seq;
+       bool last_nr_was_generic;
+       VkImage gen_img;
+       VkDeviceMemory gen_mem;
+       uint32_t gen_w, gen_h;
+       int gen_users; /* command buffers not submitted yet */
++      struct mtl_spatial_cache *spatial;
++      VkImage spatial_in_img;
++      VkDeviceMemory spatial_in_mem;
++      uint32_t spatial_in_w, spatial_in_h;
+    } mfx;
+ 
+    struct rb_tree buffer_addr_tree; /* Tree<kk_buffer*> */
+diff --git a/src/kosmickrisp/vulkan/kk_wsi.c b/src/kosmickrisp/vulkan/kk_wsi.c
+index 36453a05d90..ad1e746caa2 100644
+--- a/src/kosmickrisp/vulkan/kk_wsi.c
++++ b/src/kosmickrisp/vulkan/kk_wsi.c
+@@ -6,14 +6,15 @@
+  */
+ 
+ #include "kk_wsi.h"
++#include "util/u_atomic.h"
+ #include "kk_cmd_buffer.h"
+ #include "kk_device.h"
+ #include "kk_dispatch_trampolines.h"
+ #include "kk_entrypoints.h"
+ #include "kk_image.h"
+ #include "kk_instance.h"
++#include "vk_format.h"
+ #include "wsi_common.h"
+-#include "util/u_atomic.h"
+ 
+ #include "util/macros.h"
+ #include "util/u_debug.h"
+@@ -21,6 +22,8 @@
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+ #include "kosmickrisp/bridge/mtl_mako_fg.h"
+ #include "kosmickrisp/bridge/mtl_nr.h"
++#include "kosmickrisp/bridge/mtl_spatial.h"
++#include "kosmickrisp/bridge/mtl_sync.h"
+ 
+ static PFN_vkVoidFunction
+ kk_instance_get_proc_addr_unchecked(const struct vk_instance *instance,
+@@ -75,39 +78,39 @@ kk_bind_drawable_to_vkimage(VkImage vk_image, void *drawable)
+ }
+ 
+ static bool
+-kk_wsi_ensure_gen_nr_image(struct kk_device *dev, uint32_t w, uint32_t h,
+-                           bool resize)
++kk_wsi_ensure_fp16_image(struct kk_device *dev, VkImage *img_slot,
++                         VkDeviceMemory *mem_slot, uint32_t *w_slot,
++                         uint32_t *h_slot, uint32_t w, uint32_t h, bool resize)
+ {
+-   if (dev->mfx.gen_img != VK_NULL_HANDLE &&
+-       dev->mfx.gen_w == w && dev->mfx.gen_h == h)
++   if (*img_slot != VK_NULL_HANDLE && *w_slot == w && *h_slot == h)
+       return true;
+ 
+    /* A command buffer that isn't submitted yet may use the old one. */
+-   if (dev->mfx.gen_img != VK_NULL_HANDLE &&
++   if (*img_slot != VK_NULL_HANDLE &&
+        (!resize || p_atomic_read(&dev->mfx.gen_users)))
+       return false;
+ 
+    VkDevice vk_dev = kk_device_to_handle(dev);
+-   if (dev->mfx.gen_img != VK_NULL_HANDLE) {
++   if (*img_slot != VK_NULL_HANDLE) {
+       if (dev->queue_count > 0u) {
+-         const VkImage old_img = dev->mfx.gen_img;
++         const VkImage old_img = *img_slot;
+          simple_mtx_unlock(&dev->mfx.lock);
+          dev->vk.dispatch_table.DeviceWaitIdle(vk_dev);
+          simple_mtx_lock(&dev->mfx.lock);
+          /* Another thread may have used or replaced it without the lock. */
+-         if (dev->mfx.gen_img != old_img || p_atomic_read(&dev->mfx.gen_users))
++         if (*img_slot != old_img || p_atomic_read(&dev->mfx.gen_users))
+             return false;
+       }
+-      if (dev->mfx.gen_img != VK_NULL_HANDLE) {
+-         dev->vk.dispatch_table.DestroyImage(vk_dev, dev->mfx.gen_img, NULL);
+-         dev->mfx.gen_img = VK_NULL_HANDLE;
++      if (*img_slot != VK_NULL_HANDLE) {
++         dev->vk.dispatch_table.DestroyImage(vk_dev, *img_slot, NULL);
++         *img_slot = VK_NULL_HANDLE;
+       }
+-      if (dev->mfx.gen_mem != VK_NULL_HANDLE) {
+-         dev->vk.dispatch_table.FreeMemory(vk_dev, dev->mfx.gen_mem, NULL);
+-         dev->mfx.gen_mem = VK_NULL_HANDLE;
++      if (*mem_slot != VK_NULL_HANDLE) {
++         dev->vk.dispatch_table.FreeMemory(vk_dev, *mem_slot, NULL);
++         *mem_slot = VK_NULL_HANDLE;
+       }
+-      dev->mfx.gen_w = 0;
+-      dev->mfx.gen_h = 0;
++      *w_slot = 0;
++      *h_slot = 0;
+    }
+ 
+    const VkImageCreateInfo img_info = {
+@@ -171,37 +174,176 @@ kk_wsi_ensure_gen_nr_image(struct kk_device *dev, uint32_t w, uint32_t h,
+       return false;
+    }
+ 
+-   dev->mfx.gen_img = img;
+-   dev->mfx.gen_mem = mem;
+-   dev->mfx.gen_w = w;
+-   dev->mfx.gen_h = h;
++   *img_slot = img;
++   *mem_slot = mem;
++   *w_slot = w;
++   *h_slot = h;
+    return true;
+ }
+ 
+-/* Blits through Open NivoANE / Color / LUTs. Returns false and does nothing if
+- * they are off or can't take the image. */
++static bool
++kk_wsi_ensure_gen_nr_image(struct kk_device *dev, uint32_t w, uint32_t h,
++                           bool resize)
++{
++   return kk_wsi_ensure_fp16_image(dev, &dev->mfx.gen_img, &dev->mfx.gen_mem,
++                                   &dev->mfx.gen_w, &dev->mfx.gen_h, w, h,
++                                   resize);
++}
++
++/* Staged swapchain present filter: optional Spatial Upscaling (MetalFX Spatial
++ * or CAS, only when allow_spatial is true and temporal DLSS/XeSS was not
++ * active) followed by optional Open NivoANE / Color / LUTs. Returns false and
++ * encodes nothing if neither stage runs. */
+ static bool
+ kk_wsi_cmd_filter(struct kk_cmd_buffer *cmd, const VkBlitImageInfo2 *blit_info,
+-                  bool opaque_alpha, float pq_scale, uint64_t seq, bool resize)
++                  bool opaque_alpha, float pq_scale, uint64_t seq, bool resize,
++                  bool allow_spatial)
+ {
++   VK_FROM_HANDLE(kk_image, src, blit_info->srcImage);
+    VK_FROM_HANDLE(kk_image, dst, blit_info->dstImage);
+    VkCommandBuffer vk_cmd = kk_cmd_buffer_to_handle(cmd);
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+ 
+-   uint64_t last_mfx = p_atomic_read(&dev->mfx.last_mfx_present_seq);
+    const bool in_place = (blit_info->srcImage == blit_info->dstImage);
+-   if (!dev->mfx.nr_generic || seq <= 8 || (seq - last_mfx) <= 8 ||
+-       (in_place && pq_scale > 0.0f) || blit_info->regionCount != 1 ||
+-       dst->vk.extent.width < 64 || dst->vk.extent.height < 64)
++   if (blit_info->regionCount != 1 || src->vk.extent.width < 64 ||
++       src->vk.extent.height < 64 || dst->vk.extent.width < 64 ||
++       dst->vk.extent.height < 64)
++      return false;
++
++   const uint32_t src_w = src->vk.extent.width;
++   const uint32_t src_h = src->vk.extent.height;
++   const uint32_t dst_w = dst->vk.extent.width;
++   const uint32_t dst_h = dst->vk.extent.height;
++
++   uint64_t last_mfx = p_atomic_read(&dev->mfx.last_mfx_present_seq);
++   uint64_t last_temp_plus1 =
++      p_atomic_read(&dev->mfx.last_temporal_present_seq);
++   const bool recent_temporal =
++      (last_temp_plus1 > 0 && (seq + 1) >= last_temp_plus1 &&
++       ((seq + 1) - last_temp_plus1) <= 8);
++
++   const bool run_nr = dev->mfx.nr_generic && seq > 8 && (seq - last_mfx) > 8 &&
++                       !(in_place && pq_scale > 0.0f);
++
++   enum mtl_spatial_mode sp_mode = MTL_SPATIAL_OFF;
++   float sp_sharp = 0.0f;
++   bool run_spatial = false;
++   const bool can_spatial = allow_spatial && !recent_temporal;
++
++   if (!can_spatial && !run_nr)
+       return false;
+ 
+-   const uint32_t w = dst->vk.extent.width;
+-   const uint32_t h = dst->vk.extent.height;
+    simple_mtx_lock(&dev->mfx.lock);
+-   if (kk_wsi_ensure_gen_nr_image(dev, w, h, resize)) {
+-      VK_FROM_HANDLE(kk_image, gen_img, dev->mfx.gen_img);
+-      gen_img->wsi_opaque_alpha = opaque_alpha;
++   if (can_spatial) {
++      bool sp_on =
++         mtl_spatial_poll_mode(&dev->mfx.spatial, &sp_mode, &sp_sharp);
++      if (sp_on && ((!in_place && (src_w < dst_w || src_h < dst_h)) ||
++                    (sp_mode == MTL_SPATIAL_CAS && sp_sharp > 0.01f &&
++                     !(in_place && pq_scale > 0.0f))))
++         run_spatial = true;
++   }
++
++   if (!run_spatial && !run_nr) {
++      simple_mtx_unlock(&dev->mfx.lock);
++      return false;
++   }
++
++   if (!kk_wsi_ensure_gen_nr_image(dev, dst_w, dst_h, resize)) {
++      simple_mtx_unlock(&dev->mfx.lock);
++      return false;
++   }
++
++   VK_FROM_HANDLE(kk_image, gen_img, dev->mfx.gen_img);
++   gen_img->wsi_opaque_alpha = opaque_alpha;
++
++   bool spatial_encoded = false;
++   if (run_spatial) {
++      mtl_texture *sp_src = src->planes[0].mtl_handle;
++      bool sp_hdr =
++         (pq_scale > 0.0f || src->vk.format == VK_FORMAT_R16G16B16A16_SFLOAT);
++      bool sp_ready = (sp_src != NULL);
++
++      /* Raw PQ10 HDR without MESA_KK_HDR_LINEAR (pq_scale == 0) carries ST.2084
++       * code values that would be corrupted by linear/SDR spatial scaling. */
++      const bool raw_pq10 =
++         (pq_scale <= 0.0f) &&
++         (src->vk.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
++          src->vk.format == VK_FORMAT_A2R10G10B10_UNORM_PACK32);
++      if (raw_pq10) {
++         mesa_logw_once(
++            "spatial upscaling skipped on raw 10-bit PQ swapchain without MESA_KK_HDR_LINEAR=1");
++         sp_ready = false;
++      }
++
++      /* Stage non-FP16 inputs (PQ10 HDR, hardware sRGB, and 8-bit UNORM) into
++       * FP16 spatial_in_img at input resolution so MTL4FXSpatialScaler always
++       * receives matching RGBA16Float -> RGBA16Float and sRGB never
++       * double-gammas. */
++      const bool need_fp16_in =
++         (pq_scale > 0.0f) || (src->vk.format != VK_FORMAT_R16G16B16A16_SFLOAT);
++      if (sp_ready && need_fp16_in) {
++         if (kk_wsi_ensure_fp16_image(
++                dev, &dev->mfx.spatial_in_img, &dev->mfx.spatial_in_mem,
++                &dev->mfx.spatial_in_w, &dev->mfx.spatial_in_h, src_w, src_h,
++                resize)) {
++            VK_FROM_HANDLE(kk_image, in_img, dev->mfx.spatial_in_img);
++            in_img->wsi_opaque_alpha = opaque_alpha;
++            VkImageBlit2 in_reg = blit_info->pRegions[0];
++            in_reg.dstOffsets[0] = (VkOffset3D){0, 0, 0};
++            in_reg.dstOffsets[1] =
++               (VkOffset3D){(int32_t)src_w, (int32_t)src_h, 1};
++            VkBlitImageInfo2 to_in = *blit_info;
++            to_in.dstImage = dev->mfx.spatial_in_img;
++            to_in.dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++            to_in.pRegions = &in_reg;
++            if (pq_scale > 0.0f)
++               kk_cmd_blit_image_pq_to_linear(vk_cmd, &to_in, pq_scale);
++            else
++               kk_CmdBlitImage2(vk_cmd, &to_in);
++            /* Order the graphics render pass writing spatial_in_img before
++             * the compute encoder updates the MetalFX/CAS fence. */
++            kk_cmd_barrier(cmd, MTL_STAGE_ALL, MTL_STAGE_ALL);
++            sp_src = in_img->planes[0].mtl_handle;
++         } else {
++            sp_ready = false;
++         }
++      }
++
++      if (sp_ready && gen_img->planes[0].mtl_handle) {
++         if (!dev->mfx.fence)
++            dev->mfx.fence = mtl_new_fence(dev->mtl_handle);
++
++         /* Full Metal 4 fence bracketing (matching kk_cmd_metalfx.c). */
++         struct kk_ptr pre_scratch = kk_pool_alloc(cmd, 4, 4);
++         if (pre_scratch.gpu)
++            kk_cmd_write(cmd, (struct libkk_imm_write){pre_scratch.gpu, 0});
++         mtl_update_fence(cs_get_compute(cmd), dev->mfx.fence,
++                          MTL_STAGES_ALL_COMPUTE_ENCODER);
++         cs_end(cmd);
++
++         spatial_encoded = mtl_spatial_encode(
++            &dev->mfx.spatial, dev->mtl_handle, dev->mtl_compiler_handle,
++            cmd->metal.cmd_buf, dev->mfx.fence, sp_src,
++            gen_img->planes[0].mtl_handle, src_w, src_h, dst_w, dst_h, sp_mode,
++            sp_hdr, sp_sharp, dev->mfx.log);
++
++         if (spatial_encoded) {
++            mtl_wait_for_fence(cs_get_compute(cmd), dev->mfx.fence,
++                               MTL_STAGES_ALL_COMPUTE_ENCODER);
++            struct kk_ptr post_scratch = kk_pool_alloc(cmd, 4, 4);
++            if (post_scratch.gpu)
++               kk_cmd_write(cmd, (struct libkk_imm_write){post_scratch.gpu, 0});
++            kk_cmd_barrier(cmd, MTL_STAGE_ALL, MTL_STAGE_ALL);
++            cs_end(cmd);
++         }
++      }
++   }
+ 
++   if (!spatial_encoded) {
++      if (!run_nr) {
++         simple_mtx_unlock(&dev->mfx.lock);
++         return false;
++      }
+       /* Pass 1: decode/blit swapchain src -> linear FP16 intermediate. */
+       VkBlitImageInfo2 to_gen = *blit_info;
+       to_gen.dstImage = dev->mfx.gen_img;
+@@ -210,7 +352,9 @@ kk_wsi_cmd_filter(struct kk_cmd_buffer *cmd, const VkBlitImageInfo2 *blit_info,
+          kk_cmd_blit_image_pq_to_linear(vk_cmd, &to_gen, pq_scale);
+       else
+          kk_CmdBlitImage2(vk_cmd, &to_gen);
++   }
+ 
++   if (run_nr) {
+       /* Pass 2: run Open NivoANE / Color / LUTs in place on FP16 intermediate. */
+       cs_end(cmd);
+       float pw = dev->mfx.nr_paper_white;
+@@ -222,30 +366,28 @@ kk_wsi_cmd_filter(struct kk_cmd_buffer *cmd, const VkBlitImageInfo2 *blit_info,
+          .pre_exposure = 1.0f,
+          .seed = (unsigned)seq,
+          .reset = !dev->mfx.last_nr_was_generic,
+-         .content_width = w,
+-         .content_height = h,
++         .content_width = dst_w,
++         .content_height = dst_h,
+       };
+       dev->mfx.last_nr_was_generic = true;
+       mtl_nr_encode(&dev->mfx.nr, dev->mtl_handle, cmd->metal.cmd_buf,
+-                    gen_img->planes[0].mtl_handle, NULL, NULL,
+-                    w, h, &nr_params, dev->mfx.log);
+-
+-      /* Pass 3: KK meta fullscreen draw from FP16 intermediate -> drawable. */
+-      VkImageBlit2 from_reg = blit_info->pRegions[0];
+-      from_reg.srcSubresource = from_reg.dstSubresource;
+-      from_reg.srcOffsets[0] = from_reg.dstOffsets[0];
+-      from_reg.srcOffsets[1] = from_reg.dstOffsets[1];
+-      VkBlitImageInfo2 from_gen = *blit_info;
+-      from_gen.srcImage = dev->mfx.gen_img;
+-      from_gen.srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+-      from_gen.pRegions = &from_reg;
+-      kk_CmdBlitImage2(vk_cmd, &from_gen);
+-
+-      simple_mtx_unlock(&dev->mfx.lock);
+-      return true;
++                    gen_img->planes[0].mtl_handle, NULL, NULL, dst_w, dst_h,
++                    &nr_params, dev->mfx.log);
+    }
++
++   /* Pass 3: KK meta fullscreen draw from FP16 intermediate -> drawable/out. */
++   VkImageBlit2 from_reg = blit_info->pRegions[0];
++   from_reg.srcSubresource = from_reg.dstSubresource;
++   from_reg.srcOffsets[0] = from_reg.dstOffsets[0];
++   from_reg.srcOffsets[1] = from_reg.dstOffsets[1];
++   VkBlitImageInfo2 from_gen = *blit_info;
++   from_gen.srcImage = dev->mfx.gen_img;
++   from_gen.srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++   from_gen.pRegions = &from_reg;
++   kk_CmdBlitImage2(vk_cmd, &from_gen);
++
+    simple_mtx_unlock(&dev->mfx.lock);
+-   return false;
++   return true;
+ }
+ 
+ bool
+@@ -288,7 +430,7 @@ kk_cmd_wsi_filter_before_hud(struct kk_cmd_buffer *cmd, struct kk_image *image)
+    cmd->mfxfg.uses_filter_image = true;
+    const bool filtered =
+       kk_wsi_cmd_filter(cmd, &in_place, false, 0.0f,
+-                        p_atomic_read(&dev->mfx.present_seq), false);
++                        p_atomic_read(&dev->mfx.present_seq), false, false);
+    if (filtered)
+       kk_cmd_barrier(cmd, MTL_STAGE_ALL, MTL_STAGE_ALL);
+    return filtered;
+@@ -314,8 +456,9 @@ kk_wsi_cmd_blit_image(VkCommandBuffer vk_cmd, const VkBlitImageInfo2 *blit_info,
+    src->wsi_filtered = false;
+    src->wsi_in_place = in_place && pq_scale <= 0.0f;
+ 
+-   const bool done = !filtered && kk_wsi_cmd_filter(cmd, blit_info, opaque_alpha,
+-                                                    pq_scale, seq, true);
++   const bool done =
++      !filtered && kk_wsi_cmd_filter(cmd, blit_info, opaque_alpha, pq_scale,
++                                     seq, true, true);
+    if (in_place) {
+       if (unlikely(dev->mfxfg.enabled)) {
+          if (done)
+@@ -324,15 +467,21 @@ kk_wsi_cmd_blit_image(VkCommandBuffer vk_cmd, const VkBlitImageInfo2 *blit_info,
+       }
+       return;
+    }
+-   if (done)
+-      return;
+-
+-   if (pq_scale > 0.0f) {
+-      kk_cmd_blit_image_pq_to_linear(vk_cmd, blit_info, pq_scale);
+-      return;
++   if (!done) {
++      if (pq_scale > 0.0f)
++         kk_cmd_blit_image_pq_to_linear(vk_cmd, blit_info, pq_scale);
++      else
++         kk_CmdBlitImage2(vk_cmd, blit_info);
++   }
++   /* In decoupled spatial + MAKO mode, dst->wsi_interp_chain is set ONLY on
++    * MAKO spatial_out_image (never on ephemeral framebufferOnly drawables). */
++   if (unlikely(dev->mfxfg.enabled)) {
++      VK_FROM_HANDLE(kk_image, dst, blit_info->dstImage);
++      if (dst->wsi_interp_chain) {
++         kk_cmd_barrier(cmd, MTL_STAGE_ALL, MTL_STAGE_ALL);
++         kk_cmd_mfxfg_before_present(cmd, dst);
++      }
+    }
+-
+-   kk_CmdBlitImage2(vk_cmd, blit_info);
+ }
+ 
+ static void
+diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
+index 0436f9d662c..5a5cff46700 100644
+--- a/src/vulkan/wsi/wsi_common_metal.c
++++ b/src/vulkan/wsi/wsi_common_metal.c
+@@ -417,6 +417,8 @@ struct wsi_metal_image {
+    uint64_t acquire_generation;
+    bool generated_ready;
+    struct wsi_metal_image *generated;
++   VkImage spatial_out_image;
++   VkDeviceMemory spatial_out_mem;
+ };
+ 
+ /* A Metal queue takes 32 residency sets, and the driver has its own. */
+@@ -448,6 +450,8 @@ struct wsi_metal_swapchain {
+    struct wsi_swapchain base;
+ 
+    VkExtent2D extent;
++   VkExtent2D present_extent;
++   bool spatial_decoupled;
+    VkFormat vk_format;
+ 
+    VkIcdSurfaceMetal *surface;
+@@ -602,68 +606,127 @@ wsi_cmd_blit_image_to_image(const struct wsi_swapchain *chain,
+       if (metal_chain->mako_enabled) {
+          const char *nr_gen = getenv("MESA_KK_NR_GENERIC");
+          const char *mfx_fg = getenv("MESA_KK_MFX_FG");
+-         if (((nr_gen && atoi(nr_gen)) || (mfx_fg && atoi(mfx_fg))) &&
++         const char *sp_env = getenv("MESA_KK_SPATIAL_UPSCALE");
++         const bool sp_on = sp_env && sp_env[0] && strcmp(sp_env, "0") != 0;
++         const bool sp_decoupled =
++            metal_chain->spatial_decoupled &&
++            metal_image->spatial_out_image != VK_NULL_HANDLE;
++         if ((sp_decoupled || sp_on || (nr_gen && atoi(nr_gen)) ||
++              (mfx_fg && atoi(mfx_fg))) &&
+              wsi->metal.cmd_blit_image) {
+-            VkImageMemoryBarrier nr_barrier = {
+-               .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+-               .srcAccessMask = 0,
+-               .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+-               .oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+-               .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+-               .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+-               .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+-               .image = image->image,
+-               .subresourceRange = {
+-                  .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+-                  .baseMipLevel = 0,
+-                  .levelCount = 1,
+-                  .baseArrayLayer = 0,
+-                  .layerCount = 1,
++            VkImage dst_img =
++               sp_decoupled ? metal_image->spatial_out_image : image->image;
++            VkImageMemoryBarrier nr_barriers[2] = {
++               {
++                  .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++                  .srcAccessMask = 0,
++                  .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT |
++                                   (sp_decoupled ? 0 : VK_ACCESS_TRANSFER_WRITE_BIT),
++                  .oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
++                  .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++                  .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++                  .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++                  .image = image->image,
++                  .subresourceRange = {
++                     .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
++                     .baseMipLevel = 0,
++                     .levelCount = 1,
++                     .baseArrayLayer = 0,
++                     .layerCount = 1,
++                  },
++               },
++               {
++                  .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++                  .srcAccessMask = 0,
++                  .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
++                  .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
++                  .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++                  .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++                  .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++                  .image = dst_img,
++                  .subresourceRange = {
++                     .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
++                     .baseMipLevel = 0,
++                     .levelCount = 1,
++                     .baseArrayLayer = 0,
++                     .layerCount = 1,
++                  },
+                },
+             };
+             wsi->CmdPipelineBarrier(image->blit.cmd_buffers[i],
+                                     VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                     VK_PIPELINE_STAGE_TRANSFER_BIT,
+-                                    0, 0, NULL, 0, NULL, 1, &nr_barrier);
++                                    0, 0, NULL, 0, NULL,
++                                    sp_decoupled ? 2 : 1, nr_barriers);
+             const VkImageSubresourceLayers sub = {
+                .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                .mipLevel = 0,
+                .baseArrayLayer = 0,
+                .layerCount = 1,
+             };
+-            const VkOffset3D ext = {
++            const VkOffset3D src_ext = {
+                .x = info->create.extent.width,
+                .y = info->create.extent.height,
+                .z = 1,
+             };
++            const VkOffset3D dst_ext = {
++               .x = sp_decoupled ? metal_chain->present_extent.width
++                                 : info->create.extent.width,
++               .y = sp_decoupled ? metal_chain->present_extent.height
++                                 : info->create.extent.height,
++               .z = 1,
++            };
+             const VkImageBlit2 blit_reg = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2,
+                .srcSubresource = sub,
+-               .srcOffsets = { { 0, 0, 0 }, ext },
++               .srcOffsets = { { 0, 0, 0 }, src_ext },
+                .dstSubresource = sub,
+-               .dstOffsets = { { 0, 0, 0 }, ext },
++               .dstOffsets = { { 0, 0, 0 }, dst_ext },
+             };
+-            const VkBlitImageInfo2 in_place = {
++            const VkBlitImageInfo2 mako_blit = {
+                .sType = VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2,
+                .srcImage = image->image,
+                .srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+-               .dstImage = image->image,
++               .dstImage = dst_img,
+                .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                .regionCount = 1,
+                .pRegions = &blit_reg,
+-               .filter = VK_FILTER_NEAREST,
++               .filter = sp_decoupled ? VK_FILTER_LINEAR : VK_FILTER_NEAREST,
+             };
+-            wsi->metal.cmd_blit_image(image->blit.cmd_buffers[i], &in_place,
++            wsi->metal.cmd_blit_image(image->blit.cmd_buffers[i], &mako_blit,
+                                       metal_chain->opaque_composition,
+                                       metal_chain->pq_scale);
+-            nr_barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+-            nr_barrier.dstAccessMask = 0;
+-            nr_barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+-            nr_barrier.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
++            VkImageMemoryBarrier post_barriers[2] = {
++               {
++                  .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++                  .srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT |
++                                   (sp_decoupled ? 0 : VK_ACCESS_TRANSFER_WRITE_BIT),
++                  .dstAccessMask = 0,
++                  .oldLayout = sp_decoupled ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
++                                            : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++                  .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
++                  .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++                  .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++                  .image = image->image,
++                  .subresourceRange = nr_barriers[0].subresourceRange,
++               },
++               {
++                  .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++                  .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
++                  .dstAccessMask = 0,
++                  .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++                  .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
++                  .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++                  .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++                  .image = dst_img,
++                  .subresourceRange = nr_barriers[1].subresourceRange,
++               },
++            };
+             wsi->CmdPipelineBarrier(image->blit.cmd_buffers[i],
+                                     VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                     VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+-                                    0, 0, NULL, 0, NULL, 1, &nr_barrier);
++                                    0, 0, NULL, 0, NULL,
++                                    sp_decoupled ? 2 : 1, post_barriers);
+          }
+          result = wsi->EndCommandBuffer(image->blit.cmd_buffers[i]);
+          if (result != VK_SUCCESS)
+@@ -729,17 +792,22 @@ wsi_cmd_blit_image_to_image(const struct wsi_swapchain *chain,
+          .layerCount = 1,
+       };
+ 
+-      const VkOffset3D extent = {
++      const VkOffset3D src_extent = {
+          .x = info->create.extent.width,
+          .y = info->create.extent.height,
+          .z = 1,
+       };
++      const VkOffset3D dst_extent = {
++         .x = metal_chain->present_extent.width,
++         .y = metal_chain->present_extent.height,
++         .z = 1,
++      };
+       const VkImageBlit2 image_blit = {
+          .sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2,
+          .srcSubresource = subresource,
+-         .srcOffsets = { { .x = 0, .y = 0, .z = 0 }, extent },
++         .srcOffsets = { { .x = 0, .y = 0, .z = 0 }, src_extent },
+          .dstSubresource = subresource,
+-         .dstOffsets = { { .x = 0, .y = 0, .z = 0 }, extent },
++         .dstOffsets = { { .x = 0, .y = 0, .z = 0 }, dst_extent },
+       };
+       const VkBlitImageInfo2 blit_info = {
+          .sType = VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2,
+@@ -749,7 +817,8 @@ wsi_cmd_blit_image_to_image(const struct wsi_swapchain *chain,
+          .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+          .regionCount = 1,
+          .pRegions = &image_blit,
+-         .filter = VK_FILTER_NEAREST,
++         .filter = metal_chain->spatial_decoupled ? VK_FILTER_LINEAR
++                                                  : VK_FILTER_NEAREST,
+       };
+ 
+       /* The reason we perform a blit instead of a copy is because we dropped
+@@ -1347,8 +1416,12 @@ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+          wsi_metal_present_complete(chain->present_info, pid);
+       }
+ 
++      VkImage present_img = (chain->spatial_decoupled &&
++                             image->spatial_out_image != VK_NULL_HANDLE)
++                               ? image->spatial_out_image
++                               : image->base.image;
+       wsi_chain->wsi->metal.mako_enqueue_present(
+-         chain->mako, chain->base.device, image->base.image, image_index,
++         chain->mako, chain->base.device, present_img, image_index,
+          (void *)chain->surface->pLayer, raw_pdt_s, hz_dt,
+          0.0, allow_fg, wsi_metal_mako_on_real_drawable, NULL, cb_ctx);
+ 
+@@ -1361,7 +1434,8 @@ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+ 
+       uint32_t width = 0u, height = 0u;
+       wsi_metal_layer_size(chain->surface->pLayer, &width, &height);
+-      bool is_optimal = (width == chain->extent.width && height == chain->extent.height);
++      bool is_optimal = (width == chain->present_extent.width &&
++                         height == chain->present_extent.height);
+       return is_optimal ? VK_SUCCESS : VK_SUBOPTIMAL_KHR;
+    }
+ 
+@@ -1397,7 +1471,8 @@ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+ 
+    uint32_t width = 0u, height = 0u;
+    wsi_metal_layer_size(chain->surface->pLayer, &width, &height);
+-   bool is_optimal = (width == chain->extent.width && height == chain->extent.height);
++   bool is_optimal = (width == chain->present_extent.width &&
++                      height == chain->present_extent.height);
+    return is_optimal ? VK_SUCCESS : VK_SUBOPTIMAL_KHR;
+ }
+ 
+@@ -1482,6 +1557,14 @@ wsi_metal_destroy_image(const struct wsi_metal_swapchain *metal_chain,
+    }
+    const struct wsi_swapchain *chain = &metal_chain->base;
+    const struct wsi_device *wsi = chain->wsi;
++   if (metal_image->spatial_out_image != VK_NULL_HANDLE) {
++      wsi->DestroyImage(chain->device, metal_image->spatial_out_image, &chain->alloc);
++      metal_image->spatial_out_image = VK_NULL_HANDLE;
++   }
++   if (metal_image->spatial_out_mem != VK_NULL_HANDLE) {
++      wsi->FreeMemory(chain->device, metal_image->spatial_out_mem, &chain->alloc);
++      metal_image->spatial_out_mem = VK_NULL_HANDLE;
++   }
+    struct wsi_image *image = &metal_image->base;
+ 
+    /* Software backends can just call common and return */
+@@ -1531,6 +1614,10 @@ wsi_metal_create_image(const struct wsi_metal_swapchain *metal_chain,
+ 
+    /* We perform blit through rendering */
+    VkImageCreateInfo blit_create = chain->image_info.create;
++   if (metal_chain->spatial_decoupled) {
++      blit_create.extent.width = metal_chain->present_extent.width;
++      blit_create.extent.height = metal_chain->present_extent.height;
++   }
+    blit_create.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    struct wsi_image_create_info blit_wsi;
+    VkImageUsageFlags2CreateInfoKHR blit_usage2;
+@@ -1555,8 +1642,59 @@ wsi_metal_create_image(const struct wsi_metal_swapchain *metal_chain,
+ 
+    result = wsi->CreateImage(chain->device, &blit_create,
+                              &chain->alloc, &image->blit.image);
+-   if (result != VK_SUCCESS)
++   if (result != VK_SUCCESS) {
+       wsi_metal_destroy_image(metal_chain, metal_image);
++      return result;
++   }
++
++   if (metal_chain->mako_enabled && metal_chain->spatial_decoupled) {
++      VkImageCreateInfo sp_create = {
++         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
++         .imageType = VK_IMAGE_TYPE_2D,
++         .format = metal_chain->pq_scale > 0.0f
++                      ? VK_FORMAT_R16G16B16A16_SFLOAT
++                      : chain->image_info.create.format,
++         .extent = { metal_chain->present_extent.width,
++                     metal_chain->present_extent.height, 1 },
++         .mipLevels = 1,
++         .arrayLayers = 1,
++         .samples = VK_SAMPLE_COUNT_1_BIT,
++         .tiling = VK_IMAGE_TILING_OPTIMAL,
++         .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
++                  VK_IMAGE_USAGE_SAMPLED_BIT |
++                  VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
++                  VK_IMAGE_USAGE_TRANSFER_DST_BIT,
++         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
++      };
++      result = wsi->CreateImage(chain->device, &sp_create, &chain->alloc,
++                                &metal_image->spatial_out_image);
++      if (result == VK_SUCCESS) {
++         VkMemoryRequirements reqs;
++         wsi->GetImageMemoryRequirements(chain->device,
++                                         metal_image->spatial_out_image, &reqs);
++         uint32_t mem_idx = ffs(reqs.memoryTypeBits);
++         if (mem_idx > 0) {
++            VkMemoryAllocateInfo alloc_info = {
++               .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++               .allocationSize = reqs.size,
++               .memoryTypeIndex = mem_idx - 1,
++            };
++            result = wsi->AllocateMemory(chain->device, &alloc_info,
++                                         &chain->alloc,
++                                         &metal_image->spatial_out_mem);
++            if (result == VK_SUCCESS) {
++               result = wsi->BindImageMemory(chain->device,
++                                             metal_image->spatial_out_image,
++                                             metal_image->spatial_out_mem, 0);
++            }
++         } else {
++            result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++         }
++      }
++      if (result != VK_SUCCESS)
++         wsi_metal_destroy_image(metal_chain, metal_image);
++   }
+ 
+    return result;
+ }
+@@ -1685,8 +1823,32 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+       wsi_metal_hdr10_linear_scale(wsi_device, pCreateInfo);
+    const bool hdr_linear = pq_scale > 0.0f;
+ 
++   /* When spatial upscaling is enabled (explicit metalfx/cas/1; NOT "ctrl" which
++    * only allows live 1:1 CAS toggling without changing swapchain extents) and
++    * the game created a swapchain smaller than the Retina CAMetalLayer backing
++    * size, decouple the presentation drawable size so KosmicKrisp upscales in
++    * Metal instead of CoreAnimation. */
++   const char *sp_env = getenv("MESA_KK_SPATIAL_UPSCALE");
++   const bool want_spatial = !wsi_device->sw && sp_env && sp_env[0] &&
++                             strcmp(sp_env, "0") != 0 &&
++                             strcmp(sp_env, "ctrl") != 0;
++   VkExtent2D present_extent = pCreateInfo->imageExtent;
++   bool spatial_decoupled = false;
++   if (want_spatial) {
++      uint32_t lw = 0u, lh = 0u;
++      wsi_metal_layer_size(metal_surface->pLayer, &lw, &lh);
++      if (lw >= pCreateInfo->imageExtent.width &&
++          lh >= pCreateInfo->imageExtent.height &&
++          (lw > pCreateInfo->imageExtent.width ||
++           lh > pCreateInfo->imageExtent.height)) {
++         present_extent.width = lw;
++         present_extent.height = lh;
++         spatial_decoupled = true;
++      }
++   }
++
+    VkResult result = wsi_metal_layer_configure(metal_surface->pLayer,
+-      pCreateInfo->imageExtent.width, pCreateInfo->imageExtent.height,
++      present_extent.width, present_extent.height,
+       num_images,
+       hdr_linear ? VK_FORMAT_R16G16B16A16_SFLOAT : pCreateInfo->imageFormat,
+       pCreateInfo->imageColorSpace,
+@@ -1731,6 +1893,8 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+    chain->base.present_mode = wsi_swapchain_get_present_mode(wsi_device, pCreateInfo);
+    chain->base.image_count = num_images;
+    chain->extent = pCreateInfo->imageExtent;
++   chain->present_extent = present_extent;
++   chain->spatial_decoupled = spatial_decoupled;
+    chain->vk_format = pCreateInfo->imageFormat;
+    chain->surface = metal_surface;
+    chain->current_image_index = 0;
+@@ -1746,16 +1910,21 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+       !(pCreateInfo->flags & VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT) &&
+       !vk_dev->enabled_extensions.GOOGLE_display_timing;
+    if (want_mako) {
++      const bool mako_fp16_pq = chain->spatial_decoupled && pq_scale > 0.0f;
+       chain->mako = wsi_device->metal.mako_create(
+-         device, pCreateInfo->imageExtent.width, pCreateInfo->imageExtent.height,
+-         pCreateInfo->imageFormat, pCreateInfo->imageColorSpace, pq_scale,
++         device, present_extent.width, present_extent.height,
++         mako_fp16_pq ? VK_FORMAT_R16G16B16A16_SFLOAT : pCreateInfo->imageFormat,
++         mako_fp16_pq ? VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT
++                      : pCreateInfo->imageColorSpace,
++         mako_fp16_pq ? 0.0f : pq_scale,
+          num_images);
+       chain->mako_enabled = chain->mako != NULL;
+    }
+    chain->interp_enabled = !chain->mako_enabled && !is_sw_driver && interp && atoi(interp) && mfx && atoi(mfx) &&
+       wsi_device->metal.note_hdr_image;
+    chain->late_drawable = !is_sw_driver &&
+-      (chain->mako_enabled || (late && atoi(late)) || chain->interp_enabled || (nr_gen && atoi(nr_gen))) &&
++      (chain->mako_enabled || (late && atoi(late)) || chain->interp_enabled ||
++       (nr_gen && atoi(nr_gen)) || want_spatial) &&
+       !(pCreateInfo->flags & VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT) &&
+       !vk_dev->enabled_extensions.GOOGLE_display_timing;
+    chain->interp_enabled &= chain->late_drawable;
+@@ -1793,8 +1962,13 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+ 
+       chain->images[i].drawable = NULL;
+       created_image_count++;
+-      if (chain->mako_enabled && wsi_device->metal.note_hdr_image)
+-         wsi_device->metal.note_hdr_image(device, chain->images[i].base.image, chain);
++      if (chain->mako_enabled && wsi_device->metal.note_hdr_image) {
++         VkImage fg_img = (chain->spatial_decoupled &&
++                           chain->images[i].spatial_out_image != VK_NULL_HANDLE)
++                             ? chain->images[i].spatial_out_image
++                             : chain->images[i].base.image;
++         wsi_device->metal.note_hdr_image(device, fg_img, chain);
++      }
+       if (chain->interp_enabled) {
+          struct wsi_metal_image *gen = vk_zalloc(&chain->base.alloc, sizeof(*gen), 8,
+                                                  VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+-- 
+2.52.0
+

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 Sercan Firat, Nivogli. SPDX-License-Identifier: Apache-2.0
 """Stamp the 16-byte Wine builtin DLL marker at offset 0x40 in the DOS stub of
-a clean-room MinGW PE DLL so Wine's WINEDLLOVERRIDES=foo=b treats it as builtin."""
+a MinGW PE DLL so Wine's WINEDLLOVERRIDES=foo=b treats it as builtin."""
 import sys
 
 MARKER = b"Wine builtin DLL\x00"

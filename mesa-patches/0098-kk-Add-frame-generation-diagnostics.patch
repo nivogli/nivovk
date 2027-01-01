@@ -1,7 +1,7 @@
 From f02a930b3fb070b038d97c937f08151397705d09 Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Fri, 25 Dec 2026 03:29:51 +0300
-Subject: [PATCH 098/109] kk: Add frame generation diagnostics
+Subject: [PATCH 098/177] kk: Add frame generation diagnostics
 
 MESA_KK_MFXFG_DIAG names a file that can replace the camera values MetalFX
 is told and print depth values. MESA_KK_FG_CAPTURE records 24 frames of the

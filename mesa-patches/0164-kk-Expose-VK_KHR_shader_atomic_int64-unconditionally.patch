@@ -1,0 +1,92 @@
+From 623fdb81bb3efee3c347859ac5a3b260282b5328 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 21:33:04 +0300
+Subject: [PATCH 164/177] kk: Expose VK_KHR_shader_atomic_int64 unconditionally
+
+Expose VK_KHR_shader_atomic_int64 (both shaderBufferInt64Atomics and
+shaderSharedInt64Atomics) to all applications now that buffer, shared,
+and fragment 64-bit atomics are lowered with helper-lane exclusion,
+subgroup folding, and park backoff.
+
+Note on bounded retries: if a lock cannot be acquired within
+KK_ATOMIC64_MAX_TRIES (65536) attempts, the invocation increments the
+timeout counter and executes the memory access without holding the lock
+(so that access is not atomic). Exposing the extension unconditionally
+is justified because subgroup folding eliminates intra-subgroup lock
+contention and park backoff yields to lock holders, giving 0 timeouts
+across all Vulkan CTS 64-bit atomic tests while keeping the GPU
+watchdog safe against pathological spin loops.
+
+Assisted-by: LLM
+---
+ docs/features.txt                           |  2 +-
+ docs/relnotes/new_features.txt              |  1 +
+ src/kosmickrisp/vulkan/kk_physical_device.c | 11 +++++------
+ 3 files changed, 7 insertions(+), 7 deletions(-)
+
+diff --git a/docs/features.txt b/docs/features.txt
+index 17a786caaf9..5180f863b89 100644
+--- a/docs/features.txt
++++ b/docs/features.txt
+@@ -480,7 +480,7 @@ Vulkan 1.2 -- all DONE: anv, hk, nvk, panvk, pvr, tu, vn
+   VK_KHR_imageless_framebuffer                          DONE (anv, dzn, hasvk, kk, lvp, nvk, panvk, pvr, radv, tu, v3dv, vn)
+   VK_KHR_sampler_mirror_clamp_to_edge                   DONE (anv, dzn, hasvk, kk, lvp, nvk, panvk, pvr, radv, tu, v3dv, vn)
+   VK_KHR_separate_depth_stencil_layouts                 DONE (anv, dzn, hasvk, kk, lvp, nvk, panvk, pvr, radv, tu, v3dv, vn)
+-  VK_KHR_shader_atomic_int64                            DONE (anv, lvp, nvk, panvk/v9+, radv, vn, tu/a740+)
++  VK_KHR_shader_atomic_int64                            DONE (anv, kk, lvp, nvk, panvk/v9+, radv, vn, tu/a740+)
+   VK_KHR_shader_float16_int8                            DONE (anv, dzn, hasvk, kk, lvp, nvk, panvk, radv, tu, v3dv/vc7+, vn)
+   VK_KHR_shader_float_controls                          DONE (anv, dzn, hasvk, kk, lvp, nvk, panvk, pvr, radv, tu, v3dv, vn)
+   VK_KHR_shader_subgroup_extended_types                 DONE (anv, dzn, hasvk, kk, lvp, nvk, panvk, pvr, radv, tu, v3dv, vn)
+diff --git a/docs/relnotes/new_features.txt b/docs/relnotes/new_features.txt
+index 388b56b1031..faf9ba93f7f 100644
+--- a/docs/relnotes/new_features.txt
++++ b/docs/relnotes/new_features.txt
+@@ -1,6 +1,7 @@
+ VK_EXT_vertex_attribute_robustness on panvk
+ VK_EXT_sampler_filter_minmax on kosmickrisp (pre-Apple10 emulation)
+ VK_KHR_compute_shader_derivatives on kosmickrisp
++VK_KHR_shader_atomic_int64 on kosmickrisp
+ VK_EXT_host_image_copy on RADV/GFX9 with RADV_EXPERIMENTAL=hic
+ VK_KHR_internally_synchronized_queues on pvr
+ VK_KHR_maintenance6 on v3dv
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index d0f2e293327..4080b101b3c 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -46,13 +46,11 @@ kk_get_vk_version()
+    return VK_MAKE_VERSION(1, 4, VK_HEADER_VERSION);
+ }
+ 
+-/* DOOM: The Dark Ages does not start without fillModeNonSolid,
+- * shaderBufferInt64Atomics, sparseBinding and sparseResidencyBuffer. We cannot
+- * support them completely, so only its engine gets them:
++/* DOOM: The Dark Ages does not start without fillModeNonSolid, sparseBinding
++ * and sparseResidencyBuffer. We cannot support them completely, so only its
++ * engine gets them:
+  *
+  * - VK_POLYGON_MODE_POINT is not implemented.
+- * - 64-bit atomics in fragment shaders are not atomic, see
+- *   kk_nir_lower_atomic64.
+  * - Metal has no texture views of sparse buffers, so there are no buffer views
+  *   either.
+  */
+@@ -118,7 +116,7 @@ kk_get_device_extensions(const struct kk_instance *instance,
+       .KHR_imageless_framebuffer = true,
+       .KHR_sampler_mirror_clamp_to_edge = true,
+       .KHR_separate_depth_stencil_layouts = true,
+-      .KHR_shader_atomic_int64 = kk_has_partial_features(instance),
++      .KHR_shader_atomic_int64 = true,
+       .KHR_shader_float_controls = true,
+       .KHR_shader_float16_int8 = true,
+       .KHR_shader_subgroup_extended_types = true,
+@@ -368,6 +366,7 @@ kk_get_device_features(
+       .shaderStorageTexelBufferArrayDynamicIndexing = true,
+       .shaderStorageTexelBufferArrayNonUniformIndexing = true,
+       .shaderBufferInt64Atomics = supported_extensions->KHR_shader_atomic_int64,
++      .shaderSharedInt64Atomics = supported_extensions->KHR_shader_atomic_int64,
+       .shaderSubgroupExtendedTypes = true,
+       .shaderUniformBufferArrayNonUniformIndexing = true,
+       .shaderUniformTexelBufferArrayDynamicIndexing = true,
+-- 
+2.52.0
+

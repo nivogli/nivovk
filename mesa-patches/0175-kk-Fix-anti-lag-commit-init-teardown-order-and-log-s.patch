@@ -1,0 +1,87 @@
+From 402545b1a372935fcd6b0c163491aafe7d3e0ec1 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 12:13:11 +0300
+Subject: [PATCH 175/177] kk: Fix anti-lag commit init, teardown order, and log
+ start
+
+Use vk_zalloc for kk_commit_data in rerecord and sparse-spare clear so
+commit->anti_lag is never uninitialized, tear down anti-lag after queues
+stop, and initialize lag->log.start on the first logged frame.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/vulkan/kk_anti_lag.c | 2 ++
+ src/kosmickrisp/vulkan/kk_device.c   | 3 ++-
+ src/kosmickrisp/vulkan/kk_queue.c    | 8 ++++----
+ 3 files changed, 8 insertions(+), 5 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_anti_lag.c b/src/kosmickrisp/vulkan/kk_anti_lag.c
+index b7e3fef725d..eca091f150f 100644
+--- a/src/kosmickrisp/vulkan/kk_anti_lag.c
++++ b/src/kosmickrisp/vulkan/kk_anti_lag.c
+@@ -252,6 +252,8 @@ kk_AntiLagUpdateAMD(VkDevice _device, const VkAntiLagDataAMD *pData)
+       (struct anti_lag_frame){.id = lag->current, .begin = deadline};
+ 
+    if (lag->log.on) {
++      if (lag->log.start == 0u)
++         lag->log.start = now;
+       lag->log.slept += deadline - now;
+       if (lag->log.frames >= 200u) {
+          const double n = lag->log.frames * 1e6;
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index 926c9ee20d1..731ad19c867 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -1060,6 +1060,7 @@ fail_mem_cache:
+    vk_pipeline_cache_destroy(dev->vk.mem_cache, NULL);
+ fail_queue:
+    kk_device_finish_queues(dev);
++   kk_device_finish_anti_lag(dev);
+ fail_ray_tracing:
+    if (dev->as_serialization_map)
+       _mesa_hash_table_u64_destroy(dev->as_serialization_map);
+@@ -1124,7 +1125,6 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+       }
+    }
+ 
+-   kk_device_finish_anti_lag(dev);
+    kk_device_mfxfg_finish(dev);
+    kk_device_interp_finish(dev);
+ 
+@@ -1168,6 +1168,7 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+       kk_destroy_bo(dev, dev->heap);
+ 
+    kk_device_finish_queues(dev);
++   kk_device_finish_anti_lag(dev);
+ 
+    kk_device_metalfx_finish(dev);
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_queue.c b/src/kosmickrisp/vulkan/kk_queue.c
+index 7be51e23470..5d25ced5518 100644
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -268,8 +268,8 @@ rerecord_and_commit_cmd_buffer(struct kk_queue *queue,
+    if (!kk_cmd_buffer_has_work(rerecord))
+       goto release;
+ 
+-   struct kk_commit_data *commit = vk_alloc(&dev->vk.alloc, sizeof(*commit), 8,
+-                                            VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
++   struct kk_commit_data *commit = vk_zalloc(&dev->vk.alloc, sizeof(*commit), 8,
++                                             VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+    if (commit == NULL) {
+       result = vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
+       goto release;
+@@ -348,8 +348,8 @@ kk_queue_clear_sparse_spare(struct kk_queue *queue)
+    if (result != VK_SUCCESS)
+       goto release;
+ 
+-   struct kk_commit_data *commit = vk_alloc(&dev->vk.alloc, sizeof(*commit), 8,
+-                                            VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
++   struct kk_commit_data *commit = vk_zalloc(&dev->vk.alloc, sizeof(*commit), 8,
++                                             VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+    if (commit == NULL) {
+       result = vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
+       goto release;
+-- 
+2.52.0
+

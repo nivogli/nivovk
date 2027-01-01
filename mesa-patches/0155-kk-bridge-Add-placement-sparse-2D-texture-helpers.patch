@@ -1,0 +1,300 @@
+From 7fa9a99497e739a671cfd0325d998d96e2e12533 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 22:05:48 +0300
+Subject: [PATCH 155/177] kk/bridge: Add placement-sparse 2D texture helpers
+
+Add bridge functions and stubs for Metal 4 placement-sparse 2D textures:
+- mtl_device_supports_placement_sparse() to query hardware support
+  (false on Apple7/Apple8 M1/M2 GPUs),
+- mtl_sparse_page_size_2d() to query 64 KiB page dimensions,
+- mtl_new_sparse_texture() to create placement-sparse textures,
+- mtl_texture_tail_size_in_bytes() to query mip-tail size, and
+- mtl_command_queue_update_texture_mappings() to map/unmap tile regions.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/bridge/mtl_command_queue.h    | 13 ++++++++
+ src/kosmickrisp/bridge/mtl_command_queue.m    | 32 +++++++++++++++++++
+ src/kosmickrisp/bridge/mtl_device.h           |  4 +++
+ src/kosmickrisp/bridge/mtl_device.m           | 25 +++++++++++++++
+ src/kosmickrisp/bridge/mtl_heap.h             |  4 +++
+ src/kosmickrisp/bridge/mtl_heap.m             | 16 ++++++++++
+ src/kosmickrisp/bridge/mtl_texture.h          |  2 ++
+ src/kosmickrisp/bridge/mtl_texture.m          |  9 ++++++
+ .../bridge/stubs/mtl_command_queue.c          |  7 ++++
+ src/kosmickrisp/bridge/stubs/mtl_device.c     | 12 +++++++
+ src/kosmickrisp/bridge/stubs/mtl_heap.c       |  6 ++++
+ src/kosmickrisp/bridge/stubs/mtl_texture.c    |  6 ++++
+ 12 files changed, 136 insertions(+)
+
+diff --git a/src/kosmickrisp/bridge/mtl_command_queue.h b/src/kosmickrisp/bridge/mtl_command_queue.h
+index 7dff3ce5908..d3af65dd6f7 100644
+--- a/src/kosmickrisp/bridge/mtl_command_queue.h
++++ b/src/kosmickrisp/bridge/mtl_command_queue.h
+@@ -43,6 +43,19 @@ void mtl_command_queue_update_buffer_mappings(
+    mtl_command_queue *queue, mtl_buffer *buffer, mtl_heap *heap,
+    const struct mtl_sparse_buffer_mapping *mappings, uint32_t count);
+ 
++/* Back a rectangle of pages of a sparse texture with the heap's from heap_page
++ * on, row by row, or take their memory away if heap is NULL. */
++struct mtl_sparse_texture_mapping {
++   uint32_t level;
++   uint32_t layer;
++   uint32_t x, y;
++   uint32_t width, height;
++   uint64_t heap_page;
++};
++void mtl_command_queue_update_texture_mappings(
++   mtl_command_queue *queue, mtl_texture *texture, mtl_heap *heap,
++   const struct mtl_sparse_texture_mapping *mappings, uint32_t count);
++
+ void mtl_command_queue_commit(mtl_command_queue *queue,
+                               mtl_command_buffer **command_buffers,
+                               uint32_t count, mtl_commit_options *options);
+diff --git a/src/kosmickrisp/bridge/mtl_command_queue.m b/src/kosmickrisp/bridge/mtl_command_queue.m
+index 11ef293ad54..7dbc11c5e3d 100644
+--- a/src/kosmickrisp/bridge/mtl_command_queue.m
++++ b/src/kosmickrisp/bridge/mtl_command_queue.m
+@@ -127,6 +127,38 @@ mtl_command_queue_update_buffer_mappings(
+    }
+ }
+ 
++void
++mtl_command_queue_update_texture_mappings(
++   mtl_command_queue *queue, mtl_texture *texture, mtl_heap *heap,
++   const struct mtl_sparse_texture_mapping *mappings, uint32_t count)
++{
++   @autoreleasepool {
++      id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)queue;
++      MTL4UpdateSparseTextureMappingOperation ops[64];
++      while (count > 0u) {
++         const uint32_t n = MIN2(count, ARRAY_SIZE(ops));
++         for (uint32_t i = 0u; i < n; i++) {
++            ops[i] = (MTL4UpdateSparseTextureMappingOperation){
++               .mode = heap ? MTLSparseTextureMappingModeMap
++                            : MTLSparseTextureMappingModeUnmap,
++               .textureRegion =
++                  MTLRegionMake2D(mappings[i].x, mappings[i].y,
++                                  mappings[i].width, mappings[i].height),
++               .textureLevel = mappings[i].level,
++               .textureSlice = mappings[i].layer,
++               .heapOffset = mappings[i].heap_page,
++            };
++         }
++         [q updateTextureMappings:(id<MTLTexture>)texture
++                             heap:(id<MTLHeap>)heap
++                       operations:ops
++                            count:n];
++         mappings += n;
++         count -= n;
++      }
++   }
++}
++
+ void
+ mtl_command_queue_commit(mtl_command_queue *queue,
+                          mtl_command_buffer **command_buffers, uint32_t count,
+diff --git a/src/kosmickrisp/bridge/mtl_device.h b/src/kosmickrisp/bridge/mtl_device.h
+index a338c815f84..3eea9710772 100644
+--- a/src/kosmickrisp/bridge/mtl_device.h
++++ b/src/kosmickrisp/bridge/mtl_device.h
+@@ -64,6 +64,10 @@ void mtl_heap_texture_size_and_align_with_descriptor(
+    uint64_t *align_B);
+ 
+ uint32_t mtl_sparse_tile_size_in_bytes(mtl_device *device);
++bool mtl_device_supports_placement_sparse(mtl_device *device);
++/* Pixels in a 64 KiB page of a 2D texture */
++struct mtl_size mtl_sparse_page_size_2d(mtl_device *device,
++                                        uint32_t pixel_format);
+ struct mtl_size mtl_sparse_tile_size(mtl_device *device,
+                                      struct kk_image_layout *layout);
+ struct mtl_size mtl_sparse_tile_count(mtl_device *device,
+diff --git a/src/kosmickrisp/bridge/mtl_device.m b/src/kosmickrisp/bridge/mtl_device.m
+index 8a504b030ad..01221751758 100644
+--- a/src/kosmickrisp/bridge/mtl_device.m
++++ b/src/kosmickrisp/bridge/mtl_device.m
+@@ -342,6 +342,31 @@ mtl_sparse_tile_size_in_bytes(mtl_device *device) {
+    }
+ }
+ 
++bool
++mtl_device_supports_placement_sparse(mtl_device *device)
++{
++   @autoreleasepool {
++      id<MTLDevice> dev = (id<MTLDevice>)device;
++      return [dev supportsPlacementSparse];
++   }
++}
++
++struct mtl_size
++mtl_sparse_page_size_2d(mtl_device *device, uint32_t pixel_format)
++{
++   @autoreleasepool {
++      id<MTLDevice> dev = (id<MTLDevice>)device;
++      if (![dev supportsPlacementSparse])
++         return (struct mtl_size){0};
++      MTLSize size =
++         [dev sparseTileSizeWithTextureType:MTLTextureType2D
++                                pixelFormat:(MTLPixelFormat)pixel_format
++                                sampleCount:1
++                             sparsePageSize:MTLSparsePageSize64];
++      return (struct mtl_size){size.width, size.height, size.depth};
++   }
++}
++
+ struct mtl_size
+ mtl_sparse_tile_size(mtl_device *device, struct kk_image_layout *layout) {
+    @autoreleasepool {
+diff --git a/src/kosmickrisp/bridge/mtl_heap.h b/src/kosmickrisp/bridge/mtl_heap.h
+index 85d9ace2762..a0ca8b2747a 100644
+--- a/src/kosmickrisp/bridge/mtl_heap.h
++++ b/src/kosmickrisp/bridge/mtl_heap.h
+@@ -31,6 +31,10 @@ mtl_texture *mtl_new_texture_with_descriptor(
+ mtl_texture *mtl_new_device_texture(mtl_device *device,
+                                     const struct kk_image_layout *layout);
+ 
++/* A texture of 64 KiB pages without memory */
++mtl_texture *mtl_new_sparse_texture(mtl_device *device,
++                                    const struct kk_image_layout *layout);
++
+ void mtl_heap_set_label(mtl_heap *heap, const char *label);
+ void mtl_resource_set_label(mtl_resource *resource, const char *label);
+ 
+diff --git a/src/kosmickrisp/bridge/mtl_heap.m b/src/kosmickrisp/bridge/mtl_heap.m
+index 8aa8f173952..efd843d526c 100644
+--- a/src/kosmickrisp/bridge/mtl_heap.m
++++ b/src/kosmickrisp/bridge/mtl_heap.m
+@@ -97,6 +97,22 @@ mtl_new_device_texture(mtl_device *device, const struct kk_image_layout *layout)
+    }
+ }
+ 
++mtl_texture *
++mtl_new_sparse_texture(mtl_device *device, const struct kk_image_layout *layout)
++{
++   @autoreleasepool {
++      id<MTLDevice> dev = (id<MTLDevice>)device;
++      MTLTextureDescriptor *descriptor =
++         [mtl_new_texture_descriptor(layout) autorelease];
++      /* Metal refuses shared storage for some formats, but the pages may come
++       * from a heap with shared storage. */
++      descriptor.resourceOptions =
++         MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked;
++      descriptor.placementSparsePageSize = MTLSparsePageSize64;
++      return [dev newTextureWithDescriptor:descriptor];
++   }
++}
++
+ void
+ mtl_heap_set_label(mtl_heap *heap, const char *label)
+ {
+diff --git a/src/kosmickrisp/bridge/mtl_texture.h b/src/kosmickrisp/bridge/mtl_texture.h
+index 2b1dce3e1b4..69f0642e4db 100644
+--- a/src/kosmickrisp/bridge/mtl_texture.h
++++ b/src/kosmickrisp/bridge/mtl_texture.h
+@@ -20,6 +20,8 @@ uint64_t mtl_texture_get_gpu_resource_id(mtl_texture *texture);
+ 
+ uint32_t mtl_texture_first_mipmap_in_tail(mtl_texture *texture);
+ 
++uint64_t mtl_texture_tail_size_in_bytes(mtl_texture *texture);
++
+ /* Texture view creation */
+ mtl_texture *mtl_new_texture_view_with(mtl_texture *texture,
+                                        const struct kk_view_layout *layout,
+diff --git a/src/kosmickrisp/bridge/mtl_texture.m b/src/kosmickrisp/bridge/mtl_texture.m
+index d19adf02c56..23116ce5883 100644
+--- a/src/kosmickrisp/bridge/mtl_texture.m
++++ b/src/kosmickrisp/bridge/mtl_texture.m
+@@ -32,6 +32,15 @@ mtl_texture_first_mipmap_in_tail(mtl_texture *texture)
+    }
+ }
+ 
++uint64_t
++mtl_texture_tail_size_in_bytes(mtl_texture *texture)
++{
++   @autoreleasepool {
++      id<MTLTexture> tex = (id<MTLTexture>)texture;
++      return [tex tailSizeInBytes];
++   }
++}
++
+ /* TODO_KOSMICKRISP This should be part of the mapping */
+ static uint32_t
+ mtl_texture_view_type(uint32_t type, uint8_t sample_count)
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_command_queue.c b/src/kosmickrisp/bridge/stubs/mtl_command_queue.c
+index ea6f46c3f18..1500135202b 100644
+--- a/src/kosmickrisp/bridge/stubs/mtl_command_queue.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_command_queue.c
+@@ -56,6 +56,13 @@ mtl_command_queue_update_buffer_mappings(
+ {
+ }
+ 
++void
++mtl_command_queue_update_texture_mappings(
++   mtl_command_queue *queue, mtl_texture *texture, mtl_heap *heap,
++   const struct mtl_sparse_texture_mapping *mappings, uint32_t count)
++{
++}
++
+ void
+ mtl_command_queue_commit(mtl_command_queue *queue,
+                          mtl_command_buffer **command_buffers, uint32_t count,
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_device.c b/src/kosmickrisp/bridge/stubs/mtl_device.c
+index bcf27ef6e44..130461e6001 100644
+--- a/src/kosmickrisp/bridge/stubs/mtl_device.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_device.c
+@@ -161,6 +161,18 @@ mtl_sparse_tile_size_in_bytes(mtl_device *device)
+    return 0u;
+ }
+ 
++bool
++mtl_device_supports_placement_sparse(mtl_device *device)
++{
++   return false;
++}
++
++struct mtl_size
++mtl_sparse_page_size_2d(mtl_device *device, uint32_t pixel_format)
++{
++   return (struct mtl_size){0};
++}
++
+ struct mtl_size
+ mtl_sparse_tile_size(mtl_device *device, struct kk_image_layout *layout)
+ {
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_heap.c b/src/kosmickrisp/bridge/stubs/mtl_heap.c
+index c6e9c86ead7..90660973357 100644
+--- a/src/kosmickrisp/bridge/stubs/mtl_heap.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_heap.c
+@@ -42,6 +42,12 @@ mtl_new_device_texture(mtl_device *device, const struct kk_image_layout *layout)
+    return NULL;
+ }
+ 
++mtl_texture *
++mtl_new_sparse_texture(mtl_device *device, const struct kk_image_layout *layout)
++{
++   return NULL;
++}
++
+ void
+ mtl_heap_set_label(mtl_heap *heap, const char *label)
+ {
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_texture.c b/src/kosmickrisp/bridge/stubs/mtl_texture.c
+index 9156802a6f0..54655495839 100644
+--- a/src/kosmickrisp/bridge/stubs/mtl_texture.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_texture.c
+@@ -19,6 +19,12 @@ mtl_texture_first_mipmap_in_tail(mtl_texture *texture)
+    return 0u;
+ }
+ 
++uint64_t
++mtl_texture_tail_size_in_bytes(mtl_texture *texture)
++{
++   return 0u;
++}
++
+ /* Texture view creation */
+ mtl_texture *
+ mtl_new_texture_view_with(mtl_texture *texture,
+-- 
+2.52.0
+

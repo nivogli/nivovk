@@ -166,7 +166,7 @@ struct d3dm_nr_state {
   bool own_q4_failed;
   bool tried;
   bool failed;
-  /* Phase 1 Spatial Upscaling (MTL4FXSpatialScaler + clean-room CAS fallback).
+  /* Phase 1 Spatial Upscaling (MTL4FXSpatialScaler + CAS fallback).
    * Dedicated allocator/CB ring (sp_alloc/sp_cb/sp_slot_val) avoids stomping on
    * NivoANE's ring or stalling the CPU when Spatial + NivoANE both run. */
   id<MTL4CommandAllocator> sp_alloc[D3DM_RING_COUNT];

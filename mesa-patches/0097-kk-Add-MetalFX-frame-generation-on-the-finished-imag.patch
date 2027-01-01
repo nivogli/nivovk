@@ -1,7 +1,7 @@
 From cea6a32a8c25f9bfbe5da983e857f75f2bc3cac4 Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Fri, 25 Dec 2026 03:29:51 +0300
-Subject: [PATCH 097/109] kk: Add MetalFX frame generation on the finished
+Subject: [PATCH 097/177] kk: Add MetalFX frame generation on the finished
  image
 
 MESA_KK_MFX_INTERP only works for games that do the tone map and HUD in

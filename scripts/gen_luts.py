@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Generate 6 clean-room, mathematically-defined 33x33x33 .cube 3D LUTs for NivoVK.
+Generate 6 mathematically-defined 33x33x33 .cube 3D LUTs for NivoVK.
 Copyright 2026 Sercan Firat (Nivogli) · SPDX-License-Identifier: Apache-2.0 / CC0-1.0
 100% original math — zero third-party LUT assets or license dependencies.
 """

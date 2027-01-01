@@ -1,7 +1,7 @@
 From 1f432cb3a9fe1aede00262ef8063f005588cc31d Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Thu, 19 Nov 2026 22:28:36 +0300
-Subject: [PATCH 028/109] kk: use stand-in textures for null image and texel
+Subject: [PATCH 028/177] kk: use stand-in textures for null image and texel
  buffer descriptors
 
 With nullDescriptor enabled, every image and texel buffer access was

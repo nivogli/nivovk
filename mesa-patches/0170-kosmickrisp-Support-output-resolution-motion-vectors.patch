@@ -1,0 +1,258 @@
+From cbe1d85751bae0f3225139c5e9aabef58ef8cc9b Mon Sep 17 00:00:00 2001
+From: nivogli <224451320+nivogli@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 01:24:05 +0300
+Subject: [PATCH 170/177] kosmickrisp: Support output-resolution motion vectors
+ and XeSS flags
+
+Extend the MetalFX temporal scaler and frame-warp paths with
+output_res_mv, jittered_mv, and auto_exposure flags (KK-private bits
+16..18 above the NGX DLSS feature-flag range):
+
+- Forward output_res_mv, jittered_mv, and auto_exposure to FSR 4 and
+  MTLFXTemporalScalerDescriptor (macOS 27+ selectors guarded by
+  @available / respondsToSelector).
+- Normalize motion vectors against output resolution when output_res_mv
+  is set in kk_cmd_metalfx, kk_cmd_mfxfg, and mtl_fgwarp.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/bridge/mtl_fgwarp.m     |  6 ++--
+ src/kosmickrisp/bridge/mtl_fgwarp_msl.h |  6 +++-
+ src/kosmickrisp/bridge/mtl_metalfx.h    |  3 ++
+ src/kosmickrisp/bridge/mtl_metalfx.m    | 23 ++++++++++---
+ src/kosmickrisp/vulkan/kk_cmd_metalfx.c | 45 +++++++++++++++++--------
+ src/kosmickrisp/vulkan/kk_cmd_mfxfg.c   | 13 +++++--
+ 6 files changed, 72 insertions(+), 24 deletions(-)
+
+diff --git a/src/kosmickrisp/bridge/mtl_fgwarp.m b/src/kosmickrisp/bridge/mtl_fgwarp.m
+index f0379469eae..dc648d28c2c 100644
+--- a/src/kosmickrisp/bridge/mtl_fgwarp.m
++++ b/src/kosmickrisp/bridge/mtl_fgwarp.m
+@@ -179,9 +179,11 @@ mtl_fgwarp_check(struct mtl_fgwarp *warp,
+    if (!color || !prev || !out || !depth || !pdepth || !motion)
+       return MTL_FGWARP_SKIP;
+    /* The last frame's depth from before a size change. */
++   const bool mv_matches =
++      (motion.width == depth.width && motion.height == depth.height) ||
++      (motion.width == out.width && motion.height == out.height);
+    if (pdepth.width != depth.width || pdepth.height != depth.height ||
+-       pdepth.pixelFormat != depth.pixelFormat ||
+-       motion.width != depth.width || motion.height != depth.height ||
++       pdepth.pixelFormat != depth.pixelFormat || !mv_matches ||
+        color.width != out.width || color.height != out.height ||
+        prev.width != out.width || prev.height != out.height ||
+        depth.width > out.width || depth.height > out.height)
+diff --git a/src/kosmickrisp/bridge/mtl_fgwarp_msl.h b/src/kosmickrisp/bridge/mtl_fgwarp_msl.h
+index 94d900e17b3..eb4c617fc3c 100644
+--- a/src/kosmickrisp/bridge/mtl_fgwarp_msl.h
++++ b/src/kosmickrisp/bridge/mtl_fgwarp_msl.h
+@@ -119,7 +119,11 @@ static const char mtl_fgwarp_msl[] =
+ "    float n = near_of(DREAD(dep, uint2(q)), p.rev);\n"
+ "    if (n > bn) { bn = n; best = q; }\n"
+ "  }\n"
+-"  dil[id.y * p.w + id.x] = packv(mv.read(uint2(best)).xy * p.scale, bn);\n"
++"  uint mw = mv.get_width(), mh = mv.get_height();\n"
++"  uint2 mc = (mw == p.w && mh == p.h) ? uint2(best)\n"
++"    : uint2(min(uint((float(best.x) + 0.5f) * float(mw) / float(p.w)), mw - 1u),\n"
++"            min(uint((float(best.y) + 0.5f) * float(mh) / float(p.h)), mh - 1u));\n"
++"  dil[id.y * p.w + id.x] = packv(mv.read(mc).xy * p.scale, bn);\n"
+ "}\n"
+ "// Pass 2a: push depth to the middle, nearest wins (2x2 footprint against cracks).\n"
+ "kernel void wsplat(device const float2 *dil [[buffer(0)]], constant WP &p [[buffer(1)]],\n"
+diff --git a/src/kosmickrisp/bridge/mtl_metalfx.h b/src/kosmickrisp/bridge/mtl_metalfx.h
+index 4f94acdb6bd..bc04abb61aa 100644
+--- a/src/kosmickrisp/bridge/mtl_metalfx.h
++++ b/src/kosmickrisp/bridge/mtl_metalfx.h
+@@ -25,6 +25,9 @@ struct mtl_metalfx_params {
+    float pre_exposure;
+    bool reset;
+    bool depth_reversed;
++   bool output_res_mv;
++   bool jittered_mv;
++   bool auto_exposure;
+ };
+ 
+ /* Encodes a MetalFX temporal scale into cmd_buf. *cache holds keyed scalers
+diff --git a/src/kosmickrisp/bridge/mtl_metalfx.m b/src/kosmickrisp/bridge/mtl_metalfx.m
+index bf782a29f9f..be04944f3d4 100644
+--- a/src/kosmickrisp/bridge/mtl_metalfx.m
++++ b/src/kosmickrisp/bridge/mtl_metalfx.m
+@@ -148,6 +148,9 @@ struct mtl_metalfx_key {
+    MTLPixelFormat motion_format;
+    MTLPixelFormat output_format;
+    bool dynamic;
++   bool output_res_mv;
++   bool jittered_mv;
++   bool auto_exposure;
+ };
+ 
+ struct mtl_metalfx_entry {
+@@ -318,9 +321,9 @@ fsr4_try_encode(struct mtl_metalfx_cache *c, mtl_device *device,
+    v2.frame.pre_exposure = p->pre_exposure;
+    v2.frame.reset = reset;
+    v2.frame.depth_reversed = p->depth_reversed ? 1 : 0;
+-   v2.frame.jittered_mv = 0;
+-   v2.frame.output_res_mv = 0;
+-   v2.frame.auto_exposure = 0;
++   v2.frame.jittered_mv = p->jittered_mv ? 1 : 0;
++   v2.frame.output_res_mv = p->output_res_mv ? 1 : 0;
++   v2.frame.auto_exposure = p->auto_exposure ? 1 : 0;
+    v2.geometry.color.width = (uint32_t)color.width;
+    v2.geometry.color.height = (uint32_t)color.height;
+    v2.geometry.depth.width = (uint32_t)depth.width;
+@@ -503,6 +506,9 @@ mtl_metalfx_temporal_encode(struct mtl_metalfx_cache **cache,
+          .motion_format = motion.pixelFormat,
+          .output_format = output.pixelFormat,
+          .dynamic = dynamic,
++         .output_res_mv = p->output_res_mv,
++         .jittered_mv = p->jittered_mv,
++         .auto_exposure = p->auto_exposure,
+       };
+ 
+       bool fresh = false;
+@@ -517,7 +523,16 @@ mtl_metalfx_temporal_encode(struct mtl_metalfx_cache **cache,
+          d.depthTextureFormat = key.depth_format;
+          d.motionTextureFormat = key.motion_format;
+          d.outputTextureFormat = key.output_format;
+-         d.autoExposureEnabled = NO;
++         d.autoExposureEnabled = key.auto_exposure ? YES : NO;
++         if (@available(macOS 27.0, *)) {
++            if ([d respondsToSelector:
++                      @selector(setOutputResolutionMotionVectorsEnabled:)])
++               d.outputResolutionMotionVectorsEnabled =
++                  key.output_res_mv ? YES : NO;
++            if ([d respondsToSelector:@selector(
++                                         setJitteredMotionVectorsEnabled:)])
++               d.jitteredMotionVectorsEnabled = key.jittered_mv ? YES : NO;
++         }
+          if (dynamic) {
+             d.inputContentPropertiesEnabled = YES;
+             d.inputContentMinScale = [cls supportedInputContentMinScaleForDevice:dev];
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_metalfx.c b/src/kosmickrisp/vulkan/kk_cmd_metalfx.c
+index c82fba8dc15..9e256c4c47d 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_metalfx.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_metalfx.c
+@@ -27,10 +27,16 @@
+ #define KK_MFX_LAYOUT 0x4D564B4D46583100ull /* "MVKMFX1" */
+ #define KK_MFX_MAGIC  0x3158464Du           /* "MFX1" */
+ #define KK_MFX_FLAG_DEPTH_INVERTED 8u
++/* KK-private flags above the NVIDIA NGX DLSS feature-flag bit range (no
++ * collision with NGX bit 4 DoSharpening). Used by XeSS / FidelityFX hooks. */
++#define KK_MFX_FLAG_OUTPUT_RES_MV (1u << 16)
++#define KK_MFX_FLAG_JITTERED_MV   (1u << 17)
++#define KK_MFX_FLAG_AUTO_EXPOSURE (1u << 18)
+ 
+ /* Same layout as MVKMetalFXScaleInfo and mfx_info in tools/ngxcore/ngxcore.c.
+  * Note: sharpness is ignored (MetalFX temporal scaler has no sharpness
+- * control); flags currently only uses bit 3 (KK_MFX_FLAG_DEPTH_INVERTED);
++ * control); flags uses bit 3 (KK_MFX_FLAG_DEPTH_INVERTED) plus KK-private
++ * bits 16..18 (OUTPUT_RES_MV / JITTERED_MV / AUTO_EXPOSURE);
+  * out_width/out_height are checked against the output texture extent. */
+ struct kk_mfx_info {
+    uint32_t magic;
+@@ -100,15 +106,21 @@ kk_cmd_metalfx_intercept(struct kk_cmd_buffer *cmd,
+       dev->mfx.fence = mtl_new_fence(dev->mtl_handle);
+    const unsigned n = ++dev->mfx.encodes;
+ 
++   const uint32_t eff_out_w =
++      kk_mfx_content(info->out_width, output->vk.extent.width);
++   const uint32_t eff_out_h =
++      kk_mfx_content(info->out_height, output->vk.extent.height);
++
+    const struct mtl_metalfx_params params = {
+       .color = color->planes[0].mtl_handle,
+       .depth = depth->planes[0].mtl_handle,
+       .motion = motion->planes[0].mtl_handle,
+       .output = output->planes[0].mtl_handle,
+       .content_width = kk_mfx_content(info->in_width, color->vk.extent.width),
+-      .content_height = kk_mfx_content(info->in_height, color->vk.extent.height),
+-      .out_width = info->out_width,
+-      .out_height = info->out_height,
++      .content_height =
++         kk_mfx_content(info->in_height, color->vk.extent.height),
++      .out_width = eff_out_w,
++      .out_height = eff_out_h,
+       .jitter_x = info->jitter_x,
+       .jitter_y = info->jitter_y,
+       .motion_scale_x = info->mv_scale_x,
+@@ -116,24 +128,29 @@ kk_cmd_metalfx_intercept(struct kk_cmd_buffer *cmd,
+       .pre_exposure = info->pre_exposure > 0.0f ? info->pre_exposure : 1.0f,
+       .reset = info->reset != 0,
+       .depth_reversed = (info->flags & KK_MFX_FLAG_DEPTH_INVERTED) != 0,
++      .output_res_mv = (info->flags & KK_MFX_FLAG_OUTPUT_RES_MV) != 0,
++      .jittered_mv = (info->flags & KK_MFX_FLAG_JITTERED_MV) != 0,
++      .auto_exposure = (info->flags & KK_MFX_FLAG_AUTO_EXPOSURE) != 0,
+    };
+ 
+    const bool nr_pre_mfx = dev->mfx.nr_enabled && mtl_nr_is_pre_mfx();
+-   const float mv_to_uv_x =
+-      (params.motion_scale_x != 0.0f && params.content_width)
+-         ? (params.motion_scale_x / (float)params.content_width)
+-         : 1.0f;
+-   const float mv_to_uv_y =
+-      (params.motion_scale_y != 0.0f && params.content_height)
+-         ? (params.motion_scale_y / (float)params.content_height)
+-         : 1.0f;
++   const uint32_t mv_ref_w =
++      params.output_res_mv ? eff_out_w : params.content_width;
++   const uint32_t mv_ref_h =
++      params.output_res_mv ? eff_out_h : params.content_height;
++   const float mv_to_uv_x = (params.motion_scale_x != 0.0f && mv_ref_w)
++                               ? (params.motion_scale_x / (float)mv_ref_w)
++                               : 1.0f;
++   const float mv_to_uv_y = (params.motion_scale_y != 0.0f && mv_ref_h)
++                               ? (params.motion_scale_y / (float)mv_ref_h)
++                               : 1.0f;
+    const float mv_uv_scale_x =
+       motion->vk.extent.width
+-         ? ((float)params.content_width / (float)motion->vk.extent.width)
++         ? ((float)mv_ref_w / (float)motion->vk.extent.width)
+          : 1.0f;
+    const float mv_uv_scale_y =
+       motion->vk.extent.height
+-         ? ((float)params.content_height / (float)motion->vk.extent.height)
++         ? ((float)mv_ref_h / (float)motion->vk.extent.height)
+          : 1.0f;
+    const float depth_uv_scale_x =
+       depth->vk.extent.width
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_mfxfg.c b/src/kosmickrisp/vulkan/kk_cmd_mfxfg.c
+index fca2db65d16..c8780d95d51 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_mfxfg.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_mfxfg.c
+@@ -688,6 +688,13 @@ mfxfg_submit_slot(struct kk_device *dev, struct kk_cmd_buffer *cmd,
+ 
+    if (generate) {
+       const struct mtl_metalfx_params *params = &scale->params;
++      float msx = params->motion_scale_x;
++      float msy = params->motion_scale_y;
++      if (params->output_res_mv && params->out_width > 0 &&
++          params->out_height > 0) {
++         msx *= (float)params->content_width / (float)params->out_width;
++         msy *= (float)params->content_height / (float)params->out_height;
++      }
+       slot->interp = (struct mtl_metalfx_interp_params){
+          .color = slot->hudless_view,
+          .prev_color = fg->prev->hudless_view,
+@@ -699,8 +706,8 @@ mfxfg_submit_slot(struct kk_device *dev, struct kk_cmd_buffer *cmd,
+          .content_height = params->content_height,
+          .jitter_x = params->jitter_x,
+          .jitter_y = params->jitter_y,
+-         .motion_scale_x = params->motion_scale_x,
+-         .motion_scale_y = params->motion_scale_y,
++         .motion_scale_x = msx,
++         .motion_scale_y = msy,
+          .delta_time = (float)fg->dt_ema,
+          /* Not in the DLSS inputs: the same guesses as kk_cmd_interp.c. */
+          .near_plane = 0.1f,
+@@ -712,7 +719,7 @@ mfxfg_submit_slot(struct kk_device *dev, struct kk_cmd_buffer *cmd,
+          /* The presenter decides when it presents; this is for the
+           * capture, and can be wrong on the frame of a live switch. */
+          .engine = mtl_mako_local_engine(),
+-         .warp_only = resized,
++         .warp_only = resized || params->output_res_mv,
+          .hud_in_color = !slot->hud_pass || !fg->prev->hud_pass,
+          .time = 0.5f,
+       };
+-- 
+2.52.0
+

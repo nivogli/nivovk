@@ -1,0 +1,476 @@
+From c1ce13d431a8f71043ee293d962dd81c3dd037f7 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 09:40:32 +0300
+Subject: [PATCH 172/177] kosmickrisp: Support VK_AMD_anti_lag
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/kosmickrisp/vulkan/kk_anti_lag.c        | 270 ++++++++++++++++++++
+ src/kosmickrisp/vulkan/kk_anti_lag.h        |  32 +++
+ src/kosmickrisp/vulkan/kk_device.c          |   8 +
+ src/kosmickrisp/vulkan/kk_device.h          |   2 +
+ src/kosmickrisp/vulkan/kk_physical_device.c |   4 +
+ src/kosmickrisp/vulkan/kk_queue.c           |   7 +
+ src/kosmickrisp/vulkan/meson.build          |   2 +
+ 7 files changed, 325 insertions(+)
+ create mode 100644 src/kosmickrisp/vulkan/kk_anti_lag.c
+ create mode 100644 src/kosmickrisp/vulkan/kk_anti_lag.h
+
+diff --git a/src/kosmickrisp/vulkan/kk_anti_lag.c b/src/kosmickrisp/vulkan/kk_anti_lag.c
+new file mode 100644
+index 00000000000..78aaa1a9e6c
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_anti_lag.c
+@@ -0,0 +1,270 @@
++/*
++ * Copyright © 2026 Valve Corporation
++ * Copyright 2026 Sercan Firat, Nivogli
++ * SPDX-License-Identifier: MIT
++ *
++ * VK_AMD_anti_lag. The wait time follows radv_anti_lag.c. The GPU times come
++ * from Metal's commit feedback: a timestamp in a command buffer of its own, as
++ * in vk_frame_pacer.c, doesn't wait for the ones before it on Metal 4.
++ */
++
++#include "kk_anti_lag.h"
++
++#include "kk_device.h"
++#include "kk_entrypoints.h"
++
++#include "vk_alloc.h"
++
++#include "util/detect_os.h"
++#include "util/os_time.h"
++#include "util/simple_mtx.h"
++#include "util/u_debug.h"
++#include "util/u_math.h"
++
++#include <stdio.h>
++#include <time.h>
++
++#define ONE_MS_IN_NS INT64_C(1000000)
++/* A wrong estimate must not make the game unusable: 20 FPS at worst. */
++#define MAX_DELAY_NS (50 * ONE_MS_IN_NS)
++#define MAX_FRAMES   16
++#define MAX_QUEUES   4
++
++struct anti_lag_queue_frame {
++   uint64_t busy;
++   uint64_t prev_end;
++   int64_t min_delay;
++};
++
++struct anti_lag_frame {
++   uint64_t id;
++   uint32_t pending;
++   struct anti_lag_queue_frame queues[MAX_QUEUES];
++};
++
++struct kk_anti_lag {
++   simple_mtx_t mtx;
++   bool enabled;
++   uint64_t current;   /* frame that new commits belong to, from 1 */
++   uint64_t next_eval; /* first frame not evaluated yet */
++   struct anti_lag_frame frames[MAX_FRAMES];
++
++   uint64_t avg_busy;
++   uint64_t deviation;
++   uint64_t prev_input_begin;
++   int64_t queuing_delay;
++
++   /* MESA_KK_ANTI_LAG_LOG: sums since the last line. */
++   struct {
++      bool on;
++      const char *switch_file; /* no waiting while this file starts with 0 */
++      uint32_t frames;
++      uint64_t busy, delay, slept, start;
++   } log;
++};
++
++static uint64_t
++now_ns(void)
++{
++   /* The clock of Metal's GPUStartTime and GPUEndTime. */
++#if DETECT_OS_APPLE
++   return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++#else
++   return os_time_get_nano();
++#endif
++}
++
++VkResult
++kk_device_init_anti_lag(struct kk_device *dev)
++{
++   struct kk_anti_lag *lag =
++      vk_zalloc(&dev->vk.alloc, sizeof(*lag), 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
++   if (!lag)
++      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
++   simple_mtx_init(&lag->mtx, mtx_plain);
++   lag->log.on = debug_get_bool_option("MESA_KK_ANTI_LAG_LOG", false);
++   lag->log.switch_file = debug_get_option("MESA_KK_ANTI_LAG_SWITCH", NULL);
++   dev->anti_lag = lag;
++   return VK_SUCCESS;
++}
++
++/* After the device is idle: commit feedback uses it. */
++void
++kk_device_finish_anti_lag(struct kk_device *dev)
++{
++   if (!dev->anti_lag)
++      return;
++   simple_mtx_destroy(&dev->anti_lag->mtx);
++   vk_free(&dev->vk.alloc, dev->anti_lag);
++   dev->anti_lag = NULL;
++}
++
++void
++kk_anti_lag_commit(struct kk_device *dev, uint32_t queue,
++                   struct kk_anti_lag_commit *commit)
++{
++   struct kk_anti_lag *lag = dev->anti_lag;
++   commit->frame = 0u;
++   if (!lag || !p_atomic_read(&lag->enabled) || queue >= MAX_QUEUES)
++      return;
++
++   simple_mtx_lock(&lag->mtx);
++   if (lag->current) {
++      commit->frame = lag->current;
++      commit->queue = queue;
++      commit->time = now_ns();
++      lag->frames[lag->current % MAX_FRAMES].pending++;
++   }
++   simple_mtx_unlock(&lag->mtx);
++}
++
++void
++kk_anti_lag_done(struct kk_device *dev, const struct kk_anti_lag_commit *commit,
++                 double gpu_start, double gpu_end)
++{
++   struct kk_anti_lag *lag = dev->anti_lag;
++   if (!lag || !commit->frame)
++      return;
++
++   simple_mtx_lock(&lag->mtx);
++   struct anti_lag_frame *frame = &lag->frames[commit->frame % MAX_FRAMES];
++   if (frame->id == commit->frame) {
++      assert(frame->pending > 0u);
++      frame->pending--;
++      if (gpu_end > gpu_start && gpu_start > 0.0) {
++         struct anti_lag_queue_frame *q = &frame->queues[commit->queue];
++         const uint64_t start = gpu_start * 1e9, end = gpu_end * 1e9;
++         const int64_t delay = MAX2((int64_t)(start - commit->time), 0);
++         q->min_delay = q->busy ? MIN2(q->min_delay, delay) : delay;
++         /* Commits can overlap: count each moment once. */
++         const uint64_t from = MAX2(start, q->prev_end);
++         if (end > from) {
++            q->busy += end - from;
++            q->prev_end = end;
++         }
++      }
++   }
++   simple_mtx_unlock(&lag->mtx);
++}
++
++static void
++evaluate_frame(struct kk_anti_lag *lag, const struct anti_lag_frame *frame)
++{
++   /* The busiest queue: another one may be almost idle and see no delay. */
++   const struct anti_lag_queue_frame *q = &frame->queues[0];
++   for (uint32_t i = 1u; i < MAX_QUEUES; i++)
++      if (frame->queues[i].busy > q->busy)
++         q = &frame->queues[i];
++   if (!q->busy)
++      return;
++
++   lag->log.frames++;
++   lag->log.busy += q->busy;
++   lag->log.delay += q->min_delay;
++
++   /* The average absolute deviation, a moving average with alpha = 0.125. */
++   const int64_t deviation = (int64_t)(lag->queuing_delay + lag->avg_busy) -
++                             (int64_t)(q->min_delay + q->busy);
++   lag->deviation +=
++      ((deviation < 0 ? -deviation : deviation) - (int64_t)lag->deviation) / 8;
++
++   const uint64_t busy = MIN2(q->busy, (uint64_t)(100 * ONE_MS_IN_NS));
++   lag->avg_busy = lag->avg_busy ? (lag->avg_busy + busy) / 2 : busy;
++
++   /* Discount the previous delay, which the last wait accounted for, and add
++    * half of this one: see frame_time_cb in radv_anti_lag.c. */
++   lag->queuing_delay = -lag->queuing_delay / 4 + q->min_delay / 2;
++}
++
++/* For comparing with and without waiting in one run of a game. */
++static bool
++anti_lag_waits(const struct kk_anti_lag *lag)
++{
++   if (!lag->log.switch_file)
++      return true;
++   FILE *f = fopen(lag->log.switch_file, "r");
++   if (!f)
++      return true;
++   const int c = fgetc(f);
++   fclose(f);
++   return c != '0';
++}
++
++VKAPI_ATTR void VKAPI_CALL
++kk_AntiLagUpdateAMD(VkDevice _device, const VkAntiLagDataAMD *pData)
++{
++   VK_FROM_HANDLE(kk_device, dev, _device);
++   struct kk_anti_lag *lag = dev->anti_lag;
++   if (!pData || !lag)
++      return;
++
++   simple_mtx_lock(&lag->mtx);
++   if (pData->mode == VK_ANTI_LAG_MODE_OFF_AMD) {
++      p_atomic_set(&lag->enabled, false);
++      simple_mtx_unlock(&lag->mtx);
++      return;
++   }
++   /* Only the start of a frame, where the game reads its input, waits. */
++   if (pData->pPresentationInfo &&
++       pData->pPresentationInfo->stage == VK_ANTI_LAG_STAGE_PRESENT_AMD) {
++      simple_mtx_unlock(&lag->mtx);
++      return;
++   }
++
++   if (!lag->enabled) {
++      lag->next_eval = lag->current + 1u;
++      lag->avg_busy = lag->deviation = 0u;
++      lag->queuing_delay = 0;
++      p_atomic_set(&lag->enabled, true);
++   }
++
++   /* Evaluate the finished frames in order. */
++   if (lag->current >= MAX_FRAMES)
++      lag->next_eval = MAX2(lag->next_eval, lag->current - MAX_FRAMES + 1u);
++   while (lag->next_eval < lag->current) {
++      const struct anti_lag_frame *frame =
++         &lag->frames[lag->next_eval % MAX_FRAMES];
++      if (frame->pending)
++         break;
++      evaluate_frame(lag, frame);
++      lag->next_eval++;
++   }
++
++   /* The next input after the time the GPU needs for one frame, plus the queue
++    * to get rid of, minus some slack so that the GPU doesn't run dry. */
++   int64_t delay = (int64_t)lag->avg_busy + lag->queuing_delay -
++                   (int64_t)MIN2(lag->deviation, (uint64_t)ONE_MS_IN_NS);
++   delay = CLAMP(delay, 0, MAX_DELAY_NS);
++   if (pData->maxFPS)
++      delay = MAX2(delay, 1000 * ONE_MS_IN_NS / pData->maxFPS);
++
++   const uint64_t now = os_time_get_nano();
++   const bool wait = anti_lag_waits(lag);
++   const uint64_t deadline = wait ? MAX2(now, lag->prev_input_begin + delay) : now;
++   lag->prev_input_begin = deadline;
++
++   /* Commits from here on belong to the new frame. */
++   lag->current++;
++   lag->frames[lag->current % MAX_FRAMES] =
++      (struct anti_lag_frame){.id = lag->current};
++
++   if (lag->log.on) {
++      lag->log.slept += deadline - now;
++      if (lag->log.frames >= 200u) {
++         const double n = lag->log.frames * 1e6;
++         fprintf(stderr,
++                 "[kk-lag] wait %s: %.1f FPS, GPU busy %.2f ms, queued %.2f ms, "
++                 "waited %.2f ms\n",
++                 wait ? "on" : "off",
++                 lag->log.frames * 1e9 / MAX2(now - lag->log.start, 1u),
++                 lag->log.busy / n, lag->log.delay / n, lag->log.slept / n);
++         lag->log.frames = 0u;
++         lag->log.busy = lag->log.delay = lag->log.slept = 0u;
++         lag->log.start = now;
++      }
++   }
++   simple_mtx_unlock(&lag->mtx);
++
++   if (deadline > now)
++      os_time_nanosleep_until(deadline);
++}
+diff --git a/src/kosmickrisp/vulkan/kk_anti_lag.h b/src/kosmickrisp/vulkan/kk_anti_lag.h
+new file mode 100644
+index 00000000000..7f70e657161
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_anti_lag.h
+@@ -0,0 +1,32 @@
++/*
++ * Copyright 2026 Sercan Firat, Nivogli
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef KK_ANTI_LAG_H
++#define KK_ANTI_LAG_H 1
++
++#include "vulkan/vulkan_core.h"
++
++#include <stdint.h>
++
++struct kk_device;
++
++/* Which frame a commit belongs to and when it was made. */
++struct kk_anti_lag_commit {
++   uint64_t frame; /* 0: not tracked */
++   uint64_t time;
++   uint32_t queue;
++};
++
++VkResult kk_device_init_anti_lag(struct kk_device *dev);
++void kk_device_finish_anti_lag(struct kk_device *dev);
++
++/* Right before a commit, and from its feedback. */
++void kk_anti_lag_commit(struct kk_device *dev, uint32_t queue,
++                        struct kk_anti_lag_commit *commit);
++void kk_anti_lag_done(struct kk_device *dev,
++                      const struct kk_anti_lag_commit *commit,
++                      double gpu_start, double gpu_end);
++
++#endif /* KK_ANTI_LAG_H */
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index 7c565d0a3d1..926c9ee20d1 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -7,6 +7,7 @@
+ 
+ #include "kk_device.h"
+ 
++#include "kk_anti_lag.h"
+ #include "util/hash_table.h"
+ #include "util/log.h"
+ #include "util/os_time.h"
+@@ -991,6 +992,12 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+          goto fail_lib;
+    }
+ 
++   if (dev->vk.enabled_features.antiLag) {
++      result = kk_device_init_anti_lag(dev);
++      if (result != VK_SUCCESS)
++         goto fail_lib;
++   }
++
+    kk_device_metalfx_init(dev);
+    kk_device_interp_init(dev);
+    kk_device_mfxfg_init(dev);
+@@ -1117,6 +1124,7 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+       }
+    }
+ 
++   kk_device_finish_anti_lag(dev);
+    kk_device_mfxfg_finish(dev);
+    kk_device_interp_finish(dev);
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+index ccc1b238b62..fc2f4b9e2cb 100644
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -192,6 +192,8 @@ struct kk_device {
+     * commands due to Metal limitations */
+    struct vk_device_dispatch_table exposed_dispatch_table;
+ 
++   struct kk_anti_lag *anti_lag; /* with VK_AMD_anti_lag only */
++
+    struct kk_sampler_heap samplers;
+    struct kk_ds_cache ds_cache;
+    struct kk_query_table occlusion_queries;
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index 79a2fe0aa15..881c9029c46 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -263,6 +263,7 @@ kk_get_device_extensions(const struct kk_instance *instance,
+       .KHR_external_fence_fd = true,
+       .KHR_external_semaphore_fd = true,
+ 
++      .AMD_anti_lag = true,
+       .AMD_shader_image_load_store_lod = true,
+       .AMD_buffer_marker = true,
+    };
+@@ -459,6 +460,9 @@ kk_get_device_features(
+       .presentWait2 = true,
+ #endif
+ 
++      /* VK_AMD_anti_lag */
++      .antiLag = true,
++
+       /* VK_KHR_robustness2 */
+       .robustBufferAccess2 = true,
+       .robustImageAccess2 = true,
+diff --git a/src/kosmickrisp/vulkan/kk_queue.c b/src/kosmickrisp/vulkan/kk_queue.c
+index cf5a5aa263d..7be51e23470 100644
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -6,6 +6,7 @@
+  */
+ 
+ #include "kk_queue.h"
++#include "kk_anti_lag.h"
+ #include "kk_buffer.h"
+ #include "kk_cmd_buffer.h"
+ #include "kk_device.h"
+@@ -27,6 +28,7 @@
+ struct kk_commit_data {
+    struct kk_queue *queue;
+    struct kk_cmd_buffer *cmd;
++   struct kk_anti_lag_commit anti_lag;
+ };
+ 
+ /* Per-commit state of a command buffer that the application owns. */
+@@ -34,6 +36,7 @@ struct kk_commit_feedback {
+    struct kk_queue *queue;
+    struct util_dynarray command_retired_buffers;
+    struct util_dynarray deferred_retired_buffers;
++   struct kk_anti_lag_commit anti_lag;
+ };
+ 
+ void
+@@ -79,6 +82,7 @@ commit_callback(struct mtl_feedback_data *data)
+    struct kk_device *dev = kk_queue_device(queue);
+ 
+    check_device_lost(dev, data);
++   kk_anti_lag_done(dev, &feedback->anti_lag, data->gpu_start, data->gpu_end);
+ 
+    kk_device_release_retired_buffers(dev, &feedback->command_retired_buffers);
+    kk_device_release_retired_buffers(dev, &feedback->deferred_retired_buffers);
+@@ -103,6 +107,7 @@ rerecord_commit_callback(struct mtl_feedback_data *data)
+    struct kk_device *dev = kk_queue_device(queue);
+ 
+    check_device_lost(dev, data);
++   kk_anti_lag_done(dev, &commit->anti_lag, data->gpu_start, data->gpu_end);
+ 
+    /* Completion callbacks are called from multiple threads, so we need to
+     * ensure the access to queue resources is safe. */
+@@ -212,6 +217,7 @@ kk_queue_commit_app_cmd_buffers(struct kk_queue *queue,
+    queue->pending_feedback_count++;
+    queue->last_commit_ns = os_time_get_nano();
+    mtx_unlock(&queue->mutex);
++   kk_anti_lag_commit(dev, queue - dev->queues, &feedback->anti_lag);
+    kk_queue_commit(queue, cmd_bufs, count, commit_callback, feedback);
+ 
+    return VK_SUCCESS;
+@@ -278,6 +284,7 @@ rerecord_and_commit_cmd_buffer(struct kk_queue *queue,
+    queue->last_commit_ns = os_time_get_nano();
+    /* Reset only after completion, so it can release the retired buffers. */
+    rerecord->submitted = true;
++   kk_anti_lag_commit(dev, queue - dev->queues, &commit->anti_lag);
+    kk_queue_commit(queue, &rerecord->metal.cmd_buf, 1u,
+                    rerecord_commit_callback, commit);
+ 
+diff --git a/src/kosmickrisp/vulkan/meson.build b/src/kosmickrisp/vulkan/meson.build
+index fd869ca6b2b..b4fb74c56b1 100644
+--- a/src/kosmickrisp/vulkan/meson.build
++++ b/src/kosmickrisp/vulkan/meson.build
+@@ -51,6 +51,8 @@ idep_kk_device_dispatch_table = declare_dependency(
+ 
+ kk_files = files(
+   'kk_as_pool.h',
++  'kk_anti_lag.c',
++  'kk_anti_lag.h',
+   'kk_as_pool.c',
+   'kk_acceleration_structure.h',
+   'kk_acceleration_structure.c',
+-- 
+2.52.0
+

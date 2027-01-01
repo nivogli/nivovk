@@ -1,0 +1,402 @@
+From 376e213fa3ccb0f42da2d4db29982bea4446d4c9 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 02:10:55 +0300
+Subject: [PATCH 167/177] kk: Overwrite ICBs of earlier draws in a command
+ buffer
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+maxDrawCount says how many ICB commands a draw needs, but games often set it
+far above the count that the GPU finds. A command buffer kept all of them
+until it was reset.
+
+Each of these draws fills its commands, waits for that with a barrier and
+executes them. This barrier also orders the commands of all draws before it,
+so from the second draw after it on, an ICB can be filled again without
+another barrier. Barriers inside of an encoder don't cover earlier ones. Add
+a queue barrier for their ICBs, but only once a command buffer holds more
+than the largest draws can need.
+
+This only works for commands that inherit their buffers. When commands that
+set their own fragment buffers were overwritten, draws were seen that used
+the buffers of a later one. Pol Epié found that and that inherited buffers
+avoid it.
+
+DOOM: The Dark Ages (Wine, M5 Pro, macOS 27.2) now holds about 375 instead
+of 625 MB of indirect command buffers in a level, at the same frame rate.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/vulkan/kk_cmd_buffer.c | 136 +++++++++++++++++++++----
+ src/kosmickrisp/vulkan/kk_cmd_buffer.h |  41 ++++++--
+ src/kosmickrisp/vulkan/kk_cmd_draw.c   |  11 +-
+ src/kosmickrisp/vulkan/kk_device.c     |  15 ++-
+ src/kosmickrisp/vulkan/kk_device.h     |  11 +-
+ 5 files changed, 173 insertions(+), 41 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index c0a71e21da8..f856c3a42aa 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -65,7 +65,9 @@ kk_cmd_release_resources(struct kk_device *dev, struct kk_cmd_buffer *cmd)
+    util_dynarray_clear(&cmd->large_bos);
+ 
+    kk_device_return_icbs(dev, cmd->icbs);
+-   memset(cmd->num_icb_commands, 0, sizeof(cmd->num_icb_commands));
++   cmd->num_icb_fills = 0u;
++   cmd->icb_barrier_encoder = 0u;
++   cmd->num_render_encoders = 0u;
+ 
+    kk_device_free_ts_blocks(dev, &cmd->ts_blocks);
+    cmd->ts_block_used = 0u;
+@@ -173,7 +175,8 @@ kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
+    kk_cmd_release_resources(dev, cmd);
+    util_dynarray_fini(&cmd->large_bos);
+    for (uint32_t i = 0u; i < ARRAY_SIZE(cmd->icbs); i++)
+-      util_dynarray_fini(&cmd->icbs[i]);
++      util_dynarray_fini(&cmd->icbs[i].icbs);
++   util_dynarray_fini(&cmd->draw_icbs);
+    util_dynarray_fini(&cmd->post_render_writes);
+    util_dynarray_fini(&cmd->ts_resolves);
+    util_dynarray_fini(&cmd->ts_stage_map);
+@@ -213,7 +216,8 @@ kk_create_cmd_buffer(struct vk_command_pool *vk_pool,
+    cmd->ts_blocks = UTIL_DYNARRAY_INIT;
+    cmd->post_render_writes = UTIL_DYNARRAY_INIT;
+    for (uint32_t i = 0u; i < ARRAY_SIZE(cmd->icbs); i++)
+-      cmd->icbs[i] = UTIL_DYNARRAY_INIT;
++      cmd->icbs[i].icbs = UTIL_DYNARRAY_INIT;
++   cmd->draw_icbs = UTIL_DYNARRAY_INIT;
+ 
+    {
+       mtl_argument_table_descriptor *desc = mtl_new_argument_table_descriptor();
+@@ -411,33 +415,120 @@ kk_cmd_flush_pending_barriers(struct kk_cmd_buffer *cmd,
+    cmd->barrier.pending.after = 0u;
+ }
+ 
+-/* Allocates consecutive commands in the ICBs of the command buffer: command i
+- * is command i % KK_ICB_NUM_COMMANDS of ICB i / KK_ICB_NUM_COMMANDS. They are
+- * free again when the command buffer is reset or destroyed. Returns false if
+- * Metal can't create an ICB. */
++/* Whether nothing executes commands of the ICB anymore when the next draw in
++ * the current render encoder fills them.
++ *
++ * Every draw fills its commands, waits for that with a barrier and executes
++ * them. The barrier also orders the commands of all earlier draws in the
++ * encoder before all later fills. So the ICBs of a draw can be overwritten
++ * after the next draw, without another barrier.
++ */
++static bool
++kk_cmd_icb_is_idle(const struct kk_cmd_buffer *cmd,
++                   const struct kk_cmd_icb *icb)
++{
++   const uint32_t encoder = cmd->num_render_encoders;
++
++   if (icb->last_encoder != encoder)
++      return cmd->icb_barrier_encoder == encoder;
++
++   return icb->first_encoder == encoder && icb->last_fill < cmd->num_icb_fills;
++}
++
++/* Finds an ICB whose commands can be overwritten, or returns NULL */
++static struct kk_cmd_icb *
++kk_cmd_find_idle_icb(struct kk_cmd_buffer *cmd, struct kk_cmd_icbs *icbs)
++{
++   bool has_earlier = false;
++
++   util_dynarray_foreach(&icbs->icbs, struct kk_cmd_icb, icb) {
++      if (kk_cmd_icb_is_idle(cmd, icb))
++         return icb;
++      has_earlier |= icb->last_encoder != cmd->num_render_encoders;
++   }
++
++   /* The barriers of the draws only cover their own encoder. Wait for earlier
++    * encoders if the command buffer holds many ICBs already. */
++   if (!has_earlier ||
++       util_dynarray_num_elements(&icbs->icbs, struct kk_cmd_icb) <
++          KK_ICB_MAX_WITHOUT_BARRIER)
++      return NULL;
++
++   mtl_barrier_after_queue_stages(cs_get_render(cmd), MTL_STAGE_VERTEX,
++                                  MTL_STAGE_VERTEX,
++                                  MTL_VISIBILITY_OPTION_DEVICE);
++   cmd->icb_barrier_encoder = cmd->num_render_encoders;
++
++   return kk_cmd_find_idle_icb(cmd, icbs);
++}
++
++/* Continues with another ICB when the current one has no commands left */
++static bool
++kk_cmd_next_icb(struct kk_cmd_buffer *cmd, bool inherit_buffers)
++{
++   struct kk_cmd_icbs *icbs = &cmd->icbs[inherit_buffers];
++   struct kk_cmd_icb *icb = NULL;
++
++   /* Overwriting commands that set their own buffers made earlier draws use the
++    * fragment buffers of later ones on Apple M5 Pro. */
++   if (inherit_buffers)
++      icb = kk_cmd_find_idle_icb(cmd, icbs);
++
++   icbs->overwriting = icb != NULL;
++   if (icb == NULL) {
++      struct kk_cmd_icb new_icb = {
++         .icb = kk_device_get_icb(kk_cmd_buffer_device(cmd), inherit_buffers),
++      };
++      if (unlikely(new_icb.icb == NULL))
++         return false;
++      util_dynarray_append(&icbs->icbs, new_icb);
++      icb = util_dynarray_top_ptr(&icbs->icbs, struct kk_cmd_icb);
++   }
++
++   icb->first_encoder = cmd->num_render_encoders;
++   icbs->current = icb - (struct kk_cmd_icb *)util_dynarray_begin(&icbs->icbs);
++   icbs->num_left = KK_ICB_NUM_COMMANDS;
++   return true;
++}
++
++/* Allocates ICB commands for a draw in the current render encoder. They start
++ * at command *first_command of the first ICB in cmd->draw_icbs and at command 0
++ * of the others. Returns false if Metal can't create an ICB. */
+ bool
+ kk_cmd_alloc_icb_commands(struct kk_cmd_buffer *cmd, uint32_t count,
+-                          bool inherit_buffers, uint32_t *first_out)
++                          bool inherit_buffers, uint32_t *first_command)
+ {
+-   struct kk_device *dev = kk_cmd_buffer_device(cmd);
+-   struct util_dynarray *icbs = &cmd->icbs[inherit_buffers];
+-   const uint32_t first = cmd->num_icb_commands[inherit_buffers];
++   struct kk_cmd_icbs *icbs = &cmd->icbs[inherit_buffers];
+ 
+-   if (unlikely(count > UINT32_MAX - KK_ICB_NUM_COMMANDS - first))
+-      return false;
++   /* Make sure that the encoder of the draw has started */
++   cs_get_render(cmd);
++   util_dynarray_clear(&cmd->draw_icbs);
++
++   /* Only the encoder that started to overwrite an ICB has waited for all of
++    * its commands */
++   if (icbs->overwriting &&
++       util_dynarray_element(&icbs->icbs, struct kk_cmd_icb, icbs->current)
++             ->last_encoder != cmd->num_render_encoders)
++      icbs->num_left = 0u;
+ 
+-   const uint32_t num_icbs = DIV_ROUND_UP(first + count, KK_ICB_NUM_COMMANDS);
+-   while (util_dynarray_num_elements(icbs, mtl_indirect_command_buffer *) <
+-          num_icbs) {
+-      mtl_indirect_command_buffer *icb =
+-         kk_device_get_icb(dev, inherit_buffers);
+-      if (unlikely(!icb))
++   *first_command =
++      icbs->num_left > 0u ? KK_ICB_NUM_COMMANDS - icbs->num_left : 0u;
++
++   while (count > 0u) {
++      if (icbs->num_left == 0u && !kk_cmd_next_icb(cmd, inherit_buffers))
+          return false;
+-      util_dynarray_append(icbs, icb);
++
++      struct kk_cmd_icb *icb =
++         util_dynarray_element(&icbs->icbs, struct kk_cmd_icb, icbs->current);
++      icb->last_encoder = cmd->num_render_encoders;
++      icb->last_fill = cmd->num_icb_fills + 1u;
++      util_dynarray_append(&cmd->draw_icbs, icb->icb);
++
++      const uint32_t num_commands = MIN2(count, icbs->num_left);
++      icbs->num_left -= num_commands;
++      count -= num_commands;
+    }
+ 
+-   cmd->num_icb_commands[inherit_buffers] = first + count;
+-   *first_out = first;
+    return true;
+ }
+ 
+@@ -454,6 +545,7 @@ cs_start_render(struct kk_cmd_buffer *cmd)
+    cmd->metal.render = mtl_new_render_command_encoder_with_descriptor(
+       cmd->metal.cmd_buf, state->render_pass_descriptor);
+    cmd->ts_shared.heap = NULL;
++   cmd->num_render_encoders++;
+ 
+    kk_cmd_flush_pending_barriers(cmd, cmd->metal.render);
+    kk_encoder_update_debug(cmd, cmd->metal.render);
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+index 61ddd03f183..7888db0bf03 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -319,6 +319,30 @@ struct kk_ts_stage_entry {
+    uint32_t index;
+ };
+ 
++/* An indirect command buffer held by a command buffer */
++struct kk_cmd_icb {
++   mtl_indirect_command_buffer *icb;
++
++   /* Render encoders of the first and last draw that use its commands. After
++    * its commands are overwritten, the first one is the encoder that did. */
++   uint32_t first_encoder;
++   uint32_t last_encoder;
++
++   /* Value of num_icb_fills after the last draw that uses it */
++   uint32_t last_fill;
++};
++
++struct kk_cmd_icbs {
++   struct util_dynarray icbs; /* struct kk_cmd_icb */
++
++   /* ICB that draws are added to, and commands left at its end */
++   uint32_t current;
++   uint32_t num_left;
++
++   /* The commands left were used before */
++   bool overwriting;
++};
++
+ struct kk_cmd_buffer {
+    struct vk_command_buffer vk;
+ 
+@@ -333,11 +357,16 @@ struct kk_cmd_buffer {
+       mtl_compute_encoder *compute;
+    } metal;
+ 
+-   /* Indirect command buffers taken from the device
+-    * (mtl_indirect_command_buffer *), and how many of their commands draws
+-    * use. Commands in the second kind inherit their buffers. */
+-   struct util_dynarray icbs[2];
+-   uint32_t num_icb_commands[2];
++   /* Indirect command buffers taken from the device. Commands in the second
++    * kind inherit their buffers. */
++   struct kk_cmd_icbs icbs[2];
++   /* The ones the current draw uses (mtl_indirect_command_buffer *) */
++   struct util_dynarray draw_icbs;
++   /* Number of draws that filled ICBs, each followed by a barrier */
++   uint32_t num_icb_fills;
++   /* Last render encoder with a queue barrier for overwriting ICBs */
++   uint32_t icb_barrier_encoder;
++   uint32_t num_render_encoders;
+    /* Pending timestamp resolves (struct kk_ts_resolve). */
+    struct util_dynarray ts_resolves;
+    /* Counter heap entries this command buffer holds (struct kk_ts_block), and
+@@ -470,7 +499,7 @@ mtl_compute_encoder *cs_get_compute(struct kk_cmd_buffer *cmd);
+ void kk_cmd_flush_ts_resolves(struct kk_cmd_buffer *cmd);
+ void cs_end(struct kk_cmd_buffer *cmd);
+ bool kk_cmd_alloc_icb_commands(struct kk_cmd_buffer *cmd, uint32_t count,
+-                               bool inherit_buffers, uint32_t *first_out);
++                               bool inherit_buffers, uint32_t *first_command);
+ void kk_cmd_bind_root_to_argument_table(struct kk_cmd_buffer *cmd,
+                                         uint64_t addr);
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index 880b6cac5a0..76ef2490b4e 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -2808,9 +2808,8 @@ kk_draw_icb(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+ 
+    /* One range and one run of the generator for each ICB the draw uses.
+     * kk_pool_alloc and kk_pool_upload set the command buffer error. */
+-   const uint32_t first_icb = first_command / KK_ICB_NUM_COMMANDS;
+-   const uint32_t num_icbs =
+-      (first_command + draw_count - 1u) / KK_ICB_NUM_COMMANDS - first_icb + 1u;
++   const uint32_t num_icbs = util_dynarray_num_elements(
++      &cmd->draw_icbs, mtl_indirect_command_buffer *);
+    const uint32_t range_size_B = 2u * sizeof(uint32_t);
+    struct kk_ptr ranges = kk_pool_alloc(cmd, num_icbs * range_size_B, 8u);
+    struct kk_ptr args_ptr =
+@@ -2862,12 +2861,11 @@ kk_draw_icb(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+       mtl_set_vertex_amplification_count(enc, &zero_layer, 1u);
+    }
+ 
+-   mtl_indirect_command_buffer **icbs = util_dynarray_element(
+-      &cmd->icbs[inherit_buffers], mtl_indirect_command_buffer *, first_icb);
++   mtl_indirect_command_buffer **icbs = util_dynarray_begin(&cmd->draw_icbs);
+    struct kk_icb_gen_args *all_args = args_ptr.cpu;
+ 
+    mtl_render_set_pipeline_state(enc, dev->icb.gen_vs);
+-   args.first_command = first_command % KK_ICB_NUM_COMMANDS;
++   args.first_command = first_command;
+    for (uint32_t i = 0u; i < num_icbs; i++) {
+       args.icb_id = mtl_icb_resource_id(icbs[i]);
+       args.range_addr = ranges.gpu + i * range_size_B;
+@@ -2890,6 +2888,7 @@ kk_draw_icb(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+     * verified on Apple M5 Pro by a probe and by dEQP-VK. */
+    mtl_barrier_after_encoder_stages(
+       enc, MTL_STAGE_VERTEX, MTL_STAGE_VERTEX, MTL_VISIBILITY_OPTION_DEVICE);
++   cmd->num_icb_fills++;
+ 
+    if (multiview) {
+       uint32_t layer_ids[KK_MAX_MULTIVIEW_VIEW_COUNT] = {};
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index edba8f0dd78..65590e8337c 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -574,14 +574,16 @@ release_free_icbs_locked(struct kk_device *dev, struct kk_icb_free_list *free,
+ }
+ 
+ void
+-kk_device_return_icbs(struct kk_device *dev, struct util_dynarray icbs[2])
++kk_device_return_icbs(struct kk_device *dev, struct kk_cmd_icbs *icbs)
+ {
+    if (!dev->icb.enabled)
+       return;
+ 
+    simple_mtx_lock(&dev->icb.lock);
+-   for (uint32_t i = 0u; i < ARRAY_SIZE(dev->icb.free); i++)
+-      util_dynarray_append_dynarray(&dev->icb.free[i].icbs, &icbs[i]);
++   for (uint32_t i = 0u; i < ARRAY_SIZE(dev->icb.free); i++) {
++      util_dynarray_foreach(&icbs[i].icbs, struct kk_cmd_icb, icb)
++         util_dynarray_append(&dev->icb.free[i].icbs, icb->icb);
++   }
+ 
+    /* ICBs are taken from the end of the list, so the ones at the start are
+     * those that were not needed. Command buffers without ICBs count too, or
+@@ -594,8 +596,11 @@ kk_device_return_icbs(struct kk_device *dev, struct util_dynarray icbs[2])
+    }
+    simple_mtx_unlock(&dev->icb.lock);
+ 
+-   for (uint32_t i = 0u; i < ARRAY_SIZE(dev->icb.free); i++)
+-      util_dynarray_clear(&icbs[i]);
++   for (uint32_t i = 0u; i < ARRAY_SIZE(dev->icb.free); i++) {
++      util_dynarray_clear(&icbs[i].icbs);
++      icbs[i].num_left = 0u;
++      icbs[i].overwriting = false;
++   }
+ }
+ 
+ /* count must be a power of two, at most KK_TS_MAX_BLOCK. */
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+index 888dd80d869..cf11e38a81e 100644
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -36,6 +36,7 @@
+ 
+ struct kk_bo;
+ struct kk_acceleration_structure;
++struct kk_cmd_icbs;
+ struct kk_physical_device;
+ struct mtl_metalfx_cache;
+ struct vk_pipeline_cache;
+@@ -351,6 +352,12 @@ struct kk_device {
+  * bytes and 0.3 us to create on Apple M5 Pro, so this is 3 MB and 1.3 ms. */
+ #define KK_ICB_NUM_COMMANDS 4096u
+ 
++/* A command buffer that holds this many ICBs waits for earlier render encoders
++ * to overwrite their ICBs instead of taking more. The largest draw, with
++ * maxDrawIndirectCount commands, uses up to 17 ICBs, and the ICBs of a draw
++ * can't be overwritten by the next one. */
++#define KK_ICB_MAX_WITHOUT_BARRIER 34u
++
+ /* Creating ICBs is slow, so free ones are kept. Those that stayed free while
+  * this many command buffers were reset or destroyed are released. */
+ #define KK_ICB_RELEASE_INTERVAL 1024u
+@@ -408,8 +415,8 @@ mtl_indirect_command_buffer *kk_device_get_icb(struct kk_device *dev,
+                                                bool inherit_buffers);
+ 
+ /* Takes back the ICBs of a command buffer that is reset or destroyed, and
+- * clears both arrays. To be called for command buffers without ICBs too. */
+-void kk_device_return_icbs(struct kk_device *dev, struct util_dynarray icbs[2]);
++ * clears its two lists. To be called for command buffers without ICBs too. */
++void kk_device_return_icbs(struct kk_device *dev, struct kk_cmd_icbs *icbs);
+ 
+ void kk_device_release_free_icbs(struct kk_device *dev);
+ 
+-- 
+2.52.0
+

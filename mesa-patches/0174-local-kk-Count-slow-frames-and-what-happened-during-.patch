@@ -1,0 +1,394 @@
+From 5cd920ac695ad77a7c0d73d876667aa509f49d67 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 00:25:55 +0300
+Subject: [PATCH 174/177] [local] kk: Count slow frames and what happened
+ during them
+
+MESA_KK_SLOW_FRAMES names the file for the counts. Off otherwise.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/bridge/meson.build            |   2 +
+ src/kosmickrisp/bridge/mtl_compiler.m         |   5 +
+ src/kosmickrisp/bridge/mtl_slow_frames.h      |  19 ++
+ src/kosmickrisp/bridge/mtl_slow_frames.m      | 207 ++++++++++++++++++
+ .../bridge/stubs/mtl_slow_frames.c            |  21 ++
+ src/kosmickrisp/vulkan/kk_wsi.c               |   2 +
+ src/vulkan/wsi/wsi_common.h                   |   2 +
+ src/vulkan/wsi/wsi_common_metal.c             |   2 +
+ 8 files changed, 260 insertions(+)
+ create mode 100644 src/kosmickrisp/bridge/mtl_slow_frames.h
+ create mode 100644 src/kosmickrisp/bridge/mtl_slow_frames.m
+ create mode 100644 src/kosmickrisp/bridge/stubs/mtl_slow_frames.c
+
+diff --git a/src/kosmickrisp/bridge/meson.build b/src/kosmickrisp/bridge/meson.build
+index 06283bb5a5e..48a7b9439ab 100644
+--- a/src/kosmickrisp/bridge/meson.build
++++ b/src/kosmickrisp/bridge/meson.build
+@@ -28,6 +28,7 @@ if host_machine.system() == 'darwin'
+     'mtl_render_state.m',
+     'mtl_residency_set.m',
+     'mtl_sampler.m',
++    'mtl_slow_frames.m',
+     'mtl_spatial.m',
+     'mtl_sync.m',
+     'mtl_texture.m',
+@@ -52,6 +53,7 @@ else
+     'stubs/mtl_render_state.c',
+     'stubs/mtl_residency_set.c',
+     'stubs/mtl_sampler.c',
++    'stubs/mtl_slow_frames.c',
+     'stubs/mtl_spatial.c',
+     'stubs/mtl_sync.c',
+     'stubs/mtl_texture.c',
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.m b/src/kosmickrisp/bridge/mtl_compiler.m
+index 4499bbb3568..4f125b09140 100644
+--- a/src/kosmickrisp/bridge/mtl_compiler.m
++++ b/src/kosmickrisp/bridge/mtl_compiler.m
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include "mtl_compiler.h"
++#include "mtl_slow_frames.h"
+ #include "mtl_format.h"
+ 
+ #include <Metal/MTL4ComputePipeline.h>
+@@ -130,11 +131,13 @@ mtl_new_compute_pipeline_state(mtl_compiler *compiler,
+       }
+ 
+       NSError *error = nil;
++      mtl_slow_frames_compile_begin();
+       id<MTLComputePipelineState> pipeline =
+          [comp newComputePipelineStateWithDescriptor:desc
+                             dynamicLinkingDescriptor:dynamic_linking
+                                  compilerTaskOptions:nil
+                                                error:&error];
++      mtl_slow_frames_compile_end();
+ 
+       if (pipeline == nil) {
+          const char *message =
+@@ -343,8 +346,10 @@ mtl_new_render_pipeline(mtl_compiler *compiler, mtl_render_pass_descriptor *desc
+       MTL4RenderPipelineDescriptor *desc = (MTL4RenderPipelineDescriptor *)descriptor;
+ 
+       NSError *error = nil;
++      mtl_slow_frames_compile_begin();
+       id<MTLRenderPipelineState> pipeline = [comp newRenderPipelineStateWithDescriptor:desc compilerTaskOptions:nil
+                                                                                  error:&error];
++      mtl_slow_frames_compile_end();
+ 
+       if (pipeline == nil) {
+          fprintf(stderr, "Failed to create MTLRenderPipelineState: %s\n", [error.localizedDescription UTF8String]);
+diff --git a/src/kosmickrisp/bridge/mtl_slow_frames.h b/src/kosmickrisp/bridge/mtl_slow_frames.h
+new file mode 100644
+index 00000000000..64cf655bd3b
+--- /dev/null
++++ b/src/kosmickrisp/bridge/mtl_slow_frames.h
+@@ -0,0 +1,19 @@
++/*
++ * Copyright 2026 Sercan Firat, Nivogli
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef MTL_SLOW_FRAMES_H
++#define MTL_SLOW_FRAMES_H 1
++
++/* Counts slow frames and what happened during them. Off unless
++ * MESA_KK_SLOW_FRAMES names the file that gets the counts. */
++
++/* Around every pipeline that Metal creates. */
++void mtl_slow_frames_compile_begin(void);
++void mtl_slow_frames_compile_end(void);
++
++/* For every frame that the game presents. */
++void mtl_slow_frames_present(void *swapchain, void *ca_metal_layer);
++
++#endif /* MTL_SLOW_FRAMES_H */
+diff --git a/src/kosmickrisp/bridge/mtl_slow_frames.m b/src/kosmickrisp/bridge/mtl_slow_frames.m
+new file mode 100644
+index 00000000000..acfb3eb49db
+--- /dev/null
++++ b/src/kosmickrisp/bridge/mtl_slow_frames.m
+@@ -0,0 +1,207 @@
++/*
++ * Copyright 2026 Sercan Firat, Nivogli
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "mtl_slow_frames.h"
++
++#include <pthread.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++
++#import <Metal/Metal.h>
++#import <QuartzCore/CAMetalLayer.h>
++
++#define MS UINT64_C(1000000)
++#define WINDOW 64
++/* This many slow frames in a row are a slower scene, not a stutter. */
++#define NEW_SPEED 8
++/* The start of a game is mostly loading. */
++#define SETTLE_NS (60000 * MS)
++/* Longer than this is a loading screen or a game that was paused. */
++#define PAUSE_NS (3000 * MS)
++#define WRITE_NS (30000 * MS)
++
++struct slow_frames {
++   uint64_t first, last, written;
++   uint64_t compile_last; /* compile time up to the last frame */
++   void *swapchain;
++   uint64_t frame_ns[WINDOW]; /* the last frames */
++   uint32_t frame_count;
++
++   struct slow_frame_counts {
++      uint64_t frames, slow, slow_ns;
++      uint64_t shaders, window, memory, heat, unknown;
++   } count, before_run; /* before_run: before the slow frames in a row */
++   uint32_t run;
++};
++
++struct slow_frame_state {
++   uint64_t now;
++   uint64_t compile_ns; /* time with at least one compile running, in total */
++   void *swapchain;
++   bool memory_short, hot;
++};
++
++static int
++compare_u64(const void *a, const void *b)
++{
++   const uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
++   return (x > y) - (x < y);
++}
++
++static uint64_t
++usual_frame(const struct slow_frames *s)
++{
++   uint64_t sorted[WINDOW];
++   memcpy(sorted, s->frame_ns, sizeof(sorted));
++   qsort(sorted, WINDOW, sizeof(sorted[0]), compare_u64);
++   return sorted[WINDOW / 2];
++}
++
++/* Returns whether the counts should be written. */
++static bool
++slow_frames_add(struct slow_frames *s, const struct slow_frame_state *f)
++{
++   const uint64_t frame = s->last ? f->now - s->last : 0u;
++   const uint64_t compile = f->compile_ns - s->compile_last;
++   const bool new_swapchain = s->swapchain && s->swapchain != f->swapchain;
++   s->last = f->now;
++   s->compile_last = f->compile_ns;
++   s->swapchain = f->swapchain;
++   if (!s->first)
++      s->first = s->written = f->now;
++   if (!frame || frame > PAUSE_NS)
++      return false;
++
++   bool slow = false;
++   if (frame > 25u * MS && s->frame_count >= WINDOW) {
++      const uint64_t usual = usual_frame(s);
++      slow = frame > usual * 5u / 2u;
++      if (slow && !s->run++)
++         s->before_run = s->count;
++      if (slow && f->now - s->first >= SETTLE_NS) {
++         const uint64_t extra = frame - usual;
++         s->count.slow++;
++         s->count.slow_ns += extra;
++         /* The first cause that explains it. A compile has to have run for at
++          * least half of the extra time. */
++         if (new_swapchain)
++            s->count.window++;
++         else if (compile * 2u >= extra)
++            s->count.shaders++;
++         else if (f->memory_short)
++            s->count.memory++;
++         else if (f->hot)
++            s->count.heat++;
++         else
++            s->count.unknown++;
++      }
++   }
++   if (!slow) {
++      s->run = 0u;
++   } else if (s->run == NEW_SPEED) {
++      s->count = s->before_run;
++      s->run = 0u;
++      s->frame_count = 0u;
++   }
++   s->frame_ns[s->frame_count++ % WINDOW] = frame;
++   if (s->frame_count >= WINDOW * 2u)
++      s->frame_count -= WINDOW;
++   if (f->now - s->first >= SETTLE_NS)
++      s->count.frames++;
++
++   if (f->now - s->written < WRITE_NS)
++      return false;
++   s->written = f->now;
++   return true;
++}
++
++static void
++slow_frames_write(const struct slow_frame_counts *s, const char *path)
++{
++   char tmp[1088];
++   if (snprintf(tmp, sizeof(tmp), "%s.%d", path, getpid()) >= (int)sizeof(tmp))
++      return;
++   FILE *f = fopen(tmp, "w");
++   if (!f)
++      return;
++   fprintf(f,
++           "{\"version\":1,\"frames\":%llu,\"slow\":%llu,\"slow_ms\":%llu,"
++           "\"shaders\":%llu,\"window\":%llu,\"memory\":%llu,\"heat\":%llu,"
++           "\"unknown\":%llu}\n",
++           s->frames, s->slow, s->slow_ns / MS, s->shaders, s->window,
++           s->memory, s->heat, s->unknown);
++   if (fclose(f) != 0 || rename(tmp, path) != 0)
++      unlink(tmp);
++}
++
++static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
++static struct slow_frames state;
++static uint32_t compiles;
++static uint64_t compile_start, compile_total;
++
++static const char *
++slow_frames_path(void)
++{
++   static const char *path;
++   static dispatch_once_t once;
++   dispatch_once(&once, ^{
++      const char *e = getenv("MESA_KK_SLOW_FRAMES");
++      path = e && *e ? strdup(e) : NULL;
++   });
++   return path;
++}
++
++void
++mtl_slow_frames_compile_begin(void)
++{
++   if (!slow_frames_path())
++      return;
++   pthread_mutex_lock(&lock);
++   if (!compiles++)
++      compile_start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++   pthread_mutex_unlock(&lock);
++}
++
++void
++mtl_slow_frames_compile_end(void)
++{
++   if (!slow_frames_path())
++      return;
++   pthread_mutex_lock(&lock);
++   if (!--compiles)
++      compile_total += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - compile_start;
++   pthread_mutex_unlock(&lock);
++}
++
++void
++mtl_slow_frames_present(void *swapchain, void *ca_metal_layer)
++{
++   const char *path = slow_frames_path();
++   if (!path)
++      return;
++   @autoreleasepool {
++      id<MTLDevice> device = ((CAMetalLayer *)ca_metal_layer).device;
++      const uint64_t limit = device.recommendedMaxWorkingSetSize;
++      struct slow_frame_state f = {
++         .swapchain = swapchain,
++         .memory_short = limit && device.currentAllocatedSize > limit / 100u * 90u,
++         .hot = NSProcessInfo.processInfo.thermalState >=
++                NSProcessInfoThermalStateSerious,
++      };
++      pthread_mutex_lock(&lock);
++      f.now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++      f.compile_ns = compile_total + (compiles ? f.now - compile_start : 0u);
++      const bool write = slow_frames_add(&state, &f);
++      const struct slow_frame_counts copy = state.count;
++      pthread_mutex_unlock(&lock);
++      if (write)
++         slow_frames_write(&copy, path);
++   }
++}
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_slow_frames.c b/src/kosmickrisp/bridge/stubs/mtl_slow_frames.c
+new file mode 100644
+index 00000000000..24b6bc889ea
+--- /dev/null
++++ b/src/kosmickrisp/bridge/stubs/mtl_slow_frames.c
+@@ -0,0 +1,21 @@
++/*
++ * Copyright 2026 Sercan Firat, Nivogli
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "mtl_slow_frames.h"
++
++void
++mtl_slow_frames_compile_begin(void)
++{
++}
++
++void
++mtl_slow_frames_compile_end(void)
++{
++}
++
++void
++mtl_slow_frames_present(void *swapchain, void *ca_metal_layer)
++{
++}
+diff --git a/src/kosmickrisp/vulkan/kk_wsi.c b/src/kosmickrisp/vulkan/kk_wsi.c
+index ad1e746caa2..64bdce396a3 100644
+--- a/src/kosmickrisp/vulkan/kk_wsi.c
++++ b/src/kosmickrisp/vulkan/kk_wsi.c
+@@ -6,6 +6,7 @@
+  */
+ 
+ #include "kk_wsi.h"
++#include "kosmickrisp/bridge/mtl_slow_frames.h"
+ #include "util/u_atomic.h"
+ #include "kk_cmd_buffer.h"
+ #include "kk_device.h"
+@@ -605,6 +606,7 @@ kk_init_wsi(struct kk_physical_device *pdev)
+    wsi->metal.mako_create = kk_mako_create;
+    wsi->metal.mako_image_busy = kk_mako_image_busy;
+    wsi->metal.mako_enqueue_present = kk_mako_enqueue_present;
++   wsi->metal.frame_presented = mtl_slow_frames_present;
+    wsi->metal.mako_destroy = kk_mako_destroy;
+    if (debug_get_bool_option("MESA_KK_HDR_LINEAR", false)) {
+       /* Reference white in nits, the level that maps to 1.0 on the layer. */
+diff --git a/src/vulkan/wsi/wsi_common.h b/src/vulkan/wsi/wsi_common.h
+index 8060251710f..621b1ba3e20 100644
+--- a/src/vulkan/wsi/wsi_common.h
++++ b/src/vulkan/wsi/wsi_common.h
+@@ -185,6 +185,8 @@ struct wsi_device {
+                            VkFormat format, VkColorSpaceKHR colorspace,
+                            float pq_scale, uint32_t image_count);
+       bool (*mako_image_busy)(void *mako, uint32_t image_index);
++      /* Every frame of the game, before generated ones. */
++      void (*frame_presented)(void *swapchain, void *ca_metal_layer);
+       void (*mako_enqueue_present)(void *mako, VkDevice device, VkImage image,
+                                    uint32_t image_index, void *ca_metal_layer,
+                                    double dt_s, double slice_hold_s,
+diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
+index 5a5cff46700..f9a44fe38b9 100644
+--- a/src/vulkan/wsi/wsi_common_metal.c
++++ b/src/vulkan/wsi/wsi_common_metal.c
+@@ -1382,6 +1382,8 @@ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+    struct wsi_metal_image *image = &chain->images[image_index];
+ 
+    wsi_metal_wait_for_blit_commit(chain, image_index);
++   if (wsi_chain->wsi->metal.frame_presented)
++      wsi_chain->wsi->metal.frame_presented(chain, (void *)chain->surface->pLayer);
+ 
+    const uint64_t log_seq = wsi_metal_framelog_next();
+    const uint64_t submit_ns = chain->late_drawable ? chain->present_start_ns
+-- 
+2.52.0
+

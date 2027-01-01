@@ -4,6 +4,17 @@ Copyright 2026 Sercan Firat, Nivogli
 Licensed under the Apache License, Version 2.0 (see LICENSE).
 The Open NivoANE v1.0 model and the .cube LUTs are dedicated to the public domain under CC0 1.0.
 
+Mesa (KosmicKrisp):
+NivoVK's Vulkan driver is built from Mesa (https://mesa3d.org), mostly under the MIT licence, with the patches in
+mesa-patches/. They include work by other authors, listed in mesa-patches/README.md:
+- Jarrett Johnson: the base of the ray tracing support (Mesa merge request !43303, patches 0001 to 0011).
+- Alexander Theissen (athei): patches 0044 to 0047, 0160 to 0162 and 0165.
+- The Hadron project, Copyright (c) 2026 David Andrews (https://github.com/Broyojo/hadron): the base of patches 0043 to
+  0045, 0074 (in part), 0103, 0155 to 0157, 0160 to 0163 and 0165. Its Mesa patches are under Mesa's licence.
+
+Mach9:
+The Wine and FEX build that NivoVK downloads is Mach9 by Alexander Theissen (https://github.com/athei/mach9).
+
 Wine:
 NivoVK's runtime has two files built from Wine (https://www.winehq.org) with NivoVK's changes: its server (wineserver)
 and ncrypt.dll. They are NOT covered by NivoVK's Apache-2.0 licence but by Wine's, the GNU LGPL 2.1 or later. The changes

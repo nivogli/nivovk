@@ -1,7 +1,7 @@
 From e5d5436358c7068925713e415bf613fbfc739a8b Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Fri, 25 Dec 2026 23:36:49 +0300
-Subject: [PATCH 112/113] kk: Build and pipeline-cache identity for KK-0.5.2a
+Subject: [PATCH 112/177] kk: Build and pipeline-cache identity for KK-0.5.2a
 
 Assisted-by: LLM
 ---

@@ -1,0 +1,74 @@
+From 06c512c5cfd79b8e50e0cda07e7eabe0a247beee Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 16:24:46 +0300
+Subject: [PATCH 144/177] kk: Release free ICBs when an application stops using
+ them
+
+Free ICBs were only counted as unused while command buffers with ICBs were
+reset. An application that stopped using draws with an indirect count, for
+example after a level change, kept all of them until it destroyed the
+device. Count all command buffers instead.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/vulkan/kk_device.c | 5 +++--
+ src/kosmickrisp/vulkan/kk_device.h | 7 ++++---
+ 2 files changed, 7 insertions(+), 5 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index ca07fc4cb0f..875435ba985 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -575,14 +575,15 @@ release_free_icbs_locked(struct kk_device *dev, uint32_t num_icbs)
+ void
+ kk_device_return_icbs(struct kk_device *dev, struct util_dynarray *icbs)
+ {
+-   if (icbs->size == 0u)
++   if (!dev->icb.enabled)
+       return;
+ 
+    simple_mtx_lock(&dev->icb.lock);
+    util_dynarray_append_dynarray(&dev->icb.free, icbs);
+ 
+    /* ICBs are taken from the end of the list, so the ones at the start are
+-    * those that were not needed. */
++    * those that were not needed. Command buffers without ICBs count too, or
++    * the ICBs would stay once the application stops using them. */
+    if (++dev->icb.num_returns >= KK_ICB_RELEASE_INTERVAL)
+       release_free_icbs_locked(dev, dev->icb.num_unused);
+    simple_mtx_unlock(&dev->icb.lock);
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+index 9d93aa7981a..82769b93d0a 100644
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -247,7 +247,7 @@ struct kk_device {
+       /** Length of the start of the list that was not used lately */
+       uint32_t num_unused;
+ 
+-      /** Command buffers that returned ICBs since the last release */
++      /** Command buffers reset or destroyed since the last release */
+       uint32_t num_returns;
+    } icb;
+ 
+@@ -319,7 +319,7 @@ struct kk_device {
+ #define KK_ICB_NUM_COMMANDS 4096u
+ 
+ /* Creating ICBs is slow, so free ones are kept. Those that stayed free while
+- * this many command buffers returned theirs are released. */
++ * this many command buffers were reset or destroyed are released. */
+ #define KK_ICB_RELEASE_INTERVAL 1024u
+ 
+ /* Arguments of the ICB generator, which fills the commands of one ICB for
+@@ -373,7 +373,8 @@ kk_device_physical(const struct kk_device *dev)
+ /* Returns a free ICB or a new one, or NULL if Metal can't create it */
+ mtl_indirect_command_buffer *kk_device_get_icb(struct kk_device *dev);
+ 
+-/* Takes back all ICBs in the array, and clears it */
++/* Takes back the ICBs of a command buffer that is reset or destroyed, and
++ * clears the array. To be called for command buffers without ICBs too. */
+ void kk_device_return_icbs(struct kk_device *dev, struct util_dynarray *icbs);
+ 
+ void kk_device_release_free_icbs(struct kk_device *dev);
+-- 
+2.52.0
+

@@ -1,8 +1,8 @@
 /*
- * NivoVK Clean-Room Intel XeSS 1.3/2.0 Stand-In (libxess.dll)
+ * NivoVK Intel XeSS 1.3/2.0 Stand-In (libxess.dll)
  * Copyright 2026 Sercan Firat, Nivogli · SPDX-License-Identifier: Apache-2.0
  *
- * Clean-room implementation of the public Intel XeSS C API (Vulkan + D3D12)
+ * Implementation of the public Intel XeSS C API (Vulkan + D3D12)
  * routing XeSS upscaling calls to MetalFX Temporal, FSR 4, and NivoFG:
  * - Vulkan (xessVK*): emits NivoVK's existing 88-byte KK_MFX_MAGIC struct via
  *   vkCmdPushConstants (resolved from vulkan-1.dll so winevulkan unwraps handles),

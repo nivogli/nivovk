@@ -1,0 +1,33 @@
+From 19845550b2a61598a7f818e6a7a258c5b02a9366 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 16:10:06 +0300
+Subject: [PATCH 176/177] kk: Gate macOS memory pressure listener behind Memory
+ Guard
+
+Only register the macOS DISPATCH_SOURCE_TYPE_MEMORYPRESSURE listener when
+MESA_KK_MEM_GUARD, MESA_KK_VRAM_BUDGET_MB, or MESA_KK_MEM_STATUS is set,
+so disabling Memory Guard leaves zero background pressure listener or
+cache trimming active.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/vulkan/kk_physical_device.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index 881c9029c46..1568c1d2e2c 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -1663,8 +1663,8 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
+       const char *ctrl = getenv("MESA_KK_NR_CTRL");
+       if (ctrl && ctrl[0])
+          pdev->mem_guard.ctrl_path = strdup(ctrl);
++      mtl_memory_pressure_init();
+    }
+-   mtl_memory_pressure_init();
+ 
+    /* VkMemoryHeap::size is static for the lifetime of the physical device:
+     * compute strictly from the launch-time MESA_KK_VRAM_BUDGET_MB env cap,
+-- 
+2.52.0
+

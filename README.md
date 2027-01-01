@@ -19,7 +19,7 @@ On top of these come upscaling (**MetalFX** or **FSR 4**), frame generation (**N
 > **Status: `v0.5.6.1`**
 > **What’s new in `v0.5.6.1`:**
 >
-> - **Removed the built-in list of game rules.** It came from [Mast](https://github.com/metalsharp/mast)'s `games.conf` (AGPL-3.0) and was included unintentionally. I only noticed after v0.5.6 was live and removed it right away. Sorry to the Mast developers.
+> - **Removed the built-in list of game rules.** It came from [Mast](https://github.com/metalsharp/mast)'s `games.conf` (AGPL-3.0) and was included unintentionally. This was noticed only after v0.5.6 was live, and the list was removed right away. Sorry to the Mast developers.
 > - **Direct launch (skip launcher)** stays, but is now off by default: you choose the game's `.exe` yourself.
 > - The graphics driver is the same as in `v0.5.6`, so games don't compile their shaders again.
 >
@@ -33,19 +33,19 @@ On top of these come upscaling (**MetalFX** or **FSR 4**), frame generation (**N
 >
 > **Memory Guard & Non-DLSS Upscaling (Vulkan and D3DMetal)**
 > - **Memory Guard:** Optional on/off toggle (**Off by default** on all Macs). When turned on, trims idle caches and lowers the reported VRAM budget under macOS memory pressure, shows a live Control Panel warning, and lets you choose a VRAM limit (`No cap (trim only)`, `Auto`, or `6–16 GB`).
-> - **Spatial scaling (MetalFX Spatial & CAS):** Clean upscaling for games without DLSS or XeSS, plus a clean-room `libxess.dll` stand-in.
+> - **Spatial scaling (MetalFX Spatial & CAS):** Clean upscaling for games without DLSS or XeSS, plus a `libxess.dll` stand-in.
 >
 > **Launcher, Settings & Diagnostics**
 > - **Bottles, Controller mode, Live on-screen translation, Watch & Logs tab, Storage manager, External Steam Libraries, Gears 5 Xbox sign-in fix (`advapi32.dll`), and reorganized UI.**
 >
 > **What’s new in `v0.5.5`** (a bug fix release)**:**
 >
-> **Vulkan** (our KosmicKrisp driver: Vulkan games, and DirectX 12 games on `Vulkan / DX 11 & 12`)
+> **Vulkan** (the KosmicKrisp driver: Vulkan games, and DirectX 12 games on `Vulkan / DX 11 & 12`)
 > - **DirectX 12:** with 0.5.4 no DirectX 12 game started on this route. Games that are content with feature level 11 can start again. `D3DMetal 4 (DX12)` is still the better choice for most DirectX 12 games.
 > - **“Out of memory” although memory is free:** some games ask for more GPU timers than Metal offers, and the driver gave up. It now only takes a timer when the game uses it.
 > - **More correct drawing:** objects the game checks for visibility are counted right when a render pass is interrupted, and work that waits longer than four seconds for a signal no longer runs too early.
 > - **Problem reports** now say why the graphics chip was lost.
-> - **DOOM: The Dark Ages can still freeze on M3.** We’ve [found what stops it](https://github.com/nivogli/nivovk/issues/6), and a fix is coming soon.
+> - **DOOM: The Dark Ages can still freeze on M3.** [The cause has been found](https://github.com/nivogli/nivovk/issues/6), and a fix is coming soon.
 > - **Driver version:** `0.5.4` is in the list if a game runs worse with the new driver. **After this update, games on this driver compile their shaders once more.**
 >
 > **D3DMetal**
@@ -55,30 +55,30 @@ On top of these come upscaling (**MetalFX** or **FSR 4**), frame generation (**N
 > - **Switching from FSR 4 to MetalFX** in the Control Panel no longer crashes the game on M5 Macs.
 > - **Control Panel on your phone:** fixes a possible crash when a phone connects.
 >
-> We could only test on an M5 Pro.
+> This was only tested on an M5 Pro.
 >
 > **What’s new in `v0.5.4`:**
-> - **Detroit: Become Human *(experimental)*:** now starts on our Vulkan driver with the original game files, and ran smoothly on an M5 Pro. **It needs a lot of memory:** 13–15 GB while playing, so 16 GB Macs will probably struggle. The first start compiles shaders for a few minutes. Once you're in the menu, quit and start the game again: that saves about 1.4 GB. Leave Open NivoANE off, it makes the white menus too bright. We've only played the first chapters, so please [tell us](https://github.com/nivogli/nivovk/issues) how it runs on your Mac.
+> - **Detroit: Become Human *(experimental)*:** now starts on the Vulkan driver with the original game files, and ran smoothly on an M5 Pro. **It needs a lot of memory:** 13–15 GB while playing, so 16 GB Macs will probably struggle. The first start compiles shaders for a few minutes. Once you're in the menu, quit and start the game again: that saves about 1.4 GB. Leave Open NivoANE off, it makes the white menus too bright. Only the first chapters have been played, so [reports from other Macs](https://github.com/nivogli/nivovk/issues) are welcome.
 > - **Enshrouded:** about 1% more FPS on an M5 Pro, and up to 0.4 GB less memory. **After this update every game compiles its shaders once more.**
 > - **When a game freezes:** wait about 20 seconds before you close it. NivoVK then records what the game, the graphics chip and the memory were doing, and *Report a Problem* includes it. This works for games started from the NivoVK app that use its Vulkan driver, not with D3DMetal. Please send a report if DOOM: The Dark Ages or another game freezes for you.
 > - **Better problem reports:** they now contain the logs of the game you report, errors of the graphics chip, a note when graphics memory runs out, and what macOS recorded about both. More private details are removed, such as passwords in start options.
 > - **Driver version:** `0.5.2` is in the list if a game runs worse with the new driver.
 >
 > **What’s new in `v0.5.2`:**
-> - **DOOM: The Dark Ages on M3 and M4:** 0.5.1 crashed at the start with a BugSplat window, because the driver refused a feature that the game always asks for. We could only test the fix on an M5 Pro set up to behave like an M3, so please [tell us](https://github.com/nivogli/nivovk/issues/5) how it runs on yours.
+> - **DOOM: The Dark Ages on M3 and M4:** 0.5.1 crashed at the start with a BugSplat window, because the driver refused a feature that the game always asks for. The fix was only tested on an M5 Pro set up to behave like an M3, so [reports from real M3 and M4 Macs](https://github.com/nivogli/nivovk/issues/5) are welcome.
 > - **Enshrouded:** about 2.6% more FPS on an M5 Pro. The driver leaves out work in shaders that can't change the picture. **After this update every game compiles its shaders once more.**
 > - **Report a Problem:** the report keeps errors, crashes and refused driver features from the whole log, not only its beginning and end.
 > - **Driver version:** `0.5.1` is in the list if a game runs worse with the new driver. Drivers in folders named `test-…` in NivoVK's `drivers` folder show up there too.
 >
 > **What’s new in `v0.5.1`:**
-> - **DOOM: The Dark Ages *(experimental)*:** starts on our Vulkan driver, with ray tracing. Known problems: the picture is black with TAA, so keep *Upscaler* on DLSS. Rarely, the game starts with a black screen: quit it and start it again. Use FEX, not CrossArch: with CrossArch its text flickers. Leave path tracing off.
+> - **DOOM: The Dark Ages *(experimental)*:** starts on the Vulkan driver, with ray tracing. Known problems: the picture is black with TAA, so keep *Upscaler* on DLSS. Rarely, the game starts with a black screen: quit it and start it again. Use FEX, not CrossArch: with CrossArch its text flickers. Leave path tracing off.
 > - **NivoFG 3x and 4x:** two or three generated frames for each real one, on Vulkan and on DirectX 12. A 40 FPS cap suits 3x and a 30 FPS cap 4x on a 120 Hz screen. There are also no more lines trailing behind a character when the camera turns.
 > - **Vulkan driver:** now built directly on Mesa's main version. Enshrouded ran about 8% faster than with 0.5.0 on an M5 Pro. Games with many indirect draws need less memory.
 > - **Shaders are kept between starts:** every game has its own shader cache. In Path of Exile 2 (Vulkan), shaders compiled for 3 minutes at the first start and not at all at the next ones. **After this update every game compiles its shaders once more.** *Settings → Shader cache* shows the old shared cache and can delete it.
 > - **Open NivoANE:** no more pale outlines beside the character and branches when the camera turns.
 > - **Control Panel on your phone:** scan a QR code and change the settings from the sofa, over your home network. It keeps working when you close the panel on the Mac, and ends when you quit the game.
 > - **Driver choice:** go back to an older NivoVK driver if a game runs worse with the new one.
-> - **Tested by NivoVK:** games we tested ourselves show their settings, and one click applies them.
+> - **Tested by NivoVK:** games tested for NivoVK show their settings, and one click applies them.
 > - **MAKO FG 1.34** *(optional download)* with a half-resolution choice that costs less.
 > - **Ray tracing switch per game:** off by default, except in DOOM: The Dark Ages. For the Vulkan driver only.
 > - **Path of Exile 2:** HDR on Vulkan has the right brightness. DirectX 12 with D3DMetal 4 is still the faster choice: 58 FPS in town against 46 on Vulkan, on an M5 Pro.
@@ -116,7 +116,7 @@ On top of these come upscaling (**MetalFX** or **FSR 4**), frame generation (**N
 > - **New Launcher and control panel:** the Launcher now has a game sidebar with Steam artwork, grouped options with short descriptions, light and dark appearance, and a **Settings** window for add-ons and updates. The panel shows which game it controls and hides options that don't apply.
 > - **FSR 4 without Xcode:** **Settings → Add-ons** now installs the prebuilt `crossover-v4.8.3` package from [omniscale](https://github.com/mfxswitch/omniscale), a fork of fsr4-native-macos, with shaders for M1–M4 and M5. Xcode, Python and the Metal Toolchain are no longer needed. If you have an older install, the Launcher shows `FSR 4 update available in Settings`; click **Update…** there.
 > - **Mach9 `v0.8.0` (Wine 12.0-rc2 ARM64EC)** on macOS 27+. macOS 26 stays on `v0.4.0`. The Launcher offers the update.
-> - **Experimental `NIR→AIR` shader compiler (per game, off by default):** KosmicKrisp writes Apple's AIR format directly instead of Metal source text. It works in Vulkan games that run on KosmicKrisp and helps when new shaders compile, such as the first launch or a new area: shaders compiled about 40% faster in our tests. It doesn't raise FPS. Shaders it can't handle use the normal path.
+> - **Experimental `NIR→AIR` shader compiler (per game, off by default):** KosmicKrisp writes Apple's AIR format directly instead of Metal source text. It works in Vulkan games that run on KosmicKrisp and helps when new shaders compile, such as the first launch or a new area: shaders compiled about 40% faster in tests. It doesn't raise FPS. Shaders it can't handle use the normal path.
 > - **Shaders are kept between launches:** the driver now saves compiled shaders on disk, so they don't have to be translated again at the next start.
 > - **Open NivoANE uses less GPU time:** about 16% less for the same picture (2.09 → 1.75 ms per frame at 3024×1964 on an M5 Pro).
 > - **Path of Exile 2 (Vulkan):** fixes the drop to 2-3 fps while the game window is in front. Short freezes can still happen while new shaders compile.
@@ -138,7 +138,7 @@ On top of these come upscaling (**MetalFX** or **FSR 4**), frame generation (**N
 > - **Optional BYO Apple GPTK 4 DMG importer (`GPTK 4…` / `nivovk import-gptk4 <dmg>`):** Import your own Apple-downloaded Game Porting Toolkit 4.0 beta 4+ DMG locally (zero Apple binaries shipped) to unlock **D3DMetal 4** (per-game DX12/DX11 backend, scoped cleanly so Steam stays on DXMT) and Apple's **CrossArchitecture** ARM64EC CPU translator (`FEX` | `CrossArch`).
 > - **Per-Game Backend & CPU selectors + `ⓘ` info:** Choose `Auto`, `D3DMetal 4 (GPTK 4)`, `Mach9 Stock KK`, or `WineD3D` and `FEX` or `CrossArch` per game, with live backend awareness in `nivovk-panel`.
 > - **Built-in Update Checker:** Optional 24-hour auto-check plus a single **Check Updates / Update / Update Wine** button (`nivovk check-update`).
-> - **Streamline DLSS support:** Clean-room Apache-2.0 `nvapi64.dll` and Vulkan `VK_NV_low_latency`/`VK_NV_low_latency2` stubs for Streamline DLSS games (verified in Path of Exile 2).
+> - **Streamline DLSS support:** Apache-2.0 `nvapi64.dll` and Vulkan `VK_NV_low_latency`/`VK_NV_low_latency2` stubs for Streamline DLSS games (verified in Path of Exile 2).
 >
 
 </details>
@@ -219,10 +219,10 @@ Native macOS app that follows your light or dark appearance, plus a CLI (`nivovk
 - **Fixes for Epic and Battle.net** *(macOS 27)*: NivoVK fixes what keeps them from working in Wine: Epic stays signed in, installs Epic Online Services cleanly without overlay crashes, and can install games; Battle.net opens, auto-repairs Update Agent permissions (`BLZBNTBNA00000005`), detects installed games automatically, and launches them even on cold start. On macOS 26, which uses an older Wine, Epic does not have these fixes yet.
 - **Store apps stay light:** Steam, Epic, GOG Galaxy and Battle.net run without Retina, the performance overlay, frame generation, Real FPS cap, and NivoANE. Games get these when you start them from their own entry in NivoVK's sidebar.
 - **Smart suggestions & status:** Before first launch, NivoVK scans the game's folder to hint at DX12, Vulkan, or DLSS (preferring D3DMetal 4 on dual-API DX12+Vulkan games like Path of Exile 2). After you play, the game page shows the detected graphics API/driver and any feature that didn't run, with one-click **Apply** suggestions.
-- **Tested by NivoVK:** games we tested ourselves say so next to their ratings, and one click applies the settings we used. Nothing changes without **Apply**.
+- **Tested by NivoVK:** games tested for NivoVK say so next to their ratings, and one click applies the settings that were used. Nothing changes without **Apply**.
 - **Display (per game):** `Full Retina resolution`, `HDR` (for the Vulkan driver; with D3DMetal the game’s own setting decides), and the `Performance overlay` (`Off` | `FPS` | `Full`; `Shift+F9` toggles it in the game).
 - **Performance (per game):**
-  - **DLSS upscaling** *(on by default)*: answers the game's DLSS with MetalFX or FSR 4, through the GPU ID spoof and clean-room NGX/NVAPI stand-in, or Apple's `D3DM_ENABLE_METALFX=1` under D3DMetal 4. Turn it **off** in games with kernel or online anti-cheat.
+  - **DLSS upscaling** *(on by default)*: answers the game's DLSS with MetalFX or FSR 4, through the GPU ID spoof and an NGX/NVAPI stand-in, or Apple's `D3DM_ENABLE_METALFX=1` under D3DMetal 4. Turn it **off** in games with kernel or online anti-cheat.
   - **MAKO frame generation** *(on by default when the add-on is installed)*: out-of-process MAKO FG for SDR and HDR10 games.
   - **Ray tracing** *(off by default, on for DOOM: The Dark Ages; `Vulkan / DX 11 & 12` only)*: lets the game use ray tracing. Games that require it won't start without it.
 - **Compatibility (per game):**
@@ -376,12 +376,12 @@ Reduced Grid models can't do every size (8K, for example); NivoVK uses Lite ther
 
 ---
 
-## Credits, Licenses & Clean-Room Provenance
+## Credits & Licenses
 - **NivoVK Launcher, Panel, NivoFG 2×, Open NivoANE runtime and DLSS stand-in** (`nvngx.dll`, Vulkan layer, `ngxtrust.exe`): Apache-2.0 (`Copyright 2026 Sercan Firat, Nivogli`). The stand-in is NivoVK's own code; no NVIDIA code or SDK file is included.
-- **Open NivoANE v1.0 model:** CC0 1.0 (full text in `share/nivovk/models/open-nivoane-v1/LICENSE-CC0.txt`). A 100% clean-room neural model trained exclusively on synthetic Blender 5.3 EEVEE Next + Cycles scenes built from CC0 Poly Haven PBR assets (zero game frames or proprietary assets).
+- **Open NivoANE v1.0 model:** CC0 1.0 (full text in `share/nivovk/models/open-nivoane-v1/LICENSE-CC0.txt`). A neural model trained exclusively on synthetic Blender 5.3 EEVEE Next + Cycles scenes built from CC0 Poly Haven PBR assets (zero game frames or proprietary assets).
 - **`.cube` LUTs:** CC0 1.0, generated by `scripts/gen_luts.py`.
-- **KosmicKrisp:** built from Mesa (upstream `main` plus open merge requests and NivoVK patches). The patches and the base commit are in [`mesa-patches/`](mesa-patches/). Mostly MIT; the licence texts ship in `share/nivovk/runtime/licenses/`.
-- **Mach9 Wine & FEX:** not shipped by NivoVK. `nivovk setup` downloads Mach9's own release, pinned by SHA-256, and corrects one instruction in its `ntdll.so` on your Mac, plus one table when Battle.net is installed (`nivoFixWineNtdll` in `src/nivovk_launcher.m`). Two files, Wine's server and `ncrypt.dll`, are replaced with ones that NivoVK builds from the same Wine commit: the source changes are in [`wine-patches/`](wine-patches/), and both files are LGPL-2.1-or-later like Wine. Wine is LGPL-2.1-or-later and FEX is MIT; the other parts bundled in Mach9's release carry their own licences (see Mach9's repository).
+- **KosmicKrisp:** built from Mesa (upstream `main` plus open merge requests and NivoVK patches). The ray tracing support is based on the work of **Jarrett Johnson** ([Mesa !43303](https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/43303), patches 0001 to 0011), with NivoVK's changes on top. **Alexander Theißen** ([athei](https://github.com/athei)) wrote or ported patches 0044 to 0047, 0160 to 0162 and 0165. Several patches are based on the **[Hadron project](https://github.com/Broyojo/hadron)** by David Andrews, including transform feedback, sparse resources, 64-bit atomics and device-generated commands. The list is in [`mesa-patches/README.md`](mesa-patches/README.md). The patches and the base commit are in [`mesa-patches/`](mesa-patches/). Mostly MIT; the licence texts ship in `share/nivovk/runtime/licenses/`.
+- **Mach9 Wine & FEX:** Mach9 is made by **Alexander Theißen** ([athei/mach9](https://github.com/athei/mach9)). Not shipped by NivoVK. `nivovk setup` downloads Mach9's own release, pinned by SHA-256, and corrects one instruction in its `ntdll.so` on your Mac, plus one table when Battle.net is installed (`nivoFixWineNtdll` in `src/nivovk_launcher.m`). Two files, Wine's server and `ncrypt.dll`, are replaced with ones that NivoVK builds from the same Wine commit: the source changes are in [`wine-patches/`](wine-patches/), and both files are LGPL-2.1-or-later like Wine. Wine is LGPL-2.1-or-later and FEX is MIT; the other parts bundled in Mach9's release carry their own licences (see Mach9's repository).
 - **FSR 4:** not shipped by NivoVK; downloaded on request from OmniScale (see "FSR 4" above).
 - **MAKO FG by Eugenio Segala:** not shipped by NivoVK; downloaded unmodified on request from [eugeniosegala/MAKO-FG](https://huggingface.co/eugeniosegala/MAKO-FG) under [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/) and MAKO FG's non-commercial runtime terms (not covered by Apache-2.0). NivoVK's own XPC client protocol declarations are published with Eugenio Segala's permission.
 - **Apple Game Porting Toolkit 4 (`D3DMetal.framework`, `CrossArchitecture.framework` and their Wine files):** not in the NivoVK package; an optional download of Apple's unchanged files, under Apple's Game Porting Toolkit licence (non-commercial distribution only; see above).

@@ -1,0 +1,87 @@
+From 9217d811c5405ddb9cd8402d92765530876c8c52 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 09:52:45 +0300
+Subject: [PATCH 173/177] kosmickrisp: Log the time from a frame's start to the
+ end of its GPU work
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/kosmickrisp/vulkan/kk_anti_lag.c | 21 +++++++++++++--------
+ 1 file changed, 13 insertions(+), 8 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_anti_lag.c b/src/kosmickrisp/vulkan/kk_anti_lag.c
+index 78aaa1a9e6c..b7e3fef725d 100644
+--- a/src/kosmickrisp/vulkan/kk_anti_lag.c
++++ b/src/kosmickrisp/vulkan/kk_anti_lag.c
+@@ -38,6 +38,7 @@ struct anti_lag_queue_frame {
+ 
+ struct anti_lag_frame {
+    uint64_t id;
++   uint64_t begin; /* the game reads its input */
+    uint32_t pending;
+    struct anti_lag_queue_frame queues[MAX_QUEUES];
+ };
+@@ -59,7 +60,7 @@ struct kk_anti_lag {
+       bool on;
+       const char *switch_file; /* no waiting while this file starts with 0 */
+       uint32_t frames;
+-      uint64_t busy, delay, slept, start;
++      uint64_t busy, delay, slept, total, start;
+    } log;
+ };
+ 
+@@ -161,6 +162,8 @@ evaluate_frame(struct kk_anti_lag *lag, const struct anti_lag_frame *frame)
+    lag->log.frames++;
+    lag->log.busy += q->busy;
+    lag->log.delay += q->min_delay;
++   if (q->prev_end > frame->begin)
++      lag->log.total += q->prev_end - frame->begin;
+ 
+    /* The average absolute deviation, a moving average with alpha = 0.125. */
+    const int64_t deviation = (int64_t)(lag->queuing_delay + lag->avg_busy) -
+@@ -238,7 +241,7 @@ kk_AntiLagUpdateAMD(VkDevice _device, const VkAntiLagDataAMD *pData)
+    if (pData->maxFPS)
+       delay = MAX2(delay, 1000 * ONE_MS_IN_NS / pData->maxFPS);
+ 
+-   const uint64_t now = os_time_get_nano();
++   const uint64_t now = now_ns();
+    const bool wait = anti_lag_waits(lag);
+    const uint64_t deadline = wait ? MAX2(now, lag->prev_input_begin + delay) : now;
+    lag->prev_input_begin = deadline;
+@@ -246,7 +249,7 @@ kk_AntiLagUpdateAMD(VkDevice _device, const VkAntiLagDataAMD *pData)
+    /* Commits from here on belong to the new frame. */
+    lag->current++;
+    lag->frames[lag->current % MAX_FRAMES] =
+-      (struct anti_lag_frame){.id = lag->current};
++      (struct anti_lag_frame){.id = lag->current, .begin = deadline};
+ 
+    if (lag->log.on) {
+       lag->log.slept += deadline - now;
+@@ -254,17 +257,19 @@ kk_AntiLagUpdateAMD(VkDevice _device, const VkAntiLagDataAMD *pData)
+          const double n = lag->log.frames * 1e6;
+          fprintf(stderr,
+                  "[kk-lag] wait %s: %.1f FPS, GPU busy %.2f ms, queued %.2f ms, "
+-                 "waited %.2f ms\n",
++                 "waited %.2f ms, frame start to GPU done %.2f ms\n",
+                  wait ? "on" : "off",
+                  lag->log.frames * 1e9 / MAX2(now - lag->log.start, 1u),
+-                 lag->log.busy / n, lag->log.delay / n, lag->log.slept / n);
++                 lag->log.busy / n, lag->log.delay / n, lag->log.slept / n,
++                 lag->log.total / n);
+          lag->log.frames = 0u;
+-         lag->log.busy = lag->log.delay = lag->log.slept = 0u;
++         lag->log.busy = lag->log.delay = lag->log.slept = lag->log.total = 0u;
+          lag->log.start = now;
+       }
+    }
+    simple_mtx_unlock(&lag->mtx);
+ 
+-   if (deadline > now)
+-      os_time_nanosleep_until(deadline);
++   const int64_t left = deadline - now_ns();
++   if (left > 0)
++      os_time_sleep(left / 1000);
+ }
+-- 
+2.52.0
+

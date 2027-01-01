@@ -20,7 +20,7 @@ Traditional post-processing and neural shaders (like ReShade or GPU-side neural 
 People often ask why NivoVK offers **FSR 4** as an optional download for upscaling, but ships **Open NivoANE** instead of a BYO DLSS 5 neural-rendering path:
 - **Huge GPU performance impact:** Heavy neural-rendering models designed for NVIDIA Tensor Cores (FP4/FP8) are far too expensive to run natively on Apple Silicon GPUs at playable frame rates.
 - **Distillation tradeoff:** Compressing/distilling those models down to fit Apple GPU budgets still carries a noticeable GPU cost while losing much of the original visual quality.
-- **Built for Apple Silicon from day one:** Open NivoANE is architected specifically for the **idle Apple Neural Engine** (`0` GPU ops, `~4.2 ms` async) and trained 100% clean-room (Apache-2.0 / CC0) so anyone can inspect, improve, and redistribute it freely.
+- **Built for Apple Silicon from day one:** Open NivoANE is architected specifically for the **idle Apple Neural Engine** (`0` GPU ops, `~4.2 ms` async) and trained on synthetic scenes (Apache-2.0 / CC0) so anyone can inspect, improve, and redistribute it freely.
 
 ---
 
@@ -64,7 +64,7 @@ Windows games run inside Wine + FEX. Loading Apple’s CoreML / Espresso runtime
 
 ---
 
-## 3. 100% Clean-Room Synthetic Training
+## 3. Synthetic Training
 Open NivoANE v1.0 is trained with **zero game frames, zero proprietary datasets, and zero VGG perceptual weights**:
 - **1,500 paired scenes** rendered in **Blender 5.3**:
   - **Input:** EEVEE Next (real-time rasterizer — matching the lighting/shadow characteristics of live games)
@@ -77,7 +77,7 @@ Open NivoANE v1.0 is trained with **zero game frames, zero proprietary datasets,
 ## 4. Open for Community Work — What Else Can the Idle ANE Do?
 The zero-copy `IOSurface` + Mach daemon + Metal 4 compositor pipeline is **completely model-agnostic**. Any CoreML `.mlmodelc` that compiles to 100% ANE can plug straight into this architecture at near-zero GPU cost.
 
-Ideas we’d love to see contributors explore:
+Ideas for contributors:
 - **Automatic UI / HUD Masking:** Train a tiny ANE segmentation model to mask out game HUD/text automatically, enabling clean pre-UI-quality enhancement on *any* game without engine-specific hooks.
 - **Neural Denoising / Ray Reconstruction:** Offload spatial/temporal denoising for ray-traced reflections, shadows, or GI onto the ANE.
 - **Auto-HDR / Semantic Tone Mapping:** Predict scene-adaptive tone curves and highlight reconstruction (SDR → HDR) using ANE sky/light-source understanding.

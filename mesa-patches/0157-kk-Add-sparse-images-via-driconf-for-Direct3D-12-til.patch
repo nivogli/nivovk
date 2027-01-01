@@ -1,0 +1,1372 @@
+From 50c82effae671ccfc04968d35688f78fd002c148 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 22:06:22 +0300
+Subject: [PATCH 157/177] kk: Add sparse images via driconf for Direct3D 12
+ tiled resources
+
+Implement placement-sparse 2D images, sparse residency queries, and
+opaque/region sparse binds via driconf option kk_sparse_images
+(enabled for engine_name_match="vkd3d" in 00-kk-defaults.conf,
+overridable via MESA_KK_SPARSE_IMAGES).
+
+Requires hardware placement-sparse support
+(pdev->info.supports_placement_sparse, false on Apple7/Apple8 M1/M2)
+so older GPUs do not advertise sparse features they cannot allocate.
+
+Limits:
+- Metal has no texture views of sparse buffers; typed views become null
+  descriptors that read as zero (logged once via mesa_logw_once).
+- Unmapped pages are redirected to a shared spare BO cleared on the GPU
+  via an ordered fillBuffer (queue barrier before and after) at submit.
+- Small single-tile storage sparse textures use an 8-layer 2D array to
+  work around an Apple GPU residency query bug (unmapped layers take no
+  heap pages).
+- On Apple family 9, the aliased compute barrier in kk_cmd_barrier stays
+  on MTL_VISIBILITY_OPTION_DEVICE for all games.
+- Sparse resource bound-page bitsets are guarded by dev->sparse_lock.
+
+Assisted-by: LLM
+---
+ docs/drivers/kosmickrisp.rst                |   1 +
+ src/kosmickrisp/vulkan/00-kk-defaults.conf  |   9 +
+ src/kosmickrisp/vulkan/kk_buffer.c          |  11 +-
+ src/kosmickrisp/vulkan/kk_buffer.h          |   4 +
+ src/kosmickrisp/vulkan/kk_buffer_view.c     |  12 +-
+ src/kosmickrisp/vulkan/kk_cmd_buffer.c      |  10 +-
+ src/kosmickrisp/vulkan/kk_descriptor_set.c  |   4 +-
+ src/kosmickrisp/vulkan/kk_device.c          |  21 +-
+ src/kosmickrisp/vulkan/kk_device.h          |   8 +
+ src/kosmickrisp/vulkan/kk_drirc_gen.py      |   3 +
+ src/kosmickrisp/vulkan/kk_image.c           |  56 +--
+ src/kosmickrisp/vulkan/kk_image.h           |   8 +
+ src/kosmickrisp/vulkan/kk_image_layout.c    |  12 +-
+ src/kosmickrisp/vulkan/kk_physical_device.c |  44 +-
+ src/kosmickrisp/vulkan/kk_physical_device.h |   4 +
+ src/kosmickrisp/vulkan/kk_queue.c           | 116 +++--
+ src/kosmickrisp/vulkan/kk_sparse.c          | 522 ++++++++++++++++++++
+ src/kosmickrisp/vulkan/kk_sparse.h          |  64 +++
+ src/kosmickrisp/vulkan/meson.build          |   1 +
+ 19 files changed, 818 insertions(+), 92 deletions(-)
+ create mode 100644 src/kosmickrisp/vulkan/kk_sparse.c
+ create mode 100644 src/kosmickrisp/vulkan/kk_sparse.h
+
+diff --git a/docs/drivers/kosmickrisp.rst b/docs/drivers/kosmickrisp.rst
+index ee8b66d2e42..6d2f3e862eb 100644
+--- a/docs/drivers/kosmickrisp.rst
++++ b/docs/drivers/kosmickrisp.rst
+@@ -81,6 +81,7 @@ KosmicKrisp specific environment variables:
+ - ``MESA_KK_GPU_CAPTURE_DIRECTORY``: Metal capture will be saved to the specified directory. Defaults to Xcode if no path is provided.
+ - ``MESA_KK_DISABLE_WORKAROUNDS``: Provide ``all`` to disable all workarounds. Otherwise, provide a comma separated list to disable wanted workarounds e.g. ``1,3,4`` to disable workaround 1, 3 and 4.
+ - ``MESA_KK_AVOID_RESOURCE_ALIAS``: Set to ``1`` to force ``KK_WORKAROUND_25`` (replace ``MTL_VISIBILITY_OPTION_RESOURCE_ALIAS`` with ``Device`` on all barriers except occlusion query results) on any application and GPU family, or ``0`` to force it off. ``MESA_KK_DISABLE_WORKAROUNDS=25`` always disables it.
++- ``MESA_KK_SPARSE_IMAGES``: Set to ``1`` or ``0`` to override driconf ``kk_sparse_images`` (placement-sparse 2D images and sparse residency on GPUs with Metal placement-sparse support; typed texel buffer views of sparse buffers read as zero).
+ - ``MESA_KK_HDR_LINEAR``: Set to ``1`` to present swapchains using ``VK_COLOR_SPACE_HDR10_ST2084_EXT`` with a 10-bit UNORM or ``VK_FORMAT_R16G16B16A16_SFLOAT`` format as linear light: the PQ signal is decoded during presentation into an FP16 extended-linear BT.2020 layer, which macOS composites with EDR. ``vkSetHdrMetadataEXT`` metadata is ignored for these swapchains.
+ - ``MESA_KK_EDR_WHITE``: With ``MESA_KK_HDR_LINEAR``, the PQ level in nits (1 to 10000) that is shown at the SDR reference white, 1.0 on the layer. Defaults to ``200``.
+ - ``MESA_KK_EXPERIMENTAL``: Enables advertising experimental features which may not provide full correctness or may negatively impact performance when enabled. Provide ``all`` to advertise all listed features.
+diff --git a/src/kosmickrisp/vulkan/00-kk-defaults.conf b/src/kosmickrisp/vulkan/00-kk-defaults.conf
+index 4f1b340e5b9..cf9d7dcf3f3 100644
+--- a/src/kosmickrisp/vulkan/00-kk-defaults.conf
++++ b/src/kosmickrisp/vulkan/00-kk-defaults.conf
+@@ -35,5 +35,14 @@
+            -->
+            <option name="kk_avoid_resource_alias" value="true" />
+         </application>
++
++        <engine engine_name_match="vkd3d">
++           <!--
++              Direct3D 12 feature level 12_0 / Tiled Resources Tier 2 requires
++              sparse images and sparse residency. Metal lacks texture views of
++              sparse buffers (they read as zero).
++           -->
++           <option name="kk_sparse_images" value="true" />
++        </engine>
+     </device>
+ </driconf>
+diff --git a/src/kosmickrisp/vulkan/kk_buffer.c b/src/kosmickrisp/vulkan/kk_buffer.c
+index 940f6883278..f4f9c9a88fe 100644
+--- a/src/kosmickrisp/vulkan/kk_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_buffer.c
+@@ -50,9 +50,15 @@ kk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
+       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
+    if (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) {
+-      buffer->metal.handle = mtl_new_sparse_buffer(
+-         dev->mtl_handle, align64(buffer->vk.size, KK_SPARSE_PAGE_SIZE));
++      const uint64_t page_count =
++         DIV_ROUND_UP(buffer->vk.size, KK_SPARSE_PAGE_SIZE);
++      buffer->sparse_bound = vk_zalloc(&dev->vk.alloc, BITSET_BYTES(page_count),
++                                       8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++      if (buffer->sparse_bound != NULL)
++         buffer->metal.handle = mtl_new_sparse_buffer(
++            dev->mtl_handle, page_count * KK_SPARSE_PAGE_SIZE);
+       if (buffer->metal.handle == NULL) {
++         vk_free(&dev->vk.alloc, buffer->sparse_bound);
+          vk_buffer_destroy(&dev->vk, pAllocator, &buffer->vk);
+          return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+       }
+@@ -97,6 +103,7 @@ kk_DestroyBuffer(VkDevice device, VkBuffer _buffer,
+ 
+    if (buffer->metal.handle)
+       mtl_release(buffer->metal.handle);
++   vk_free(&dev->vk.alloc, buffer->sparse_bound);
+ 
+    vk_buffer_destroy(&dev->vk, pAllocator, &buffer->vk);
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_buffer.h b/src/kosmickrisp/vulkan/kk_buffer.h
+index 4e85184f55d..12f116cb8f4 100644
+--- a/src/kosmickrisp/vulkan/kk_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_buffer.h
+@@ -13,6 +13,7 @@
+ 
+ #include "kosmickrisp/bridge/mtl_types.h"
+ 
++#include "util/bitset.h"
+ #include "util/rb_tree.h"
+ 
+ #include "vk_buffer.h"
+@@ -36,6 +37,9 @@ struct kk_buffer {
+     * they have to be dropped before the address can be handed to a different
+     * allocation. */
+    bool holds_serialized_as;
++
++   /** For sparse buffers: the pages that have memory */
++   BITSET_WORD *sparse_bound;
+ };
+ 
+ VK_DEFINE_NONDISP_HANDLE_CASTS(kk_buffer, vk.base, VkBuffer,
+diff --git a/src/kosmickrisp/vulkan/kk_buffer_view.c b/src/kosmickrisp/vulkan/kk_buffer_view.c
+index f3b20bdfe3c..ec52a1bd12b 100644
+--- a/src/kosmickrisp/vulkan/kk_buffer_view.c
++++ b/src/kosmickrisp/vulkan/kk_buffer_view.c
+@@ -18,6 +18,7 @@
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+ #include "kosmickrisp/bridge/mtl_format.h"
+ #include "kosmickrisp/bridge/vk_to_mtl_map.h"
++#include "util/log.h"
+ 
+ #include "vk_format.h"
+ 
+@@ -75,6 +76,14 @@ kk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
+    enum pipe_format p_format = vk_format_to_pipe_format(view->vk.format);
+    const struct kk_va_format *supported_format = kk_get_va_format(p_format);
+ 
++   /* Metal has no texture views of sparse buffers. Make it a null view, which
++    * reads as zero. */
++   if (view->vk.buffer->create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) {
++      mesa_logw_once("texel buffer views of sparse buffers read as zero");
++      *pBufferView = kk_buffer_view_to_handle(view);
++      return VK_SUCCESS;
++   }
++
+    /* If we reached here, we support reading at least */
+    enum mtl_texture_usage usage = MTL_TEXTURE_USAGE_SHADER_READ;
+    if (supported_format->texel_buffer.write)
+@@ -141,7 +150,8 @@ kk_DestroyBufferView(VkDevice _device, VkBufferView bufferView,
+    if (!view)
+       return;
+ 
+-   mtl_release(view->mtl_texel_buffer_handle);
++   if (view->mtl_texel_buffer_handle)
++      mtl_release(view->mtl_texel_buffer_handle);
+    vk_buffer_view_destroy(&dev->vk, pAllocator, &view->vk);
+ }
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index 67ea8c79714..5164be6cbe7 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -650,11 +650,17 @@ kk_cmd_barrier(struct kk_cmd_buffer *cmd, enum mtl_stages after_stages,
+ 
+          if (before_stages & MTL_STAGES_ALL_COMPUTE_ENCODER) {
+             /* Make work from this encoder available for future commands in this
+-             * encoder. */
++             * encoder. Sparse resources can have the same memory at different
++             * addresses. Keep Device on Apple family 9 for all games even when
++             * KK_WORKAROUND_25 is off. */
+             mtl_barrier_after_encoder_stages(
+                cmd->metal.compute, after_stages & used_stages,
+                before_stages & MTL_STAGES_ALL_COMPUTE_ENCODER,
+-               MTL_VISIBILITY_OPTION_DEVICE);
++               dev->vk.enabled_features.sparseResidencyAliased
++                  ? (kk_device_physical(dev)->info.gpu_apple_family == 9
++                        ? MTL_VISIBILITY_OPTION_DEVICE
++                        : kk_cmd_barrier_visibility(cmd))
++                  : MTL_VISIBILITY_OPTION_DEVICE);
+          }
+       }
+    } else {
+diff --git a/src/kosmickrisp/vulkan/kk_descriptor_set.c b/src/kosmickrisp/vulkan/kk_descriptor_set.c
+index 6a9a6812f10..b58b26bf848 100644
+--- a/src/kosmickrisp/vulkan/kk_descriptor_set.c
++++ b/src/kosmickrisp/vulkan/kk_descriptor_set.c
+@@ -234,9 +234,7 @@ write_buffer_view_desc(struct kk_descriptor_set *set,
+    if (bufferView != VK_NULL_HANDLE) {
+       VK_FROM_HANDLE(kk_buffer_view, view, bufferView);
+ 
+-      assert(view->mtl_texel_buffer_handle);
+-      assert(view->texel_buffer_gpu_id);
+-
++      /* 0, a null descriptor, for views of sparse buffers */
+       desc.image_gpu_resource_id = view->texel_buffer_gpu_id;
+       desc.texel_offset = view->texel_offset;
+    }
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index e00ccb2633c..149a2b767d8 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -21,6 +21,7 @@
+ #include "kk_instance.h"
+ #include "kk_physical_device.h"
+ #include "kk_shader.h"
++#include "kk_sparse.h"
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+ #include "kosmickrisp/bridge/mtl_device.h"
+@@ -803,9 +804,19 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+       memset(dev->atomic64_locks->cpu, 0, size_B);
+    }
+ 
++   simple_mtx_init(&dev->sparse_lock, mtx_plain);
++   if (dev->vk.enabled_features.sparseBinding) {
++      const uint64_t size_B = KK_SPARSE_SPARE_COUNT * KK_SPARSE_PAGE_SIZE;
++      result = kk_alloc_bo(dev, &dev->vk.base, size_B, KK_SPARSE_PAGE_SIZE,
++                           &dev->sparse_spare);
++      if (result != VK_SUCCESS)
++         goto fail_atomic64_locks;
++      memset(dev->sparse_spare->cpu, 0, size_B);
++   }
++
+    result = kk_device_init_lib(dev);
+    if (result != VK_SUCCESS)
+-      goto fail_atomic64_locks;
++      goto fail_sparse_spare;
+ 
+    /* KK_WORKAROUND_25: ResourceAlias barriers are the likely trigger of GPU
+     * freezes in DOOM: The Dark Ages on Apple family 9 (M3/M4). Activated via
+@@ -879,6 +890,10 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+ 
+ fail_lib:
+    kk_device_finish_lib(dev);
++fail_sparse_spare:
++   if (dev->sparse_spare)
++      kk_destroy_bo(dev, dev->sparse_spare);
++   simple_mtx_destroy(&dev->sparse_lock);
+ fail_atomic64_locks:
+    if (dev->atomic64_locks)
+       kk_destroy_bo(dev, dev->atomic64_locks);
+@@ -984,6 +999,10 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+       kk_destroy_bo(dev, dev->atomic64_locks);
+    }
+ 
++   if (dev->sparse_spare)
++      kk_destroy_bo(dev, dev->sparse_spare);
++   simple_mtx_destroy(&dev->sparse_lock);
++
+    /* Geometry heap */
+    if (dev->heap)
+       kk_destroy_bo(dev, dev->heap);
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+index bacb0a60619..ebba4ab7307 100644
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -241,6 +241,14 @@ struct kk_device {
+     * unless shaderBufferInt64Atomics is enabled */
+    struct kk_bo *atomic64_locks;
+ 
++   /* Pages that sparse resources get before their memory is taken away, see
++    * enum kk_sparse_spare_page. NULL unless sparseBinding is enabled. */
++   struct kk_bo *sparse_spare;
++   /* Whether any sparse resource was ever mapped to sparse_spare */
++   bool sparse_spare_used;
++   /* Protects sparse resource page-bound bitsets across queues */
++   simple_mtx_t sparse_lock;
++
+    /* Geomtry heap */
+    struct kk_bo *heap;
+    util_once_flag heap_init_once;
+diff --git a/src/kosmickrisp/vulkan/kk_drirc_gen.py b/src/kosmickrisp/vulkan/kk_drirc_gen.py
+index 2219cc32b3a..bf964e71fa8 100644
+--- a/src/kosmickrisp/vulkan/kk_drirc_gen.py
++++ b/src/kosmickrisp/vulkan/kk_drirc_gen.py
+@@ -34,6 +34,9 @@ def declare_options():
+         B("kk_avoid_resource_alias", False,
+           "Replace MTL4VisibilityOptionResourceAlias with Device on Apple9 (except occlusion queries)",
+           c_name="avoid_resource_alias"),
++        B("kk_sparse_images", False,
++          "Expose placement-sparse 2D images and sparse residency (typed views of sparse buffers read as zero)",
++          c_name="sparse_images"),
+     ]
+     debug_options = []
+     features_options = []
+diff --git a/src/kosmickrisp/vulkan/kk_image.c b/src/kosmickrisp/vulkan/kk_image.c
+index 7b2176b9497..481c376a58c 100644
+--- a/src/kosmickrisp/vulkan/kk_image.c
++++ b/src/kosmickrisp/vulkan/kk_image.c
+@@ -12,6 +12,7 @@
+ #include "kk_entrypoints.h"
+ #include "kk_format.h"
+ #include "kk_physical_device.h"
++#include "kk_sparse.h"
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+ #include "kosmickrisp/bridge/vk_to_mtl_map.h"
+@@ -337,9 +338,10 @@ kk_GetPhysicalDeviceImageFormatProperties2(
+    if (ycbcr_info && pImageFormatInfo->type != VK_IMAGE_TYPE_2D)
+       return VK_ERROR_FORMAT_NOT_SUPPORTED;
+ 
+-   /* Only buffers can be sparse */
+-   if (pImageFormatInfo->flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+-                                  VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT))
++   const bool sparse =
++      pImageFormatInfo->flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
++                                 VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT);
++   if (sparse && !kk_sparse_image_supported(pdev, pImageFormatInfo))
+       return VK_ERROR_FORMAT_NOT_SUPPORTED;
+ 
+    /* From the Vulkan 1.3.279 spec:
+@@ -414,6 +416,7 @@ kk_GetPhysicalDeviceImageFormatProperties2(
+    VkSampleCountFlags sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    if (pImageFormatInfo->tiling == VK_IMAGE_TILING_OPTIMAL &&
+        pImageFormatInfo->type == VK_IMAGE_TYPE_2D && ycbcr_info == NULL &&
++       !sparse &&
+        (features & (VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT |
+                     VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT)) &&
+        !(pImageFormatInfo->flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) &&
+@@ -565,17 +568,7 @@ kk_GetPhysicalDeviceImageFormatProperties2(
+    return VK_SUCCESS;
+ }
+ 
+-VKAPI_ATTR void VKAPI_CALL
+-kk_GetPhysicalDeviceSparseImageFormatProperties2(
+-   VkPhysicalDevice physicalDevice,
+-   const VkPhysicalDeviceSparseImageFormatInfo2 *pFormatInfo,
+-   uint32_t *pPropertyCount, VkSparseImageFormatProperties2 *pProperties)
+-{
+-   *pPropertyCount = 0;
+-   return;
+-}
+-
+-static VkResult
++VkResult
+ kk_image_init(struct kk_device *dev, struct kk_image *image,
+               const VkImageCreateInfo *pCreateInfo)
+ {
+@@ -618,6 +611,14 @@ kk_image_init(struct kk_device *dev, struct kk_image *image,
+                            &image->planes[plane].layout);
+    }
+ 
++   if (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) {
++      VkResult result = kk_sparse_image_init(dev, image);
++      if (result != VK_SUCCESS) {
++         kk_image_finish(dev, image, NULL);
++         return result;
++      }
++   }
++
+    return VK_SUCCESS;
+ }
+ 
+@@ -641,10 +642,11 @@ kk_image_plane_finish(struct kk_device *dev, struct kk_image_plane *plane,
+       mtl_release(plane->mtl_handle_array);
+ }
+ 
+-static void
++void
+ kk_image_finish(struct kk_device *dev, struct kk_image *image,
+                 const VkAllocationCallbacks *pAllocator)
+ {
++   kk_sparse_image_finish(dev, image);
+    for (uint8_t plane = 0; plane < image->plane_count; plane++) {
+       kk_image_plane_finish(dev, &image->planes[plane], image->vk.create_flags,
+                             pAllocator);
+@@ -677,6 +679,12 @@ kk_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
+       return result;
+    }
+ 
++   if (image->sparse != NULL) {
++      kk_device_add_allocation_to_residency_set(dev,
++                                                image->planes[0].mtl_handle);
++      image->sparse->in_residency_set = true;
++   }
++
+    *pImage = kk_image_to_handle(image);
+ 
+    return VK_SUCCESS;
+@@ -807,24 +815,6 @@ kk_GetDeviceImageMemoryRequirements(VkDevice device,
+    kk_image_finish(dev, &image, NULL);
+ }
+ 
+-VKAPI_ATTR void VKAPI_CALL
+-kk_GetImageSparseMemoryRequirements2(
+-   VkDevice device, const VkImageSparseMemoryRequirementsInfo2 *pInfo,
+-   uint32_t *pSparseMemoryRequirementCount,
+-   VkSparseImageMemoryRequirements2 *pSparseMemoryRequirements)
+-{
+-   *pSparseMemoryRequirementCount = 0u;
+-}
+-
+-VKAPI_ATTR void VKAPI_CALL
+-kk_GetDeviceImageSparseMemoryRequirements(
+-   VkDevice device, const VkDeviceImageMemoryRequirements *pInfo,
+-   uint32_t *pSparseMemoryRequirementCount,
+-   VkSparseImageMemoryRequirements2 *pSparseMemoryRequirements)
+-{
+-   *pSparseMemoryRequirementCount = 0u;
+-}
+-
+ static void
+ kk_get_image_subresource_layout(struct kk_device *dev, struct kk_image *image,
+                                 const VkImageSubresource2KHR *pSubresource,
+diff --git a/src/kosmickrisp/vulkan/kk_image.h b/src/kosmickrisp/vulkan/kk_image.h
+index 5bbfbadff9a..d3ad931df1d 100644
+--- a/src/kosmickrisp/vulkan/kk_image.h
++++ b/src/kosmickrisp/vulkan/kk_image.h
+@@ -70,8 +70,16 @@ struct kk_image {
+    bool wsi_in_place;
+    uint8_t plane_count;
+    struct kk_image_plane planes[3];
++
++   /** For VK_IMAGE_CREATE_SPARSE_BINDING_BIT, otherwise NULL */
++   struct kk_image_sparse *sparse;
+ };
+ 
++VkResult kk_image_init(struct kk_device *dev, struct kk_image *image,
++                       const VkImageCreateInfo *pCreateInfo);
++void kk_image_finish(struct kk_device *dev, struct kk_image *image,
++                     const VkAllocationCallbacks *pAllocator);
++
+ #define kk_foreach_slice(ndx, image, subresource_member)                       \
+    for (uint32_t ndx = region->subresource_member.baseArrayLayer;              \
+         ndx < (region->subresource_member.baseArrayLayer +                     \
+diff --git a/src/kosmickrisp/vulkan/kk_image_layout.c b/src/kosmickrisp/vulkan/kk_image_layout.c
+index e8659d80dd1..33a17e37579 100644
+--- a/src/kosmickrisp/vulkan/kk_image_layout.c
++++ b/src/kosmickrisp/vulkan/kk_image_layout.c
+@@ -129,6 +129,10 @@ kk_image_layout_can_optimize(const struct kk_physical_device *pdev,
+    if (flags & VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT)
+       return false;
+ 
++   /* Images can share the pages of a sparse image, also with other sizes */
++   if (flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT)
++      return false;
++
+    return true;
+ }
+ 
+@@ -290,8 +294,14 @@ kk_image_layout_init(const struct kk_device *dev, const struct vk_image *image,
+    layout->linear = image->tiling != VK_IMAGE_TILING_OPTIMAL;
+    layout->optimized_layout = kk_image_layout_can_optimize(
+       pdev, usage, image->tiling, image->create_flags, image->samples, format);
++   /* The GPU only reports the right residency for textures without write usage,
++    * so sparse images get that only if they need it. */
++   const bool atomic =
++      supported_format->atomic &&
++      (!(image->create_flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT) ||
++       (usage & VK_IMAGE_USAGE_STORAGE_BIT));
+    layout->usage = vk_image_usage_flags_to_mtl_texture_usage(
+-      usage, image->create_flags, supported_format->atomic);
++      usage, image->create_flags, atomic);
+    layout->create_flags = image->create_flags;
+    layout->format.pipe = format;
+    layout->format.mtl = supported_format->mtl_pixel_format;
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index 640a7cb8987..46a899eeab6 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -13,6 +13,7 @@
+ #include "kk_image.h"
+ #include "kk_instance.h"
+ #include "kk_nir_lower_vbo.h"
++#include "kk_sparse.h"
+ #include "kk_sync.h"
+ #include "kk_wsi.h"
+ 
+@@ -262,6 +263,7 @@ kk_get_device_features(
+                     strcmp(instance->vk.app_info.engine_name, "idTech") == 0;
+ 
+    const bool partial_features = kk_has_partial_features(instance);
++   const bool sparse_images = kk_has_sparse_images(instance, info);
+ 
+    *features = (struct vk_features){
+       /* Vulkan 1.0 */
+@@ -291,8 +293,11 @@ kk_get_device_features(
+       .shaderImageGatherExtended = true,
+       .shaderInt16 = true,
+       .shaderInt64 = true,
+-      .sparseBinding = partial_features,
+-      .sparseResidencyBuffer = partial_features,
++      .shaderResourceResidency = sparse_images,
++      .sparseBinding = partial_features || sparse_images,
++      .sparseResidencyAliased = sparse_images,
++      .sparseResidencyBuffer = partial_features || sparse_images,
++      .sparseResidencyImage2D = sparse_images,
+       .shaderResourceMinLod = true,
+       .shaderSampledImageArrayDynamicIndexing = true,
+       .shaderStorageBufferArrayDynamicIndexing = true,
+@@ -353,8 +358,7 @@ kk_get_device_features(
+       .shaderStorageImageArrayNonUniformIndexing = true,
+       .shaderStorageTexelBufferArrayDynamicIndexing = true,
+       .shaderStorageTexelBufferArrayNonUniformIndexing = true,
+-      .shaderBufferInt64Atomics =
+-         supported_extensions->KHR_shader_atomic_int64,
++      .shaderBufferInt64Atomics = supported_extensions->KHR_shader_atomic_int64,
+       .shaderSubgroupExtendedTypes = true,
+       .shaderUniformBufferArrayNonUniformIndexing = true,
+       .shaderUniformTexelBufferArrayDynamicIndexing = true,
+@@ -651,8 +655,7 @@ kk_get_device_properties(
+       .maxImageDimensionCube = kk_image_max_dimension(pdev, VK_IMAGE_TYPE_2D),
+       .maxImageArrayLayers = 2048,
+       /* Metal's limit, less the texels added before a view */
+-      .maxTexelBufferElements =
+-         16384 * 16384 - KK_MIN_TEXEL_BUFFER_ALIGNMENT,
++      .maxTexelBufferElements = 16384 * 16384 - KK_MIN_TEXEL_BUFFER_ALIGNMENT,
+       .maxUniformBufferRange = 65536,
+       .maxStorageBufferRange = UINT32_MAX,
+       .maxPushConstantsSize = KK_MAX_PUSH_SIZE,
+@@ -759,15 +762,16 @@ kk_get_device_properties(
+       /* Vulkan 1.0 sparse properties */
+       .sparseResidencyNonResidentStrict = false,
+       .sparseResidencyAlignedMipSize = false,
+-      .sparseResidencyStandard2DBlockShape = false,
++      .sparseResidencyStandard2DBlockShape =
++         kk_has_sparse_images(instance, &pdev->info),
+       .sparseResidencyStandard2DMultisampleBlockShape = false,
+       .sparseResidencyStandard3DBlockShape = false,
+ 
+       /* Vulkan 1.1 properties */
+       .subgroupSize = 32,
+-      .subgroupSupportedStages =
+-         VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT |
+-         VK_SHADER_STAGE_VERTEX_BIT | rt_stages,
++      .subgroupSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT |
++                                 VK_SHADER_STAGE_FRAGMENT_BIT |
++                                 VK_SHADER_STAGE_VERTEX_BIT | rt_stages,
+       .subgroupSupportedOperations =
+          VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_VOTE_BIT |
+          VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT |
+@@ -851,9 +855,9 @@ kk_get_device_properties(
+       .minSubgroupSize = 32,
+       .maxSubgroupSize = 32,
+       .maxComputeWorkgroupSubgroups = pdev->info.max_workgroup_invocations / 32,
+-      .requiredSubgroupSizeStages =
+-         VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT |
+-         VK_SHADER_STAGE_VERTEX_BIT | rt_stages,
++      .requiredSubgroupSizeStages = VK_SHADER_STAGE_COMPUTE_BIT |
++                                    VK_SHADER_STAGE_FRAGMENT_BIT |
++                                    VK_SHADER_STAGE_VERTEX_BIT | rt_stages,
+       .maxInlineUniformBlockSize = KK_MAX_INLINE_UNIFORM_BLOCK_SIZE,
+       .maxPerStageDescriptorInlineUniformBlocks = 32,
+       .maxPerStageDescriptorUpdateAfterBindInlineUniformBlocks = 32,
+@@ -1243,6 +1247,8 @@ get_metal_limits(struct kk_physical_device *pdev)
+       mtl_device_supports_bc_texture_compression(pdev->mtl_dev_handle);
+    pdev->info.supports_32_bit_float_filtering =
+       mtl_device_supports_32_bit_float_filtering(pdev->mtl_dev_handle);
++   pdev->info.supports_placement_sparse =
++      mtl_device_supports_placement_sparse(pdev->mtl_dev_handle);
+    pdev->info.gpu_apple_family =
+       mtl_device_get_gpu_apple_family(pdev->mtl_dev_handle);
+ 
+@@ -1415,6 +1421,13 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
+                           &supported_features);
+ 
+    struct vk_properties properties;
++   pdev->sparse_images = kk_has_sparse_images(instance, &pdev->info);
++   if (pdev->sparse_images) {
++      mesa_logi("kosmickrisp: sparse images enabled (engine=%s)",
++                instance->vk.app_info.engine_name
++                   ? instance->vk.app_info.engine_name
++                   : "(none)");
++   }
+    kk_get_device_properties(pdev, instance, &supported_extensions, &properties);
+ 
+    properties.drmHasRender = false;
+@@ -1471,7 +1484,10 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
+    const bool single_queue =
+       debug_get_bool_option("MESA_KK_SINGLE_QUEUE", false);
+    const VkQueueFlags sparse_flag =
+-      kk_has_partial_features(instance) ? VK_QUEUE_SPARSE_BINDING_BIT : 0;
++      kk_has_partial_features(instance) ||
++            kk_has_sparse_images(instance, &pdev->info)
++         ? VK_QUEUE_SPARSE_BINDING_BIT
++         : 0;
+    pdev->queue_families[pdev->queue_family_count++] = (struct kk_queue_family){
+       .queue_flags =
+          VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT |
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.h b/src/kosmickrisp/vulkan/kk_physical_device.h
+index b16a37670be..a31a831913c 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.h
++++ b/src/kosmickrisp/vulkan/kk_physical_device.h
+@@ -48,6 +48,7 @@ struct kk_device_info {
+    VkSampleCountFlags supported_sample_counts;
+    bool supports_bc_texture_compression;
+    bool supports_32_bit_float_filtering;
++   bool supports_placement_sparse;
+ };
+ 
+ struct kk_env_settings {
+@@ -99,6 +100,9 @@ struct kk_physical_device {
+ 
+    struct kk_queue_family queue_families[3];
+    uint8_t queue_family_count;
++
++   /** See kk_has_sparse_images() */
++   bool sparse_images;
+ };
+ 
+ static inline uint32_t
+diff --git a/src/kosmickrisp/vulkan/kk_queue.c b/src/kosmickrisp/vulkan/kk_queue.c
+index dc2d813419b..518d1181e44 100644
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -11,6 +11,7 @@
+ #include "kk_device.h"
+ #include "kk_entrypoints.h"
+ #include "kk_physical_device.h"
++#include "kk_sparse.h"
+ #include "kk_sync.h"
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+@@ -290,44 +291,79 @@ unlock:
+    return result;
+ }
+ 
+-static void
+-kk_queue_bind_sparse_buffer(struct kk_queue *queue,
+-                            const VkSparseBufferMemoryBindInfo *info)
++static VkResult
++kk_queue_clear_sparse_spare(struct kk_queue *queue)
+ {
+-   VK_FROM_HANDLE(kk_buffer, buffer, info->buffer);
+-   struct mtl_sparse_buffer_mapping mappings[64];
+-   mtl_heap *heap = NULL;
+-   uint32_t count = 0u;
+-
+-   /* The binds take effect in their order, so only neighbours of the same heap
+-    * go together. */
+-   for (uint32_t i = 0u; i < info->bindCount; i++) {
+-      const VkSparseMemoryBind *bind = &info->pBinds[i];
+-      VK_FROM_HANDLE(kk_device_memory, mem, bind->memory);
+-      mtl_heap *bind_heap = mem ? mem->bo->mtl_handle : NULL;
+-
+-      /* Imported host memory has no heap. No memory type we report for it is
+-       * one that sparse buffers accept without external handle types. */
+-      assert(!mem || bind_heap);
+-
+-      if (count == ARRAY_SIZE(mappings) || (count > 0u && bind_heap != heap)) {
+-         mtl_command_queue_update_buffer_mappings(
+-            queue->mtl_handle, buffer->metal.handle, heap, mappings, count);
+-         count = 0u;
+-      }
+-      heap = bind_heap;
+-      /* Only a bind that reaches the end of the buffer may have a size that is
+-       * not a multiple of the page size. */
+-      mappings[count++] = (struct mtl_sparse_buffer_mapping){
+-         .buffer_page = bind->resourceOffset / KK_SPARSE_PAGE_SIZE,
+-         .page_count = DIV_ROUND_UP(bind->size, KK_SPARSE_PAGE_SIZE),
+-         .heap_page = mem ? bind->memoryOffset / KK_SPARSE_PAGE_SIZE : 0u,
+-      };
++   struct kk_device *dev = kk_queue_device(queue);
++   if (!p_atomic_read(&dev->sparse_spare_used))
++      return VK_SUCCESS;
++
++   struct vk_command_buffer *vk_cmd = NULL;
++   VkResult result = VK_SUCCESS;
++
++   mtx_lock(&queue->mutex);
++   if (util_dynarray_num_elements(&queue->free_cmd_buffers,
++                                  struct vk_command_buffer *) > 0u) {
++      vk_cmd = util_dynarray_pop(&queue->free_cmd_buffers,
++                                 struct vk_command_buffer *);
++   } else {
++      result = kk_cmd_buffer_ops.create(
++         &queue->cmd_pool->vk, VK_COMMAND_BUFFER_LEVEL_PRIMARY, &vk_cmd);
++      if (result != VK_SUCCESS)
++         goto unlock;
+    }
+ 
+-   if (count > 0u)
+-      mtl_command_queue_update_buffer_mappings(
+-         queue->mtl_handle, buffer->metal.handle, heap, mappings, count);
++   struct kk_cmd_buffer *clear_cmd =
++      container_of(vk_cmd, struct kk_cmd_buffer, vk);
++   VkCommandBuffer clear_handle = kk_cmd_buffer_to_handle(clear_cmd);
++   const VkCommandBufferBeginInfo begin_info = {
++      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
++      .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
++   };
++   result = kk_BeginCommandBuffer(clear_handle, &begin_info);
++   if (result != VK_SUCCESS)
++      goto release;
++
++   mtl_compute_encoder *enc = cs_get_compute(clear_cmd);
++   /* Wait for earlier shader/blit writes on this queue before zeroing the
++    * spare pages, then make the fill visible to subsequent command buffers on
++    * this queue. Cross-queue writes to unbound pages are not serialized here.
++    */
++   mtl_barrier_after_queue_stages(
++      enc, kk_enabled_stages(dev) | MTL_STAGE_RESOURCE_STATE, MTL_STAGE_BLIT,
++      MTL_VISIBILITY_OPTION_DEVICE);
++   mtl_fill_buffer(enc, dev->sparse_spare->map, 0u, dev->sparse_spare->size_B,
++                   0u);
++   mtl_barrier_after_stages(enc, MTL_STAGE_BLIT, kk_enabled_stages(dev),
++                            MTL_VISIBILITY_OPTION_DEVICE);
++
++   result = kk_EndCommandBuffer(clear_handle);
++   if (result != VK_SUCCESS)
++      goto release;
++
++   struct kk_commit_data *commit = vk_alloc(&dev->vk.alloc, sizeof(*commit), 8,
++                                            VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
++   if (commit == NULL) {
++      result = vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
++      goto release;
++   }
++   commit->queue = queue;
++   commit->cmd = clear_cmd;
++
++   queue->commits_in_flight++;
++   queue->last_commit_ns = os_time_get_nano();
++   clear_cmd->submitted = true;
++   kk_queue_commit(queue, &clear_cmd->metal.cmd_buf, 1u,
++                   rerecord_commit_callback, commit);
++
++   mtx_unlock(&queue->mutex);
++   return VK_SUCCESS;
++
++release:
++   kk_queue_release_cmd_buffer_locked(queue, clear_cmd);
++unlock:
++   mtx_unlock(&queue->mutex);
++   return result;
+ }
+ 
+ struct kk_held_event {
+@@ -408,6 +444,16 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+ 
+    for (uint32_t i = 0u; i < submit->buffer_bind_count; i++)
+       kk_queue_bind_sparse_buffer(queue, &submit->buffer_binds[i]);
++   for (uint32_t i = 0u; i < submit->image_opaque_bind_count; i++)
++      kk_queue_bind_sparse_image_opaque(queue, &submit->image_opaque_binds[i]);
++   for (uint32_t i = 0u; i < submit->image_bind_count; i++)
++      kk_queue_bind_sparse_image(queue, &submit->image_binds[i]);
++
++   if (submit->command_buffer_count > 0u) {
++      VkResult result = kk_queue_clear_sparse_spare(queue);
++      if (result != VK_SUCCESS)
++         return result;
++   }
+ 
+    struct kk_cmd_buffer *pending[KK_MAX_COMMIT_CMD_BUFFERS];
+    uint32_t pending_count = 0u;
+diff --git a/src/kosmickrisp/vulkan/kk_sparse.c b/src/kosmickrisp/vulkan/kk_sparse.c
+new file mode 100644
+index 00000000000..49fb1b21ff1
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_sparse.c
+@@ -0,0 +1,522 @@
++/*
++ * Copyright 2026 Sercan Firat, Nivogli
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "kk_sparse.h"
++
++#include "kk_bo.h"
++#include "kk_buffer.h"
++#include "kk_device.h"
++#include "kk_device_memory.h"
++#include "kk_entrypoints.h"
++#include "kk_format.h"
++#include "kk_image.h"
++#include "kk_instance.h"
++#include "kk_physical_device.h"
++#include "kk_queue.h"
++
++#include "kosmickrisp/bridge/mtl_bridge.h"
++
++#include "util/format/u_format.h"
++#include "util/u_atomic.h"
++#include "util/u_debug.h"
++#include "vk_format.h"
++
++/* Metal lacks texture views of sparse buffers (typed views of sparse buffers
++ * read as zero) and storage sparse residency codes are wrong for non-square
++ * pages or views with baseMipLevel > 0. Requires hardware placement-sparse
++ * support (Apple9+ / M3+; false on M1/M2). Controlled via driconf
++ * kk_sparse_images (enabled for vkd3d-proton in 00-kk-defaults.conf) and
++ * overridable with MESA_KK_SPARSE_IMAGES. */
++bool
++kk_has_sparse_images(const struct kk_instance *instance,
++                     const struct kk_device_info *info)
++{
++   if (!info->supports_placement_sparse)
++      return false;
++   return debug_get_bool_option("MESA_KK_SPARSE_IMAGES",
++                                instance->drirc.misc.sparse_images);
++}
++
++/* The standard sparse image block shapes for a single sample */
++static bool
++kk_standard_page_size(enum pipe_format format, uint32_t *width_px,
++                      uint32_t *height_px)
++{
++   uint32_t w, h;
++   switch (util_format_get_blocksize(format)) {
++   case 1:
++      w = 256u, h = 256u;
++      break;
++   case 2:
++      w = 256u, h = 128u;
++      break;
++   case 4:
++      w = 128u, h = 128u;
++      break;
++   case 8:
++      w = 128u, h = 64u;
++      break;
++   case 16:
++      w = 64u, h = 64u;
++      break;
++   default:
++      return false;
++   }
++   *width_px = w * util_format_get_blockwidth(format);
++   *height_px = h * util_format_get_blockheight(format);
++   return true;
++}
++
++static bool
++kk_sparse_format_supported(const struct kk_physical_device *pdev,
++                           VkFormat format, VkImageType type,
++                           VkSampleCountFlagBits samples, VkImageTiling tiling,
++                           VkImageUsageFlags usage, uint32_t *width_px,
++                           uint32_t *height_px)
++{
++   const enum pipe_format p_format = vk_format_to_pipe_format(format);
++   const struct kk_va_format *va_format = kk_get_va_format(p_format);
++
++   if (!pdev->sparse_images || type != VK_IMAGE_TYPE_2D ||
++       samples != VK_SAMPLE_COUNT_1_BIT || tiling != VK_IMAGE_TILING_OPTIMAL ||
++       va_format == NULL || vk_format_get_ycbcr_info(format) != NULL ||
++       vk_format_has_stencil(format) ||
++       (usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT))
++      return false;
++
++   if (!kk_standard_page_size(p_format, width_px, height_px))
++      return false;
++
++   const struct mtl_size page = mtl_sparse_page_size_2d(
++      pdev->mtl_dev_handle, va_format->mtl_pixel_format);
++   return page.x == *width_px && page.y == *height_px;
++}
++
++bool
++kk_sparse_image_supported(const struct kk_physical_device *pdev,
++                          const VkPhysicalDeviceImageFormatInfo2 *info)
++{
++   uint32_t width_px, height_px;
++   /* Views of single blocks alias the memory of the image */
++   if (info->flags & VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT)
++      return false;
++   return kk_sparse_format_supported(pdev, info->format, info->type,
++                                     VK_SAMPLE_COUNT_1_BIT, info->tiling,
++                                     info->usage, &width_px, &height_px);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++kk_GetPhysicalDeviceSparseImageFormatProperties2(
++   VkPhysicalDevice physicalDevice,
++   const VkPhysicalDeviceSparseImageFormatInfo2 *pFormatInfo,
++   uint32_t *pPropertyCount, VkSparseImageFormatProperties2 *pProperties)
++{
++   VK_FROM_HANDLE(kk_physical_device, pdev, physicalDevice);
++   VK_OUTARRAY_MAKE_TYPED(VkSparseImageFormatProperties2, out, pProperties,
++                          pPropertyCount);
++   uint32_t width_px, height_px;
++
++   if (!kk_sparse_format_supported(pdev, pFormatInfo->format, pFormatInfo->type,
++                                   pFormatInfo->samples, pFormatInfo->tiling,
++                                   pFormatInfo->usage, &width_px, &height_px))
++      return;
++
++   vk_outarray_append_typed(VkSparseImageFormatProperties2, &out, props)
++   {
++      props->properties = (VkSparseImageFormatProperties){
++         .aspectMask = vk_format_aspects(pFormatInfo->format),
++         .imageGranularity = {width_px, height_px, 1u},
++      };
++   }
++}
++
++VkResult
++kk_sparse_image_init(struct kk_device *dev, struct kk_image *image)
++{
++   assert(image->plane_count == 1u);
++   struct kk_image_plane *plane = &image->planes[0];
++   struct kk_image_layout *layout = &plane->layout;
++   struct kk_image_sparse info = {.tail_level = layout->levels};
++
++   /* The formats were checked against it */
++   if (!kk_standard_page_size(layout->format.pipe, &info.page_width_px,
++                              &info.page_height_px))
++      return vk_error(dev, VK_ERROR_FORMAT_NOT_SUPPORTED);
++
++   /* Empirical Apple Silicon workaround: Metal's sparse residency query
++    * returns incorrect results on single-tile textures with write usage unless
++    * backed by a 2D array with at least 8 layers. The extra unmapped layers
++    * consume zero heap pages. */
++   struct kk_image_layout mtl_layout = *layout;
++   if ((layout->usage & MTL_TEXTURE_USAGE_SHADER_WRITE) &&
++       layout->width_px <= info.page_width_px &&
++       layout->height_px <= info.page_height_px) {
++      mtl_layout.type = MTL_TEXTURE_TYPE_2D_ARRAY;
++      mtl_layout.layers = MAX2(layout->layers, 8u);
++   }
++
++   plane->mtl_handle = mtl_new_sparse_texture(dev->mtl_handle, &mtl_layout);
++   if (plane->mtl_handle == NULL)
++      return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++
++   const uint32_t tail = mtl_texture_first_mipmap_in_tail(plane->mtl_handle);
++   if (tail < layout->levels) {
++      info.tail_level = tail;
++      info.tail_pages =
++         DIV_ROUND_UP(mtl_texture_tail_size_in_bytes(plane->mtl_handle),
++                      KK_SPARSE_PAGE_SIZE);
++   }
++
++   assert(layout->levels <= ARRAY_SIZE(info.levels));
++   for (uint32_t l = 0u; l < info.tail_level; l++) {
++      info.levels[l].start = info.pages_per_layer;
++      info.levels[l].width =
++         DIV_ROUND_UP(u_minify(layout->width_px, l), info.page_width_px);
++      info.levels[l].height =
++         DIV_ROUND_UP(u_minify(layout->height_px, l), info.page_height_px);
++      info.pages_per_layer += info.levels[l].width * info.levels[l].height;
++   }
++   info.pages_per_layer += info.tail_pages;
++
++   const uint64_t page_count = (uint64_t)info.pages_per_layer * layout->layers;
++   image->sparse =
++      vk_zalloc(&dev->vk.alloc, sizeof(info) + BITSET_BYTES(page_count), 8,
++                VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++   if (image->sparse == NULL)
++      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
++   memcpy(image->sparse, &info, sizeof(info));
++
++   layout->size_B = page_count * KK_SPARSE_PAGE_SIZE;
++   layout->align_B = KK_SPARSE_PAGE_SIZE;
++   return VK_SUCCESS;
++}
++
++void
++kk_sparse_image_finish(struct kk_device *dev, struct kk_image *image)
++{
++   if (image->sparse == NULL)
++      return;
++   if (image->sparse->in_residency_set)
++      kk_device_remove_allocation_from_residency_set(
++         dev, image->planes[0].mtl_handle);
++   vk_free(&dev->vk.alloc, image->sparse);
++   image->sparse = NULL;
++}
++
++static uint32_t
++kk_sparse_image_requirements(const struct kk_image *image,
++                             VkSparseImageMemoryRequirements *req)
++{
++   const struct kk_image_sparse *sparse = image->sparse;
++   if (sparse == NULL ||
++       !(image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT))
++      return 0u;
++
++   *req = (VkSparseImageMemoryRequirements){
++      .formatProperties =
++         {
++            .aspectMask = image->vk.aspects,
++            .imageGranularity = {sparse->page_width_px, sparse->page_height_px,
++                                 1u},
++         },
++      .imageMipTailFirstLod = sparse->tail_level,
++      .imageMipTailSize = (uint64_t)sparse->tail_pages * KK_SPARSE_PAGE_SIZE,
++      .imageMipTailOffset =
++         (uint64_t)(sparse->pages_per_layer - sparse->tail_pages) *
++         KK_SPARSE_PAGE_SIZE,
++      .imageMipTailStride =
++         (uint64_t)sparse->pages_per_layer * KK_SPARSE_PAGE_SIZE,
++   };
++   return 1u;
++}
++
++static void
++kk_sparse_image_requirements2(const struct kk_image *image, uint32_t *count,
++                              VkSparseImageMemoryRequirements2 *reqs)
++{
++   VK_OUTARRAY_MAKE_TYPED(VkSparseImageMemoryRequirements2, out, reqs, count);
++   VkSparseImageMemoryRequirements req;
++   if (kk_sparse_image_requirements(image, &req) == 0u)
++      return;
++   vk_outarray_append_typed(VkSparseImageMemoryRequirements2, &out, r)
++   {
++      r->memoryRequirements = req;
++   }
++}
++
++VKAPI_ATTR void VKAPI_CALL
++kk_GetImageSparseMemoryRequirements2(
++   VkDevice device, const VkImageSparseMemoryRequirementsInfo2 *pInfo,
++   uint32_t *pSparseMemoryRequirementCount,
++   VkSparseImageMemoryRequirements2 *pSparseMemoryRequirements)
++{
++   VK_FROM_HANDLE(kk_image, image, pInfo->image);
++   kk_sparse_image_requirements2(image, pSparseMemoryRequirementCount,
++                                 pSparseMemoryRequirements);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++kk_GetDeviceImageSparseMemoryRequirements(
++   VkDevice device, const VkDeviceImageMemoryRequirements *pInfo,
++   uint32_t *pSparseMemoryRequirementCount,
++   VkSparseImageMemoryRequirements2 *pSparseMemoryRequirements)
++{
++   VK_FROM_HANDLE(kk_device, dev, device);
++   struct kk_image image = {0};
++
++   if (!(pInfo->pCreateInfo->flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT) ||
++       kk_image_init(dev, &image, pInfo->pCreateInfo) != VK_SUCCESS) {
++      *pSparseMemoryRequirementCount = 0u;
++      return;
++   }
++   kk_sparse_image_requirements2(&image, pSparseMemoryRequirementCount,
++                                 pSparseMemoryRequirements);
++   kk_image_finish(dev, &image, NULL);
++}
++
++/* Unmapping a page only clears its residency in Metal: reads and writes still
++ * reach the memory it had, which may have a new user by then. So pages that
++ * have memory are mapped to a spare page before they are unmapped. Pages that
++ * never had any need nothing: they read as zero and drop writes. The spare
++ * pages are cleared on the GPU at the start of each queue submit (see
++ * kk_queue_clear_sparse_spare). */
++
++static mtl_heap *
++kk_bind_heap(VkDeviceMemory memory)
++{
++   VK_FROM_HANDLE(kk_device_memory, mem, memory);
++   /* Imported host memory has no heap. No memory type we report for it is one
++    * that sparse resources accept without external handle types. */
++   assert(!mem || mem->bo->mtl_handle);
++   return mem ? mem->bo->mtl_handle : NULL;
++}
++
++struct kk_buffer_batch {
++   struct kk_queue *queue;
++   mtl_buffer *buffer;
++   mtl_heap *heap;
++   uint32_t count;
++   struct mtl_sparse_buffer_mapping mappings[64];
++};
++
++static void
++kk_buffer_batch_flush(struct kk_buffer_batch *batch)
++{
++   if (batch->count > 0u)
++      mtl_command_queue_update_buffer_mappings(batch->queue->mtl_handle,
++                                               batch->buffer, batch->heap,
++                                               batch->mappings, batch->count);
++   batch->count = 0u;
++}
++
++/* The binds take effect in their order, so only neighbours of the same heap go
++ * together. */
++static void
++kk_buffer_batch_add(struct kk_buffer_batch *batch, mtl_heap *heap,
++                    uint64_t page, uint64_t page_count, uint64_t heap_page)
++{
++   if (batch->count == ARRAY_SIZE(batch->mappings) || batch->heap != heap)
++      kk_buffer_batch_flush(batch);
++   batch->heap = heap;
++   batch->mappings[batch->count++] = (struct mtl_sparse_buffer_mapping){
++      .buffer_page = page,
++      .page_count = page_count,
++      .heap_page = heap_page,
++   };
++}
++
++void
++kk_queue_bind_sparse_buffer(struct kk_queue *queue,
++                            const VkSparseBufferMemoryBindInfo *info)
++{
++   VK_FROM_HANDLE(kk_buffer, buffer, info->buffer);
++   struct kk_device *dev = kk_queue_device(queue);
++   struct kk_buffer_batch batch = {
++      .queue = queue,
++      .buffer = buffer->metal.handle,
++   };
++
++   simple_mtx_lock(&dev->sparse_lock);
++   for (uint32_t i = 0u; i < info->bindCount; i++) {
++      const VkSparseMemoryBind *bind = &info->pBinds[i];
++      mtl_heap *heap = kk_bind_heap(bind->memory);
++      const uint64_t page = bind->resourceOffset / KK_SPARSE_PAGE_SIZE;
++      /* Only a bind that reaches the end of the buffer may have a size that is
++       * not a multiple of the page size. */
++      const uint64_t count = DIV_ROUND_UP(bind->size, KK_SPARSE_PAGE_SIZE);
++
++      if (heap != NULL) {
++         kk_buffer_batch_add(&batch, heap, page, count,
++                             bind->memoryOffset / KK_SPARSE_PAGE_SIZE);
++         for (uint64_t p = page; p < page + count; p++)
++            BITSET_SET(buffer->sparse_bound, p);
++         continue;
++      }
++
++      bool any = false;
++      for (uint64_t p = page; p < page + count; p++) {
++         if (!BITSET_TEST(buffer->sparse_bound, p))
++            continue;
++         any = true;
++         BITSET_CLEAR(buffer->sparse_bound, p);
++         kk_buffer_batch_add(&batch, dev->sparse_spare->mtl_handle, p, 1u,
++                             KK_SPARSE_SPARE_BUFFER);
++      }
++      if (any) {
++         p_atomic_set(&dev->sparse_spare_used, true);
++         kk_buffer_batch_add(&batch, NULL, page, count, 0u);
++      }
++   }
++   simple_mtx_unlock(&dev->sparse_lock);
++   kk_buffer_batch_flush(&batch);
++}
++
++struct kk_image_batch {
++   struct kk_queue *queue;
++   struct kk_image *image;
++   mtl_heap *heap;
++   uint32_t count;
++   struct mtl_sparse_texture_mapping mappings[64];
++};
++
++static void
++kk_image_batch_flush(struct kk_image_batch *batch)
++{
++   if (batch->count > 0u)
++      mtl_command_queue_update_texture_mappings(
++         batch->queue->mtl_handle, batch->image->planes[0].mtl_handle,
++         batch->heap, batch->mappings, batch->count);
++   batch->count = 0u;
++}
++
++static void
++kk_image_batch_add(struct kk_image_batch *batch, mtl_heap *heap,
++                   const struct mtl_sparse_texture_mapping *mapping)
++{
++   if (batch->count == ARRAY_SIZE(batch->mappings) || batch->heap != heap)
++      kk_image_batch_flush(batch);
++   batch->heap = heap;
++   batch->mappings[batch->count++] = *mapping;
++}
++
++/* Binds a rectangle of pages. In the tail, x is the page and y is 0. */
++static void
++kk_image_batch_bind(struct kk_image_batch *batch, mtl_heap *heap,
++                    const struct mtl_sparse_texture_mapping *mapping)
++{
++   struct kk_device *dev = kk_queue_device(batch->queue);
++   struct kk_image_sparse *sparse = batch->image->sparse;
++   const bool tail = mapping->level == sparse->tail_level;
++   const uint32_t start = mapping->layer * sparse->pages_per_layer +
++                          (tail ? sparse->pages_per_layer - sparse->tail_pages
++                                : sparse->levels[mapping->level].start);
++   const uint32_t row = tail ? 0u : sparse->levels[mapping->level].width;
++
++   simple_mtx_lock(&dev->sparse_lock);
++   bool any = false;
++   for (uint32_t y = mapping->y; y < mapping->y + mapping->height; y++) {
++      for (uint32_t x = mapping->x; x < mapping->x + mapping->width; x++) {
++         const uint32_t page = start + y * row + x;
++         if (heap != NULL) {
++            BITSET_SET(sparse->bound, page);
++         } else if (BITSET_TEST(sparse->bound, page)) {
++            any = true;
++            BITSET_CLEAR(sparse->bound, page);
++            /* A larger region would take the pages after the spare one too. */
++            struct mtl_sparse_texture_mapping spare = *mapping;
++            spare.x = x;
++            spare.y = y;
++            spare.width = 1u;
++            spare.height = 1u;
++            spare.heap_page = KK_SPARSE_SPARE_IMAGE;
++            kk_image_batch_add(batch, dev->sparse_spare->mtl_handle, &spare);
++         }
++      }
++   }
++   simple_mtx_unlock(&dev->sparse_lock);
++
++   if (any)
++      p_atomic_set(&dev->sparse_spare_used, true);
++   if (heap != NULL || any)
++      kk_image_batch_add(batch, heap, mapping);
++}
++
++void
++kk_queue_bind_sparse_image_opaque(struct kk_queue *queue,
++                                  const VkSparseImageOpaqueMemoryBindInfo *info)
++{
++   VK_FROM_HANDLE(kk_image, image, info->image);
++   const struct kk_image_sparse *sparse = image->sparse;
++   const uint32_t tail_start = sparse->pages_per_layer - sparse->tail_pages;
++   struct kk_image_batch batch = {.queue = queue, .image = image};
++
++   for (uint32_t i = 0u; i < info->bindCount; i++) {
++      const VkSparseMemoryBind *bind = &info->pBinds[i];
++      mtl_heap *heap = kk_bind_heap(bind->memory);
++      uint64_t page = bind->resourceOffset / KK_SPARSE_PAGE_SIZE;
++      uint64_t heap_page = bind->memoryOffset / KK_SPARSE_PAGE_SIZE;
++      uint64_t left = DIV_ROUND_UP(bind->size, KK_SPARSE_PAGE_SIZE);
++
++      while (left > 0u) {
++         const uint32_t in_layer = page % sparse->pages_per_layer;
++         struct mtl_sparse_texture_mapping mapping = {
++            .layer = page / sparse->pages_per_layer,
++            .height = 1u,
++            .heap_page = heap != NULL ? heap_page : 0u,
++         };
++         uint32_t row_left;
++         if (in_layer >= tail_start) {
++            mapping.level = sparse->tail_level;
++            mapping.x = in_layer - tail_start;
++            row_left = sparse->pages_per_layer - in_layer;
++         } else {
++            uint32_t level = sparse->tail_level - 1u;
++            while (sparse->levels[level].start > in_layer)
++               level--;
++            const uint32_t in_level = in_layer - sparse->levels[level].start;
++            mapping.level = level;
++            mapping.x = in_level % sparse->levels[level].width;
++            mapping.y = in_level / sparse->levels[level].width;
++            row_left = sparse->levels[level].width - mapping.x;
++         }
++         mapping.width = MIN2(row_left, left);
++         kk_image_batch_bind(&batch, heap, &mapping);
++
++         page += mapping.width;
++         heap_page += mapping.width;
++         left -= mapping.width;
++      }
++   }
++   kk_image_batch_flush(&batch);
++}
++
++void
++kk_queue_bind_sparse_image(struct kk_queue *queue,
++                           const VkSparseImageMemoryBindInfo *info)
++{
++   VK_FROM_HANDLE(kk_image, image, info->image);
++   const struct kk_image_sparse *sparse = image->sparse;
++   struct kk_image_batch batch = {.queue = queue, .image = image};
++
++   for (uint32_t i = 0u; i < info->bindCount; i++) {
++      const VkSparseImageMemoryBind *bind = &info->pBinds[i];
++      mtl_heap *heap = kk_bind_heap(bind->memory);
++      /* The extent only is no multiple of the page size at the edges. Metal
++       * goes through a region in the same order as Vulkan. */
++      const struct mtl_sparse_texture_mapping mapping = {
++         .level = bind->subresource.mipLevel,
++         .layer = bind->subresource.arrayLayer,
++         .x = bind->offset.x / sparse->page_width_px,
++         .y = bind->offset.y / sparse->page_height_px,
++         .width = DIV_ROUND_UP(bind->extent.width, sparse->page_width_px),
++         .height = DIV_ROUND_UP(bind->extent.height, sparse->page_height_px),
++         .heap_page =
++            heap != NULL ? bind->memoryOffset / KK_SPARSE_PAGE_SIZE : 0u,
++      };
++      assert(mapping.level < sparse->tail_level);
++      kk_image_batch_bind(&batch, heap, &mapping);
++   }
++   kk_image_batch_flush(&batch);
++}
+diff --git a/src/kosmickrisp/vulkan/kk_sparse.h b/src/kosmickrisp/vulkan/kk_sparse.h
+new file mode 100644
+index 00000000000..5afb720b267
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_sparse.h
+@@ -0,0 +1,64 @@
++/*
++ * Copyright 2026 Sercan Firat, Nivogli
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef KK_SPARSE_H
++#define KK_SPARSE_H 1
++
++#include "kk_private.h"
++
++#include "util/bitset.h"
++
++struct kk_buffer;
++struct kk_device;
++struct kk_image;
++struct kk_device_info;
++struct kk_instance;
++struct kk_physical_device;
++struct kk_queue;
++
++/** Page allocations of the spare BO, see kk_device::sparse_spare */
++enum kk_sparse_spare_page {
++   KK_SPARSE_SPARE_IMAGE,
++   KK_SPARSE_SPARE_BUFFER,
++   KK_SPARSE_SPARE_COUNT,
++};
++
++/* The pages of a sparse image, as the opaque binds see them: layer after
++ * layer, in each the levels before the mip tail, row by row, then the tail. */
++struct kk_image_sparse {
++   /** Size of a page in pixels */
++   uint32_t page_width_px, page_height_px;
++   /** First level in the mip tail, the level count if there is no tail */
++   uint32_t tail_level;
++   uint32_t tail_pages;
++   uint32_t pages_per_layer;
++   struct {
++      /** Index of its first page in a layer */
++      uint32_t start;
++      /** Size in pages */
++      uint32_t width, height;
++   } levels[16];
++   bool in_residency_set;
++   /** Pages that have memory, see kk_queue_bind_sparse_image */
++   BITSET_WORD bound[];
++};
++
++bool kk_has_sparse_images(const struct kk_instance *instance,
++                          const struct kk_device_info *info);
++
++bool kk_sparse_image_supported(const struct kk_physical_device *pdev,
++                               const VkPhysicalDeviceImageFormatInfo2 *info);
++
++VkResult kk_sparse_image_init(struct kk_device *dev, struct kk_image *image);
++void kk_sparse_image_finish(struct kk_device *dev, struct kk_image *image);
++
++void kk_queue_bind_sparse_buffer(struct kk_queue *queue,
++                                 const VkSparseBufferMemoryBindInfo *info);
++void kk_queue_bind_sparse_image_opaque(
++   struct kk_queue *queue, const VkSparseImageOpaqueMemoryBindInfo *info);
++void kk_queue_bind_sparse_image(struct kk_queue *queue,
++                                const VkSparseImageMemoryBindInfo *info);
++
++#endif /* KK_SPARSE_H */
+diff --git a/src/kosmickrisp/vulkan/meson.build b/src/kosmickrisp/vulkan/meson.build
+index 3986ac80444..9cbf38c15fd 100644
+--- a/src/kosmickrisp/vulkan/meson.build
++++ b/src/kosmickrisp/vulkan/meson.build
+@@ -126,6 +126,7 @@ kk_files = files(
+   'kk_sampler.c',
+   'kk_shader.h',
+   'kk_shader.c',
++  'kk_sparse.c',
+   'kk_sync.h',
+   'kk_sync.c',
+   'kk_wsi.h',
+-- 
+2.52.0
+

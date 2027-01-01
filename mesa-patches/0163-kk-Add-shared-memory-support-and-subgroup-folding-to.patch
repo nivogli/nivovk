@@ -1,0 +1,656 @@
+From c005d5d3445c3e7af4fb71c2b91b79bb7cf84662 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 21:32:52 +0300
+Subject: [PATCH 163/177] kk: Add shared memory support and subgroup folding to
+ 64-bit atomics
+
+Based on the lock-table and subgroup-folding design from the Hadron
+project (David Andrews), rewritten for general compute and fragment
+support across AIR and MSL.
+
+- Support 64-bit shared memory atomics alongside global buffer atomics,
+  hashing (offset + base) >> 3 with workgroup_id so different bases for
+  the same shared address pick the same lock and different workgroups
+  do not contend.
+- Exclude fragment helper invocations from locking and subgroup folding.
+- Fold operands across uniform-address subgroups before acquiring a
+  single 32-bit lock (no SIMD ops inside the critical section) and
+  reconstruct per-lane results after unlocking.
+- Add a 4 KiB park region (1024 words, 8 dependent exchanges per retry)
+  to the 4 MiB lock arena (2^20 locks covering 8 MiB of 64-bit words).
+- Cap retries at KK_ATOMIC64_MAX_TRIES (65536) to prevent GPU watchdog
+  hangs; on timeout, the access increments the timeout counter and
+  proceeds without holding the lock (not atomic).
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/vulkan/kk_device.c            |  13 +-
+ .../vulkan/kk_nir_lower_atomic64.c            | 474 +++++++++++++++---
+ src/kosmickrisp/vulkan/kk_private.h           |  21 +-
+ 3 files changed, 424 insertions(+), 84 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index 149a2b767d8..9c493c78c69 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -794,14 +794,15 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+          goto fail_sampler_heap;
+    }
+ 
+-   if (dev->vk.enabled_features.shaderBufferInt64Atomics) {
+-      /* The last one counts the invocations that gave up. */
+-      const uint64_t size_B = (KK_ATOMIC64_LOCK_COUNT + 1u) * sizeof(uint32_t);
+-      result = kk_alloc_bo(dev, &dev->vk.base, size_B, sizeof(uint32_t),
+-                           &dev->atomic64_locks);
++   if (dev->vk.enabled_features.shaderBufferInt64Atomics ||
++       dev->vk.enabled_features.shaderSharedInt64Atomics) {
++      /* Layout: [KK_ATOMIC64_LOCK_COUNT locks][1 timeout
++       * counter][KK_ATOMIC64_PARK_COUNT park words]. */
++      result = kk_alloc_bo(dev, &dev->vk.base, KK_ATOMIC64_ARENA_SIZE,
++                           sizeof(uint32_t), &dev->atomic64_locks);
+       if (result != VK_SUCCESS)
+          goto fail_null_textures;
+-      memset(dev->atomic64_locks->cpu, 0, size_B);
++      memset(dev->atomic64_locks->cpu, 0, KK_ATOMIC64_ARENA_SIZE);
+    }
+ 
+    simple_mtx_init(&dev->sparse_lock, mtx_plain);
+diff --git a/src/kosmickrisp/vulkan/kk_nir_lower_atomic64.c b/src/kosmickrisp/vulkan/kk_nir_lower_atomic64.c
+index d2caba5c624..6d2261d3403 100644
+--- a/src/kosmickrisp/vulkan/kk_nir_lower_atomic64.c
++++ b/src/kosmickrisp/vulkan/kk_nir_lower_atomic64.c
+@@ -1,4 +1,5 @@
+ /*
++ * Copyright 2026 David Andrews
+  * Copyright 2026 Sercan Firat, Nivogli
+  * SPDX-License-Identifier: MIT
+  */
+@@ -9,17 +10,40 @@
+ #include "compiler/nir/nir.h"
+ #include "compiler/nir/nir_builder.h"
+ 
+-#include "util/log.h"
+-
+ /* Metal's only 64-bit atomics are a minimum and a maximum without a result.
+- * Every 64-bit atomic access to a buffer, loads and stores included, takes one
+- * of the device's 32-bit locks instead, which its address selects.
++ * Every 64-bit atomic access to a buffer or shared variable (loads and stores
++ * included) takes one of the device's 32-bit locks instead, keyed on its
++ * address.
+  *
+- * A lane that gets a lock gives it back in the same iteration, and the lanes of
+- * a SIMD-group only leave the loop together. If a lane left it alone, Metal's
+- * compiler would move what comes before the break, that is the access and the
+- * unlock, behind the loop. There it waits for the lanes that are still in the
+- * loop, which wait for the lock. */
++ * When every active lane in a compute or fragment subgroup targets the same
++ * address, the first active lane takes the lock once for the whole subgroup:
++ * - For all operations except cmpxchg, operands are folded across the subgroup
++ *   before locking, applied once under the lock with no SIMD-group operations
++ *   held inside the critical section, and per-lane results are reconstructed
++ *   after unlocking.
++ * - Between retries, waiting subgroups perform KK_ATOMIC64_PARK_OPS dependent
++ *   exchanges on zero-valued park words so the GPU core yields issue slots to
++ *   the lock holder.
++ * - In fragment shaders, helper invocations stay out of both locking and
++ *   subgroup folding (Metal drops writes/atomics of helper lanes). */
++
++static bool
++is_shared_atomic64(const nir_intrinsic_instr *intr)
++{
++   switch (intr->intrinsic) {
++   case nir_intrinsic_shared_atomic:
++   case nir_intrinsic_shared_atomic_swap:
++      return intr->def.bit_size == 64;
++   case nir_intrinsic_load_shared:
++      return intr->def.bit_size == 64 &&
++             (nir_intrinsic_access(intr) & ACCESS_ATOMIC);
++   case nir_intrinsic_store_shared:
++      return intr->src[0].ssa->bit_size == 64 &&
++             (nir_intrinsic_access(intr) & ACCESS_ATOMIC);
++   default:
++      return false;
++   }
++}
+ 
+ static bool
+ is_atomic64(const nir_intrinsic_instr *intr)
+@@ -35,7 +59,7 @@ is_atomic64(const nir_intrinsic_instr *intr)
+       return intr->src[0].ssa->bit_size == 64 &&
+              (nir_intrinsic_access(intr) & ACCESS_ATOMIC);
+    default:
+-      return false;
++      return is_shared_atomic64(intr);
+    }
+ }
+ 
+@@ -51,109 +75,231 @@ lock_table(nir_builder *b)
+ }
+ 
+ static nir_def *
+-lock_address(nir_builder *b, nir_def *addr)
++global_lock_address(nir_builder *b, nir_def *addr)
+ {
+-   /* Neighbours get different locks. The upper bits keep arrays whose stride
+-    * is a multiple of the table's size from sharing one. */
++   /* Neighbours get different locks; 2^20 locks span 8 MiB without aliasing. */
+    nir_def *lo = nir_unpack_64_2x32_split_x(b, addr);
+-   nir_def *key =
+-      nir_ixor(b, nir_ushr_imm(b, lo, 3), nir_ushr_imm(b, lo, 15));
+-   nir_def *index = nir_iand_imm(b, key, KK_ATOMIC64_LOCK_COUNT - 1);
++   nir_def *hi = nir_unpack_64_2x32_split_y(b, addr);
++   nir_def *key = nir_ixor(b, nir_ushr_imm(b, lo, 3), nir_ishl_imm(b, hi, 5));
++   nir_def *index = nir_iand_imm(b, key, KK_ATOMIC64_LOCK_COUNT - 1u);
++   return nir_iadd(b, lock_table(b), nir_u2u64(b, nir_ishl_imm(b, index, 2)));
++}
++
++static nir_def *
++shared_lock_address(nir_builder *b, nir_def *offset, unsigned base)
++{
++   nir_def *wg = nir_load_workgroup_id(b);
++   nir_def *wg_hash =
++      nir_ixor(b, nir_channel(b, wg, 0),
++               nir_ixor(b, nir_ishl_imm(b, nir_channel(b, wg, 1), 7),
++                        nir_ishl_imm(b, nir_channel(b, wg, 2), 14)));
++   /* Hash the effective byte address (offset + base) >> 3 so two intrinsics
++    * targeting the same shared address with different base offsets always map
++    * to the same lock word. */
++   nir_def *addr = nir_iadd_imm(b, offset, base);
++   nir_def *key = nir_ixor(b, nir_ushr_imm(b, addr, 3),
++                           nir_ixor(b, wg_hash, nir_imm_int(b, 0x9e3779b9u)));
++   nir_def *index = nir_iand_imm(b, key, KK_ATOMIC64_LOCK_COUNT - 1u);
+    return nir_iadd(b, lock_table(b), nir_u2u64(b, nir_ishl_imm(b, index, 2)));
+ }
+ 
+ static void
+-device_fence(nir_builder *b)
++mem_fence(nir_builder *b, bool shared)
+ {
+-   nir_barrier(b, .execution_scope = SCOPE_NONE, .memory_scope = SCOPE_DEVICE,
++   nir_barrier(b, .execution_scope = SCOPE_NONE,
++               .memory_scope = shared ? SCOPE_WORKGROUP : SCOPE_DEVICE,
+                .memory_semantics = NIR_MEMORY_ACQ_REL,
+-               .memory_modes = nir_var_mem_ssbo | nir_var_mem_global);
++               .memory_modes = shared
++                                  ? nir_var_mem_shared
++                                  : (nir_var_mem_ssbo | nir_var_mem_global));
++}
++
++static nir_def *
++load_mem64(nir_builder *b, nir_def *addr, bool shared, unsigned base)
++{
++   nir_def *v =
++      shared ? nir_load_shared(b, 2, 32, addr, .base = base, .align_mul = 8)
++             : nir_load_global(b, 2, 32, addr, .align_mul = 8,
++                               .access = ACCESS_COHERENT);
++   return nir_pack_64_2x32(b, v);
++}
++
++static void
++store_mem64(nir_builder *b, nir_def *addr, bool shared, unsigned base,
++            nir_def *value)
++{
++   nir_def *v = nir_unpack_64_2x32(b, value);
++   if (shared)
++      nir_store_shared(b, v, addr, .base = base, .align_mul = 8);
++   else
++      nir_store_global(b, v, addr, .align_mul = 8, .access = ACCESS_COHERENT);
++}
++
++static nir_def *
++apply_atomic_op(nir_builder *b, nir_atomic_op op, nir_def *old, nir_def *data,
++                nir_def *swap)
++{
++   if (op == nir_atomic_op_xchg)
++      return data;
++   if (op == nir_atomic_op_cmpxchg)
++      return nir_bcsel(b, nir_ieq(b, old, data), swap, old);
++   return nir_build_alu2(b, nir_atomic_op_to_alu(op), old, data);
+ }
+ 
+-/* The access itself */
+ static void
+ access_memory(nir_builder *b, const nir_intrinsic_instr *intr, nir_def *addr,
+-              nir_variable *result)
++              bool shared, unsigned base, nir_variable *result)
+ {
+    nir_def *value = NULL;
+ 
+-   if (intr->intrinsic == nir_intrinsic_store_global) {
++   if (intr->intrinsic == nir_intrinsic_store_global ||
++       intr->intrinsic == nir_intrinsic_store_shared) {
+       value = intr->src[0].ssa;
+    } else {
+-      nir_def *old = nir_pack_64_2x32(
+-         b, nir_load_global(b, 2, 32, addr, .align_mul = 8,
+-                            .access = ACCESS_COHERENT));
++      nir_def *old = load_mem64(b, addr, shared, base);
+       nir_store_var(b, result, old, 0x1);
+ 
+-      if (intr->intrinsic == nir_intrinsic_global_atomic_swap) {
+-         value = nir_bcsel(b, nir_ieq(b, old, intr->src[1].ssa),
+-                           intr->src[2].ssa, old);
+-      } else if (intr->intrinsic == nir_intrinsic_global_atomic) {
+-         const nir_atomic_op op = nir_intrinsic_atomic_op(intr);
+-         value = op == nir_atomic_op_xchg
+-                    ? intr->src[1].ssa
+-                    : nir_build_alu2(b, nir_atomic_op_to_alu(op), old,
+-                                     intr->src[1].ssa);
++      if (intr->intrinsic == nir_intrinsic_global_atomic_swap ||
++          intr->intrinsic == nir_intrinsic_shared_atomic_swap) {
++         value = apply_atomic_op(b, nir_atomic_op_cmpxchg, old,
++                                 intr->src[1].ssa, intr->src[2].ssa);
++      } else if (intr->intrinsic == nir_intrinsic_global_atomic ||
++                 intr->intrinsic == nir_intrinsic_shared_atomic) {
++         value = apply_atomic_op(b, nir_intrinsic_atomic_op(intr), old,
++                                 intr->src[1].ssa, NULL);
+       }
+    }
+ 
+-   if (value != NULL) {
+-      nir_store_global(b, nir_unpack_64_2x32(b, value), addr, .align_mul = 8,
+-                       .access = ACCESS_COHERENT);
++   if (value != NULL)
++      store_mem64(b, addr, shared, base, value);
++}
++
++static nir_def *
++try_lock(nir_builder *b, nir_def *lock)
++{
++   nir_def *taken = nir_global_atomic(b, 32, lock, nir_imm_int(b, 1),
++                                      .atomic_op = nir_atomic_op_xchg);
++   return nir_ieq_imm(b, taken, 0);
++}
++
++static void
++unlock_word(nir_builder *b, nir_def *lock)
++{
++   nir_global_atomic(b, 32, lock, nir_imm_int(b, 0),
++                     .atomic_op = nir_atomic_op_xchg);
++}
++
++static void
++record_timeout(nir_builder *b)
++{
++   nir_global_atomic(
++      b, 32, nir_iadd_imm(b, lock_table(b), KK_ATOMIC64_LOCK_COUNT * 4u),
++      nir_imm_int(b, 1), .atomic_op = nir_atomic_op_iadd);
++}
++
++/* Dependent atomic exchanges on zero-valued park words so a waiting subgroup
++ * yields GPU core issue slots to the lock holder. */
++static nir_def *
++park_lock(nir_builder *b, nir_def *lock, nir_def *spun)
++{
++   nir_def *arena = lock_table(b);
++   nir_def *seed = nir_iadd(b, nir_u2u32(b, nir_ushr_imm(b, lock, 2)),
++                            nir_imul_imm(b, spun, 0x9e3779b1u));
++   nir_def *r = nir_imm_int(b, 0);
++   for (unsigned i = 0; i < KK_ATOMIC64_PARK_OPS; i++) {
++      seed = nir_iadd(b, nir_imul_imm(b, seed, 0x85ebca77u), r);
++      nir_def *slot = nir_iand_imm(b, nir_ushr_imm(b, seed, 12),
++                                   KK_ATOMIC64_PARK_COUNT - 1u);
++      nir_def *word =
++         nir_iadd(b, arena,
++                  nir_u2u64(b, nir_iadd_imm(b, nir_ishl_imm(b, slot, 2),
++                                            KK_ATOMIC64_PARK_OFFSET)));
++      r = nir_global_atomic(b, 32, word, nir_imm_int(b, 0),
++                            .atomic_op = nir_atomic_op_xchg);
+    }
++   return nir_iadd(b, lock, nir_u2u64(b, r));
+ }
+ 
+-static bool
+-lower_atomic64(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
++static nir_def *
++read_first64(nir_builder *b, nir_def *v)
+ {
+-   if (!is_atomic64(intr))
+-      return false;
++   return nir_pack_64_2x32_split(
++      b, nir_read_first_invocation(b, nir_unpack_64_2x32_split_x(b, v)),
++      nir_read_first_invocation(b, nir_unpack_64_2x32_split_y(b, v)));
++}
+ 
+-   b->cursor = nir_before_instr(&intr->instr);
++static nir_def *
++read_lane64(nir_builder *b, nir_def *v, nir_def *lane)
++{
++   return nir_pack_64_2x32_split(
++      b, nir_read_invocation(b, nir_unpack_64_2x32_split_x(b, v), lane),
++      nir_read_invocation(b, nir_unpack_64_2x32_split_y(b, v), lane));
++}
+ 
+-   const bool is_store = intr->intrinsic == nir_intrinsic_store_global;
+-   nir_def *addr = intr->src[is_store ? 1 : 0].ssa;
++static nir_def *
++same32(nir_builder *b, nir_def *v)
++{
++   nir_def *eq = nir_b2i32(b, nir_ieq(b, v, nir_read_first_invocation(b, v)));
++   return nir_reduce(b, eq, .reduction_op = nir_op_iand);
++}
+ 
+-   nir_variable *result = nir_local_variable_create(
+-      b->impl, glsl_uint64_t_type(), "atomic64_result");
+-   nir_store_var(b, result, nir_imm_int64(b, 0), 0x1);
++static nir_def *
++same_addr(nir_builder *b, nir_def *addr)
++{
++   nir_def *all =
++      addr->bit_size == 64
++         ? nir_iand(b, same32(b, nir_unpack_64_2x32_split_x(b, addr)),
++                    same32(b, nir_unpack_64_2x32_split_y(b, addr)))
++         : same32(b, addr);
++   return nir_ine_imm(b, all, 0);
++}
+ 
+-   /* Fragment shaders that compete for a lock wait forever or leave it locked,
+-    * for reasons we do not know. Better an access that is not atomic than a GPU
+-    * that hangs. */
+-   if (b->shader->info.stage == MESA_SHADER_FRAGMENT) {
+-      mesa_logw_once("64-bit atomics in fragment shaders are not atomic");
+-      nir_push_if(b, nir_inot(b, nir_is_helper_invocation(b, 1)));
+-      access_memory(b, intr, addr, result);
+-      nir_pop_if(b, NULL);
+-      goto done;
+-   }
++static nir_def *
++fold_lanes(nir_builder *b, nir_atomic_op op, nir_def *data, nir_def *mask)
++{
++   nir_variable *fold =
++      nir_local_variable_create(b->impl, glsl_uint64_t_type(), "atomic64_fold");
++   nir_variable *rest =
++      nir_local_variable_create(b->impl, glsl_uint_type(), "atomic64_rest");
+ 
+-   nir_def *lock = lock_address(b, addr);
++   nir_store_var(b, fold, read_first64(b, data), 0x1);
++   nir_store_var(b, rest, nir_iand(b, mask, nir_iadd_imm(b, mask, -1)), 0x1);
++   nir_push_loop(b);
++   {
++      nir_def *m = nir_load_var(b, rest);
++      nir_break_if(b, nir_ieq_imm(b, m, 0));
++      nir_def *k = nir_find_lsb(b, m);
++      nir_store_var(b, rest, nir_iand(b, m, nir_iadd_imm(b, m, -1)), 0x1);
++      nir_store_var(b, fold,
++                    apply_atomic_op(b, op, nir_load_var(b, fold),
++                                    read_lane64(b, data, k), NULL),
++                    0x1);
++   }
++   nir_pop_loop(b, NULL);
++   return nir_load_var(b, fold);
++}
+ 
++static void
++locked_per_lane(nir_builder *b, const nir_intrinsic_instr *intr, nir_def *addr,
++                nir_def *lock, bool shared, unsigned base, nir_variable *result)
++{
+    nir_variable *finished =
+       nir_local_variable_create(b->impl, glsl_bool_type(), "atomic64_finished");
+-   nir_store_var(b, finished, nir_imm_false(b), 0x1);
+-
+-   /* A GPU that waits forever takes the whole system down, so go without the
+-    * lock at some point and count it after the locks. */
+    nir_variable *tries =
+       nir_local_variable_create(b->impl, glsl_uint_type(), "atomic64_tries");
++   nir_store_var(b, finished, nir_imm_false(b), 0x1);
+    nir_store_var(b, tries, nir_imm_int(b, 0), 0x1);
+ 
+    nir_push_loop(b);
+    {
+       nir_push_if(b, nir_inot(b, nir_load_var(b, finished)));
+       {
+-         nir_def *taken = nir_global_atomic(b, 32, lock, nir_imm_int(b, 1),
+-                                            .atomic_op = nir_atomic_op_xchg);
+-         nir_push_if(b, nir_ieq_imm(b, taken, 0));
++         nir_push_if(b, try_lock(b, lock));
+          {
+-            device_fence(b);
+-            access_memory(b, intr, addr, result);
+-            device_fence(b);
+-            nir_global_atomic(b, 32, lock, nir_imm_int(b, 0),
+-                              .atomic_op = nir_atomic_op_xchg);
++            mem_fence(b, shared);
++            access_memory(b, intr, addr, shared, base, result);
++            mem_fence(b, shared);
++            unlock_word(b, lock);
+             nir_store_var(b, finished, nir_imm_true(b), 0x1);
+          }
+          nir_push_else(b, NULL);
+@@ -162,11 +308,8 @@ lower_atomic64(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+             nir_store_var(b, tries, n, 0x1);
+             nir_push_if(b, nir_uge_imm(b, n, KK_ATOMIC64_MAX_TRIES));
+             {
+-               nir_global_atomic(
+-                  b, 32,
+-                  nir_iadd_imm(b, lock_table(b), KK_ATOMIC64_LOCK_COUNT * 4),
+-                  nir_imm_int(b, 1), .atomic_op = nir_atomic_op_iadd);
+-               access_memory(b, intr, addr, result);
++               record_timeout(b);
++               access_memory(b, intr, addr, shared, base, result);
+                nir_store_var(b, finished, nir_imm_true(b), 0x1);
+             }
+             nir_pop_if(b, NULL);
+@@ -178,8 +321,187 @@ lower_atomic64(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+       nir_break_if(b, nir_vote_all(b, 1, nir_load_var(b, finished)));
+    }
+    nir_pop_loop(b, NULL);
++}
++
++static void
++locked_subgroup_atomic(nir_builder *b, const nir_intrinsic_instr *intr,
++                       nir_def *addr, nir_def *lock, bool shared, unsigned base,
++                       nir_variable *result)
++{
++   const bool is_swap = intr->intrinsic == nir_intrinsic_global_atomic_swap ||
++                        intr->intrinsic == nir_intrinsic_shared_atomic_swap;
++   const nir_atomic_op op =
++      is_swap ? nir_atomic_op_cmpxchg : nir_intrinsic_atomic_op(intr);
++   nir_def *data = intr->src[1].ssa;
++   nir_def *swap = is_swap ? intr->src[2].ssa : NULL;
++
++   nir_variable *old = nir_local_variable_create(b->impl, glsl_uint64_t_type(),
++                                                 "atomic64_group_old");
++   nir_variable *state = nir_local_variable_create(b->impl, glsl_uint_type(),
++                                                   "atomic64_group_state");
++   nir_variable *spins = nir_local_variable_create(b->impl, glsl_uint_type(),
++                                                   "atomic64_group_spins");
++   nir_variable *attempt = nir_local_variable_create(
++      b->impl, glsl_uint64_t_type(), "atomic64_group_attempt");
++   nir_variable *value = nir_local_variable_create(
++      b->impl, glsl_uint64_t_type(), "atomic64_group_val");
++   nir_variable *lanes = nir_local_variable_create(b->impl, glsl_uint_type(),
++                                                   "atomic64_group_lanes");
++
++   nir_def *lane = nir_load_subgroup_invocation(b);
++   nir_def *first = nir_ieq(b, lane, nir_read_first_invocation(b, lane));
++   nir_def *mask = nir_reduce(b, nir_ishl(b, nir_imm_int(b, 1), lane),
++                              .reduction_op = nir_op_ior);
++   nir_def *folded = is_swap ? NULL : fold_lanes(b, op, data, mask);
++
++   nir_store_var(b, state, nir_imm_int(b, 0), 0x1);
++   nir_store_var(b, spins, nir_imm_int(b, 0), 0x1);
++   nir_store_var(b, attempt, lock, 0x1);
++   nir_push_loop(b);
++   {
++      nir_def *spun = nir_load_var(b, spins);
++      nir_def *zero = nir_imm_int(b, 0);
++      nir_push_if(b, first);
++      nir_def *taken = nir_b2i32(b, try_lock(b, nir_load_var(b, attempt)));
++      nir_pop_if(b, NULL);
++      nir_def *got = nir_if_phi(b, taken, zero);
++      nir_def *enter = nir_ine_imm(b, nir_read_first_invocation(b, got), 0);
++      nir_def *timeout = nir_iand(b, nir_inot(b, enter),
++                                  nir_uge_imm(b, spun, KK_ATOMIC64_MAX_TRIES));
++      nir_store_var(b, spins, nir_iadd_imm(b, spun, 1), 0x1);
++      nir_push_if(b, nir_iand(b, timeout, first));
++      record_timeout(b);
++      nir_pop_if(b, NULL);
++      nir_store_var(
++         b, state,
++         nir_bcsel(b, enter, nir_imm_int(b, 1),
++                   nir_bcsel(b, timeout, nir_imm_int(b, 2), nir_imm_int(b, 0))),
++         0x1);
++      nir_break_if(b, nir_ior(b, enter, timeout));
++      nir_push_if(b, first);
++      nir_store_var(b, attempt, park_lock(b, lock, spun), 0x1);
++      nir_pop_if(b, NULL);
++   }
++   nir_pop_loop(b, NULL);
++
++   nir_def *held = nir_ieq_imm(b, nir_load_var(b, state), 1);
++
++   if (!is_swap) {
++      nir_store_var(b, old, nir_imm_int64(b, 0), 0x1);
++      nir_push_if(b, nir_iand(b, first, held));
++      {
++         mem_fence(b, shared);
++         nir_def *loaded = load_mem64(b, addr, shared, base);
++         nir_store_var(b, old, loaded, 0x1);
++         mem_fence(b, shared);
++         store_mem64(b, addr, shared, base,
++                     apply_atomic_op(b, op, loaded, folded, NULL));
++         mem_fence(b, shared);
++         unlock_word(b, lock);
++      }
++      nir_pop_if(b, NULL);
++
++      nir_store_var(b, value, read_first64(b, nir_load_var(b, old)), 0x1);
++      nir_store_var(b, lanes, mask, 0x1);
++      nir_push_loop(b);
++      {
++         nir_def *m = nir_load_var(b, lanes);
++         nir_break_if(b, nir_ieq_imm(b, m, 0));
++         nir_def *k = nir_find_lsb(b, m);
++         nir_store_var(b, lanes, nir_iand(b, m, nir_iadd_imm(b, m, -1)), 0x1);
++         nir_def *v = nir_load_var(b, value);
++         nir_store_var(
++            b, result,
++            nir_bcsel(b, nir_ieq(b, lane, k), v, nir_load_var(b, result)), 0x1);
++         nir_store_var(b, value,
++                       apply_atomic_op(b, op, v, read_lane64(b, data, k), NULL),
++                       0x1);
++      }
++      nir_pop_loop(b, NULL);
++      return;
++   }
++
++   nir_store_var(b, old, nir_imm_int64(b, 0), 0x1);
++   nir_push_if(b, nir_iand(b, first, held));
++   {
++      mem_fence(b, shared);
++      nir_store_var(b, old, load_mem64(b, addr, shared, base), 0x1);
++      mem_fence(b, shared);
++   }
++   nir_pop_if(b, NULL);
++
++   nir_store_var(b, value, read_first64(b, nir_load_var(b, old)), 0x1);
++   nir_store_var(b, lanes, mask, 0x1);
++   nir_push_loop(b);
++   {
++      nir_def *m = nir_load_var(b, lanes);
++      nir_break_if(b, nir_ieq_imm(b, m, 0));
++      nir_def *k = nir_find_lsb(b, m);
++      nir_store_var(b, lanes, nir_iand(b, m, nir_iadd_imm(b, m, -1)), 0x1);
++      nir_def *v = nir_load_var(b, value);
++      nir_store_var(
++         b, result,
++         nir_bcsel(b, nir_ieq(b, lane, k), v, nir_load_var(b, result)), 0x1);
++      nir_store_var(b, value,
++                    apply_atomic_op(b, op, v, read_lane64(b, data, k),
++                                    read_lane64(b, swap, k)),
++                    0x1);
++   }
++   nir_pop_loop(b, NULL);
++
++   nir_push_if(b, nir_iand(b, first, held));
++   {
++      store_mem64(b, addr, shared, base, nir_load_var(b, value));
++      mem_fence(b, shared);
++      unlock_word(b, lock);
++   }
++   nir_pop_if(b, NULL);
++}
++
++static bool
++lower_atomic64(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
++{
++   if (!is_atomic64(intr))
++      return false;
++
++   b->cursor = nir_before_instr(&intr->instr);
++
++   const bool shared = is_shared_atomic64(intr);
++   const unsigned base = shared ? nir_intrinsic_base(intr) : 0u;
++   const bool is_store = intr->intrinsic == nir_intrinsic_store_global ||
++                         intr->intrinsic == nir_intrinsic_store_shared;
++   const bool is_load = intr->intrinsic == nir_intrinsic_load_global ||
++                        intr->intrinsic == nir_intrinsic_load_shared;
++   nir_def *addr = intr->src[is_store ? 1 : 0].ssa;
++
++   nir_variable *result = nir_local_variable_create(
++      b->impl, glsl_uint64_t_type(), "atomic64_result");
++   nir_store_var(b, result, nir_imm_int64(b, 0), 0x1);
++
++   const bool is_frag = b->shader->info.stage == MESA_SHADER_FRAGMENT;
++   const bool can_group =
++      (b->shader->info.stage == MESA_SHADER_COMPUTE || is_frag) && !is_store &&
++      !is_load;
++
++   if (is_frag)
++      nir_push_if(b, nir_inot(b, nir_is_helper_invocation(b, 1)));
++
++   nir_def *lock = shared ? shared_lock_address(b, addr, base)
++                          : global_lock_address(b, addr);
++
++   if (can_group) {
++      nir_push_if(b, same_addr(b, addr));
++      locked_subgroup_atomic(b, intr, addr, lock, shared, base, result);
++      nir_push_else(b, NULL);
++      locked_per_lane(b, intr, addr, lock, shared, base, result);
++      nir_pop_if(b, NULL);
++   } else {
++      locked_per_lane(b, intr, addr, lock, shared, base, result);
++   }
++
++   if (is_frag)
++      nir_pop_if(b, NULL);
+ 
+-done:
+    if (!is_store)
+       nir_def_rewrite_uses(&intr->def, nir_load_var(b, result));
+    nir_instr_remove(&intr->instr);
+diff --git a/src/kosmickrisp/vulkan/kk_private.h b/src/kosmickrisp/vulkan/kk_private.h
+index d91a2da4a1c..42cf6d541f6 100644
+--- a/src/kosmickrisp/vulkan/kk_private.h
++++ b/src/kosmickrisp/vulkan/kk_private.h
+@@ -42,8 +42,25 @@
+ 
+ #define KK_SPARSE_ADDR_SPACE_SIZE (1ull << 39)
+ #define KK_SPARSE_PAGE_SIZE       (64u * 1024u)
+-#define KK_ATOMIC64_LOCK_COUNT    4096u
+-#define KK_ATOMIC64_MAX_TRIES     (1u << 16)
++/* 64-bit atomic lock arena (allocated only when 64-bit atomics are enabled):
++ * - 2^20 32-bit lock words = 4 MiB, spanning 8 MiB of contiguous 64-bit
++ *   addresses without hash aliasing.
++ * - +1 timeout counter word at index KK_ATOMIC64_LOCK_COUNT.
++ * - 1024 32-bit zero-valued park words = 4 KiB (32 cache lines) to spread
++ *   waiting subgroups across cache lines during backoff.
++ * - 8 dependent park exchanges per retry (~8x L2 round-trips) so waiting
++ *   subgroups yield issue slots to the lock holder.
++ * - 2^16 = 65536 retries cap spin time to prevent GPU watchdog resets;
++ *   exceeding this limit logs a timeout and proceeds without holding the lock
++ *   (the access is then not atomic). */
++#define KK_ATOMIC64_LOCK_COUNT (1u << 20)
++#define KK_ATOMIC64_PARK_COUNT 1024u
++#define KK_ATOMIC64_PARK_OPS   8u
++#define KK_ATOMIC64_PARK_OFFSET                                                \
++   ((KK_ATOMIC64_LOCK_COUNT + 1u) * sizeof(uint32_t))
++#define KK_ATOMIC64_ARENA_SIZE                                                 \
++   ((KK_ATOMIC64_LOCK_COUNT + 1u + KK_ATOMIC64_PARK_COUNT) * sizeof(uint32_t))
++#define KK_ATOMIC64_MAX_TRIES (1u << 16)
+ 
+ #define KK_RAY_TRACING_GROUP_HANDLE_SIZE 32
+ #define KK_RAY_HIT_ATTRIBS_SIZE          32
+-- 
+2.52.0
+

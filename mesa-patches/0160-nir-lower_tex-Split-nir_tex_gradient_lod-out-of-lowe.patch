@@ -1,0 +1,120 @@
+From dc385ebf7fdb9a432f5f1f6fdecce3867e540654 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
+Date: Wed, 30 Dec 2026 21:31:39 +0300
+Subject: [PATCH 160/177] nir/lower_tex: Split nir_tex_gradient_lod() out of
+ lower_lod()
+
+Based on a patch from the Hadron project.
+
+Expose nir_tex_gradient_lod() in nir_builtin_builder.h so drivers that
+lower compute shader OpImageQueryLod via explicit gradients can reuse
+NIR's gradient-to-LOD calculation without duplicating texture-size and
+mip-selection logic.
+
+Assisted-by: LLM
+---
+ src/compiler/nir/nir_builtin_builder.h |  3 ++
+ src/compiler/nir/nir_lower_tex.c       | 44 +++++++++++++++-----------
+ 2 files changed, 28 insertions(+), 19 deletions(-)
+
+diff --git a/src/compiler/nir/nir_builtin_builder.h b/src/compiler/nir/nir_builtin_builder.h
+index dc76d7f3bd8..3e9f1ec5727 100644
+--- a/src/compiler/nir/nir_builtin_builder.h
++++ b/src/compiler/nir/nir_builtin_builder.h
+@@ -64,6 +64,9 @@ nir_tanh_emulated(struct nir_builder *nb, nir_def *src);
+ nir_def *
+ nir_get_texture_size(nir_builder *b, nir_tex_instr *tex);
+ 
++nir_def *
++nir_tex_gradient_lod(nir_builder *b, nir_tex_instr *tex);
++
+ static inline nir_def *
+ nir_fisnan(nir_builder *b, nir_def *x)
+ {
+diff --git a/src/compiler/nir/nir_lower_tex.c b/src/compiler/nir/nir_lower_tex.c
+index 75daa7645c5..12df64f57b1 100644
+--- a/src/compiler/nir/nir_lower_tex.c
++++ b/src/compiler/nir/nir_lower_tex.c
+@@ -112,7 +112,7 @@ static nir_def *
+ build_texture_size(nir_builder *b, nir_tex_instr *tex,
+                    const nir_lower_tex_options *options)
+ {
+-   return options->build_txs_lod0 != NULL ?
++   return options != NULL && options->build_txs_lod0 != NULL ?
+       options->build_txs_lod0(b, tex, options->callback_data) :
+       nir_get_texture_size(b, tex);
+ }
+@@ -714,12 +714,11 @@ replace_gradient_with_lod(nir_builder *b, nir_def *lod, nir_tex_instr *tex)
+    tex->op = nir_texop_txl;
+ }
+ 
+-static void
+-lower_gradient_cube_map(nir_builder *b, nir_tex_instr *tex,
+-                        const nir_lower_tex_options *options)
++static nir_def *
++gradient_cube_map_lod(nir_builder *b, nir_tex_instr *tex,
++                      const nir_lower_tex_options *options)
+ {
+    assert(tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE);
+-   assert(tex->op == nir_texop_txd);
+ 
+    /* Use textureSize() to get the width and height of LOD 0 */
+    nir_def *size = nir_i2f32(b,
+@@ -858,22 +857,16 @@ lower_gradient_cube_map(nir_builder *b, nir_tex_instr *tex,
+                         nir_imm_float(b, 0.5f),
+                         nir_flog2(b, nir_fmul(b, L, nir_fmul(b, L, M)))));
+ 
+-   /* 3. Replace the gradient instruction with an equivalent lod instruction */
+-   replace_gradient_with_lod(b, lod, tex);
++   return lod;
+ }
+ 
+-static void
+-lower_gradient(nir_builder *b, nir_tex_instr *tex,
+-               const nir_lower_tex_options *options)
++static nir_def *
++gradient_lod(nir_builder *b, nir_tex_instr *tex,
++             const nir_lower_tex_options *options)
+ {
+    /* Cubes are more complicated and have their own function */
+-   if (tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE) {
+-      lower_gradient_cube_map(b, tex, options);
+-      return;
+-   }
+-
+-   assert(tex->sampler_dim != GLSL_SAMPLER_DIM_CUBE);
+-   assert(tex->op == nir_texop_txd);
++   if (tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE)
++      return gradient_cube_map_lod(b, tex, options);
+ 
+    /* Use textureSize() to get the width and height of LOD 0 */
+    unsigned component_mask;
+@@ -916,10 +909,23 @@ lower_gradient(nir_builder *b, nir_tex_instr *tex,
+    }
+ 
+    /* lod = log2(rho).  We're ignoring GL state biases for now. */
+-   nir_def *lod = nir_flog2(b, rho);
++   return nir_flog2(b, rho);
++}
++
++nir_def *
++nir_tex_gradient_lod(nir_builder *b, nir_tex_instr *tex)
++{
++   return gradient_lod(b, tex, NULL);
++}
++
++static void
++lower_gradient(nir_builder *b, nir_tex_instr *tex,
++               const nir_lower_tex_options *options)
++{
++   assert(tex->op == nir_texop_txd);
+ 
+    /* Replace the gradient instruction with an equivalent lod instruction */
+-   replace_gradient_with_lod(b, lod, tex);
++   replace_gradient_with_lod(b, gradient_lod(b, tex, options), tex);
+ }
+ 
+ /* tex(s, coord) = txd(s, coord, dfdx(coord), dfdy(coord)) */
+-- 
+2.52.0
+

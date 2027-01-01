@@ -1,0 +1,59 @@
+From 39d2da5c64830c95fa6b33a7959fc2d50bdbe6d0 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 21:30:19 +0300
+Subject: [PATCH 154/177] kk: Store heap index in kk_ts_block
+
+Store the counter heap index directly in struct kk_ts_block when
+allocating a block, replacing the unbounded linear scan in
+kk_device_free_ts_blocks() with an asserted direct lookup.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/vulkan/kk_device.c | 10 +++++-----
+ src/kosmickrisp/vulkan/kk_device.h |  1 +
+ 2 files changed, 6 insertions(+), 5 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index bf014ee38a7..e00ccb2633c 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -617,6 +617,7 @@ kk_device_alloc_ts_block(struct kk_device *dev, uint32_t count,
+ 
+    *block = (struct kk_ts_block){
+       .heap = dev->ts.heaps[h],
++      .heap_idx = h,
+       .base = entry % KK_TS_HEAP_ENTRIES,
+       .count = count,
+    };
+@@ -646,12 +647,11 @@ kk_device_free_ts_blocks(struct kk_device *dev, struct util_dynarray *blocks)
+ 
+    simple_mtx_lock(&dev->ts.lock);
+    util_dynarray_foreach(blocks, struct kk_ts_block, block) {
+-      uint32_t h = 0u;
+-      while (dev->ts.heaps[h] != block->heap)
+-         h++;
++      assert(block->heap_idx < KK_TS_MAX_HEAPS &&
++             dev->ts.heaps[block->heap_idx] == block->heap);
+       util_vma_heap_free(&dev->ts.vma,
+-                         (uint64_t)KK_TS_MAX_BLOCK + h * KK_TS_HEAP_ENTRIES +
+-                            block->base,
++                         (uint64_t)KK_TS_MAX_BLOCK +
++                            block->heap_idx * KK_TS_HEAP_ENTRIES + block->base,
+                          block->count);
+    }
+    simple_mtx_unlock(&dev->ts.lock);
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+index 579c27540c3..bacb0a60619 100644
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -154,6 +154,7 @@ struct kk_precompiled_cache {
+ /* A block of counter heap entries, all in one heap */
+ struct kk_ts_block {
+    mtl_counter_heap *heap;
++   uint32_t heap_idx;
+    uint32_t base;
+    uint32_t count;
+ };
+-- 
+2.52.0
+

@@ -1,0 +1,378 @@
+From fdd190abdaaae43f227bf32e9e56a161087e9fc5 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 00:56:27 +0300
+Subject: [PATCH 140/177] kk: Hold submits back until their semaphore values
+ are pending
+
+A Metal 4 queue gives up a wait about 4 s after it was encoded if nothing
+signaled the value by then, and runs the work behind it without an error.
+A submit that waits for a value the host signals after 6 s ran 2 s early.
+
+Do not claim VK_SYNC_FEATURE_WAIT_BEFORE_SIGNAL, so that the runtime uses
+assisted timelines: a submit goes to a submit thread if one of its values
+is neither signaled by the host nor by work that is already committed.
+Queues that never see such a wait keep submitting on the calling thread.
+
+With a submit thread, the blit of a present may not be committed when
+vkQueueSubmit returns, so wait for that before presenting the drawable,
+and stop the thread before the Metal queue is released.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/vulkan/kk_device.c          |  7 ++
+ src/kosmickrisp/vulkan/kk_device.h          |  8 ++
+ src/kosmickrisp/vulkan/kk_physical_device.c |  1 +
+ src/kosmickrisp/vulkan/kk_queue.c           |  5 ++
+ src/kosmickrisp/vulkan/kk_sync.c            | 92 ++++++++++++++++++++-
+ src/kosmickrisp/vulkan/kk_sync.h            | 15 +++-
+ src/kosmickrisp/vulkan/kk_watch.c           |  9 ++
+ src/vulkan/wsi/wsi_common_metal.c           | 25 ++++++
+ 8 files changed, 159 insertions(+), 3 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index f963ebd76e1..9b481bb9e12 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -654,6 +654,9 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+    if (!kk_device_init_residency_sets(dev))
+       goto fail_compiler;
+ 
++   mtx_init(&dev->sync_pending.mutex, mtx_plain);
++   u_cnd_monotonic_init(&dev->sync_pending.cond);
++
+    simple_mtx_init(&dev->icb.lock, mtx_plain);
+    dev->icb.free = UTIL_DYNARRAY_INIT;
+ 
+@@ -804,6 +807,8 @@ fail_ray_tracing:
+    kk_device_release_free_icbs(dev);
+    util_dynarray_fini(&dev->icb.free);
+    simple_mtx_destroy(&dev->icb.lock);
++   u_cnd_monotonic_destroy(&dev->sync_pending.cond);
++   mtx_destroy(&dev->sync_pending.mutex);
+    kk_device_finish_residency_sets(dev);
+ fail_compiler:
+    kk_release_compiler(dev);
+@@ -883,6 +888,8 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+    kk_device_release_free_icbs(dev);
+    util_dynarray_fini(&dev->icb.free);
+    simple_mtx_destroy(&dev->icb.lock);
++   u_cnd_monotonic_destroy(&dev->sync_pending.cond);
++   mtx_destroy(&dev->sync_pending.mutex);
+ 
+    util_dynarray_fini(&dev->blas_registry);
+    simple_mtx_destroy(&dev->blas_registry_lock);
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+index c480eb45378..f15a5f82cde 100644
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -22,6 +22,8 @@
+ #include "kosmickrisp/clc/kk_precompiled_shader.h"
+ #include "libkk_shaders.h"
+ 
++#include "c11/threads.h"
++#include "util/cnd_monotonic.h"
+ #include "util/simple_mtx.h"
+ #include "util/rb_tree.h"
+ #include "util/u_dynarray.h"
+@@ -192,6 +194,12 @@ struct kk_device {
+ 
+    struct kk_watch watch;
+ 
++   /* For kk_sync_timeline::pending of all timelines */
++   struct {
++      mtx_t mutex;
++      struct u_cnd_monotonic cond;
++   } sync_pending;
++
+    /* Deferred compute shader compilation (Parallel Compile Step 1) */
+    struct {
+       struct util_queue queue;
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index 4d33996d209..2f2dd6672b9 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -1490,6 +1490,7 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
+    assert(pdev->queue_family_count <= ARRAY_SIZE(pdev->queue_families));
+ 
+    pdev->sync_binary_type = vk_sync_binary_get_type(&kk_sync_type);
++   pdev->sync_binary_type.sync.move = kk_sync_binary_move;
+    unsigned st_idx = 0;
+    pdev->sync_types[st_idx++] = &kk_sync_type;
+    pdev->sync_types[st_idx++] = &pdev->sync_binary_type.sync;
+diff --git a/src/kosmickrisp/vulkan/kk_queue.c b/src/kosmickrisp/vulkan/kk_queue.c
+index a8701bfd9ab..bd998050bce 100644
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -426,6 +426,7 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+          container_of(signal->sync, struct kk_sync_timeline, base);
+       mtl_signal_event(queue->mtl_handle, sync->mtl_handle,
+                        signal->signal_value);
++      kk_sync_timeline_set_pending(dev, sync, signal->signal_value);
+    }
+ 
+    return VK_SUCCESS;
+@@ -504,6 +505,10 @@ kk_queue_init(struct kk_device *dev, struct kk_queue *queue,
+ void
+ kk_queue_finish(struct kk_device *dev, struct kk_queue *queue)
+ {
++   /* It uses the Metal queue. */
++   if (queue->vk.submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED)
++      vk_queue_stop_submit_thread(&queue->vk);
++
+    /* There may be in-flight command buffers, wait for them to finish. */
+    kk_queue_wait_for_commits(queue);
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_sync.c b/src/kosmickrisp/vulkan/kk_sync.c
+index b96832c3b1c..f2ff30ddf27 100644
+--- a/src/kosmickrisp/vulkan/kk_sync.c
++++ b/src/kosmickrisp/vulkan/kk_sync.c
+@@ -10,6 +10,11 @@
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+ 
++#include "util/timespec.h"
++#include "util/u_atomic.h"
++
++#include "vk_sync_binary.h"
++
+ static VkResult
+ kk_timeline_init(struct vk_device *device, struct vk_sync *sync,
+                  uint64_t initial_value)
+@@ -20,6 +25,7 @@ kk_timeline_init(struct vk_device *device, struct vk_sync *sync,
+    struct kk_device *dev = container_of(device, struct kk_device, vk);
+    timeline->mtl_handle = mtl_new_shared_event(dev->mtl_handle);
+    mtl_shared_event_set_signaled_value(timeline->mtl_handle, initial_value);
++   timeline->pending = initial_value;
+ 
+    return VK_SUCCESS;
+ }
+@@ -32,13 +38,29 @@ kk_timeline_finish(struct vk_device *device, struct vk_sync *sync)
+    mtl_release(timeline->mtl_handle);
+ }
+ 
++void
++kk_sync_timeline_set_pending(struct kk_device *dev,
++                             struct kk_sync_timeline *timeline, uint64_t value)
++{
++   mtx_lock(&dev->sync_pending.mutex);
++   if (value > timeline->pending) {
++      p_atomic_set(&timeline->pending, value);
++      u_cnd_monotonic_broadcast(&dev->sync_pending.cond);
++   }
++   mtx_unlock(&dev->sync_pending.mutex);
++}
++
+ static VkResult
+ kk_timeline_signal(struct vk_device *device, struct vk_sync *sync,
+                    uint64_t value)
+ {
+    struct kk_sync_timeline *timeline =
+       container_of(sync, struct kk_sync_timeline, base);
++   /* The event first: a queue may wait for the value as soon as it is
++    * pending. */
+    mtl_shared_event_set_signaled_value(timeline->mtl_handle, value);
++   kk_sync_timeline_set_pending(container_of(device, struct kk_device, vk),
++                                timeline, value);
+    return VK_SUCCESS;
+ }
+ 
+@@ -54,6 +76,42 @@ kk_timeline_get_value(struct vk_device *device, struct vk_sync *sync,
+ 
+ #define KK_WAIT_SLICE_MS 100u
+ 
++static VkResult
++kk_timeline_wait_pending(struct vk_device *device,
++                         struct kk_sync_timeline *timeline,
++                         uint64_t wait_value, uint64_t abs_timeout_ns)
++{
++   struct kk_device *dev = container_of(device, struct kk_device, vk);
++
++   /* Every submit with a wait comes through here. */
++   if (likely(p_atomic_read(&timeline->pending) >= wait_value))
++      return VK_SUCCESS;
++   if (abs_timeout_ns == 0u)
++      return vk_device_is_lost(device) ? VK_ERROR_DEVICE_LOST : VK_TIMEOUT;
++
++   VkResult result = VK_SUCCESS;
++   mtx_lock(&dev->sync_pending.mutex);
++   while (timeline->pending < wait_value) {
++      /* Nothing may raise the value anymore once the device is lost. */
++      if (vk_device_is_lost(device)) {
++         result = VK_ERROR_DEVICE_LOST;
++         break;
++      }
++      const uint64_t now = os_time_get_nano();
++      if (now >= abs_timeout_ns) {
++         result = VK_TIMEOUT;
++         break;
++      }
++      struct timespec until;
++      timespec_from_nsec(
++         &until, MIN2(abs_timeout_ns, now + KK_WAIT_SLICE_MS * 1000000ull));
++      u_cnd_monotonic_timedwait(&dev->sync_pending.cond,
++                                &dev->sync_pending.mutex, &until);
++   }
++   mtx_unlock(&dev->sync_pending.mutex);
++   return result;
++}
++
+ static VkResult
+ kk_timeline_wait(struct vk_device *device, struct vk_sync *sync,
+                  uint64_t wait_value, enum vk_sync_wait_flags wait_flags,
+@@ -62,6 +120,10 @@ kk_timeline_wait(struct vk_device *device, struct vk_sync *sync,
+    struct kk_sync_timeline *timeline =
+       container_of(sync, struct kk_sync_timeline, base);
+ 
++   if (wait_flags & VK_SYNC_WAIT_PENDING)
++      return kk_timeline_wait_pending(device, timeline, wait_value,
++                                      abs_timeout_ns);
++
+    /* abs_timeout_ns is the point in time when we should stop waiting, not the
+     * absolute time in ns. Therefore, we need to compute the delta from now to
+     * when we should stop waiting and convert to ms for Metal to be happy
+@@ -105,12 +167,38 @@ kk_timeline_wait(struct vk_device *device, struct vk_sync *sync,
+    }
+ }
+ 
++/* The runtime moves the payload of a waited binary semaphore into a new vk_sync
++ * when the submit goes to the submit thread. The source gets the unsignaled
++ * payload of the destination. */
++VkResult
++kk_sync_binary_move(struct vk_device *device, struct vk_sync *dst,
++                    struct vk_sync *src)
++{
++   struct kk_device *dev = container_of(device, struct kk_device, vk);
++   struct vk_sync_binary *dst_binary = vk_sync_as_binary(dst);
++   struct vk_sync_binary *src_binary = vk_sync_as_binary(src);
++   struct kk_sync_timeline *dst_timeline =
++      container_of(&dst_binary->timeline, struct kk_sync_timeline, base);
++   struct kk_sync_timeline *src_timeline =
++      container_of(&src_binary->timeline, struct kk_sync_timeline, base);
++
++   mtx_lock(&dev->sync_pending.mutex);
++   SWAP(dst_binary->next_point, src_binary->next_point);
++   SWAP(dst_timeline->mtl_handle, src_timeline->mtl_handle);
++   SWAP(dst_timeline->pending, src_timeline->pending);
++   mtx_unlock(&dev->sync_pending.mutex);
++   return VK_SUCCESS;
++}
++
++/* No VK_SYNC_FEATURE_WAIT_BEFORE_SIGNAL: a Metal 4 queue gives up a wait about
++ * 4 s after it was encoded if nothing signaled the value by then, and runs the
++ * work behind it without an error. Without the feature the runtime holds a
++ * submit back until all its values are pending. */
+ const struct vk_sync_type kk_sync_type = {
+    .size = sizeof(struct kk_sync_timeline),
+    .features = VK_SYNC_FEATURE_TIMELINE | VK_SYNC_FEATURE_GPU_WAIT |
+                VK_SYNC_FEATURE_CPU_WAIT | VK_SYNC_FEATURE_CPU_SIGNAL |
+-               VK_SYNC_FEATURE_WAIT_PENDING |
+-               VK_SYNC_FEATURE_WAIT_BEFORE_SIGNAL,
++               VK_SYNC_FEATURE_WAIT_PENDING,
+    .init = kk_timeline_init,
+    .finish = kk_timeline_finish,
+    .signal = kk_timeline_signal,
+diff --git a/src/kosmickrisp/vulkan/kk_sync.h b/src/kosmickrisp/vulkan/kk_sync.h
+index da4f149918d..fac973d91ee 100644
+--- a/src/kosmickrisp/vulkan/kk_sync.h
++++ b/src/kosmickrisp/vulkan/kk_sync.h
+@@ -11,13 +11,26 @@
+ 
+ #include "vk_sync.h"
+ 
+-struct kk_queue;
++struct kk_device;
+ 
+ struct kk_sync_timeline {
+    struct vk_sync base;
+    mtl_shared_event *mtl_handle;
++
++   /* Highest value that the host signaled or that work committed to a queue
++    * will signal. Only raised, with kk_device::sync_pending.mutex held. */
++   uint64_t pending;
+ };
+ 
+ extern const struct vk_sync_type kk_sync_type;
+ 
++/* After the signal was encoded on a queue */
++void kk_sync_timeline_set_pending(struct kk_device *dev,
++                                  struct kk_sync_timeline *timeline,
++                                  uint64_t value);
++
++/* vk_sync_type::move of the binary type on top of kk_sync_type */
++VkResult kk_sync_binary_move(struct vk_device *device, struct vk_sync *dst,
++                             struct vk_sync *src);
++
+ #endif
+diff --git a/src/kosmickrisp/vulkan/kk_watch.c b/src/kosmickrisp/vulkan/kk_watch.c
+index 00421528ac6..5f8e0623862 100644
+--- a/src/kosmickrisp/vulkan/kk_watch.c
++++ b/src/kosmickrisp/vulkan/kk_watch.c
+@@ -46,6 +46,15 @@ kk_watch_log(struct kk_device *dev, uint64_t frame, double seconds)
+                 "%.1f s ago, last finish %.1f s ago",
+                 i, unfinished, seconds_since(now, committed),
+                 seconds_since(now, finished));
++
++      mtx_lock(&queue->vk.submit.mutex);
++      const uint32_t held = list_length(&queue->vk.submit.submits);
++      mtx_unlock(&queue->vk.submit.mutex);
++      if (held > 0u)
++         mesa_logw("kk-watch: queue %u: %u submits held back, waiting for a "
++                   "semaphore that nothing signals yet",
++                   i, held);
++
+       if (vk_queue_is_lost(&queue->vk))
+          mesa_logw("kk-watch: queue %u lost: %s", i,
+                    queue->vk._lost.error_msg);
+diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
+index fe3c71ad403..0436f9d662c 100644
+--- a/src/vulkan/wsi/wsi_common_metal.c
++++ b/src/vulkan/wsi/wsi_common_metal.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include "vk_device.h"
++#include "vk_fence.h"
+ #include "vk_instance.h"
+ #include "vk_physical_device.h"
+ #include "vk_util.h"
+@@ -1276,6 +1277,28 @@ wsi_metal_mako_on_real_drawable(void *ctx_ptr, void *drawable)
+    free(ctx);
+ }
+ 
++/* The drawable may only be presented once the queue has its blit, but a submit
++ * thread may still hold the submit back. Its fence is pending as soon as the
++ * driver has committed it. */
++static void
++wsi_metal_wait_for_blit_commit(struct wsi_metal_swapchain *chain,
++                               uint32_t image_index)
++{
++   VK_FROM_HANDLE(vk_device, device, chain->base.device);
++   if (chain->base.wsi->sw || !vk_device_supports_threaded_submit(device) ||
++       chain->base.fences[image_index] == VK_NULL_HANDLE)
++      return;
++
++   /* Bounded, for an application that presents first and then signals what an
++    * earlier submit waits for. */
++   VK_FROM_HANDLE(vk_fence, fence, chain->base.fences[image_index]);
++   VkResult result =
++      vk_sync_wait(device, vk_fence_get_active_sync(fence), 0,
++                   VK_SYNC_WAIT_PENDING,
++                   os_time_get_absolute_timeout(1000000000ull));
++   (void)result;
++}
++
+ static VkResult
+ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+                                      uint32_t image_index,
+@@ -1289,6 +1312,8 @@ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+ 
+    struct wsi_metal_image *image = &chain->images[image_index];
+ 
++   wsi_metal_wait_for_blit_commit(chain, image_index);
++
+    const uint64_t log_seq = wsi_metal_framelog_next();
+    const uint64_t submit_ns = chain->late_drawable ? chain->present_start_ns
+                                                    : clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+-- 
+2.52.0
+

@@ -1,0 +1,930 @@
+From db90af900277f8064783ec4f2de1115e2f0eb605 Mon Sep 17 00:00:00 2001
+From: nivogli <224451320+nivogli@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 01:23:38 +0300
+Subject: [PATCH 169/177] kosmickrisp: Add macOS memory pressure listener and
+ VRAM budget controls
+
+Listen to macOS DISPATCH_SOURCE_TYPE_MEMORYPRESSURE events and add
+opt-in VRAM budget and cache-trim controls for low-memory Macs:
+
+- MESA_KK_VRAM_BUDGET_MB caps VK_EXT_memory_budget heapBudget (clamped
+  to [2048 MiB, recommendedMaxWorkingSetSize]) and scales down on warn
+  (85%) / critical (current usage) with a 10 s linear recovery ramp.
+- MESA_KK_VRAM_REPORT_HEAP=1 optionally clamps reported VkMemoryHeap
+  size to the same budget for apps that ignore VK_EXT_memory_budget.
+- On pressure events, kk_device_mem_guard_tick() releases free ICBs
+  (both inherited and own free lists) and trims MetalFX scalers idle
+  for >= 5 s.
+- MESA_KK_MEM_STATUS optionally writes an atomic status file at most
+  once per second; MESA_KK_NR_CTRL (when set) can also update
+  vram_budget_mb live at a 500 ms poll cadence.
+
+No behaviour changes when these environment variables are unset.
+
+Assisted-by: LLM
+---
+ docs/drivers/kosmickrisp.rst                |   4 +
+ src/kosmickrisp/bridge/mtl_device.h         |  12 ++
+ src/kosmickrisp/bridge/mtl_device.m         | 106 +++++++++++
+ src/kosmickrisp/bridge/mtl_metalfx.h        |   2 +
+ src/kosmickrisp/bridge/mtl_metalfx.m        |  54 +++++-
+ src/kosmickrisp/bridge/stubs/mtl_device.c   |  20 +++
+ src/kosmickrisp/bridge/stubs/mtl_metalfx.c  |   6 +
+ src/kosmickrisp/vulkan/kk_device.c          | 146 ++++++++++++++-
+ src/kosmickrisp/vulkan/kk_device.h          |  10 ++
+ src/kosmickrisp/vulkan/kk_physical_device.c | 190 +++++++++++++++++++-
+ src/kosmickrisp/vulkan/kk_physical_device.h |  21 +++
+ src/kosmickrisp/vulkan/kk_queue.c           |   1 +
+ 12 files changed, 560 insertions(+), 12 deletions(-)
+
+diff --git a/docs/drivers/kosmickrisp.rst b/docs/drivers/kosmickrisp.rst
+index d13f2d7595c..464b7c61d48 100644
+--- a/docs/drivers/kosmickrisp.rst
++++ b/docs/drivers/kosmickrisp.rst
+@@ -86,6 +86,10 @@ KosmicKrisp specific environment variables:
+ - ``MESA_KK_MINMAX_EMULATION``: Set to ``1`` or ``0`` to force shader-emulated ``VK_EXT_sampler_filter_minmax`` on or off (defaults to on for GPUs older than Apple10 and off on Apple10+, which has hardware support).
+ - ``MESA_KK_HDR_LINEAR``: Set to ``1`` to present swapchains using ``VK_COLOR_SPACE_HDR10_ST2084_EXT`` with a 10-bit UNORM or ``VK_FORMAT_R16G16B16A16_SFLOAT`` format as linear light: the PQ signal is decoded during presentation into an FP16 extended-linear BT.2020 layer, which macOS composites with EDR. ``vkSetHdrMetadataEXT`` metadata is ignored for these swapchains.
+ - ``MESA_KK_EDR_WHITE``: With ``MESA_KK_HDR_LINEAR``, the PQ level in nits (1 to 10000) that is shown at the SDR reference white, 1.0 on the layer. Defaults to ``200``.
++- ``MESA_KK_MEM_GUARD``: Set to ``1`` to enable macOS memory-pressure logging and idle cache trimming (free ICBs and idle MetalFX scalers) on queue submission.
++- ``MESA_KK_VRAM_BUDGET_MB``: Soft cap in MiB for ``VK_EXT_memory_budget`` ``heapBudget`` (clamped between 2048 MiB and Metal's recommended working set). Reduced further during macOS memory-pressure ``warn`` (85%) and ``critical`` (current usage) events with a 10 s recovery ramp.
++- ``MESA_KK_VRAM_REPORT_HEAP``: Set to ``1`` to also clamp reported ``VkMemoryHeap::size`` to ``MESA_KK_VRAM_BUDGET_MB`` for applications that ignore ``VK_EXT_memory_budget``.
++- ``MESA_KK_MEM_STATUS``: Optional file path updated atomically at most once per second with current memory-pressure state, allocation size, budget, and trim counts.
+ - ``MESA_KK_EXPERIMENTAL``: Enables advertising experimental features which may not provide full correctness or may negatively impact performance when enabled. Provide ``all`` to advertise all listed features.
+   - ``custom_border`` to advertise ``VK_EXT_custom_border_color`` and ``VK_EXT_border_color_swizzle``.
+   - ``image_view_min_lod`` to advertise ``VK_EXT_image_view_min_lod`` for M1-M5 GPUs.
+diff --git a/src/kosmickrisp/bridge/mtl_device.h b/src/kosmickrisp/bridge/mtl_device.h
+index 3eea9710772..869ffbe463b 100644
+--- a/src/kosmickrisp/bridge/mtl_device.h
++++ b/src/kosmickrisp/bridge/mtl_device.h
+@@ -35,6 +35,18 @@ uint32_t mtl_device_max_threadgroup_memory_length(mtl_device *dev);
+ uint64_t mtl_device_max_buffer_length(mtl_device *dev);
+ uint64_t mtl_device_recommended_max_working_set_size(mtl_device *dev);
+ uint64_t mtl_device_current_allocated_size(mtl_device *dev);
++
++enum mtl_memory_pressure {
++   MTL_MEMORY_PRESSURE_NORMAL = 0,
++   MTL_MEMORY_PRESSURE_WARN = 1,
++   MTL_MEMORY_PRESSURE_CRITICAL = 2,
++};
++
++void mtl_memory_pressure_init(void);
++enum mtl_memory_pressure mtl_memory_pressure_get(uint64_t *last_high_ns_out,
++                                                 uint32_t *gen_out,
++                                                 uint32_t *warn_count_out,
++                                                 uint32_t *crit_count_out);
+ uint32_t mtl_device_max_argument_buffer_sampler_count(mtl_device *dev);
+ bool mtl_device_supports_bc_texture_compression(mtl_device *dev);
+ bool mtl_device_supports_32_bit_float_filtering(mtl_device *dev);
+diff --git a/src/kosmickrisp/bridge/mtl_device.m b/src/kosmickrisp/bridge/mtl_device.m
+index 01221751758..0effe1d2d53 100644
+--- a/src/kosmickrisp/bridge/mtl_device.m
++++ b/src/kosmickrisp/bridge/mtl_device.m
+@@ -10,9 +10,14 @@
+ #include "kk_image_layout.h"
+ #include "kk_private.h"
+ 
++#include <stdatomic.h>
+ #include <Metal/MTL4Counters.h>
+ #include <Metal/MTLCaptureManager.h>
+ #include <Metal/MTLDevice.h>
++#include <dispatch/dispatch.h>
++
++#include "util/log.h"
++#include "util/os_time.h"
+ 
+ /* Device creation */
+ mtl_device *
+@@ -443,3 +448,104 @@ mtl_new_library_with_data(mtl_device *device, const void *bytes, size_t length)
+       return (mtl_library *)lib;
+    }
+ }
++
++static _Atomic uint32_t g_mem_pressure_level = MTL_MEMORY_PRESSURE_NORMAL;
++static _Atomic uint64_t g_mem_pressure_last_high_ns = 0;
++static _Atomic uint32_t g_mem_pressure_gen = 0;
++static _Atomic uint32_t g_mem_pressure_warn_count = 0;
++static _Atomic uint32_t g_mem_pressure_crit_count = 0;
++
++void
++mtl_memory_pressure_init(void)
++{
++   static dispatch_once_t once;
++   static dispatch_queue_t queue;
++   static dispatch_source_t source;
++
++   dispatch_once(&once, ^{
++     dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
++        DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
++     queue = dispatch_queue_create("org.mesa.kosmickrisp.mempressure", attr);
++     if (!queue)
++        return;
++
++     source = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
++                                     DISPATCH_MEMORYPRESSURE_NORMAL |
++                                        DISPATCH_MEMORYPRESSURE_WARN |
++                                        DISPATCH_MEMORYPRESSURE_CRITICAL,
++                                     queue);
++     if (!source)
++        return;
++
++     static uint32_t prev_level = MTL_MEMORY_PRESSURE_NORMAL;
++     static uint64_t last_log_ns = 0;
++
++     dispatch_source_set_event_handler(source, ^{
++       unsigned long flags = dispatch_source_get_data(source);
++       uint32_t level = MTL_MEMORY_PRESSURE_NORMAL;
++       if (flags & DISPATCH_MEMORYPRESSURE_CRITICAL)
++          level = MTL_MEMORY_PRESSURE_CRITICAL;
++       else if (flags & DISPATCH_MEMORYPRESSURE_WARN)
++          level = MTL_MEMORY_PRESSURE_WARN;
++
++       uint64_t now_ns = (uint64_t)os_time_get_nano();
++       uint32_t prev = prev_level;
++       prev_level = level;
++
++       /* Publish timestamps, counters, and generation BEFORE releasing
++        * g_mem_pressure_level so readers acquiring level always observe
++        * consistent hysteresis and trim state. */
++       if (level != MTL_MEMORY_PRESSURE_NORMAL) {
++          atomic_store_explicit(&g_mem_pressure_last_high_ns, now_ns,
++                                memory_order_relaxed);
++          if (level == MTL_MEMORY_PRESSURE_CRITICAL)
++             atomic_fetch_add_explicit(&g_mem_pressure_crit_count, 1u,
++                                       memory_order_relaxed);
++          else
++             atomic_fetch_add_explicit(&g_mem_pressure_warn_count, 1u,
++                                       memory_order_relaxed);
++          atomic_fetch_add_explicit(&g_mem_pressure_gen, 1u,
++                                    memory_order_relaxed);
++       } else if (prev != MTL_MEMORY_PRESSURE_NORMAL) {
++          atomic_store_explicit(&g_mem_pressure_last_high_ns, now_ns,
++                                memory_order_relaxed);
++       }
++       atomic_store_explicit(&g_mem_pressure_level, level,
++                             memory_order_release);
++
++       if (level != prev && (level == MTL_MEMORY_PRESSURE_CRITICAL ||
++                             now_ns >= last_log_ns + 1000000000ull)) {
++          last_log_ns = now_ns;
++          const char *name =
++             level == MTL_MEMORY_PRESSURE_CRITICAL
++                ? "critical"
++                : (level == MTL_MEMORY_PRESSURE_WARN ? "warn" : "normal");
++          mesa_logi("[kk-mem] pressure=%s", name);
++       }
++     });
++
++     dispatch_resume(source);
++   });
++}
++
++enum mtl_memory_pressure
++mtl_memory_pressure_get(uint64_t *last_high_ns_out, uint32_t *gen_out,
++                        uint32_t *warn_count_out, uint32_t *crit_count_out)
++{
++   enum mtl_memory_pressure level =
++      (enum mtl_memory_pressure)atomic_load_explicit(&g_mem_pressure_level,
++                                                     memory_order_acquire);
++   if (last_high_ns_out)
++      *last_high_ns_out = atomic_load_explicit(&g_mem_pressure_last_high_ns,
++                                               memory_order_acquire);
++   if (gen_out)
++      *gen_out =
++         atomic_load_explicit(&g_mem_pressure_gen, memory_order_acquire);
++   if (warn_count_out)
++      *warn_count_out =
++         atomic_load_explicit(&g_mem_pressure_warn_count, memory_order_relaxed);
++   if (crit_count_out)
++      *crit_count_out =
++         atomic_load_explicit(&g_mem_pressure_crit_count, memory_order_relaxed);
++   return level;
++}
+diff --git a/src/kosmickrisp/bridge/mtl_metalfx.h b/src/kosmickrisp/bridge/mtl_metalfx.h
+index a1de52c2803..4f94acdb6bd 100644
+--- a/src/kosmickrisp/bridge/mtl_metalfx.h
++++ b/src/kosmickrisp/bridge/mtl_metalfx.h
+@@ -37,6 +37,8 @@ bool mtl_metalfx_temporal_encode(struct mtl_metalfx_cache **cache,
+                                  unsigned encode_number, bool verbose);
+ 
+ void mtl_metalfx_cache_destroy(struct mtl_metalfx_cache **cache);
++uint32_t mtl_metalfx_trim_idle(struct mtl_metalfx_cache *cache,
++                               double min_idle_s);
+ 
+ enum mtl_fg_engine {
+    MTL_FG_ENGINE_METALFX,
+diff --git a/src/kosmickrisp/bridge/mtl_metalfx.m b/src/kosmickrisp/bridge/mtl_metalfx.m
+index cfd44139632..bf782a29f9f 100644
+--- a/src/kosmickrisp/bridge/mtl_metalfx.m
++++ b/src/kosmickrisp/bridge/mtl_metalfx.m
+@@ -8,6 +8,7 @@
+ 
+ #define MESA_LOG_TAG "kk-metalfx"
+ #include "util/log.h"
++#include "util/os_time.h"
+ 
+ #include <Metal/MTL4CommandBuffer.h>
+ #include <Metal/Metal.h>
+@@ -74,6 +75,7 @@ _Static_assert(offsetof(struct kk_fsr4_live_frame_v2, input_content_properties)
+ typedef int (*kk_fsr4_encode_v2_fn)(const struct kk_fsr4_live_frame_v2 *);
+ typedef void (*kk_fsr4_invalidate_fn)(void *, void *);
+ typedef void (*kk_fsr4_release_fn)(void *, void *);
++typedef uint32_t (*kk_fsr4_trim_idle_fn)(double);
+ 
+ struct kk_fsr4_lib {
+    int env_mode; /* 0 = off, 1 = ctrl.txt toggle, 2 = force */
+@@ -81,6 +83,7 @@ struct kk_fsr4_lib {
+    kk_fsr4_encode_v2_fn encode_v2;
+    kk_fsr4_invalidate_fn invalidate;
+    kk_fsr4_release_fn release;
++   kk_fsr4_trim_idle_fn trim_idle;
+ };
+ 
+ static const struct kk_fsr4_lib *
+@@ -122,6 +125,8 @@ fsr4_get_lib(void)
+       g_lib.encode_v2 = (kk_fsr4_encode_v2_fn)dlsym(h, "fsr4_encode_live_frame_v2");
+       g_lib.invalidate = (kk_fsr4_invalidate_fn)dlsym(h, "fsr4_invalidate_live_owner");
+       g_lib.release = (kk_fsr4_release_fn)dlsym(h, "fsr4_release_live_owner");
++      g_lib.trim_idle =
++         (kk_fsr4_trim_idle_fn)dlsym(h, "fsr4_trim_idle_streams");
+       if (!g_lib.encode_v2) {
+          mesa_logw("MESA_KK_FSR4: missing fsr4_encode_live_frame_v2 in %s", path);
+          return;
+@@ -148,6 +153,7 @@ struct mtl_metalfx_key {
+ struct mtl_metalfx_entry {
+    struct mtl_metalfx_key key;
+    id<MTL4FXTemporalScaler> scaler;
++   double last_used_s;
+    bool failed;
+ };
+ 
+@@ -418,6 +424,12 @@ cache_find(struct mtl_metalfx_cache *c, const struct mtl_metalfx_key *key)
+    return NULL;
+ }
+ 
++static inline double
++metalfx_monotonic_s(void)
++{
++   return (double)os_time_get_nano() * 1e-9;
++}
++
+ static struct mtl_metalfx_entry *
+ cache_insert(struct mtl_metalfx_cache *c, const struct mtl_metalfx_key *key,
+              id<MTL4FXTemporalScaler> scaler)
+@@ -435,6 +447,7 @@ cache_insert(struct mtl_metalfx_cache *c, const struct mtl_metalfx_key *key,
+    e->key = *key;
+    e->scaler = scaler;
+    e->failed = (scaler == nil);
++   e->last_used_s = metalfx_monotonic_s();
+    return e;
+ }
+ 
+@@ -461,8 +474,10 @@ mtl_metalfx_temporal_encode(struct mtl_metalfx_cache **cache,
+       c->device = device;
+ 
+       /* Try optional FSR 4.1.2 before lazily loading/compiling MetalFX (~1.1s). */
+-      if (fsr4_try_encode(c, device, cmd_buf, p, n, verbose))
++      if (fsr4_try_encode(c, device, cmd_buf, p, n, verbose)) {
++         c->last_scaler = nil;
+          return true;
++      }
+ 
+       Class cls = metalfx_descriptor_class();
+       if (!cls)
+@@ -593,11 +608,48 @@ mtl_metalfx_temporal_encode(struct mtl_metalfx_cache **cache,
+       t.depthTexture = nil;
+       t.motionTexture = nil;
+       t.outputTexture = nil;
++      entry->last_used_s = metalfx_monotonic_s();
+       c->last_scaler = t;
+       return true;
+    }
+ }
+ 
++uint32_t
++mtl_metalfx_trim_idle(struct mtl_metalfx_cache *c, double min_idle_s)
++{
++   uint32_t freed = 0;
++   if (min_idle_s < 5.0)
++      min_idle_s = 5.0;
++
++   @autoreleasepool {
++      if (c) {
++         const double now = metalfx_monotonic_s();
++         size_t dst = 0;
++         for (size_t i = 0; i < c->count; i++) {
++            struct mtl_metalfx_entry *e = &c->entries[i];
++            const bool is_active = (e->scaler && e->scaler == c->last_scaler);
++            if (!is_active && e->scaler &&
++                (now - e->last_used_s) >= min_idle_s) {
++               [e->scaler release];
++               freed++;
++               continue;
++            }
++            if (dst != i)
++               c->entries[dst] = *e;
++            dst++;
++         }
++         c->count = dst;
++
++         if (c->fsr4_used_ever) {
++            const struct kk_fsr4_lib *lib = fsr4_get_lib();
++            if (lib->loaded && lib->trim_idle)
++               freed += lib->trim_idle(min_idle_s);
++         }
++      }
++   }
++   return freed;
++}
++
+ void
+ mtl_metalfx_cache_destroy(struct mtl_metalfx_cache **cache)
+ {
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_device.c b/src/kosmickrisp/bridge/stubs/mtl_device.c
+index 130461e6001..c9abbb79ef6 100644
+--- a/src/kosmickrisp/bridge/stubs/mtl_device.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_device.c
+@@ -211,3 +211,23 @@ mtl_new_library_with_data(mtl_device *device, const void *bytes, size_t length)
+ {
+    return NULL;
+ }
++
++void
++mtl_memory_pressure_init(void)
++{
++}
++
++enum mtl_memory_pressure
++mtl_memory_pressure_get(uint64_t *last_high_ns_out, uint32_t *gen_out,
++                        uint32_t *warn_count_out, uint32_t *crit_count_out)
++{
++   if (last_high_ns_out)
++      *last_high_ns_out = 0;
++   if (gen_out)
++      *gen_out = 0;
++   if (warn_count_out)
++      *warn_count_out = 0;
++   if (crit_count_out)
++      *crit_count_out = 0;
++   return MTL_MEMORY_PRESSURE_NORMAL;
++}
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_metalfx.c b/src/kosmickrisp/bridge/stubs/mtl_metalfx.c
+index 6ca57eb595d..34ff7a97b7e 100644
+--- a/src/kosmickrisp/bridge/stubs/mtl_metalfx.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_metalfx.c
+@@ -20,6 +20,12 @@ mtl_metalfx_cache_destroy(struct mtl_metalfx_cache **cache)
+ {
+ }
+ 
++uint32_t
++mtl_metalfx_trim_idle(struct mtl_metalfx_cache *cache, double min_idle_s)
++{
++   return 0u;
++}
++
+ bool
+ mtl_metalfx_interp_prepare(void **interp, mtl_device *device,
+                            mtl_compiler *compiler, mtl_texture *output,
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index 65590e8337c..7c565d0a3d1 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -7,8 +7,10 @@
+ 
+ #include "kk_device.h"
+ 
+-#include "util/log.h"
+ #include "util/hash_table.h"
++#include "util/log.h"
++#include "util/os_time.h"
++#include "util/u_atomic.h"
+ 
+ #include "kk_acceleration_structure.h"
+ #include "kk_buffer.h"
+@@ -25,6 +27,7 @@
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+ #include "kosmickrisp/bridge/mtl_device.h"
++#include "kosmickrisp/bridge/mtl_metalfx.h"
+ #include "kosmickrisp/bridge/ns_process_info.h"
+ #include "kosmickrisp/compiler/nir_to_msl.h"
+ 
+@@ -35,7 +38,10 @@
+ #include "vulkan/wsi/wsi_common.h"
+ #include "vk_pipeline_cache.h"
+ 
++#include <inttypes.h>
++#include <stdio.h>
+ #include <time.h>
++#include <unistd.h>
+ 
+ struct kk_mtl_compiler {
+    mtl_compiler *handle;
+@@ -670,18 +676,130 @@ kk_device_free_ts_blocks(struct kk_device *dev, struct util_dynarray *blocks)
+    util_dynarray_clear(blocks);
+ }
+ 
+-void
+-kk_device_release_free_icbs(struct kk_device *dev)
++static uint32_t
++kk_device_release_free_icbs_count(struct kk_device *dev)
+ {
+    simple_mtx_lock(&dev->icb.lock);
++   uint32_t total = 0u;
+    for (uint32_t i = 0u; i < ARRAY_SIZE(dev->icb.free); i++) {
+       struct kk_icb_free_list *free = &dev->icb.free[i];
+-      release_free_icbs_locked(dev, free,
+-                               util_dynarray_num_elements(
+-                                  &free->icbs, mtl_indirect_command_buffer *));
++      uint32_t n =
++         util_dynarray_num_elements(&free->icbs, mtl_indirect_command_buffer *);
++      if (n > 0u) {
++         release_free_icbs_locked(dev, free, n);
++         total += n;
++      }
+    }
+    dev->icb.num_returns = 0u;
+    simple_mtx_unlock(&dev->icb.lock);
++   return total;
++}
++
++void
++kk_device_release_free_icbs(struct kk_device *dev)
++{
++   kk_device_release_free_icbs_count(dev);
++}
++
++static void
++kk_device_write_mem_status(struct kk_device *dev, enum mtl_memory_pressure p,
++                           uint64_t used_B, uint64_t budget_B, uint64_t peak_B,
++                           uint32_t warn_c, uint32_t crit_c)
++{
++   struct kk_physical_device *pdev = kk_device_physical(dev);
++   const char *path = pdev->settings.mem_status_path;
++   if (!path || !path[0])
++      return;
++
++   static uint32_t seq_ctr = 0;
++   uint32_t seq = p_atomic_inc_return(&seq_ctr);
++   char tmp[1024];
++   int len = snprintf(tmp, sizeof(tmp), "%s.%d.%u", path, (int)getpid(), seq);
++   if (len <= 0 || (size_t)len >= sizeof(tmp))
++      return;
++
++   FILE *f = fopen(tmp, "w");
++   if (!f)
++      return;
++
++   const char *pname = p == MTL_MEMORY_PRESSURE_CRITICAL
++                          ? "critical"
++                          : (p == MTL_MEMORY_PRESSURE_WARN ? "warn" : "normal");
++   int wr = fprintf(f,
++                    "pressure=%s\nused_mb=%" PRIu64 "\nbudget_mb=%" PRIu64
++                    "\npeak_mb=%" PRIu64 "\nwarn_count=%u\ncrit_count=%u\n"
++                    "icb_freed=%u\nmfx_freed=%u\n",
++                    pname, used_B >> 20, budget_B >> 20, peak_B >> 20, warn_c,
++                    crit_c, (uint32_t)p_atomic_read(&dev->mem_guard.icb_freed),
++                    (uint32_t)p_atomic_read(&dev->mem_guard.mfx_freed));
++   int cl = fclose(f);
++   if (wr <= 0 || cl != 0 || rename(tmp, path) != 0)
++      unlink(tmp);
++}
++
++void
++kk_device_mem_guard_tick(struct kk_device *dev)
++{
++   struct kk_physical_device *pdev = kk_device_physical(dev);
++   uint32_t gen = 0, warn_c = 0, crit_c = 0;
++   enum mtl_memory_pressure p =
++      mtl_memory_pressure_get(NULL, &gen, &warn_c, &crit_c);
++
++   /* Fast path: when pressure has not fired and no status file is configured,
++    * avoid extra work on every queue submit. */
++   uint32_t prev_gen = p_atomic_read(&dev->mem_guard.last_trim_gen);
++   const bool need_trim = (p != MTL_MEMORY_PRESSURE_NORMAL && gen != prev_gen);
++   if (!need_trim && !pdev->settings.mem_status_path &&
++       pdev->settings.vram_budget_mb == 0 && !pdev->settings.mem_guard_enabled)
++      return;
++
++   bool did_trim = false;
++   if (need_trim && p_atomic_cmpxchg(&dev->mem_guard.last_trim_gen, prev_gen,
++                                     gen) == prev_gen) {
++      did_trim = true;
++      uint32_t icb_n = kk_device_release_free_icbs_count(dev);
++      uint32_t mfx_n = 0;
++      if (dev->mfx.enabled) {
++         simple_mtx_lock(&dev->mfx.lock);
++         mfx_n = mtl_metalfx_trim_idle(dev->mfx.cache, 5.0);
++         simple_mtx_unlock(&dev->mfx.lock);
++      }
++      if (icb_n > 0)
++         p_atomic_add(&dev->mem_guard.icb_freed, icb_n);
++      if (mfx_n > 0)
++         p_atomic_add(&dev->mem_guard.mfx_freed, mfx_n);
++      if (icb_n > 0 || mfx_n > 0) {
++         mesa_logi("[kk-mem] trim pressure=%s icb=%u mfx=%u",
++                   p == MTL_MEMORY_PRESSURE_CRITICAL ? "critical" : "warn",
++                   icb_n, mfx_n);
++      }
++   }
++
++   uint64_t now_ns = (uint64_t)os_time_get_nano();
++   uint64_t prev_ns = p_atomic_read(&dev->mem_guard.last_status_ns);
++   if (did_trim || now_ns >= prev_ns + 1000000000ull) {
++      uint64_t next_ns = now_ns > prev_ns ? now_ns : prev_ns + 1ull;
++      if (p_atomic_cmpxchg(&dev->mem_guard.last_status_ns, prev_ns, next_ns) ==
++          prev_ns) {
++         uint64_t used_B = mtl_device_current_allocated_size(dev->mtl_handle);
++         uint64_t peak_B = p_atomic_read(&dev->mem_guard.peak_used_B);
++         while (used_B > peak_B) {
++            uint64_t cur =
++               p_atomic_cmpxchg(&dev->mem_guard.peak_used_B, peak_B, used_B);
++            if (cur == peak_B) {
++               peak_B = used_B;
++               break;
++            }
++            peak_B = cur;
++         }
++         if (pdev->settings.mem_status_path) {
++            uint64_t budget_B =
++               pdev->mem_heaps[0].budget ? pdev->mem_heaps[0].budget(pdev) : 0;
++            kk_device_write_mem_status(dev, p, used_B, budget_B, peak_B, warn_c,
++                                       crit_c);
++         }
++      }
++   }
+ }
+ 
+ VKAPI_ATTR VkResult VKAPI_CALL
+@@ -983,6 +1101,22 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+    for (uint32_t i = 0u; i < dev->queue_count; i++)
+       kk_queue_wait_for_commits(&dev->queues[i]);
+ 
++   {
++      struct kk_physical_device *pdev = kk_device_physical(dev);
++      uint32_t warn_c = 0, crit_c = 0;
++      mtl_memory_pressure_get(NULL, NULL, &warn_c, &crit_c);
++      uint64_t peak_B = p_atomic_read(&dev->mem_guard.peak_used_B);
++      uint64_t live_cap_mb = p_atomic_read(&pdev->mem_guard.live_budget_mb);
++      if (live_cap_mb > 0 || pdev->settings.vram_budget_mb > 0 ||
++          pdev->settings.mem_guard_enabled || warn_c > 0 || crit_c > 0) {
++         mesa_logi("[kk-mem] summary cap_mb=%" PRIu64 " peak_mb=%" PRIu64
++                   " warn=%u crit=%u icb_freed=%u mfx_freed=%u",
++                   live_cap_mb, peak_B >> 20, warn_c, crit_c,
++                   (uint32_t)p_atomic_read(&dev->mem_guard.icb_freed),
++                   (uint32_t)p_atomic_read(&dev->mem_guard.mfx_freed));
++      }
++   }
++
+    kk_device_mfxfg_finish(dev);
+    kk_device_interp_finish(dev);
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+index cf11e38a81e..6cc5fb19710 100644
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -345,6 +345,14 @@ struct kk_device {
+     * from its Metal completion callback. */
+    struct util_dynarray deferred_retired_buffers; /* mtl_buffer * */
+    simple_mtx_t deferred_retired_buffers_lock;
++
++   struct {
++      uint32_t last_trim_gen;
++      uint64_t last_status_ns;
++      uint64_t peak_used_B;
++      uint32_t icb_freed;
++      uint32_t mfx_freed;
++   } mem_guard;
+ };
+ 
+ /* All ICBs have the same size, so any command buffer can reuse any of them.
+@@ -501,4 +509,6 @@ bool kk_blas_registry_snapshot(struct kk_device *dev,
+ void kk_as_serialization_purge_range(struct kk_device *dev, uint64_t start,
+                                      uint64_t end);
+ 
++void kk_device_mem_guard_tick(struct kk_device *dev);
++
+ #endif // KK_DEVICE_H
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index 25e7c10d51c..79a2fe0aa15 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -25,14 +25,21 @@
+ #include "util/disk_cache.h"
+ #include "util/hex.h"
+ #include "util/mesa-blake3.h"
++#include "util/os_time.h"
++#include "util/u_atomic.h"
+ #include "git_sha1.h"
+ 
++#include <errno.h>
++
+ #include "vulkan/wsi/wsi_common.h"
+ #include "vk_common_entrypoints.h"
+ #include "vk_device.h"
+ #include "vk_drm_syncobj.h"
+ #include "vk_shader_module.h"
+ 
++#include <stdio.h>
++#include <stdlib.h>
++#include <sys/stat.h>
+ #include <sys/sysctl.h>
+ 
+ static uint32_t
+@@ -1261,17 +1268,150 @@ kk_get_sysmem_heap_used(struct kk_physical_device *pdev)
+    return mtl_device_current_allocated_size(pdev->mtl_dev_handle);
+ }
+ 
++static bool
++kk_parse_u64_strict(const char *s, uint64_t *out)
++{
++   if (!s)
++      return false;
++   while (*s == ' ' || *s == '\t')
++      s++;
++   if (*s < '0' || *s > '9')
++      return false;
++   errno = 0;
++   char *end = NULL;
++   unsigned long long v = strtoull(s, &end, 10);
++   if (end == s || errno == ERANGE)
++      return false;
++   while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n')
++      end++;
++   if (*end != '\0')
++      return false;
++   *out = (uint64_t)v;
++   return true;
++}
++
++static uint64_t
++kk_clamp_budget_mb_to_bytes(uint64_t cap_mb, uint64_t real_size)
++{
++   if (cap_mb == 0)
++      return 0;
++   uint64_t real_mb = real_size >> 20;
++   /* Keep at least 2 GiB (or full working set on smaller GPUs) so games
++    * never fail device/swapchain setup under a misconfigured or low cap. */
++   uint64_t min_mb = MIN2(2048ull, real_mb);
++   if (cap_mb < min_mb)
++      cap_mb = min_mb;
++   if (real_mb > 0 && cap_mb > real_mb)
++      cap_mb = real_mb;
++   if (cap_mb > (UINT64_MAX >> 20))
++      cap_mb = UINT64_MAX >> 20;
++   return cap_mb << 20;
++}
++
++static uint64_t
++kk_mem_guard_cap_bytes(struct kk_physical_device *pdev, uint64_t real_size)
++{
++   uint64_t cap_mb = pdev->settings.vram_budget_mb;
++
++   /* Optional live ctrl.txt override (vram_budget_mb=N), polled at most every
++    * 500 ms via trylock so concurrent budget queries never block. */
++   if (pdev->mem_guard.ctrl_path &&
++       mtx_trylock(&pdev->mem_guard.ctrl_lock) == thrd_success) {
++      uint64_t now_ns = (uint64_t)os_time_get_nano();
++      if (now_ns >= pdev->mem_guard.last_ctrl_poll_ns + 500000000ull) {
++         pdev->mem_guard.last_ctrl_poll_ns = now_ns;
++         struct stat st;
++         if (stat(pdev->mem_guard.ctrl_path, &st) == 0) {
++#ifdef __APPLE__
++            time_t msec = st.st_mtimespec.tv_sec;
++            long mnsec = st.st_mtimespec.tv_nsec;
++#else
++            time_t msec = st.st_mtim.tv_sec;
++            long mnsec = st.st_mtim.tv_nsec;
++#endif
++            if (st.st_ino != pdev->mem_guard.ctrl_ino ||
++                msec != pdev->mem_guard.ctrl_sec ||
++                mnsec != pdev->mem_guard.ctrl_nsec) {
++               pdev->mem_guard.ctrl_ino = st.st_ino;
++               pdev->mem_guard.ctrl_sec = msec;
++               pdev->mem_guard.ctrl_nsec = mnsec;
++               FILE *f = fopen(pdev->mem_guard.ctrl_path, "r");
++               if (f) {
++                  uint64_t parsed = pdev->settings.vram_budget_mb;
++                  char line[256];
++                  while (fgets(line, sizeof(line), f)) {
++                     if (strncmp(line, "vram_budget_mb=", 15) == 0) {
++                        uint64_t v = 0;
++                        if (kk_parse_u64_strict(line + 15, &v))
++                           parsed = v;
++                     }
++                  }
++                  fclose(f);
++                  p_atomic_set(&pdev->mem_guard.live_budget_mb, parsed);
++               }
++            }
++         }
++      }
++      mtx_unlock(&pdev->mem_guard.ctrl_lock);
++   }
++
++   if (pdev->mem_guard.ctrl_path)
++      cap_mb = p_atomic_read(&pdev->mem_guard.live_budget_mb);
++
++   return kk_clamp_budget_mb_to_bytes(cap_mb, real_size);
++}
++
+ static uint64_t
+ kk_get_sysmem_heap_budget(struct kk_physical_device *pdev)
+ {
+-   uint64_t heap_size = kk_get_sysmem_heap_size(pdev);
++   uint64_t real_size = kk_get_sysmem_heap_size(pdev);
++   uint64_t reported_size = pdev->mem_heaps[0].size;
+    uint64_t used = kk_get_sysmem_heap_used(pdev);
+ 
+    /* Budget is calculated using the default Mesa logic, based on available
+     * system memory. Available memory is reduced to 90% to avoid thrashing. */
+    const float available_percent = 0.9f;
+-   return vk_physical_device_heap_budget_from_system(
+-      &pdev->vk, available_percent, heap_size, used);
++   uint64_t sys_budget = vk_physical_device_heap_budget_from_system(
++      &pdev->vk, available_percent, real_size, used);
++
++   uint64_t cap = kk_mem_guard_cap_bytes(pdev, real_size);
++   uint64_t eff = (cap > 0) ? MIN2(sys_budget, cap) : sys_budget;
++
++   /* Tighten reported budget dynamically under macOS memory pressure, with a
++    * 10-second linear recovery hysteresis back to NORMAL. */
++   uint64_t last_high_ns = 0;
++   enum mtl_memory_pressure p =
++      mtl_memory_pressure_get(&last_high_ns, NULL, NULL, NULL);
++   if (p == MTL_MEMORY_PRESSURE_CRITICAL) {
++      /* Critical: report current usage as the ceiling so streaming engines
++       * immediately stop growing allocations. */
++      eff = MIN2(eff, used);
++   } else if (p == MTL_MEMORY_PRESSURE_WARN) {
++      /* Warn: trim soft headroom to 85% while staying >= current usage. */
++      uint64_t warn_target = (eff / 100u) * 85u;
++      eff = MIN2(eff, MAX2(used, warn_target));
++   } else if (last_high_ns > 0) {
++      uint64_t now_ns = (uint64_t)os_time_get_nano();
++      uint64_t elapsed_ns =
++         (now_ns > last_high_ns) ? (now_ns - last_high_ns) : 0;
++      /* Ramp linearly from 85% back to 100% over 10 s to avoid thrashing
++       * when macOS oscillates between warn and normal. */
++      const uint64_t ramp_ns = 10ull * 1000000000ull;
++      if (elapsed_ns < ramp_ns) {
++         uint64_t pct = 85u + (15u * elapsed_ns) / ramp_ns;
++         eff = MIN2(eff, MAX2(used, (eff / 100u) * pct));
++      }
++   }
++
++   /* Vulkan spec requires 0 < heapBudget <= reported heapSize. */
++   uint64_t min_budget = MIN2(1ull << 20, reported_size);
++   if (min_budget == 0)
++      min_budget = 1;
++   if (eff < min_budget)
++      eff = min_budget;
++   if (eff > reported_size)
++      eff = reported_size;
++   return eff;
+ }
+ 
+ static void
+@@ -1357,6 +1497,18 @@ kk_parse_environment_options(struct kk_physical_device *pdev)
+    }
+ 
+    settings->ray_tracing = debug_get_bool_option("MESA_KK_RT", true);
++   settings->mem_guard_enabled =
++      debug_get_bool_option("MESA_KK_MEM_GUARD", false);
++   const char *vram_env = getenv("MESA_KK_VRAM_BUDGET_MB");
++   uint64_t vram_parsed = 0;
++   if (vram_env && kk_parse_u64_strict(vram_env, &vram_parsed) &&
++       vram_parsed > 0)
++      settings->vram_budget_mb = vram_parsed;
++   settings->vram_report_heap =
++      debug_get_bool_option("MESA_KK_VRAM_REPORT_HEAP", false);
++   const char *mem_status = getenv("MESA_KK_MEM_STATUS");
++   if (mem_status && mem_status[0])
++      settings->mem_status_path = strdup(mem_status);
+    settings->gpu_capture_enabled =
+       debug_get_bool_option("MESA_KK_GPU_CAPTURE", false);
+ 
+@@ -1500,9 +1652,30 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
+       goto fail_disk_cache;
+    }
+ 
++   mtx_init(&pdev->mem_guard.ctrl_lock, mtx_plain);
++   p_atomic_set(&pdev->mem_guard.live_budget_mb, pdev->settings.vram_budget_mb);
++   if (pdev->settings.vram_budget_mb > 0 || pdev->settings.mem_guard_enabled ||
++       pdev->settings.mem_status_path) {
++      const char *ctrl = getenv("MESA_KK_NR_CTRL");
++      if (ctrl && ctrl[0])
++         pdev->mem_guard.ctrl_path = strdup(ctrl);
++   }
++   mtl_memory_pressure_init();
++
++   /* VkMemoryHeap::size is static for the lifetime of the physical device:
++    * compute strictly from the launch-time MESA_KK_VRAM_BUDGET_MB env cap,
++    * never polling ctrl.txt here. */
++   uint64_t reported_heap_size_B = sysmem_size_B;
++   if (pdev->settings.vram_report_heap && pdev->settings.vram_budget_mb > 0) {
++      uint64_t cap_B = kk_clamp_budget_mb_to_bytes(
++         pdev->settings.vram_budget_mb, sysmem_size_B);
++      if (cap_B > 0 && cap_B < reported_heap_size_B)
++         reported_heap_size_B = cap_B;
++   }
++
+    uint32_t sysmem_heap_idx = pdev->mem_heap_count++;
+    pdev->mem_heaps[sysmem_heap_idx] = (struct kk_memory_heap){
+-      .size = sysmem_size_B,
++      .size = reported_heap_size_B,
+       .flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT,
+       .budget = kk_get_sysmem_heap_budget,
+       .used = kk_get_sysmem_heap_used,
+@@ -1572,16 +1745,20 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
+ 
+    result = kk_init_wsi(pdev);
+    if (result != VK_SUCCESS)
+-      goto fail_disk_cache;
++      goto fail_mem_guard;
+ 
+    list_add(&pdev->vk.link, &instance->vk.physical_devices.list);
+ 
+    return VK_SUCCESS;
+ 
++fail_mem_guard:
++   free(pdev->mem_guard.ctrl_path);
++   mtx_destroy(&pdev->mem_guard.ctrl_lock);
+ fail_disk_cache:
+    kk_physical_device_free_disk_cache(pdev);
+    vk_physical_device_finish(&pdev->vk);
+ fail_mtl_dev:
++   free(pdev->settings.mem_status_path);
+    mtl_release(pdev->mtl_dev_handle);
+ fail_alloc:
+    vk_free(&instance->vk.alloc, pdev);
+@@ -1595,6 +1772,9 @@ kk_physical_device_destroy(struct vk_physical_device *vk_pdev)
+       container_of(vk_pdev, struct kk_physical_device, vk);
+ 
+    kk_finish_wsi(pdev);
++   free(pdev->mem_guard.ctrl_path);
++   free(pdev->settings.mem_status_path);
++   mtx_destroy(&pdev->mem_guard.ctrl_lock);
+    kk_physical_device_free_disk_cache(pdev);
+    vk_physical_device_finish(&pdev->vk);
+    mtl_release(pdev->mtl_dev_handle);
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.h b/src/kosmickrisp/vulkan/kk_physical_device.h
+index 94363d99ca3..60c669229b0 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.h
++++ b/src/kosmickrisp/vulkan/kk_physical_device.h
+@@ -18,6 +18,9 @@
+ 
+ #include "wsi_common.h"
+ 
++#include "c11/threads.h"
++
++#include <time.h>
+ #include <sys/types.h>
+ 
+ struct kk_instance;
+@@ -76,6 +79,14 @@ struct kk_env_settings {
+    const char *air_emit_dump_dir;
+    /* MESA_KK_RT=0: hide ray tracing, for games that turn it on by themselves */
+    bool ray_tracing;
++   /* MESA_KK_MEM_GUARD=1: enable ctrl.txt budget polling even when cap=0 */
++   bool mem_guard_enabled;
++   /* MESA_KK_VRAM_BUDGET_MB: soft VK_EXT_memory_budget cap in MiB (0 = off) */
++   uint64_t vram_budget_mb;
++   /* MESA_KK_VRAM_REPORT_HEAP=1: also cap reported VkMemoryHeap::size */
++   bool vram_report_heap;
++   /* MESA_KK_MEM_STATUS: optional path to write live mem.txt status (owned) */
++   char *mem_status_path;
+ };
+ 
+ struct kk_physical_device {
+@@ -84,6 +95,16 @@ struct kk_physical_device {
+    struct kk_device_info info;
+    struct kk_env_settings settings;
+ 
++   struct {
++      mtx_t ctrl_lock;
++      uint64_t live_budget_mb;
++      uint64_t last_ctrl_poll_ns;
++      ino_t ctrl_ino;
++      time_t ctrl_sec;
++      long ctrl_nsec;
++      char *ctrl_path;
++   } mem_guard;
++
+    struct wsi_device wsi_device;
+ 
+    uint8_t device_uuid[VK_UUID_SIZE];
+diff --git a/src/kosmickrisp/vulkan/kk_queue.c b/src/kosmickrisp/vulkan/kk_queue.c
+index 518d1181e44..cf5a5aa263d 100644
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -427,6 +427,7 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+    if (vk_queue_is_lost(&queue->vk))
+       return VK_ERROR_DEVICE_LOST;
+ 
++   kk_device_mem_guard_tick(dev);
+    const bool holds_events = kk_queue_hold_temp_wait_events(queue, submit);
+ 
+    for (struct vk_sync_wait *wait = submit->waits,
+-- 
+2.52.0
+

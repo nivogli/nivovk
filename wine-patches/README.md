@@ -29,7 +29,7 @@ their folder is named after. With any other Wine, such as Mach9 0.4.0 on macOS 2
 - **0002: `ncrypt.dll` stores named keys.** They go into the user's `AppData`, encrypted with Wine's `CryptProtectData`.
   Epic keeps its sign-in with one; without it you have to sign in at every start.
 
-One more fix, for Battle.net, needs no file of ours: see `nivoFixWineNtdll` in `src/nivovk_launcher.m`.
+One more fix, for Battle.net, needs no extra file: see `nivoFixWineNtdll` in `src/nivovk_launcher.m`.
 
 ## Licence
 

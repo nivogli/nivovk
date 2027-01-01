@@ -64,7 +64,7 @@ $(BUILD_DIR)/libnivovk_fsr4.dylib: src/fsr4/fsr4_connector.m | $(BUILD_DIR)
 		-install_name @rpath/libnivovk_fsr4.dylib -framework Foundation -framework Metal -o $@ $<
 	codesign --force --sign - $@
 
-# Rebuild the clean-room Intel XeSS builtin stand-in (requires x86_64-w64-mingw32-clang).
+# Rebuild the Intel XeSS builtin stand-in (requires x86_64-w64-mingw32-clang).
 MINGW_CC ?= x86_64-w64-mingw32-clang
 xess: dlss/xess/libxess.c dlss/xess/mark_wine_builtin.py
 	$(MINGW_CC) -O2 -Wall -Werror -shared -o dlss/xess/libxess.dll dlss/xess/libxess.c

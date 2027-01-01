@@ -1,0 +1,140 @@
+From 8a902d47cefece7431c7305af99b039103a6396c Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 22:18:02 +0300
+Subject: [PATCH 158/177] kk: Add driconf option for strict sparse non-resident
+ reporting
+
+Add driconf option kk_sparse_strict (enabled for engine_name_match="vkd3d"
+in 00-kk-defaults.conf, overridable via MESA_KK_SPARSE_STRICT) to report
+sparseResidencyNonResidentStrict, which vkd3d-proton requires for
+Direct3D 12 Tiled Resources Tier 2 / feature level 12_0.
+
+Kept as a separate commit so it can be omitted from upstream Mesa merge
+requests: unbound pages redirected to the spare BO are GPU-cleared
+between submits on the same queue, so cross-submit reads see zero, but
+writes to unbound pages can still be read back within the same submit or
+from another queue without synchronization.
+
+Assisted-by: LLM
+---
+ docs/drivers/kosmickrisp.rst                |  1 +
+ src/kosmickrisp/vulkan/00-kk-defaults.conf  |  8 ++++++--
+ src/kosmickrisp/vulkan/kk_drirc_gen.py      |  3 +++
+ src/kosmickrisp/vulkan/kk_physical_device.c |  6 ++++--
+ src/kosmickrisp/vulkan/kk_sparse.c          | 15 +++++++++++++++
+ src/kosmickrisp/vulkan/kk_sparse.h          |  2 ++
+ 6 files changed, 31 insertions(+), 4 deletions(-)
+
+diff --git a/docs/drivers/kosmickrisp.rst b/docs/drivers/kosmickrisp.rst
+index 6d2f3e862eb..e00adee2ac0 100644
+--- a/docs/drivers/kosmickrisp.rst
++++ b/docs/drivers/kosmickrisp.rst
+@@ -82,6 +82,7 @@ KosmicKrisp specific environment variables:
+ - ``MESA_KK_DISABLE_WORKAROUNDS``: Provide ``all`` to disable all workarounds. Otherwise, provide a comma separated list to disable wanted workarounds e.g. ``1,3,4`` to disable workaround 1, 3 and 4.
+ - ``MESA_KK_AVOID_RESOURCE_ALIAS``: Set to ``1`` to force ``KK_WORKAROUND_25`` (replace ``MTL_VISIBILITY_OPTION_RESOURCE_ALIAS`` with ``Device`` on all barriers except occlusion query results) on any application and GPU family, or ``0`` to force it off. ``MESA_KK_DISABLE_WORKAROUNDS=25`` always disables it.
+ - ``MESA_KK_SPARSE_IMAGES``: Set to ``1`` or ``0`` to override driconf ``kk_sparse_images`` (placement-sparse 2D images and sparse residency on GPUs with Metal placement-sparse support; typed texel buffer views of sparse buffers read as zero).
++- ``MESA_KK_SPARSE_STRICT``: Set to ``1`` or ``0`` to override driconf ``kk_sparse_strict`` (report ``sparseResidencyNonResidentStrict``; unbound pages redirected to spare pages are GPU-cleared between submits on the same queue, though writes to unbound pages can still be read back within the same submit or from another queue without synchronization).
+ - ``MESA_KK_HDR_LINEAR``: Set to ``1`` to present swapchains using ``VK_COLOR_SPACE_HDR10_ST2084_EXT`` with a 10-bit UNORM or ``VK_FORMAT_R16G16B16A16_SFLOAT`` format as linear light: the PQ signal is decoded during presentation into an FP16 extended-linear BT.2020 layer, which macOS composites with EDR. ``vkSetHdrMetadataEXT`` metadata is ignored for these swapchains.
+ - ``MESA_KK_EDR_WHITE``: With ``MESA_KK_HDR_LINEAR``, the PQ level in nits (1 to 10000) that is shown at the SDR reference white, 1.0 on the layer. Defaults to ``200``.
+ - ``MESA_KK_EXPERIMENTAL``: Enables advertising experimental features which may not provide full correctness or may negatively impact performance when enabled. Provide ``all`` to advertise all listed features.
+diff --git a/src/kosmickrisp/vulkan/00-kk-defaults.conf b/src/kosmickrisp/vulkan/00-kk-defaults.conf
+index cf9d7dcf3f3..e3c03505ee8 100644
+--- a/src/kosmickrisp/vulkan/00-kk-defaults.conf
++++ b/src/kosmickrisp/vulkan/00-kk-defaults.conf
+@@ -39,10 +39,14 @@
+         <engine engine_name_match="vkd3d">
+            <!--
+               Direct3D 12 feature level 12_0 / Tiled Resources Tier 2 requires
+-              sparse images and sparse residency. Metal lacks texture views of
+-              sparse buffers (they read as zero).
++              sparse images, sparse residency, and strict non-resident behavior.
++              Metal lacks texture views of sparse buffers (they read as zero).
++              Strict sparse limit: writes to unbound pages redirected to the
++              spare BO can be read back within the same submit, or from another
++              queue without synchronization.
+            -->
+            <option name="kk_sparse_images" value="true" />
++           <option name="kk_sparse_strict" value="true" />
+         </engine>
+     </device>
+ </driconf>
+diff --git a/src/kosmickrisp/vulkan/kk_drirc_gen.py b/src/kosmickrisp/vulkan/kk_drirc_gen.py
+index bf964e71fa8..42da02c1d89 100644
+--- a/src/kosmickrisp/vulkan/kk_drirc_gen.py
++++ b/src/kosmickrisp/vulkan/kk_drirc_gen.py
+@@ -37,6 +37,9 @@ def declare_options():
+         B("kk_sparse_images", False,
+           "Expose placement-sparse 2D images and sparse residency (typed views of sparse buffers read as zero)",
+           c_name="sparse_images"),
++        B("kk_sparse_strict", False,
++          "Report sparseResidencyNonResidentStrict (cross-submit zeroed via spare pages; intra-submit or unsynchronized cross-queue writes may read back)",
++          c_name="sparse_strict"),
+     ]
+     debug_options = []
+     features_options = []
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index 46a899eeab6..c0f32955034 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -760,7 +760,8 @@ kk_get_device_properties(
+       .nonCoherentAtomSize = 64,
+ 
+       /* Vulkan 1.0 sparse properties */
+-      .sparseResidencyNonResidentStrict = false,
++      .sparseResidencyNonResidentStrict =
++         kk_has_strict_sparse(instance, &pdev->info),
+       .sparseResidencyAlignedMipSize = false,
+       .sparseResidencyStandard2DBlockShape =
+          kk_has_sparse_images(instance, &pdev->info),
+@@ -1423,7 +1424,8 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
+    struct vk_properties properties;
+    pdev->sparse_images = kk_has_sparse_images(instance, &pdev->info);
+    if (pdev->sparse_images) {
+-      mesa_logi("kosmickrisp: sparse images enabled (engine=%s)",
++      mesa_logi("kosmickrisp: sparse images enabled (strict=%d, engine=%s)",
++                kk_has_strict_sparse(instance, &pdev->info),
+                 instance->vk.app_info.engine_name
+                    ? instance->vk.app_info.engine_name
+                    : "(none)");
+diff --git a/src/kosmickrisp/vulkan/kk_sparse.c b/src/kosmickrisp/vulkan/kk_sparse.c
+index 49fb1b21ff1..3b74486cd70 100644
+--- a/src/kosmickrisp/vulkan/kk_sparse.c
++++ b/src/kosmickrisp/vulkan/kk_sparse.c
+@@ -39,6 +39,21 @@ kk_has_sparse_images(const struct kk_instance *instance,
+                                 instance->drirc.misc.sparse_images);
+ }
+ 
++/* Tiled Resources Tier 2 requires sparseResidencyNonResidentStrict.
++ * Unbound pages redirected to sparse_spare are cleared on the GPU between
++ * submits on the same queue, so cross-submit reads see zero, but writes to
++ * unbound pages can still be read back within the same submit or from another
++ * queue without synchronization. Controlled via driconf kk_sparse_strict and
++ * overridable with MESA_KK_SPARSE_STRICT. */
++bool
++kk_has_strict_sparse(const struct kk_instance *instance,
++                     const struct kk_device_info *info)
++{
++   return debug_get_bool_option("MESA_KK_SPARSE_STRICT",
++                                instance->drirc.misc.sparse_strict) &&
++          kk_has_sparse_images(instance, info);
++}
++
+ /* The standard sparse image block shapes for a single sample */
+ static bool
+ kk_standard_page_size(enum pipe_format format, uint32_t *width_px,
+diff --git a/src/kosmickrisp/vulkan/kk_sparse.h b/src/kosmickrisp/vulkan/kk_sparse.h
+index 5afb720b267..9d121c0b6b0 100644
+--- a/src/kosmickrisp/vulkan/kk_sparse.h
++++ b/src/kosmickrisp/vulkan/kk_sparse.h
+@@ -47,6 +47,8 @@ struct kk_image_sparse {
+ 
+ bool kk_has_sparse_images(const struct kk_instance *instance,
+                           const struct kk_device_info *info);
++bool kk_has_strict_sparse(const struct kk_instance *instance,
++                          const struct kk_device_info *info);
+ 
+ bool kk_sparse_image_supported(const struct kk_physical_device *pdev,
+                                const VkPhysicalDeviceImageFormatInfo2 *info);
+-- 
+2.52.0
+

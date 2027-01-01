@@ -1,0 +1,445 @@
+From cb54053980e07277ed958ff8540db66ab8c30f2f Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 02:07:17 +0300
+Subject: [PATCH 166/177] kk: Let commands of indirect count draws inherit
+ their buffers
+
+Draws without per-draw data all use the root and sampler tables and the
+per-draw data that are bound when their commands are executed. Setting them
+in every command only costs memory and time.
+
+Use indirect command buffers with inherited buffers for these draws. A
+command then takes 696 instead of 744 bytes on Apple M5 Pro.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/bridge/mtl_icb.h       | 11 ++---
+ src/kosmickrisp/bridge/mtl_icb.m       |  8 ++--
+ src/kosmickrisp/bridge/stubs/mtl_icb.c |  2 +-
+ src/kosmickrisp/vulkan/kk_cmd_buffer.c | 25 ++++++-----
+ src/kosmickrisp/vulkan/kk_cmd_buffer.h |  8 ++--
+ src/kosmickrisp/vulkan/kk_cmd_draw.c   | 10 ++++-
+ src/kosmickrisp/vulkan/kk_device.c     | 59 ++++++++++++++++----------
+ src/kosmickrisp/vulkan/kk_device.h     | 21 +++++----
+ src/kosmickrisp/vulkan/kk_device_lib.c | 16 ++++---
+ 9 files changed, 95 insertions(+), 65 deletions(-)
+
+diff --git a/src/kosmickrisp/bridge/mtl_icb.h b/src/kosmickrisp/bridge/mtl_icb.h
+index 3a8c4bf444d..ac39dd897a1 100644
+--- a/src/kosmickrisp/bridge/mtl_icb.h
++++ b/src/kosmickrisp/bridge/mtl_icb.h
+@@ -9,12 +9,13 @@
+ #include "mtl_types.h"
+ 
+ #include <inttypes.h>
++#include <stdbool.h>
+ 
+-
+-/* Draw and indexed-draw commands that inherit the pipeline and render state
+- * but set their own buffers (root, samplers and per-draw data at 0..2). */
+-mtl_indirect_command_buffer *mtl_new_icb(mtl_device *device,
+-                                         uint32_t max_count);
++/* Draw and indexed-draw commands that inherit the pipeline and render state.
++ * They set their own buffers (root, samplers and per-draw data at 0..2), or
++ * with inherit_buffers use those of the encoder that executes them. */
++mtl_indirect_command_buffer *mtl_new_icb(mtl_device *device, uint32_t max_count,
++                                         bool inherit_buffers);
+ 
+ uint64_t mtl_icb_resource_id(mtl_indirect_command_buffer *icb);
+ 
+diff --git a/src/kosmickrisp/bridge/mtl_icb.m b/src/kosmickrisp/bridge/mtl_icb.m
+index c6c080af265..e65f1e6479e 100644
+--- a/src/kosmickrisp/bridge/mtl_icb.m
++++ b/src/kosmickrisp/bridge/mtl_icb.m
+@@ -9,7 +9,7 @@
+ #include <Metal/MTL4RenderCommandEncoder.h>
+ 
+ mtl_indirect_command_buffer *
+-mtl_new_icb(mtl_device *device, uint32_t max_count)
++mtl_new_icb(mtl_device *device, uint32_t max_count, bool inherit_buffers)
+ {
+    @autoreleasepool {
+       id<MTLDevice> dev = (id<MTLDevice>)device;
+@@ -18,9 +18,9 @@ mtl_new_icb(mtl_device *device, uint32_t max_count)
+       desc.commandTypes =
+          MTLIndirectCommandTypeDraw | MTLIndirectCommandTypeDrawIndexed;
+       desc.inheritPipelineState = YES;
+-      desc.inheritBuffers = NO;
+-      desc.maxVertexBufferBindCount = 3;
+-      desc.maxFragmentBufferBindCount = 3;
++      desc.inheritBuffers = inherit_buffers;
++      desc.maxVertexBufferBindCount = inherit_buffers ? 0 : 3;
++      desc.maxFragmentBufferBindCount = inherit_buffers ? 0 : 3;
+       return [dev newIndirectCommandBufferWithDescriptor:desc
+                                          maxCommandCount:max_count
+                                                  options:MTLResourceStorageModePrivate];
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_icb.c b/src/kosmickrisp/bridge/stubs/mtl_icb.c
+index eebb416af7b..16449cdbaee 100644
+--- a/src/kosmickrisp/bridge/stubs/mtl_icb.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_icb.c
+@@ -6,7 +6,7 @@
+ #include "mtl_icb.h"
+ 
+ mtl_indirect_command_buffer *
+-mtl_new_icb(mtl_device *device, uint32_t max_count)
++mtl_new_icb(mtl_device *device, uint32_t max_count, bool inherit_buffers)
+ {
+    return NULL;
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index b5d82152277..c0a71e21da8 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -64,8 +64,8 @@ kk_cmd_release_resources(struct kk_device *dev, struct kk_cmd_buffer *cmd)
+    }
+    util_dynarray_clear(&cmd->large_bos);
+ 
+-   kk_device_return_icbs(dev, &cmd->icbs);
+-   cmd->num_icb_commands = 0u;
++   kk_device_return_icbs(dev, cmd->icbs);
++   memset(cmd->num_icb_commands, 0, sizeof(cmd->num_icb_commands));
+ 
+    kk_device_free_ts_blocks(dev, &cmd->ts_blocks);
+    cmd->ts_block_used = 0u;
+@@ -172,7 +172,8 @@ kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
+ 
+    kk_cmd_release_resources(dev, cmd);
+    util_dynarray_fini(&cmd->large_bos);
+-   util_dynarray_fini(&cmd->icbs);
++   for (uint32_t i = 0u; i < ARRAY_SIZE(cmd->icbs); i++)
++      util_dynarray_fini(&cmd->icbs[i]);
+    util_dynarray_fini(&cmd->post_render_writes);
+    util_dynarray_fini(&cmd->ts_resolves);
+    util_dynarray_fini(&cmd->ts_stage_map);
+@@ -211,7 +212,8 @@ kk_create_cmd_buffer(struct vk_command_pool *vk_pool,
+    cmd->ts_stage_map = UTIL_DYNARRAY_INIT;
+    cmd->ts_blocks = UTIL_DYNARRAY_INIT;
+    cmd->post_render_writes = UTIL_DYNARRAY_INIT;
+-   cmd->icbs = UTIL_DYNARRAY_INIT;
++   for (uint32_t i = 0u; i < ARRAY_SIZE(cmd->icbs); i++)
++      cmd->icbs[i] = UTIL_DYNARRAY_INIT;
+ 
+    {
+       mtl_argument_table_descriptor *desc = mtl_new_argument_table_descriptor();
+@@ -415,25 +417,26 @@ kk_cmd_flush_pending_barriers(struct kk_cmd_buffer *cmd,
+  * Metal can't create an ICB. */
+ bool
+ kk_cmd_alloc_icb_commands(struct kk_cmd_buffer *cmd, uint32_t count,
+-                          uint32_t *first_out)
++                          bool inherit_buffers, uint32_t *first_out)
+ {
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+-   const uint32_t first = cmd->num_icb_commands;
++   struct util_dynarray *icbs = &cmd->icbs[inherit_buffers];
++   const uint32_t first = cmd->num_icb_commands[inherit_buffers];
+ 
+    if (unlikely(count > UINT32_MAX - KK_ICB_NUM_COMMANDS - first))
+       return false;
+ 
+    const uint32_t num_icbs = DIV_ROUND_UP(first + count, KK_ICB_NUM_COMMANDS);
+-   while (util_dynarray_num_elements(&cmd->icbs,
+-                                     mtl_indirect_command_buffer *) <
++   while (util_dynarray_num_elements(icbs, mtl_indirect_command_buffer *) <
+           num_icbs) {
+-      mtl_indirect_command_buffer *icb = kk_device_get_icb(dev);
++      mtl_indirect_command_buffer *icb =
++         kk_device_get_icb(dev, inherit_buffers);
+       if (unlikely(!icb))
+          return false;
+-      util_dynarray_append(&cmd->icbs, icb);
++      util_dynarray_append(icbs, icb);
+    }
+ 
+-   cmd->num_icb_commands = first + count;
++   cmd->num_icb_commands[inherit_buffers] = first + count;
+    *first_out = first;
+    return true;
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+index 24897b88236..61ddd03f183 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -335,9 +335,9 @@ struct kk_cmd_buffer {
+ 
+    /* Indirect command buffers taken from the device
+     * (mtl_indirect_command_buffer *), and how many of their commands draws
+-    * use */
+-   struct util_dynarray icbs;
+-   uint32_t num_icb_commands;
++    * use. Commands in the second kind inherit their buffers. */
++   struct util_dynarray icbs[2];
++   uint32_t num_icb_commands[2];
+    /* Pending timestamp resolves (struct kk_ts_resolve). */
+    struct util_dynarray ts_resolves;
+    /* Counter heap entries this command buffer holds (struct kk_ts_block), and
+@@ -470,7 +470,7 @@ mtl_compute_encoder *cs_get_compute(struct kk_cmd_buffer *cmd);
+ void kk_cmd_flush_ts_resolves(struct kk_cmd_buffer *cmd);
+ void cs_end(struct kk_cmd_buffer *cmd);
+ bool kk_cmd_alloc_icb_commands(struct kk_cmd_buffer *cmd, uint32_t count,
+-                               uint32_t *first_out);
++                               bool inherit_buffers, uint32_t *first_out);
+ void kk_cmd_bind_root_to_argument_table(struct kk_cmd_buffer *cmd,
+                                         uint64_t addr);
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index 7dd39bf0c33..880b6cac5a0 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -2797,8 +2797,13 @@ kk_draw_icb(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+       MIN2(data->draw_count,
+            kk_device_physical(dev)->vk.properties.maxDrawIndirectCount);
+ 
++   /* Draws without per-draw data all use the buffers in the argument table, so
++    * their commands don't have to set them */
++   const bool inherit_buffers = data->upload_mask == 0u;
++
+    uint32_t first_command;
+-   if (unlikely(!kk_cmd_alloc_icb_commands(cmd, draw_count, &first_command)))
++   if (unlikely(!kk_cmd_alloc_icb_commands(cmd, draw_count, inherit_buffers,
++                                           &first_command)))
+       return false;
+ 
+    /* One range and one run of the generator for each ICB the draw uses.
+@@ -2846,6 +2851,7 @@ kk_draw_icb(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+       .per_draw_size_el = data->upload_mask ? pd_size / sizeof(uint32_t) : 0u,
+       .cond_inverted = data->predicate_count == 2 &&
+                        data->predicate_op[1] == KK_PREDICATE_EQ_ZERO,
++      .inherit_buffers = inherit_buffers,
+    };
+ 
+    mtl_render_encoder *enc = cs_get_render(cmd);
+@@ -2857,7 +2863,7 @@ kk_draw_icb(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+    }
+ 
+    mtl_indirect_command_buffer **icbs = util_dynarray_element(
+-      &cmd->icbs, mtl_indirect_command_buffer *, first_icb);
++      &cmd->icbs[inherit_buffers], mtl_indirect_command_buffer *, first_icb);
+    struct kk_icb_gen_args *all_args = args_ptr.cpu;
+ 
+    mtl_render_set_pipeline_state(enc, dev->icb.gen_vs);
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index 9c493c78c69..edba8f0dd78 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -527,21 +527,22 @@ kk_device_init_residency_sets(struct kk_device *dev)
+ }
+ 
+ mtl_indirect_command_buffer *
+-kk_device_get_icb(struct kk_device *dev)
++kk_device_get_icb(struct kk_device *dev, bool inherit_buffers)
+ {
++   struct kk_icb_free_list *free = &dev->icb.free[inherit_buffers];
+    mtl_indirect_command_buffer *icb = NULL;
+ 
+    simple_mtx_lock(&dev->icb.lock);
+    uint32_t num_free =
+-      util_dynarray_num_elements(&dev->icb.free, mtl_indirect_command_buffer *);
++      util_dynarray_num_elements(&free->icbs, mtl_indirect_command_buffer *);
+    if (num_free > 0u) {
+-      icb = util_dynarray_pop(&dev->icb.free, mtl_indirect_command_buffer *);
+-      dev->icb.num_unused = MIN2(dev->icb.num_unused, num_free - 1u);
++      icb = util_dynarray_pop(&free->icbs, mtl_indirect_command_buffer *);
++      free->num_unused = MIN2(free->num_unused, num_free - 1u);
+    }
+    simple_mtx_unlock(&dev->icb.lock);
+ 
+    if (icb == NULL) {
+-      icb = mtl_new_icb(dev->mtl_handle, KK_ICB_NUM_COMMANDS);
++      icb = mtl_new_icb(dev->mtl_handle, KK_ICB_NUM_COMMANDS, inherit_buffers);
+       /* Resident until it is released */
+       if (icb)
+          kk_device_add_allocation_to_residency_set(dev, icb);
+@@ -551,12 +552,12 @@ kk_device_get_icb(struct kk_device *dev)
+ 
+ /* Releases the first num_icbs free ICBs. The lock must be held. */
+ static void
+-release_free_icbs_locked(struct kk_device *dev, uint32_t num_icbs)
++release_free_icbs_locked(struct kk_device *dev, struct kk_icb_free_list *free,
++                         uint32_t num_icbs)
+ {
+-   struct util_dynarray *free = &dev->icb.free;
+    uint32_t num_free =
+-      util_dynarray_num_elements(free, mtl_indirect_command_buffer *);
+-   mtl_indirect_command_buffer **icbs = util_dynarray_begin(free);
++      util_dynarray_num_elements(&free->icbs, mtl_indirect_command_buffer *);
++   mtl_indirect_command_buffer **icbs = util_dynarray_begin(&free->icbs);
+ 
+    assert(num_icbs <= num_free);
+    for (uint32_t i = 0u; i < num_icbs; i++) {
+@@ -566,30 +567,35 @@ release_free_icbs_locked(struct kk_device *dev, uint32_t num_icbs)
+ 
+    if (num_icbs > 0u) {
+       memmove(icbs, icbs + num_icbs, (num_free - num_icbs) * sizeof(*icbs));
+-      free->size -= num_icbs * sizeof(*icbs);
++      free->icbs.size -= num_icbs * sizeof(*icbs);
+    }
+ 
+-   dev->icb.num_unused = num_free - num_icbs;
+-   dev->icb.num_returns = 0u;
++   free->num_unused = num_free - num_icbs;
+ }
+ 
+ void
+-kk_device_return_icbs(struct kk_device *dev, struct util_dynarray *icbs)
++kk_device_return_icbs(struct kk_device *dev, struct util_dynarray icbs[2])
+ {
+    if (!dev->icb.enabled)
+       return;
+ 
+    simple_mtx_lock(&dev->icb.lock);
+-   util_dynarray_append_dynarray(&dev->icb.free, icbs);
++   for (uint32_t i = 0u; i < ARRAY_SIZE(dev->icb.free); i++)
++      util_dynarray_append_dynarray(&dev->icb.free[i].icbs, &icbs[i]);
+ 
+    /* ICBs are taken from the end of the list, so the ones at the start are
+     * those that were not needed. Command buffers without ICBs count too, or
+     * the ICBs would stay once the application stops using them. */
+-   if (++dev->icb.num_returns >= KK_ICB_RELEASE_INTERVAL)
+-      release_free_icbs_locked(dev, dev->icb.num_unused);
++   if (++dev->icb.num_returns >= KK_ICB_RELEASE_INTERVAL) {
++      for (uint32_t i = 0u; i < ARRAY_SIZE(dev->icb.free); i++)
++         release_free_icbs_locked(dev, &dev->icb.free[i],
++                                  dev->icb.free[i].num_unused);
++      dev->icb.num_returns = 0u;
++   }
+    simple_mtx_unlock(&dev->icb.lock);
+ 
+-   util_dynarray_clear(icbs);
++   for (uint32_t i = 0u; i < ARRAY_SIZE(dev->icb.free); i++)
++      util_dynarray_clear(&icbs[i]);
+ }
+ 
+ /* count must be a power of two, at most KK_TS_MAX_BLOCK. */
+@@ -663,9 +669,13 @@ void
+ kk_device_release_free_icbs(struct kk_device *dev)
+ {
+    simple_mtx_lock(&dev->icb.lock);
+-   release_free_icbs_locked(dev, util_dynarray_num_elements(
+-                                    &dev->icb.free,
+-                                    mtl_indirect_command_buffer *));
++   for (uint32_t i = 0u; i < ARRAY_SIZE(dev->icb.free); i++) {
++      struct kk_icb_free_list *free = &dev->icb.free[i];
++      release_free_icbs_locked(dev, free,
++                               util_dynarray_num_elements(
++                                  &free->icbs, mtl_indirect_command_buffer *));
++   }
++   dev->icb.num_returns = 0u;
+    simple_mtx_unlock(&dev->icb.lock);
+ }
+ 
+@@ -727,7 +737,8 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+    u_cnd_monotonic_init(&dev->sync_pending.cond);
+ 
+    simple_mtx_init(&dev->icb.lock, mtx_plain);
+-   dev->icb.free = UTIL_DYNARRAY_INIT;
++   for (uint32_t i = 0u; i < ARRAY_SIZE(dev->icb.free); i++)
++      dev->icb.free[i].icbs = UTIL_DYNARRAY_INIT;
+ 
+    simple_mtx_init(&dev->deferred_retired_buffers_lock, mtx_plain);
+    dev->deferred_retired_buffers = UTIL_DYNARRAY_INIT;
+@@ -931,7 +942,8 @@ fail_ray_tracing:
+    util_dynarray_fini(&dev->deferred_retired_buffers);
+    simple_mtx_destroy(&dev->deferred_retired_buffers_lock);
+    kk_device_release_free_icbs(dev);
+-   util_dynarray_fini(&dev->icb.free);
++   for (uint32_t i = 0u; i < ARRAY_SIZE(dev->icb.free); i++)
++      util_dynarray_fini(&dev->icb.free[i].icbs);
+    simple_mtx_destroy(&dev->icb.lock);
+    u_cnd_monotonic_destroy(&dev->sync_pending.cond);
+    mtx_destroy(&dev->sync_pending.mutex);
+@@ -1016,7 +1028,8 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+    util_dynarray_fini(&dev->deferred_retired_buffers);
+    simple_mtx_destroy(&dev->deferred_retired_buffers_lock);
+    kk_device_release_free_icbs(dev);
+-   util_dynarray_fini(&dev->icb.free);
++   for (uint32_t i = 0u; i < ARRAY_SIZE(dev->icb.free); i++)
++      util_dynarray_fini(&dev->icb.free[i].icbs);
+    simple_mtx_destroy(&dev->icb.lock);
+    u_cnd_monotonic_destroy(&dev->sync_pending.cond);
+    mtx_destroy(&dev->sync_pending.mutex);
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+index ebba4ab7307..888dd80d869 100644
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -267,11 +267,15 @@ struct kk_device {
+       /** Protects the members below */
+       simple_mtx_t lock;
+ 
+-      /** mtl_indirect_command_buffer *, those no command buffer holds */
+-      struct util_dynarray free;
++      /** ICBs that no command buffer holds. Commands in those of the second
++       * list inherit their buffers. */
++      struct kk_icb_free_list {
++         /** mtl_indirect_command_buffer * */
++         struct util_dynarray icbs;
+ 
+-      /** Length of the start of the list that was not used lately */
+-      uint32_t num_unused;
++         /** Length of the start of the list that was not used lately */
++         uint32_t num_unused;
++      } free[2];
+ 
+       /** Command buffers reset or destroyed since the last release */
+       uint32_t num_returns;
+@@ -375,7 +379,7 @@ struct kk_icb_gen_args {
+    uint32_t first_draw;
+    uint32_t num_draws;
+    uint32_t first_command; /* ICB command of first_draw */
+-   uint32_t pad;
++   uint32_t inherit_buffers; /* don't set the buffers above */
+ };
+ 
+ static_assert(sizeof(struct kk_icb_gen_args) == 128,
+@@ -400,11 +404,12 @@ kk_device_physical(const struct kk_device *dev)
+ }
+ 
+ /* Returns a free ICB or a new one, or NULL if Metal can't create it */
+-mtl_indirect_command_buffer *kk_device_get_icb(struct kk_device *dev);
++mtl_indirect_command_buffer *kk_device_get_icb(struct kk_device *dev,
++                                               bool inherit_buffers);
+ 
+ /* Takes back the ICBs of a command buffer that is reset or destroyed, and
+- * clears the array. To be called for command buffers without ICBs too. */
+-void kk_device_return_icbs(struct kk_device *dev, struct util_dynarray *icbs);
++ * clears both arrays. To be called for command buffers without ICBs too. */
++void kk_device_return_icbs(struct kk_device *dev, struct util_dynarray icbs[2]);
+ 
+ void kk_device_release_free_icbs(struct kk_device *dev);
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_device_lib.c b/src/kosmickrisp/vulkan/kk_device_lib.c
+index 06a2bf15d60..70a26d03123 100644
+--- a/src/kosmickrisp/vulkan/kk_device_lib.c
++++ b/src/kosmickrisp/vulkan/kk_device_lib.c
+@@ -96,7 +96,7 @@ static const char kk_icb_gen_msl[] =
+    "   uint first_draw;\n"
+    "   uint num_draws;\n"
+    "   uint first_command;\n"
+-   "   uint pad;\n"
++   "   uint inherit_buffers;\n"
+    "};\n"
+    "static inline uint eval_draw_count(device const kk_icb_gen_args_msl &a)\n"
+    "{\n"
+@@ -135,12 +135,14 @@ static const char kk_icb_gen_msl[] =
+    "      o[0] = i;\n"
+    "      pd = (device const uchar *)o;\n"
+    "   }\n"
+-   "   cmd.set_vertex_buffer(a.root_table, 0);\n"
+-   "   cmd.set_vertex_buffer(a.sampler_table, 1);\n"
+-   "   cmd.set_vertex_buffer(pd, 2);\n"
+-   "   cmd.set_fragment_buffer(a.root_table, 0);\n"
+-   "   cmd.set_fragment_buffer(a.sampler_table, 1);\n"
+-   "   cmd.set_fragment_buffer(pd, 2);\n"
++   "   if (!a.inherit_buffers) {\n"
++   "      cmd.set_vertex_buffer(a.root_table, 0);\n"
++   "      cmd.set_vertex_buffer(a.sampler_table, 1);\n"
++   "      cmd.set_vertex_buffer(pd, 2);\n"
++   "      cmd.set_fragment_buffer(a.root_table, 0);\n"
++   "      cmd.set_fragment_buffer(a.sampler_table, 1);\n"
++   "      cmd.set_fragment_buffer(pd, 2);\n"
++   "   }\n"
+    "   primitive_type prim = static_cast<primitive_type>(a.prim_type);\n"
+    "   if (a.index_el_size_B == 2) {\n"
+    "      cmd.draw_indexed_primitives(prim, count,\n"
+-- 
+2.52.0
+
