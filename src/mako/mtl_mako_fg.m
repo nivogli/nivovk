@@ -1228,7 +1228,7 @@ mako_process_job(struct mtl_mako_session *s, struct mako_job *j)
          s->last_fail_ns = mako_now_ns();
          s->reconnect_attempts++;
          if (!got_reply)
-            s->need_fresh_surfaces = true; /* Major 4: don't reuse surfaces after timeout */
+            s->need_fresh_surfaces = true; /* the helper may still write to the old ones */
          pthread_mutex_unlock(&s->conn_mu);
          mako_log_maybe(s);
          return;

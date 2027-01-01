@@ -71,6 +71,9 @@ struct d3dm_fsr4_live_frame {
   uint32_t mv_off_x, mv_off_y;
 };
 
+/* What happened this long ago still counts as now: an upscale, a present, a layer in use. */
+#define D3DM_RECENT_NS 5000000000ull
+
 struct d3dm_fsr4_live_frame_v2 {
   uint32_t struct_size;
   uint32_t abi_version;
@@ -157,8 +160,6 @@ struct d3dm_nr_state {
   id<MTL4ArgumentTable> arg_to[4];
   id<MTL4ArgumentTable> arg_from[4];
   id<MTLResidencySet> conv_rs;
-  void *rs_tex[16];
-  int rs_count;
   uint32_t rs_w, rs_h;
   unsigned seed;
   uint32_t direct_idx;
@@ -171,7 +172,7 @@ struct d3dm_nr_state {
   bool own_q4_failed;
   bool tried;
   bool failed;
-  /* Phase 1 Spatial Upscaling (MTL4FXSpatialScaler + CAS fallback).
+  /* Spatial upscaling (MTL4FXSpatialScaler + CAS fallback).
    * Dedicated allocator/CB ring (sp_alloc/sp_cb/sp_slot_val) avoids stomping on
    * NivoANE's ring or stalling the CPU when Spatial + NivoANE both run. */
   id<MTL4CommandAllocator> sp_alloc[D3DM_RING_COUNT];
@@ -519,7 +520,7 @@ static double display_refresh_period_s(void) {
   static double cached = 0.0;
   static uint64_t cached_at_ns = 0;
   uint64_t t = now_ns();
-  if (cached > 0.0 && (t - cached_at_ns) < 5000000000ull) return cached;
+  if (cached > 0.0 && (t - cached_at_ns) < D3DM_RECENT_NS) return cached;
   double hz = 120.0;
   CGDisplayModeRef mode = CGDisplayCopyDisplayMode(CGMainDisplayID());
   if (mode) {
@@ -900,6 +901,16 @@ static id<MTL4FXTemporalScaler> hook_fx_new_mtl4(MTLFXTemporalScalerDescriptor *
 
 /* Metal 4 command buffers do not retain what they use: true once the GPU is done with every
  * NivoANE pass committed so far, so its allocators and textures can be reset or freed. */
+static id<MTLResidencySet> d3dm_new_residency_set(id<MTLDevice> dev, MTLResidencySetDescriptor *desc) {
+  NSError *err = nil;
+  id<MTLResidencySet> rs = [dev newResidencySetWithDescriptor:desc error:&err];
+  if (!rs) fprintf(stderr, "[nivovk-d3dm-nr] no residency set: %s\n", err.localizedDescription.UTF8String ?: "unknown error");
+  return rs;
+}
+
+/* How long to wait for the GPU before textures are replaced, and before all of NivoANE's state goes. */
+#define D3DM_NR_RESIZE_WAIT_MS 500
+#define D3DM_NR_TEARDOWN_WAIT_MS 1000
 /* How long a present waits for the GPU before it shows the picture unfiltered. */
 #define D3DM_NR_FRAME_WAIT_MS 200
 /* Smallest context after the window grew: 4K. */
@@ -913,7 +924,7 @@ static bool d3dm_nr_wait_idle(struct d3dm_nr_state *nr, uint64_t value, uint64_t
 
 static void d3dm_nr_destroy_state(struct d3dm_nr_state *nr) {
   if (!nr) return;
-  if (!d3dm_nr_wait_idle(nr, nr->done_seq, 1000)) {
+  if (!d3dm_nr_wait_idle(nr, nr->done_seq, D3DM_NR_TEARDOWN_WAIT_MS)) {
     /* Leaking is safer than freeing memory the GPU may still use. */
     fprintf(stderr, "[nivovk-d3dm-nr] GPU still busy after 1 s, keeping the old NivoANE state\n");
     memset(nr, 0, sizeof(*nr));
@@ -938,7 +949,6 @@ static void d3dm_nr_destroy_state(struct d3dm_nr_state *nr) {
     [nr->arg_from[i] release]; nr->arg_from[i] = nil;
   }
   [nr->conv_rs release]; nr->conv_rs = nil;
-  nr->rs_count = 0;
   [nr->own_q4 release]; nr->own_q4 = nil;
   [nr->game_ev release]; nr->game_ev = nil;
   [nr->own_rs release]; nr->own_rs = nil;
@@ -1112,26 +1122,19 @@ static void d3dm_nr_run_mtl4(struct d3dm_nr_state *nr, id<MTL4CommandQueue> q4,
     if (!d3dm_nr_wait_idle(nr, nr->done_seq, D3DM_NR_FRAME_WAIT_MS)) return;
     [nr->fp16_tex release]; nr->fp16_tex = nil;
     [nr->conv_rs release]; nr->conv_rs = nil;
-    nr->rs_count = 0;
   }
   /* Keeps both offscreen[] and spatial_out[] resident on nr->cb[idx] in Metal 4. */
   if (!nr->conv_rs) {
     MTLResidencySetDescriptor *rsd = [[MTLResidencySetDescriptor alloc] init];
     rsd.initialCapacity = 24;
-    nr->conv_rs = [dev newResidencySetWithDescriptor:rsd error:nil];
+    nr->conv_rs = d3dm_new_residency_set(dev, rsd);
     [rsd release];
     if (!nr->conv_rs) return;
     nr->rs_w = w;
     nr->rs_h = h;
   }
   /* Only register each ring/drawable texture once (avoids a per-frame residency commit). */
-  void *tp = (__bridge void *)tex;
-  bool seen = false;
-  for (int k = 0; k < nr->rs_count; k++) {
-    if (nr->rs_tex[k] == tp) { seen = true; break; }
-  }
-  if (!seen) {
-    if (nr->rs_count < 16) nr->rs_tex[nr->rs_count++] = tp;
+  if (![nr->conv_rs containsAllocation:tex]) {
     [nr->conv_rs addAllocation:tex];
     [nr->conv_rs commit];
   }
@@ -1202,7 +1205,7 @@ static bool d3dm_spatial_ensure_common(struct d3dm_nr_state *nr, id<MTLDevice> d
   if (!nr->sp_rs) {
     MTLResidencySetDescriptor *rsd = [MTLResidencySetDescriptor new];
     rsd.initialCapacity = 32;
-    nr->sp_rs = [dev newResidencySetWithDescriptor:rsd error:nil];
+    nr->sp_rs = d3dm_new_residency_set(dev, rsd);
     [rsd release];
     if (!nr->sp_rs) return false;
   }
@@ -1273,7 +1276,7 @@ static bool d3dm_spatial_run_mtl4(struct d3dm_nr_state *nr, id<MTL4CommandQueue>
                 nr->sp_pq_to_2020_pso && nr->sp_2020_to_pq_pso;
   if (pq_hdr) {
     if (!nr->sp_pq_in || nr->sp_pq_in.width != in_w || nr->sp_pq_in.height != in_h) {
-      if (!d3dm_nr_wait_idle(nr, nr->done_seq, 500)) {
+      if (!d3dm_nr_wait_idle(nr, nr->done_seq, D3DM_NR_RESIZE_WAIT_MS)) {
         if (rs_dirty) [nr->sp_rs commit];
         return false;
       }
@@ -1286,7 +1289,7 @@ static bool d3dm_spatial_run_mtl4(struct d3dm_nr_state *nr, id<MTL4CommandQueue>
       if (nr->sp_pq_in) { [nr->sp_rs addAllocation:nr->sp_pq_in]; rs_dirty = true; }
     }
     if (!nr->sp_pq_out || nr->sp_pq_out.width != out_w || nr->sp_pq_out.height != out_h) {
-      if (!d3dm_nr_wait_idle(nr, nr->done_seq, 500)) {
+      if (!d3dm_nr_wait_idle(nr, nr->done_seq, D3DM_NR_RESIZE_WAIT_MS)) {
         if (rs_dirty) [nr->sp_rs commit];
         return false;
       }
@@ -1343,7 +1346,7 @@ static bool d3dm_spatial_run_mtl4(struct d3dm_nr_state *nr, id<MTL4CommandQueue>
     if (!nr->sp_scaler || nr->sp_in_w != in_w || nr->sp_in_h != in_h || nr->sp_out_w != out_w || nr->sp_out_h != out_h ||
         nr->sp_in_fmt != u_src.pixelFormat || nr->sp_out_fmt != u_dst.pixelFormat || nr->sp_cmode != (NSInteger)cmode) {
       if (nr->sp_scaler) {
-        if (!d3dm_nr_wait_idle(nr, nr->done_seq, 500)) {
+        if (!d3dm_nr_wait_idle(nr, nr->done_seq, D3DM_NR_RESIZE_WAIT_MS)) {
           [cb endCommandBuffer];
           return false;
         }
@@ -1442,7 +1445,7 @@ static id<MTL4CommandQueue> d3dm_nr_metal3(struct d3dm_nr_state *nr, id<MTLComma
     rsd.initialCapacity = D3DM_RING_COUNT * 2 + 4;
     id<MTL4CommandQueue> q = [dev newMTL4CommandQueue];
     id<MTLSharedEvent> ev = [dev newSharedEvent];
-    id<MTLResidencySet> rs = [dev newResidencySetWithDescriptor:rsd error:nil];
+    id<MTLResidencySet> rs = d3dm_new_residency_set(dev, rsd);
     [rsd release];
     if (!q || !ev || !rs) {
       [q release]; [ev release]; [rs release];
@@ -1851,7 +1854,7 @@ static void d3dm_mem_guard_frame_tick(CAMetalLayer *layer, bool want_mako, bool 
       for (int i = 0; i < D3DM_MAX_LAYERS; i++) {
         struct d3dm_layer_slot *sl = &g_slots[i];
         if (!sl->layer_key || sl->decoupled) continue;
-        if (sl->last_ns > 0 && t > sl->last_ns + 5000000000ull) {
+        if (sl->last_ns > 0 && t > sl->last_ns + D3DM_RECENT_NS) {
           bool busy = false;
           if (sl->session) {
             for (uint32_t k = 0; k < D3DM_RING_COUNT; k++)
@@ -2155,7 +2158,7 @@ static void d3dm_note_kk_present(void) {
 static bool d3dm_kk_is_the_game(void) {
   const char *dxmt = getenv("NIVOVK_DXMT_HOOK");
   uint64_t kk = atomic_load_explicit(&g_kk_present_ns, memory_order_relaxed), t = now_ns();
-  return dxmt && dxmt[0] && kk && (t < kk || t - kk < 5000000000ull);
+  return dxmt && dxmt[0] && kk && (t < kk || t - kk < D3DM_RECENT_NS);
 }
 
 static void d3dm_report_status_ex(enum d3dm_nr_why nr, bool native_mtl4, bool is_kk) {
@@ -2182,8 +2185,8 @@ static void d3dm_report_status_ex(enum d3dm_nr_why nr, bool native_mtl4, bool is
     const char *fg = "off";
     if (atomic_load_explicit(&g_want_warp, memory_order_relaxed))
       /* An upscale alone is not enough: NivoFG can still be without memory or a usable depth. */
-      fg = mtl_mako_generated_within(5000000000ull) ? "ok"
-           : ((up && (t < up || t - up < 5000000000ull)) || t - first_ns < 5000000000ull) ? "wait" : "noupscale";
+      fg = mtl_mako_generated_within(D3DM_RECENT_NS) ? "ok"
+           : ((up && (t < up || t - up < D3DM_RECENT_NS)) || t - first_ns < D3DM_RECENT_NS) ? "wait" : "noupscale";
     const char *dxmt = getenv("NIVOVK_DXMT_HOOK");
     bool is_dxmt = (dxmt && dxmt[0] != '\0');
     const char *route = is_kk ? "kosmickrisp" : (is_dxmt ? "dxmt" : "d3dmetal");
