@@ -1,7 +1,7 @@
 From 50c82effae671ccfc04968d35688f78fd002c148 Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Wed, 30 Dec 2026 22:06:22 +0300
-Subject: [PATCH 157/177] kk: Add sparse images via driconf for Direct3D 12
+Subject: [PATCH 157/183] kk: Add sparse images via driconf for Direct3D 12
  tiled resources
 
 Implement placement-sparse 2D images, sparse residency queries, and

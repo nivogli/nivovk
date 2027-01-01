@@ -1,7 +1,7 @@
 From a1982b5e98e7b48d25696a15b06206296d25510c Mon Sep 17 00:00:00 2001
 From: Jarrett Johnson <jarrett.johnson@schrodinger.com>
 Date: Wed, 29 Jul 2026 08:56:33 -0700
-Subject: [PATCH 006/177] kosmickrisp: add ray query and shared ray tracing
+Subject: [PATCH 006/183] kosmickrisp: add ray query and shared ray tracing
  lowering
 
 [Rebased on Mesa main: KK_WORKAROUND_17 is taken there, so the scratch store workaround is KK_WORKAROUND_23.]

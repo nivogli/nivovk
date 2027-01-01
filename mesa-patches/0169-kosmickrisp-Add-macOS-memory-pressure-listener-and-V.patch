@@ -1,7 +1,7 @@
 From db90af900277f8064783ec4f2de1115e2f0eb605 Mon Sep 17 00:00:00 2001
 From: nivogli <224451320+nivogli@users.noreply.github.com>
 Date: Thu, 31 Dec 2026 01:23:38 +0300
-Subject: [PATCH 169/177] kosmickrisp: Add macOS memory pressure listener and
+Subject: [PATCH 169/183] kosmickrisp: Add macOS memory pressure listener and
  VRAM budget controls
 
 Listen to macOS DISPATCH_SOURCE_TYPE_MEMORYPRESSURE events and add

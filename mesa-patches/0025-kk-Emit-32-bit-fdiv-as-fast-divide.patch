@@ -1,7 +1,7 @@
 From fe46f13fe897e37bd9df1ecea6eba281f8e9b6f2 Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Tue, 17 Nov 2026 19:53:03 +0300
-Subject: [PATCH 025/177] kk: Emit 32-bit fdiv as fast::divide
+Subject: [PATCH 025/183] kk: Emit 32-bit fdiv as fast::divide
 
 Shaders whose float controls require no contraction or reassociation
 get their ALU ops inside a "#pragma METAL fp math_mode(safe)" block.

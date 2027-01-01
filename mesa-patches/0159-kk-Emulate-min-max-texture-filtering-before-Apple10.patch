@@ -1,7 +1,7 @@
 From cad6216e69b8a195c76b644216838b3839c4ee01 Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Wed, 30 Dec 2026 21:31:32 +0300
-Subject: [PATCH 159/177] kk: Emulate min/max texture filtering before Apple10
+Subject: [PATCH 159/183] kk: Emulate min/max texture filtering before Apple10
 
 Metal added hardware sampler reduction modes in Apple10. On older GPUs,
 emulate VK_EXT_sampler_filter_minmax in NIR (kk_nir_lower_minmax.c) by

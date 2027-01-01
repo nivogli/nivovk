@@ -1,7 +1,7 @@
 From e44439c59932474835797d179733737b1db0986d Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 06:35:27 +0300
-Subject: [PATCH 031/177] kk: Hash all the graphics state the shaders are built
+Subject: [PATCH 031/183] kk: Hash all the graphics state the shaders are built
  from
 
 Pipelines that only differ in their color or input attachment maps got the

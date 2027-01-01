@@ -16,7 +16,35 @@
 
 On top of these come upscaling (**MetalFX** or **FSR 4**), frame generation (**NivoFG 2×/3×/4×**, **MetalFX 2×** or **MAKO FG**), **Open NivoANE v1.0** and a cap on real FPS. The [compatibility matrix](#feature-compatibility-matrix) shows what works with which. Windows itself comes from **Mach9 Wine**, with **FEX** or Apple's **CrossArchitecture** for the processor. D3DMetal 4 and CrossArchitecture (both from Apple's **Game Porting Toolkit 4**), FSR 4 and MAKO FG are optional 1-click downloads.
 
-> **Status: `v0.5.6.1`**
+> **Status: `v0.5.7`**
+> **What’s new in `v0.5.7`:**
+>
+> **Fixed**
+> - **Battle.net:** it could stop with “A required DLL could not be found” after it had repaired its own folder. This affects every version since 0.5.0. The update also repairs folders that are already broken, so Battle.net doesn't have to be installed again.
+> - **Before / after slider** in the Control Panel: it did nothing until now. It shows the picture without Open NivoANE and the picture settings on the left, and with them on the right.
+> - **Problem reports** from 0.5.6.1 left out NivoVK's version.
+>
+> **Picture and frame generation**
+> - **Open NivoANE** needs less memory and less time on the graphics chip: 1.28 instead of 1.51 ms per frame in a test on an M5 Pro, for games on D3DMetal at 3024×1964 in HDR.
+> - **Frame generation after a stutter:** a frame that took longer than 100 ms is shown at once, without a generated frame before it.
+> - **10-bit SDR:** NivoFG and MAKO FG work in games that use such a picture.
+>
+> **Steam**
+> - **The Steam overlay is now off** unless it's turned on for a game, which saves memory. This and starting Steam in the background are under **Steam Optimizations**, at the bottom of a game's options.
+> - **Share Steam's browser files** *(experimental, off by default, macOS 27)* in **Settings → General**: in a test, Steam used 1.7 GB instead of 3.0 GB while playing.
+>
+> **Launcher**
+> - **DLL overrides** for each game, and **companion apps:** a Windows program can be started next to a running game.
+> - **Choose location…** *(experimental)* puts a new Windows folder on an external APFS drive. It hasn't been tested with a real external drive yet.
+> - **Report a Problem** asks what happened and saves a ZIP with the whole logs. Names, folders and sign-in details are removed.
+> - **Heat and Low Power Mode:** the Control Panel says when the Mac is hot or in Low Power Mode, because both can slow a game down.
+>
+> **Driver**
+> - **After this update, games on the Vulkan driver compile their shaders once more.** Later updates keep them, as long as the shader compiler hasn't changed.
+> - **Driver version:** `0.5.6` is in the list if a game runs worse with the new driver.
+>
+> This was only tested on an M5 Pro.
+>
 > **What’s new in `v0.5.6.1`:**
 >
 > - **Removed the built-in list of game rules.** It came from [Mast](https://github.com/metalsharp/mast)'s `games.conf` (AGPL-3.0) and was included unintentionally. This was noticed only after v0.5.6 was live, and the list was removed right away. Sorry to the Mast developers.

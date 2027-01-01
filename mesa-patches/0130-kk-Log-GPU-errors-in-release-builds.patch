@@ -1,7 +1,7 @@
 From 591c5fe7db67cbc10702a75837e360ca20e0c3c9 Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Sat, 26 Dec 2026 11:26:30 +0300
-Subject: [PATCH 130/177] kk: Log GPU errors in release builds
+Subject: [PATCH 130/183] kk: Log GPU errors in release builds
 
 The runtime only logs them in debug builds or for applications that ask for
 debug messages. Most applications just stop, so nothing told what happened.

@@ -1,0 +1,39 @@
+From 19dfa0616a3814e329a62986834a5567d762b860 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 17:21:40 +0300
+Subject: [PATCH 181/183] local: Drop the build name from the pipeline cache
+ UUID
+
+It gave every build its own caches, which is now only wanted for
+benchmarks. Those set MESA_KK_CACHE_SALT.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/vulkan/kk_physical_device.c | 4 ----
+ 1 file changed, 4 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index f8ba21e2875..f5b50a7c30c 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -6,7 +6,6 @@
+  */
+ 
+ #include "kk_physical_device.h"
+-#include "../../vulkan/wsi/kk_perf_variant.h"
+ 
+ #include "kk_debug.h"
+ #include "kk_entrypoints.h"
+@@ -1166,9 +1165,6 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
+                        sizeof(pdev->settings.wa21_widen_form));
+    _mesa_blake3_update(&blake3_ctx, pdev->settings.cache_salt,
+                        strlen(pdev->settings.cache_salt) + 1);
+-   /* Enshrouded perf-test variant: its own pipeline cache identity. */
+-   _mesa_blake3_update(&blake3_ctx, KK_PERF_VARIANT_NAME,
+-                       sizeof(KK_PERF_VARIANT_NAME));
+ 
+    _mesa_blake3_update(&blake3_ctx,
+                        &instance->drirc.misc.position_always_invariant,
+-- 
+2.52.0
+

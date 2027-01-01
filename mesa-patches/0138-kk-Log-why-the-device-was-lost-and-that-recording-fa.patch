@@ -1,7 +1,7 @@
 From 6cd248b8a4892c136fd3db33a99960a1a104bb2a Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Sun, 27 Dec 2026 00:46:00 +0300
-Subject: [PATCH 138/177] kk: Log why the device was lost and that recording
+Subject: [PATCH 138/183] kk: Log why the device was lost and that recording
  failed
 
 The runtime only logs errors in debug builds. A query that never becomes

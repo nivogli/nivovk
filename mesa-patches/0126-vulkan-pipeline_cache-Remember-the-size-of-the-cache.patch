@@ -1,7 +1,7 @@
 From eca949d028c27cb18cfa7fdd2d0a9fb0ccded137 Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Sat, 26 Dec 2026 11:02:47 +0300
-Subject: [PATCH 126/177] vulkan/pipeline_cache: Remember the size of the cache
+Subject: [PATCH 126/183] vulkan/pipeline_cache: Remember the size of the cache
  data
 
 Applications may call vkGetPipelineCacheData for the size over and over.

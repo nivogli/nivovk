@@ -1,6 +1,6 @@
 # KosmicKrisp patches for NivoVK
 
-These 177 patches are the source of the KosmicKrisp Vulkan driver that ships in the NivoVK
+These 183 patches are the source of the KosmicKrisp Vulkan driver that ships in the NivoVK
 runtime (`share/nivovk/runtime/kk/lib/libvulkan_kosmickrisp.dylib`). They go straight on top of
 Mesa's `main` branch.
 
@@ -8,7 +8,7 @@ Mesa's `main` branch.
 |---|---|
 | Mesa base commit | `f725b21c8d5` ([mesa/mesa](https://gitlab.freedesktop.org/mesa/mesa), `main`) |
 | Build recipe | `bin/build-mesa.sh` from [Mach9](https://github.com/allquixotic/mach9), tag `arm64-11.20-4` |
-| NivoVK runtime | 0.5.6 and 0.5.6.1 (`runtime/kk/BUILD-INFO.txt` names the commit and driver SHA-256) |
+| NivoVK runtime | 0.5.7 (`runtime/kk/BUILD-INFO.txt` names the commit and driver SHA-256) |
 
 Up to 0.5.0 the driver was based on `athei/mesa`. The patches of those versions are in this
 folder at their release tags.
@@ -24,7 +24,7 @@ git am /path/to/nivovk/mesa-patches/*.patch
 
 Then build with Mach9's `bin/build-mesa.sh` at tag `arm64-11.20-4`, with `MESA_SRC` set to this
 checkout. Applied in order, the patches give exactly the source of the shipped driver (Mesa tree
-`cd4e77e1007a`).
+`e5ff028b3aa8`).
 
 ## What they are
 
@@ -67,6 +67,9 @@ checkout. Applied in order, the patches give exactly the source of the shipped d
   (0154-0166); reused indirect command buffers (0167, 0168); memory pressure (0169, 0176); motion vectors at
   output size (0170); spatial upscaling (0171); `VK_AMD_anti_lag` (0172, 0175); frame logging (0173, 0174);
   the build name (0177).
+- **0178-0183: new in 0.5.7:** the shader cache stays valid when an update doesn't change the shader compiler
+  (0178, 0179, 0181), with `MESA_KK_CACHE_SALT` to keep caches apart for tests (0180); frame generation on
+  10-bit SDR pictures (0182); no generated frame after a stutter (0183).
 
 ## Work by others
 

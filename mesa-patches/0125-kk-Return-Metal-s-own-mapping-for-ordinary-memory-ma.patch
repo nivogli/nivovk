@@ -1,7 +1,7 @@
 From e5d5b70652ee367e3707aff243974b849cc9ffa2 Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Sat, 26 Dec 2026 11:02:47 +0300
-Subject: [PATCH 125/177] kk: Return Metal's own mapping for ordinary memory
+Subject: [PATCH 125/183] kk: Return Metal's own mapping for ordinary memory
  maps
 
 Every vkMapMemory created a second mapping of the allocation with

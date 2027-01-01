@@ -1,7 +1,7 @@
 From 4b125aedff2b02e449a929e1b619adf2cd17d3f9 Mon Sep 17 00:00:00 2001
 From: nivogli <224451320+nivogli@users.noreply.github.com>
 Date: Thu, 31 Dec 2026 01:22:44 +0300
-Subject: [PATCH 168/177] kk: Guard against NULL render pipeline in kk_draw_icb
+Subject: [PATCH 168/183] kk: Guard against NULL render pipeline in kk_draw_icb
 
 Check kk_shader_get_render_pipeline() before encoding the ICB generator
 draw, record VK_ERROR_OUT_OF_HOST_MEMORY if NULL, and bail out of

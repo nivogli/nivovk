@@ -1,7 +1,7 @@
 From 35ae5475b5f4031dd6ce6e9894e8cbbf5e315563 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Alexander=20Thei=C3=9Fen?= <alex@theissen.io>
 Date: Wed, 30 Dec 2026 21:33:44 +0300
-Subject: [PATCH 165/177] kk: Implement VK_EXT_device_generated_commands
+Subject: [PATCH 165/183] kk: Implement VK_EXT_device_generated_commands
 
 Based on a patch from the Hadron project (e6f935885cc).
 

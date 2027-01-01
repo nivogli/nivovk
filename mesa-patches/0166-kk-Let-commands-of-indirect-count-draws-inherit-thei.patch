@@ -1,7 +1,7 @@
 From cb54053980e07277ed958ff8540db66ab8c30f2f Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Mon, 28 Dec 2026 02:07:17 +0300
-Subject: [PATCH 166/177] kk: Let commands of indirect count draws inherit
+Subject: [PATCH 166/183] kk: Let commands of indirect count draws inherit
  their buffers
 
 Draws without per-draw data all use the root and sampler tables and the

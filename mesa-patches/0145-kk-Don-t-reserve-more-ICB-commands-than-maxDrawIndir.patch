@@ -1,7 +1,7 @@
 From 23e77af034244544dec593b7d46217bb5ad39fa0 Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Sun, 27 Dec 2026 16:41:39 +0300
-Subject: [PATCH 145/177] kk: Don't reserve more ICB commands than
+Subject: [PATCH 145/183] kk: Don't reserve more ICB commands than
  maxDrawIndirectCount
 
 maxDrawCount can be larger than maxDrawIndirectCount, but the count in the

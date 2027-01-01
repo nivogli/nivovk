@@ -1,0 +1,49 @@
+From f64e1fc4bf21f9c93372e328e47b594be1de8fc9 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 17:21:13 +0300
+Subject: [PATCH 178/183] kk: Hash the AIR reject switches into the pipeline
+ cache UUID
+
+MESA_KK_AIR_REJECT_LIB and MESA_KK_AIR_REJECT_PSO force the MSL fallback.
+The disk cache is off with them, but an application's own pipeline cache
+could still keep those shaders and use them in a later run.
+
+The disabled workarounds are already hashed above, so drop the second copy.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/vulkan/kk_physical_device.c | 10 ++++++----
+ 1 file changed, 6 insertions(+), 4 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index 1568c1d2e2c..d3d955d6d8a 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -1174,18 +1174,20 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
+                        sizeof(instance->drirc.misc.force_nan_preserve_min_max));
+ 
+    /* Cached shaders hold emitter metallibs when MESA_KK_AIR is on, so the
+-    * emitter version, AIR switches, effective workaround mask and macOS build
+-    * (Metal's AIR reader) are all part of the cache key. */
++    * emitter version, AIR switches and macOS build (Metal's AIR reader) are
++    * all part of the cache key. */
+    const uint32_t air_version = KK_AIR_EMITTER_VERSION;
+    const uint8_t air_on = pdev->settings.air;
+    const uint8_t air_keep_msl = pdev->settings.air_keep_msl;
+    const uint32_t air_stages = pdev->settings.air_stages;
+-   const uint64_t dwa = pdev->settings.disabled_workarounds;
++   const uint8_t air_reject_lib = pdev->settings.air_reject_lib;
++   const uint8_t air_reject_pso = pdev->settings.air_reject_pso;
+    _mesa_blake3_update(&blake3_ctx, &air_version, sizeof(air_version));
+    _mesa_blake3_update(&blake3_ctx, &air_on, sizeof(air_on));
+    _mesa_blake3_update(&blake3_ctx, &air_keep_msl, sizeof(air_keep_msl));
+    _mesa_blake3_update(&blake3_ctx, &air_stages, sizeof(air_stages));
+-   _mesa_blake3_update(&blake3_ctx, &dwa, sizeof(dwa));
++   _mesa_blake3_update(&blake3_ctx, &air_reject_lib, sizeof(air_reject_lib));
++   _mesa_blake3_update(&blake3_ctx, &air_reject_pso, sizeof(air_reject_pso));
+    char os_build[64] = "";
+    size_t os_build_len = sizeof(os_build) - 1;
+    if (sysctlbyname("kern.osversion", os_build, &os_build_len, NULL, 0) != 0)
+-- 
+2.52.0
+

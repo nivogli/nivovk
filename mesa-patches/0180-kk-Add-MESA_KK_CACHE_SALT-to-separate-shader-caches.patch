@@ -1,0 +1,64 @@
+From f0c1731a4b8c6af438c8b7b67543fc616905d9ca Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 17:21:40 +0300
+Subject: [PATCH 180/183] kk: Add MESA_KK_CACHE_SALT to separate shader caches
+
+Two builds with the same shader sources now share their caches. That is
+unwanted when comparing them, or when a run has to start cold.
+
+Assisted-by: LLM
+---
+ docs/drivers/kosmickrisp.rst                | 1 +
+ src/kosmickrisp/vulkan/kk_physical_device.c | 3 +++
+ src/kosmickrisp/vulkan/kk_physical_device.h | 2 ++
+ 3 files changed, 6 insertions(+)
+
+diff --git a/docs/drivers/kosmickrisp.rst b/docs/drivers/kosmickrisp.rst
+index 7da75cad133..34cd6aab605 100644
+--- a/docs/drivers/kosmickrisp.rst
++++ b/docs/drivers/kosmickrisp.rst
+@@ -86,6 +86,7 @@ KosmicKrisp specific environment variables:
+ - ``MESA_KK_MINMAX_EMULATION``: Set to ``1`` or ``0`` to force shader-emulated ``VK_EXT_sampler_filter_minmax`` on or off (defaults to on for GPUs older than Apple10 and off on Apple10+, which has hardware support).
+ - ``MESA_KK_HDR_LINEAR``: Set to ``1`` to present swapchains using ``VK_COLOR_SPACE_HDR10_ST2084_EXT`` with a 10-bit UNORM or ``VK_FORMAT_R16G16B16A16_SFLOAT`` format as linear light: the PQ signal is decoded during presentation into an FP16 extended-linear BT.2020 layer, which macOS composites with EDR. ``vkSetHdrMetadataEXT`` metadata is ignored for these swapchains.
+ - ``MESA_KK_EDR_WHITE``: With ``MESA_KK_HDR_LINEAR``, the PQ level in nits (1 to 10000) that is shown at the SDR reference white, 1.0 on the layer. Defaults to ``200``.
++- ``MESA_KK_CACHE_SALT``: Any text. Shader caches are only shared between runs that use the same text, for example to start each of two compared drivers without the shaders of the other.
+ - ``MESA_KK_MEM_GUARD``: Set to ``1`` to enable macOS memory-pressure logging and idle cache trimming (free ICBs and idle MetalFX scalers) on queue submission.
+ - ``MESA_KK_VRAM_BUDGET_MB``: Soft cap in MiB for ``VK_EXT_memory_budget`` ``heapBudget`` (clamped between 2048 MiB and Metal's recommended working set). Reduced further during macOS memory-pressure ``warn`` (85%) and ``critical`` (current usage) events with a 10 s recovery ramp.
+ - ``MESA_KK_VRAM_REPORT_HEAP``: Set to ``1`` to also clamp reported ``VkMemoryHeap::size`` to ``MESA_KK_VRAM_BUDGET_MB`` for applications that ignore ``VK_EXT_memory_budget``.
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index 20a30d01678..f8ba21e2875 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -1164,6 +1164,8 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
+                        sizeof(pdev->settings.disabled_workarounds));
+    _mesa_blake3_update(&blake3_ctx, &pdev->settings.wa21_widen_form,
+                        sizeof(pdev->settings.wa21_widen_form));
++   _mesa_blake3_update(&blake3_ctx, pdev->settings.cache_salt,
++                       strlen(pdev->settings.cache_salt) + 1);
+    /* Enshrouded perf-test variant: its own pipeline cache identity. */
+    _mesa_blake3_update(&blake3_ctx, KK_PERF_VARIANT_NAME,
+                        sizeof(KK_PERF_VARIANT_NAME));
+@@ -1505,6 +1507,7 @@ kk_parse_environment_options(struct kk_physical_device *pdev)
+    }
+ 
+    settings->ray_tracing = debug_get_bool_option("MESA_KK_RT", true);
++   settings->cache_salt = debug_get_option("MESA_KK_CACHE_SALT", "");
+    settings->mem_guard_enabled =
+       debug_get_bool_option("MESA_KK_MEM_GUARD", false);
+    const char *vram_env = getenv("MESA_KK_VRAM_BUDGET_MB");
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.h b/src/kosmickrisp/vulkan/kk_physical_device.h
+index 60c669229b0..ffd48884890 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.h
++++ b/src/kosmickrisp/vulkan/kk_physical_device.h
+@@ -87,6 +87,8 @@ struct kk_env_settings {
+    bool vram_report_heap;
+    /* MESA_KK_MEM_STATUS: optional path to write live mem.txt status (owned) */
+    char *mem_status_path;
++   /* MESA_KK_CACHE_SALT: part of the pipeline cache UUID, never NULL */
++   const char *cache_salt;
+ };
+ 
+ struct kk_physical_device {
+-- 
+2.52.0
+

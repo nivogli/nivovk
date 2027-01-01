@@ -1,0 +1,199 @@
+From 6eeda65939b3ca3767999500c060dac38ce6aafe Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 17:21:39 +0300
+Subject: [PATCH 179/183] kk: Key the shader caches on the shader sources
+
+pipelineCacheUUID and shaderBinaryUUID contained the build id, so every
+driver update threw away all compiled shaders, even if it only changed
+presentation or memory handling.
+
+Use a hash of the sources instead. All files of the compiler, the shared
+Vulkan code and KosmicKrisp count unless they are listed as runtime only,
+so that a file nobody thought of can't leave stale shaders behind. The
+built-in shaders are hashed as SPIR-V, which covers LLVM and libclc.
+
+driverUUID and the acceleration structure version still use the build id.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/vulkan/kk_physical_device.c   |   6 +-
+ .../vulkan/kk_shader_cache_key_gen.py         | 109 ++++++++++++++++++
+ src/kosmickrisp/vulkan/meson.build            |  15 +++
+ 3 files changed, 128 insertions(+), 2 deletions(-)
+ create mode 100644 src/kosmickrisp/vulkan/kk_shader_cache_key_gen.py
+
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index d3d955d6d8a..20a30d01678 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -13,6 +13,7 @@
+ #include "kk_image.h"
+ #include "kk_instance.h"
+ #include "kk_nir_lower_vbo.h"
++#include "kk_shader_cache_key.h"
+ #include "kk_sparse.h"
+ #include "kk_sync.h"
+ #include "kk_wsi.h"
+@@ -1155,8 +1156,9 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
+    blake3_hasher blake3_ctx;
+    _mesa_blake3_init(&blake3_ctx);
+ 
+-   _mesa_blake3_update(&blake3_ctx, instance->driver_build_sha,
+-                       sizeof(instance->driver_build_sha));
++   /* Not the build id: an update that leaves shaders alone keeps the caches */
++   _mesa_blake3_update(&blake3_ctx, kk_shader_cache_key,
++                       sizeof(kk_shader_cache_key));
+    /* Workarounds change the generated shaders */
+    _mesa_blake3_update(&blake3_ctx, &pdev->settings.disabled_workarounds,
+                        sizeof(pdev->settings.disabled_workarounds));
+diff --git a/src/kosmickrisp/vulkan/kk_shader_cache_key_gen.py b/src/kosmickrisp/vulkan/kk_shader_cache_key_gen.py
+new file mode 100644
+index 00000000000..7660ece0b3a
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_shader_cache_key_gen.py
+@@ -0,0 +1,109 @@
++# Copyright 2026 Sercan Firat, Nivogli
++# SPDX-License-Identifier: MIT
++
++"""Generate a hash of everything in the source tree that can change a shader.
++
++All sources below SOURCE_DIRS count, except for the files in RUNTIME_ONLY. A
++new file is therefore part of the key by default: forgetting to list one costs
++a shader recompile, never a stale shader.
++"""
++
++import argparse
++import hashlib
++import pathlib
++import sys
++
++SOURCE_DIRS = [
++    'include',
++    'src/compiler',
++    'src/kosmickrisp',
++    'src/poly',
++    'src/util',
++    'src/vulkan/registry',
++    'src/vulkan/runtime',
++    'src/vulkan/util',
++]
++
++SOURCE_SUFFIXES = {
++    '.build', '.c', '.cl', '.conf', '.cpp', '.h', '.inc', '.json', '.l', '.m',
++    '.py', '.xml', '.y',
++}
++
++SKIPPED_DIRS = {'__pycache__', 'stubs', 'tests'}
++
++# Files that only run, present or allocate. Keep out anything that builds NIR,
++# writes MSL or AIR, serializes a shader or fills in a descriptor.
++RUNTIME_ONLY = {
++    'src/kosmickrisp/bridge/mtl_command_queue.m',
++    'src/kosmickrisp/bridge/mtl_fgwarp.m',
++    'src/kosmickrisp/bridge/mtl_fgwarp_msl.h',
++    'src/kosmickrisp/bridge/mtl_heap.m',
++    'src/kosmickrisp/bridge/mtl_mako_fg.m',
++    'src/kosmickrisp/bridge/mtl_metalfx.m',
++    'src/kosmickrisp/bridge/mtl_nr.m',
++    'src/kosmickrisp/bridge/mtl_residency_set.m',
++    'src/kosmickrisp/bridge/mtl_slow_frames.m',
++    'src/kosmickrisp/bridge/mtl_spatial.m',
++    'src/kosmickrisp/bridge/mtl_sync.m',
++    'src/kosmickrisp/vulkan/kk_anti_lag.c',
++    'src/kosmickrisp/vulkan/kk_as_pool.c',
++    'src/kosmickrisp/vulkan/kk_bo.c',
++    'src/kosmickrisp/vulkan/kk_cmd_metalfx.c',
++    'src/kosmickrisp/vulkan/kk_cmd_mfxfg.c',
++    'src/kosmickrisp/vulkan/kk_device_memory.c',
++    'src/kosmickrisp/vulkan/kk_event.c',
++    'src/kosmickrisp/vulkan/kk_mfxfg_cap.c',
++    'src/kosmickrisp/vulkan/kk_mfxfg_diag.c',
++    'src/kosmickrisp/vulkan/kk_queue.c',
++    'src/kosmickrisp/vulkan/kk_sync.c',
++    'src/kosmickrisp/vulkan/kk_watch.c',
++    'src/kosmickrisp/vulkan/kk_wsi.c',
++}
++
++
++def source_files(root):
++    missing = [f for f in sorted(RUNTIME_ONLY) if not (root / f).is_file()]
++    if missing:
++        sys.exit('RUNTIME_ONLY lists files that are gone: ' + ', '.join(missing))
++
++    for source_dir in SOURCE_DIRS:
++        if not (root / source_dir).is_dir():
++            sys.exit('SOURCE_DIRS lists a directory that is gone: ' + source_dir)
++        for path in (root / source_dir).rglob('*'):
++            rel = path.relative_to(root)
++            if (path.suffix in SOURCE_SUFFIXES and
++                    SKIPPED_DIRS.isdisjoint(rel.parts) and
++                    rel.as_posix() not in RUNTIME_ONLY and path.is_file()):
++                yield rel.as_posix()
++
++
++def main():
++    parser = argparse.ArgumentParser()
++    parser.add_argument('--source-root', type=pathlib.Path, required=True)
++    parser.add_argument('--out-h', type=pathlib.Path, required=True)
++    parser.add_argument('spirv', type=pathlib.Path, nargs='*',
++                        help='built-in shaders, which also depend on LLVM and libclc')
++    args = parser.parse_args()
++
++    key = hashlib.sha256()
++    for name in sorted(source_files(args.source_root)):
++        key.update(name.encode() + b'\0')
++        key.update(hashlib.sha256((args.source_root / name).read_bytes()).digest())
++    for path in args.spirv:
++        key.update(hashlib.sha256(path.read_bytes()).digest())
++
++    header = '/* Generated by kk_shader_cache_key_gen.py, do not edit. */\n'
++    header += '#pragma once\n\n#include <stdint.h>\n\n'
++    header += 'static const uint8_t kk_shader_cache_key[] = {\n'
++    digest = key.digest()
++    for i in range(0, len(digest), 8):
++        header += '   ' + ', '.join(f'0x{b:02x}' for b in digest[i:i + 8]) + ',\n'
++    header += '};\n'
++
++    # This runs in every build. An untouched header rebuilds nothing.
++    if not args.out_h.exists() or args.out_h.read_text() != header:
++        args.out_h.write_text(header)
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/src/kosmickrisp/vulkan/meson.build b/src/kosmickrisp/vulkan/meson.build
+index b4fb74c56b1..8cc6ef739a5 100644
+--- a/src/kosmickrisp/vulkan/meson.build
++++ b/src/kosmickrisp/vulkan/meson.build
+@@ -154,6 +154,20 @@ kk_drirc = custom_target(
+   ],
+ )
+ 
++kk_shader_cache_key = custom_target(
++  'kk_shader_cache_key.h',
++  input : ['kk_shader_cache_key_gen.py', libkk_spv, libpoly_shaders_spv],
++  output : 'kk_shader_cache_key.h',
++  command : [
++    prog_python, '@INPUT0@',
++    '--source-root', dir_source_root,
++    '--out-h', '@OUTPUT@',
++    '@INPUT1@', '@INPUT2@',
++  ],
++  # New files have to be noticed too, which a depfile can't do.
++  build_always_stale : true,
++)
++
+ kk_entrypoints = custom_target(
+   'kk_entrypoints',
+   input : [vk_entrypoints_gen, vk_api_xml],
+@@ -189,6 +203,7 @@ libkk = static_library(
+     kk_files,
+     kk_entrypoints,
+     kk_drirc,
++    kk_shader_cache_key,
+     sha1_h,
+   ],
+   include_directories : [
+-- 
+2.52.0
+

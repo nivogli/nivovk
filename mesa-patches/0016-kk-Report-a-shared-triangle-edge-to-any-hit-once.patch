@@ -1,7 +1,7 @@
 From 01fd9ad7960a8f2d99cbecc4a469b70d7869ec27 Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 16:16:18 +0300
-Subject: [PATCH 016/177] kk: Report a shared triangle edge to any-hit once
+Subject: [PATCH 016/183] kk: Report a shared triangle edge to any-hit once
 
 Metal still reports a triangle at the distance of the committed one, such as
 the other side of a shared edge. Skip candidates that aren't closer than the

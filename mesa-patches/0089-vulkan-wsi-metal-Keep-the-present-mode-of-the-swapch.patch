@@ -1,7 +1,7 @@
 From df6bf9b0251b01e377266c7efe6093fe2aa9bc21 Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Fri, 25 Dec 2026 03:29:50 +0300
-Subject: [PATCH 089/177] vulkan/wsi/metal: Keep the present mode of the
+Subject: [PATCH 089/183] vulkan/wsi/metal: Keep the present mode of the
  swapchain up to date
 
 Frame generation looks at the swapchain's present mode, which stayed the

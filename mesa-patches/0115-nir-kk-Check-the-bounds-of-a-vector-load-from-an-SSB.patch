@@ -1,7 +1,7 @@
 From 7657c1d2fa0f19e1b200b724cb8b0739f7c79abe Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Sat, 26 Dec 2026 01:01:36 +0300
-Subject: [PATCH 115/177] nir,kk: Check the bounds of a vector load from an
+Subject: [PATCH 115/183] nir,kk: Check the bounds of a vector load from an
  SSBO once
 
 Splitting a vec4 load gives four loads with a branch around each. Vulkan

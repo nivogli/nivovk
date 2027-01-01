@@ -1,0 +1,42 @@
+From 1bff0215a9682fbae43c2375dcae73c3bea2ed95 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 17:21:40 +0300
+Subject: [PATCH 183/183] kk/bridge: Skip MAKO FG's generated frames after a
+ stutter
+
+The local engines already skip a frame that took longer than fg_slow. MAKO
+FG still generated one between two images far apart and held the real one
+back for it. MAKO still gets the image, so the next pair starts from it.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/bridge/mtl_mako_fg.m | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/src/kosmickrisp/bridge/mtl_mako_fg.m b/src/kosmickrisp/bridge/mtl_mako_fg.m
+index 974a7775e97..8f449437d9d 100644
+--- a/src/kosmickrisp/bridge/mtl_mako_fg.m
++++ b/src/kosmickrisp/bridge/mtl_mako_fg.m
+@@ -9,6 +9,7 @@
+  */
+ 
+ #include "mtl_mako_fg.h"
++#include "mtl_nr.h"
+ 
+ #include "util/macros.h"
+ 
+@@ -1449,7 +1450,10 @@ mako_process_job(struct mtl_mako_session *s, const struct mako_job *j)
+       pthread_mutex_unlock(&s->mu);
+ 
+       NSMutableArray<NSNumber *> *times = [NSMutableArray array];
+-      if (seq > 1) {
++      /* After a stutter the two frames are far apart: a frame between them looks
++       * wrong and only delays the real one. MAKO still gets the image, so the
++       * next pair starts from it. */
++      if (seq > 1 && j->dt_s <= mtl_nr_fg_slow_s()) {
+          for (int p = 1; p < s->factor; p++)
+             [times addObject:@((float)p / (float)s->factor)];
+       }
+-- 
+2.52.0
+

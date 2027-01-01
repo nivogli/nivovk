@@ -1,7 +1,7 @@
 From e290362354fc670e45b8f094a8a51881500d1bc0 Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Mon, 28 Dec 2026 16:25:32 +0300
-Subject: [PATCH 143/177] kk: Allow texel buffer views to start at any texel
+Subject: [PATCH 143/183] kk: Allow texel buffer views to start at any texel
 
 Metal needs texel buffers to start at 16 bytes, but vkd3d-proton does not
 create a device without single texel alignment. Start the Metal texture at the

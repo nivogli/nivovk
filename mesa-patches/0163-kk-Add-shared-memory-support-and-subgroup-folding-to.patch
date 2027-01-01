@@ -1,7 +1,7 @@
 From c005d5d3445c3e7af4fb71c2b91b79bb7cf84662 Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Wed, 30 Dec 2026 21:32:52 +0300
-Subject: [PATCH 163/177] kk: Add shared memory support and subgroup folding to
+Subject: [PATCH 163/183] kk: Add shared memory support and subgroup folding to
  64-bit atomics
 
 Based on the lock-table and subgroup-folding design from the Hadron

@@ -1,7 +1,7 @@
 From c1ce13d431a8f71043ee293d962dd81c3dd037f7 Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Thu, 24 Dec 2026 09:40:32 +0300
-Subject: [PATCH 172/177] kosmickrisp: Support VK_AMD_anti_lag
+Subject: [PATCH 172/183] kosmickrisp: Support VK_AMD_anti_lag
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 ---

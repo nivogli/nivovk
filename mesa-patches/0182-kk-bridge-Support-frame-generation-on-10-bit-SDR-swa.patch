@@ -1,0 +1,55 @@
+From 5aabe86ffba5f3e186673044f49631d63544d899 Mon Sep 17 00:00:00 2001
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 17:21:40 +0300
+Subject: [PATCH 182/183] kk/bridge: Support frame generation on 10-bit SDR
+ swapchains
+
+mako_map_format() only knew 10-bit formats as HDR10, so games with a
+10-bit SDR swapchain got no generated frames at all.
+
+MAKOFGEncoding has no packed 10-bit SDR format. Send these images as
+RGBA16Float with MAKOFGSDRHighPrecision. Wide-gamut and HLG color spaces
+stay unsupported.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/bridge/mtl_mako_fg.m | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/src/kosmickrisp/bridge/mtl_mako_fg.m b/src/kosmickrisp/bridge/mtl_mako_fg.m
+index b87c96a1cfe..974a7775e97 100644
+--- a/src/kosmickrisp/bridge/mtl_mako_fg.m
++++ b/src/kosmickrisp/bridge/mtl_mako_fg.m
+@@ -42,8 +42,11 @@
+ #define KK_VK_FORMAT_A2R10G10B10_UNORM_PACK32   58u
+ #define KK_VK_FORMAT_A2B10G10R10_UNORM_PACK32   64u
+ #define KK_VK_FORMAT_R16G16B16A16_SFLOAT        97u
++#define KK_VK_COLOR_SPACE_SRGB_NONLINEAR        0u
+ #define KK_VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR  1000104002u
++#define KK_VK_COLOR_SPACE_BT709_NONLINEAR       1000104006u
+ #define KK_VK_COLOR_SPACE_HDR10_ST2084          1000104008u
++#define KK_VK_COLOR_SPACE_PASS_THROUGH          1000104013u
+ 
+ /* MAKO FG wire protocol (public XPC ABI). */
+ typedef NS_ENUM(uint32_t, MAKOFGEncoding) {
+@@ -440,6 +443,17 @@ mako_map_format(uint32_t vk_format, uint32_t vk_colorspace,
+          *bpp = 4;
+          return true;
+       }
++      /* MAKOFGEncoding has no 10-bit SDR, so MAKO gets these as FP16. The
++       * local engines work on the swapchain's own format. */
++      if (vk_colorspace == KK_VK_COLOR_SPACE_SRGB_NONLINEAR ||
++          vk_colorspace == KK_VK_COLOR_SPACE_BT709_NONLINEAR ||
++          vk_colorspace == KK_VK_COLOR_SPACE_PASS_THROUGH) {
++         *enc = MAKOFGSDRHighPrecision;
++         *fourcc = 'RGhA';
++         *fmt = MTLPixelFormatRGBA16Float;
++         *bpp = 8;
++         return true;
++      }
+       return false;
+    case KK_VK_FORMAT_R16G16B16A16_SFLOAT:
+       *enc = (vk_colorspace == KK_VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR)
+-- 
+2.52.0
+

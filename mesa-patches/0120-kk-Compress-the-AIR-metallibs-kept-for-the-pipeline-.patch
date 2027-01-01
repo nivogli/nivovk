@@ -1,7 +1,7 @@
 From a578f0841cadc869d5117879feb5fbcee3834183 Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Sat, 26 Dec 2026 08:08:19 +0300
-Subject: [PATCH 120/177] kk: Compress the AIR metallibs kept for the pipeline
+Subject: [PATCH 120/183] kk: Compress the AIR metallibs kept for the pipeline
  cache
 
 Metal only needs a metallib while it creates the pipeline, but every shader

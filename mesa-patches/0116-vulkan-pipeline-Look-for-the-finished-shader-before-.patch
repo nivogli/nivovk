@@ -1,7 +1,7 @@
 From 5645ebf9f3bef467c79924d16627c993ba463de2 Mon Sep 17 00:00:00 2001
 From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
 Date: Sat, 26 Dec 2026 08:07:21 +0300
-Subject: [PATCH 116/177] vulkan/pipeline: Look for the finished shader before
+Subject: [PATCH 116/183] vulkan/pipeline: Look for the finished shader before
  precompiling
 
 Every pipeline translated its shaders from SPIR-V to NIR, or loaded that
