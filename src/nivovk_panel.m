@@ -198,6 +198,7 @@
   NSButton *btnReset, *btnResetAne, *btnAneFold, *btnPicFold;
   BOOL aneFolded, picFolded;
   NSString *activeApp;   // app id of the game the panel controls
+  NSString *activePrefix;   // active bottle/external prefix directory
   NSString *ctrlPath;
   NSString *lutDir;
   NSString *backendPath;
@@ -422,9 +423,18 @@ static const int kFpsCaps[7] = {0, 30, 40, 45, 60, 90, 120};
 - (void)loadGameIfChanged {
   NSString *app = [[NSString stringWithContentsOfFile:activeAppPath encoding:NSUTF8StringEncoding error:nil]
                     stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
-  if ([app isEqualToString:activeApp ?: @"?"]) return;
+  NSString *supportDir = activeAppPath.stringByDeletingLastPathComponent;
+  NSString *rawPrefix = [[NSString stringWithContentsOfFile:[supportDir stringByAppendingPathComponent:@"active_prefix"]
+                                                   encoding:NSUTF8StringEncoding error:nil]
+                         stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+  BOOL validPrefix = rawPrefix.length > 0 && [rawPrefix hasPrefix:@"/"] &&
+                     ![rawPrefix.pathComponents containsObject:@".."] &&
+                     ![rawPrefix.pathComponents containsObject:@"."];
+  NSString *prefixDir = validPrefix ? rawPrefix : [supportDir stringByAppendingPathComponent:@"prefix"];
+  if ([app isEqualToString:activeApp ?: @"?"] && [prefixDir isEqualToString:activePrefix ?: @"?"]) return;
   activeApp = app;
-  NSString *steam = [activeAppPath.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"prefix/drive_c/Program Files (x86)/Steam"];
+  activePrefix = prefixDir;
+  NSString *steam = [prefixDir stringByAppendingPathComponent:@"drive_c/Program Files (x86)/Steam"];
   NSString *acf = app.length ? [NSString stringWithContentsOfFile:[steam stringByAppendingFormat:@"/steamapps/appmanifest_%@.acf", app]
                                                          encoding:NSUTF8StringEncoding error:nil] : nil;
   NSString *name = nil;

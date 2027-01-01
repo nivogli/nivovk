@@ -107,13 +107,21 @@ static NSString *nivoFormatByteSize(unsigned long long bytes) {
   return [NSByteCountFormatter stringFromByteCount:(long long)bytes countStyle:NSByteCountFormatterCountStyleFile];
 }
 
-// Enumerates NivoVK's main prefix and any additional bottles under <support>/bottles/<8-hex>.
-static NSArray<NSDictionary *> *nivoStorageBottles(NSString *supportDir) {
+// Enumerates NivoVK's main prefix (default or external APFS path) and any additional bottles under <support>/bottles/<8-hex>.
+static NSArray<NSDictionary *> *nivoStorageBottlesWithMain(NSString *supportDir, NSString *mainPrefixOverride, BOOL mainMissing) {
   NSMutableArray<NSDictionary *> *out = [NSMutableArray array];
   NSFileManager *fm = NSFileManager.defaultManager;
-  NSString *mainPrefix = [supportDir stringByAppendingPathComponent:@"prefix"];
+  NSString *mainPrefix = mainPrefixOverride.length ? mainPrefixOverride : [supportDir stringByAppendingPathComponent:@"prefix"];
   struct stat st;
-  if (lstat(mainPrefix.fileSystemRepresentation, &st) == 0 && S_ISDIR(st.st_mode)) {
+  if (mainMissing) {
+    [out addObject:@{
+      @"id": @"main",
+      @"name": @"Main Prefix (Drive not connected)",
+      @"path": mainPrefix,
+      @"bytes": @0,
+      @"missing": @YES,
+    }];
+  } else if (lstat(mainPrefix.fileSystemRepresentation, &st) == 0 && S_ISDIR(st.st_mode)) {
     [out addObject:@{
       @"id": @"main",
       @"name": @"Main Prefix",

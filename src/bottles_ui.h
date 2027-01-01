@@ -304,6 +304,8 @@
   NSString *tool = item.representedObject, *wine = nivoFindWine(), *why = [app whyNoBottleChange];
   if (!wine || why) { [self fail:why ?: @"Mach9 Wine is not installed yet." title:@"The tool could not be opened"]; return; }
   if (![[self selected][@"id"] isEqual:nivoActiveBottle()]) return;
+  NSString *availErr = nil;
+  if (!nivoPrefixAvailable(&availErr)) { [self fail:availErr title:@"External drive not connected"]; return; }
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ nivoRunWine(wine, @[tool]); });
 }
 
@@ -333,6 +335,7 @@
 
 - (void)bottleChanged {
   runningAppid = nil;
+  runningLocalAppids = nil;
   [self refreshSubtitle];
   [self refreshSteamItem];
   [self refreshGamesSelecting:nil automatic:NO];

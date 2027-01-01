@@ -623,6 +623,8 @@ static NSView *nivoCardRow(NSString *title, NSView *caption, NSView *control) {
 @property(nonatomic, weak) NSWindow *hostWindow;
 @property(nonatomic, copy) void (^onOpenLogs)(void);
 @property(nonatomic, copy) void (^onManageBottles)(void);
+@property(nonatomic, copy) void (^onChoosePrefixLocation)(NSWindow *sheetWin);
+@property(nonatomic, copy) void (^onResetPrefixLocation)(NSWindow *sheetWin);
 - (NSView *)buildView;
 - (void)refresh;
 @end
@@ -707,29 +709,52 @@ static NSView *nivoCardRow(NSString *title, NSView *caption, NSView *control) {
   NSString *shDir = nivoShaderCacheDir(), *oldDir = nivoOldShaderCacheDir();
   NSString *artDir = [self artworkCacheDir], *logDir = nivoLogsDir(), *supDir = nivoSupportDir();
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    NSString *mainDir = nivoMainBottleDir();
+    BOOL mainMissing = !nivoMainPrefixAvailable(nil);
+    BOOL activeMissing = !nivoPrefixAvailable(nil);
+    BOOL canChoose = !mainMissing && nivoMainPrefixIsEmpty() && !nivoPrefixEnvOverride();
+    BOOL hasExt = nivoPrefixLocationInfo() != nil;
     unsigned long long bSh = nivoDirSizeNoSymlinks(shDir);
     unsigned long long bOld = nivoDirSizeNoSymlinks(oldDir);
-    unsigned long long bArt = nivoDirSizeNoSymlinks(artDir);
+    unsigned long long bArt = activeMissing ? 0 : nivoDirSizeNoSymlinks(artDir);
     unsigned long long bLog = nivoDirSizeNoSymlinks(logDir);
-    NSArray<NSDictionary *> *bottles = nivoStorageBottles(supDir);
+    NSArray<NSDictionary *> *bottles = nivoStorageBottlesWithMain(supDir, mainDir, mainMissing);
     dispatch_async(dispatch_get_main_queue(), ^{
       if (gen != self->refreshGen) return;
       self->capShaders.stringValue = [NSString stringWithFormat:@"%@ · Rebuilt automatically as you play; saves stay untouched.", nivoFormatByteSize(bSh)];
       self->btnClearShaders.enabled = (bSh > 0);
       self->capOldShaders.stringValue = [NSString stringWithFormat:@"%@ · Legacy cache from earlier versions.", nivoFormatByteSize(bOld)];
       self->btnClearOld.enabled = (bOld > 0);
-      self->capArtwork.stringValue = [NSString stringWithFormat:@"%@ · Steam covers and icons; re-downloaded automatically.", nivoFormatByteSize(bArt)];
-      self->btnClearArtwork.enabled = (bArt > 0);
+      self->capArtwork.stringValue = activeMissing
+        ? @"External drive disconnected."
+        : [NSString stringWithFormat:@"%@ · Steam covers and icons; re-downloaded automatically.", nivoFormatByteSize(bArt)];
+      self->btnClearArtwork.enabled = (!activeMissing && bArt > 0);
       self->capLogs.stringValue = [NSString stringWithFormat:@"%@ · Game and diagnostic logs.", nivoFormatByteSize(bLog)];
 
       for (NSView *v in self->bottlesBox.arrangedSubviews.copy) [v removeFromSuperview];
       NSMutableArray<NSView *> *rows = [NSMutableArray array];
+      NSButton *btnChoose = [NSButton buttonWithTitle:@"Choose location…" target:self action:@selector(onChooseLocationClicked:)];
+      btnChoose.enabled = canChoose;
+      NSMutableArray<NSView *> *locBtns = [NSMutableArray arrayWithObject:btnChoose];
+      if (hasExt && (canChoose || mainMissing)) {
+        NSButton *btnReset = [NSButton buttonWithTitle:@"Reset to Default" target:self action:@selector(onResetLocationClicked:)];
+        [locBtns addObject:btnReset];
+      }
+      NSString *locCap = [NSString stringWithFormat:@"%@%@",
+        mainDir,
+        canChoose ? @" · Choose an empty folder on an external APFS drive before installing Steam."
+                  : @" · Only available for a new, empty install."];
+      [rows addObject:nivoCardRow(@"Windows folder location", nuiCaption(locCap),
+                                  nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 6, locBtns))];
       for (NSDictionary *b in bottles) {
+        BOOL missing = [b[@"missing"] boolValue];
         NSButton *reveal = [NSButton buttonWithTitle:@"Show in Finder" target:self action:@selector(onRevealPath:)];
         reveal.identifier = b[@"path"];
-        [rows addObject:nivoCardRow(b[@"name"], nuiCaption(nivoFormatByteSize([b[@"bytes"] unsignedLongLongValue])), reveal)];
+        reveal.enabled = !missing;
+        NSString *sub = missing ? [NSString stringWithFormat:@"Drive not connected (%@)", b[@"path"]]
+                                : nivoFormatByteSize([b[@"bytes"] unsignedLongLongValue]);
+        [rows addObject:nivoCardRow(b[@"name"], nuiCaption(sub), reveal)];
       }
-      if (!rows.count) [rows addObject:nivoCardRow(@"No prefix created yet", nuiCaption(@"Install Steam or add a game to create one."), [[NSView alloc] init])];
       NSBox *card = nivoCardBox(rows);
       [self->bottlesBox addArrangedSubview:card];
       [card.widthAnchor constraintEqualToAnchor:self->bottlesBox.widthAnchor].active = YES;
@@ -771,6 +796,8 @@ static NSView *nivoCardRow(NSString *title, NSView *caption, NSView *control) {
 - (void)onShowNivoFiles:(id)sender { (void)sender; [NSWorkspace.sharedWorkspace selectFile:nil inFileViewerRootedAtPath:nivoSupportDir()]; }
 - (void)onOpenLogsClicked:(id)sender { (void)sender; if (self.onOpenLogs) self.onOpenLogs(); }
 - (void)onManageBottlesClicked:(id)sender { (void)sender; if (self.onManageBottles) self.onManageBottles(); }
+- (void)onChooseLocationClicked:(id)sender { (void)sender; if (self.onChoosePrefixLocation) self.onChoosePrefixLocation(self.hostWindow); }
+- (void)onResetLocationClicked:(id)sender { (void)sender; if (self.onResetPrefixLocation) self.onResetPrefixLocation(self.hostWindow); }
 - (void)onRevealPath:(NSButton *)sender {
   NSString *p = sender.identifier;
   if (p.length) [NSWorkspace.sharedWorkspace selectFile:nil inFileViewerRootedAtPath:p];

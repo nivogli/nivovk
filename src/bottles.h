@@ -6,15 +6,49 @@
 // the id in <support>/active_bottle. Every bottle keeps its name in .nivovk-bottle.plist.
 
 #include <copyfile.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 static NSString *const kMainBottle = @"main";
+static NSString *const kVolumesPrefix = @"/Volumes/";
+static NSString *const kDefaultExternalFolderName = @"NivoVK";
+static const NSUInteger kVolumeRootComponentCount = 3;   // @[@"/", @"Volumes", @"<Drive>"]
+
+static NSString *nivoPrefixEnvOverride(void) {
+  const char *env = getenv("NIVOVK_PREFIX");
+  return (env && env[0]) ? @(env) : nil;
+}
+
+// Extracts "/Volumes/<Drive>" for paths under /Volumes/, or nil for other paths.
+static NSString *nivoVolumeMountRoot(NSString *path) {
+  if (![path hasPrefix:kVolumesPrefix]) return nil;
+  NSArray<NSString *> *comps = path.pathComponents;
+  if (comps.count < kVolumeRootComponentCount) return nil;
+  return [@"/Volumes" stringByAppendingPathComponent:comps[kVolumeRootComponentCount - 1]];
+}
+
+// YES when `path` is a bare external volume root ("/Volumes/<Drive>").
+static BOOL nivoIsVolumeRoot(NSString *path) {
+  return [path hasPrefix:kVolumesPrefix] && path.pathComponents.count == kVolumeRootComponentCount;
+}
 
 static NSString *nivoBottlesDir(void) { return [nivoSupportDir() stringByAppendingPathComponent:@"bottles"]; }
 static NSString *nivoActiveBottleFile(void) { return [nivoSupportDir() stringByAppendingPathComponent:@"active_bottle"]; }
+static NSString *nivoPrefixLocationFile(void) { return [nivoSupportDir() stringByAppendingPathComponent:@"prefix_location.plist"]; }
+static NSString *nivoActivePrefixFile(void) { return [nivoSupportDir() stringByAppendingPathComponent:@"active_prefix"]; }
 
 static BOOL nivoIsRealDir(NSString *p) {
   return [[NSFileManager.defaultManager attributesOfItemAtPath:p error:nil].fileType isEqual:NSFileTypeDirectory];   // a link is none
 }
+
+static NSDictionary *nivoPrefixLocationInfo(void) {
+  NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:nivoPrefixLocationFile()];
+  if (![d isKindOfClass:NSDictionary.class] || ![d[@"path"] isKindOfClass:NSString.class] || ![d[@"path"] length]) return nil;
+  return d;
+}
+
+static NSString *nivoDefaultMainBottleDir(void) { return [nivoSupportDir() stringByAppendingPathComponent:@"prefix"]; }
 
 // nil unless `id` is the name of a real folder in bottles/: only such a folder is ever renamed or put in the Trash.
 static NSString *nivoOtherBottleDir(NSString *bottle) {
@@ -23,8 +57,158 @@ static NSString *nivoOtherBottleDir(NSString *bottle) {
   return nivoIsRealDir(nivoBottlesDir()) && nivoIsRealDir(d) ? d : nil;
 }
 
-static NSString *nivoMainBottleDir(void) { return [nivoSupportDir() stringByAppendingPathComponent:@"prefix"]; }
+static NSString *nivoMainBottleDir(void) {
+  NSDictionary *loc = nivoPrefixLocationInfo();
+  if (loc) return [loc[@"path"] stringByStandardizingPath];
+  return nivoDefaultMainBottleDir();
+}
 static NSString *nivoBottleDir(NSString *bottle) { return [bottle isEqual:kMainBottle] ? nivoMainBottleDir() : nivoOtherBottleDir(bottle); }
+
+static void nivoWriteActivePrefix(void) {
+  if (nivoPrefixEnvOverride()) return;   // never persist a transient env override
+  NSString *dir = nivoPrefixDir();
+  if (dir.length) {
+    [NSFileManager.defaultManager createDirectoryAtPath:nivoSupportDir() withIntermediateDirectories:YES attributes:nil error:nil];
+    [dir writeToFile:nivoActivePrefixFile() atomically:YES encoding:NSUTF8StringEncoding error:nil];
+  }
+}
+
+// Checks every existing component along raw `path` (from `/` downward) and returns YES if any is a symlink or `..`.
+static BOOL nivoPathHasSymlinkComponent(NSString *path) {
+  if (!path.length || ![path hasPrefix:@"/"]) return YES;
+  NSArray<NSString *> *parts = [path pathComponents];
+  NSString *cur = @"";
+  for (NSString *part in parts) {
+    if ([part isEqualToString:@"/"]) { cur = @"/"; continue; }
+    if ([part isEqualToString:@".."] || [part isEqualToString:@"."]) return YES;
+    cur = [cur isEqualToString:@"/"] ? [@"/" stringByAppendingString:part] : [cur stringByAppendingPathComponent:part];
+    struct stat st;
+    if (lstat(cur.fileSystemRepresentation, &st) != 0) break;   // remaining suffix does not exist yet
+    if (S_ISLNK(st.st_mode)) return YES;
+  }
+  return NO;
+}
+
+static NSString *nivoNearestExistingDir(NSString *path) {
+  NSString *cur = [path stringByStandardizingPath];
+  while (cur.length > 0) {
+    struct stat st;
+    if (lstat(cur.fileSystemRepresentation, &st) == 0) {
+      return S_ISDIR(st.st_mode) ? cur : nil;
+    }
+    NSString *parent = cur.stringByDeletingLastPathComponent;
+    if ([parent isEqualToString:cur]) break;
+    cur = parent;
+  }
+  return nil;
+}
+
+static NSString *nivoVolumeUUIDForPath(NSString *path, NSString *__autoreleasing *outName) {
+  NSString *probe = nivoNearestExistingDir(path);
+  if (!probe.length) return nil;
+  NSURL *u = [NSURL fileURLWithPath:probe];
+  NSString *uuid = nil, *name = nil;
+  [u getResourceValue:&uuid forKey:NSURLVolumeUUIDStringKey error:nil];
+  [u getResourceValue:&name forKey:NSURLVolumeNameKey error:nil];
+  if (outName) *outName = [name isKindOfClass:NSString.class] ? name : nil;
+  return [uuid isKindOfClass:NSString.class] && uuid.length ? uuid : nil;
+}
+
+static BOOL nivoDirIsEffectivelyEmpty(NSString *dir) {
+  NSFileManager *fm = NSFileManager.defaultManager;
+  NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:dir error:nil];
+  if (!items) return NO;
+  for (NSString *f in items) {
+    if ([f isEqualToString:@".DS_Store"] || [f isEqualToString:@".localized"]) continue;
+    return NO;
+  }
+  return YES;
+}
+
+// YES when the main prefix has no existing Wine/Steam install (never moves an existing install).
+static BOOL nivoMainPrefixIsEmpty(void) {
+  NSString *dir = nivoMainBottleDir();
+  if (![NSFileManager.defaultManager fileExistsAtPath:dir]) return YES;
+  return nivoDirIsEffectivelyEmpty(dir);
+}
+
+static BOOL nivoCheckApfsWritable(NSString *probe, NSString *label, NSString *__autoreleasing *outErr) {
+  struct statfs sfs;
+  if (statfs(probe.fileSystemRepresentation, &sfs) != 0 || strcmp(sfs.f_fstypename, "apfs") != 0) {
+    if (outErr) *outErr = label.length
+      ? [NSString stringWithFormat:@"The drive (%@) is not APFS-formatted. NivoVK requires APFS for Windows folders.", label]
+      : @"NivoVK requires an APFS-formatted drive for Windows folders (ExFAT/FAT32/NTFS are not supported).";
+    return NO;
+  }
+  if ((sfs.f_flags & MNT_RDONLY) != 0 || access(probe.fileSystemRepresentation, W_OK) != 0) {
+    if (outErr) *outErr = label.length
+      ? [NSString stringWithFormat:@"The drive (%@) is read-only or not writable.", label]
+      : @"The chosen drive is read-only or not writable.";
+    return NO;
+  }
+  return YES;
+}
+
+static BOOL nivoDriveMissing(NSString *name, NSString *__autoreleasing *outErr) {
+  if (outErr) *outErr = [NSString stringWithFormat:@"The external drive (%@) for your Windows folder is not connected. Connect the drive and try again.", name];
+  return NO;
+}
+
+// Verifies that if `path` is under /Volumes/<Vol>, /Volumes/<Vol> is a real mounted volume (distinct f_fsid from /Volumes).
+static BOOL nivoVolumesMountRootValid(NSString *path, NSString *volName, NSString *__autoreleasing *outErr) {
+  if (![path hasPrefix:kVolumesPrefix]) return YES;
+  NSString *mountRoot = nivoVolumeMountRoot(path);
+  if (!mountRoot.length) return NO;
+  NSString *display = volName.length ? volName : mountRoot.lastPathComponent;
+  struct stat mst;
+  if (lstat(mountRoot.fileSystemRepresentation, &mst) != 0 || !S_ISDIR(mst.st_mode)) {
+    return nivoDriveMissing(display, outErr);
+  }
+  struct statfs rootFs, volFs;
+  if (statfs("/Volumes", &rootFs) != 0 || statfs(mountRoot.fileSystemRepresentation, &volFs) != 0 ||
+      memcmp(&rootFs.f_fsid, &volFs.f_fsid, sizeof(fsid_t)) == 0) {
+    return nivoDriveMissing(display, outErr);
+  }
+  return YES;
+}
+
+// Always checks the Main prefix's configured external drive (regardless of which bottle is currently active).
+static BOOL nivoMainPrefixAvailable(NSString *__autoreleasing *outErr) {
+  if (nivoPrefixEnvOverride()) return YES;
+  NSDictionary *loc = nivoPrefixLocationInfo();
+  if (!loc) return YES;
+
+  NSString *path = [loc[@"path"] stringByStandardizingPath];
+  NSString *wantUuid = [loc[@"volume_uuid"] isKindOfClass:NSString.class] ? loc[@"volume_uuid"] : nil;
+  NSString *volName = [loc[@"volume_name"] isKindOfClass:NSString.class] && [loc[@"volume_name"] length] ? loc[@"volume_name"] : @"external drive";
+
+  if (nivoPathHasSymlinkComponent(path)) {
+    if (outErr) *outErr = [NSString stringWithFormat:@"The Windows folder path (%@) contains a symlink and cannot be used.", path];
+    return NO;
+  }
+  if (!nivoVolumesMountRootValid(path, volName, outErr)) return NO;
+  NSString *probe = nivoNearestExistingDir(path);
+  if (!probe.length) {
+    return nivoDriveMissing(volName, outErr);
+  }
+  if (!wantUuid.length) {
+    if (outErr) *outErr = [NSString stringWithFormat:@"The external drive (%@) metadata is incomplete. Reset the location and choose it again.", volName];
+    return NO;
+  }
+  NSString *curUuid = nivoVolumeUUIDForPath(probe, nil);
+  if (!curUuid || ![curUuid isEqualToString:wantUuid]) {
+    return nivoDriveMissing(volName, outErr);
+  }
+  return nivoCheckApfsWritable(probe, volName, outErr);
+}
+
+// Verifies the active prefix is accessible (specifically, that any configured external APFS drive is mounted).
+static NSString *nivoActiveBottle(void);
+static BOOL nivoPrefixAvailable(NSString *__autoreleasing *outErr) {
+  if (nivoPrefixEnvOverride()) return YES;
+  if (![nivoActiveBottle() isEqualToString:kMainBottle]) return YES;
+  return nivoMainPrefixAvailable(outErr);
+}
 
 // A bottle that is gone counts as the first one.
 static NSString *nivoActiveBottle(void) {
@@ -153,7 +337,13 @@ static NSString *nivoDuplicateBottle(NSString *bottle, NSString *name, NSString 
   nivoEndBottleServer(src);
   NSString *b = nivoFreeBottleId(), *part = [nivoBottlesDir() stringByAppendingPathComponent:[@".copy-" stringByAppendingString:b]];
   if (!nivoCanClone(src, nivoBottlesDir())) {
-    nivoBottleFail(outMsg, @"The disk can't make instant copies. NivoVK needs an APFS disk for this.");
+    id volA = nil, volB = nil;
+    BOOL sameVol = [[NSURL fileURLWithPath:src] getResourceValue:&volA forKey:NSURLVolumeIdentifierKey error:nil] &&
+                   [[NSURL fileURLWithPath:nivoBottlesDir()] getResourceValue:&volB forKey:NSURLVolumeIdentifierKey error:nil] &&
+                   [volA isEqual:volB];
+    nivoBottleFail(outMsg, sameVol
+      ? @"The disk can't make instant copies. NivoVK needs an APFS disk for this."
+      : @"Instant bottle copies only work on the same APFS volume. Your Main bottle is on another drive.");
     return nil;
   }
   if (copyfile(src.fileSystemRepresentation, part.fileSystemRepresentation, NULL, COPYFILE_CLONE | COPYFILE_ACL | COPYFILE_RECURSIVE) != 0) {
@@ -179,14 +369,114 @@ static BOOL nivoRenameBottle(NSString *bottle, NSString *name, NSString *__autor
 
 // Only while nothing runs in any bottle: NivoVK follows the programs of the bottle in use and would lose sight of others.
 static BOOL nivoUseBottle(NSString *bottle, NSString *__autoreleasing *outMsg) {
-  const char *env = getenv("NIVOVK_PREFIX");
-  if (env && env[0]) return nivoBottleFail(outMsg, @"NIVOVK_PREFIX is set and decides which Windows folder NivoVK uses.");
+  if (nivoPrefixEnvOverride()) return nivoBottleFail(outMsg, @"NIVOVK_PREFIX is set and decides which Windows folder NivoVK uses.");
   if (!nivoBottleDir(bottle)) return nivoBottleFail(outMsg, @"This bottle is gone.");
   if ([nivoActiveBottle() isEqual:bottle]) return YES;
   if (nivoBottleBusy(nil)) return nivoBottleFail(outMsg, @"A Windows program is still running. Quit your game, Steam and the other store apps first.");
   nivoEndBottleServer(nivoPrefixDir());
   NSError *err = nil;
-  return [bottle writeToFile:nivoActiveBottleFile() atomically:YES encoding:NSUTF8StringEncoding error:&err] || nivoBottleFail(outMsg, err.localizedDescription);
+  if (![bottle writeToFile:nivoActiveBottleFile() atomically:YES encoding:NSUTF8StringEncoding error:&err])
+    return nivoBottleFail(outMsg, err.localizedDescription);
+  nivoWriteActivePrefix();
+  return YES;
+}
+
+// Validates a candidate location for a new, empty external APFS Main prefix.
+static BOOL nivoValidateExternalPrefixLocation(NSString *rawPath, NSString *__autoreleasing *outErr) {
+  if (nivoPrefixEnvOverride()) return nivoBottleFail(outErr, @"NIVOVK_PREFIX is set and decides which Windows folder NivoVK uses.");
+  if (nivoBottleBusy(nil)) return nivoBottleFail(outErr, @"Quit Steam and all running games before changing the Windows folder location.");
+  NSString *availErr = nil;
+  if (!nivoMainPrefixAvailable(&availErr))
+    return nivoBottleFail(outErr, availErr ?: @"Your external Windows folder drive is unavailable. Reconnect it or click Reset to Default first.");
+  if (!nivoMainPrefixIsEmpty()) return nivoBottleFail(outErr, @"Location can only be chosen for a new, empty install. Existing installs are not moved.");
+
+  NSString *rawTrim = [rawPath ?: @"" stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+  if (!rawTrim.length || ![rawTrim hasPrefix:@"/"]) return nivoBottleFail(outErr, @"Choose a valid folder path.");
+  if (nivoPathHasSymlinkComponent(rawTrim)) return nivoBottleFail(outErr, @"The chosen folder path contains a symlink or relative segment. Choose a real folder on an APFS drive.");
+  NSString *path = [rawTrim stringByStandardizingPath];
+
+  NSString *sup = [nivoSupportDir() stringByStandardizingPath];
+  if ([path isEqualToString:sup] || [path hasPrefix:[sup stringByAppendingString:@"/"]])
+    return nivoBottleFail(outErr, @"Choose a folder outside NivoVK's internal support directory.");
+  static NSArray<NSString *> *kSystemRootPrefixes;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    kSystemRootPrefixes = @[@"/System", @"/Library", @"/Applications", @"/usr", @"/bin", @"/sbin",
+                            @"/tmp", @"/private", @"/var", @"/etc", @"/dev"];
+  });
+  for (NSString *sys in kSystemRootPrefixes) {
+    if ([path isEqualToString:sys] || [path hasPrefix:[sys stringByAppendingString:@"/"]])
+      return nivoBottleFail(outErr, @"System folders cannot be used for a Windows prefix.");
+  }
+  if ([path isEqualToString:@"/"] || [path isEqualToString:@"/Volumes"])
+    return nivoBottleFail(outErr, @"Choose a subfolder on the drive rather than the volume root.");
+  if ([path hasPrefix:kVolumesPrefix] && path.pathComponents.count <= kVolumeRootComponentCount)
+    return nivoBottleFail(outErr, @"Choose a subfolder inside the external drive (for example, /Volumes/Drive/NivoVK).");
+  if (!nivoVolumesMountRootValid(path, nil, outErr)) return NO;
+
+  struct stat st;
+  NSString *probe = nil;
+  if (lstat(path.fileSystemRepresentation, &st) == 0) {
+    if (!S_ISDIR(st.st_mode)) return nivoBottleFail(outErr, @"The chosen path is not a folder.");
+    if (!nivoDirIsEffectivelyEmpty(path)) return nivoBottleFail(outErr, @"The chosen folder is not empty. Choose a new or empty folder.");
+    probe = path;
+  } else {
+    NSString *parent = path.stringByDeletingLastPathComponent;
+    struct stat pst;
+    if (lstat(parent.fileSystemRepresentation, &pst) != 0 || !S_ISDIR(pst.st_mode))
+      return nivoBottleFail(outErr, @"The parent folder does not exist.");
+    probe = parent;
+  }
+
+  return nivoCheckApfsWritable(probe, nil, outErr);
+}
+
+// Sets (or resets when rawPath == nil) the external APFS location for a new, empty Main prefix.
+static BOOL nivoSetMainPrefixLocation(NSString *rawPath, NSString *__autoreleasing *outErr) {
+  if (!rawPath.length) {
+    if (nivoPrefixEnvOverride()) return nivoBottleFail(outErr, @"NIVOVK_PREFIX is set and decides which Windows folder NivoVK uses.");
+    if (nivoBottleBusy(nil)) return nivoBottleFail(outErr, @"Quit Steam and all running games before changing the Windows folder location.");
+    // Allow resetting back to default when external prefix is empty or disconnected.
+    if (nivoMainPrefixAvailable(nil) && !nivoMainPrefixIsEmpty())
+      return nivoBottleFail(outErr, @"Cannot reset location while the external Windows folder contains an existing install.");
+    NSError *rmErr = nil;
+    if (![NSFileManager.defaultManager removeItemAtPath:nivoPrefixLocationFile() error:&rmErr] &&
+        rmErr && !([rmErr.domain isEqualToString:NSCocoaErrorDomain] && rmErr.code == NSFileNoSuchFileError))
+      return nivoBottleFail(outErr, rmErr.localizedDescription ?: @"Could not reset Windows folder location.");
+    if ([nivoActiveBottle() isEqualToString:kMainBottle]) nivoWriteActivePrefix();
+    return YES;
+  }
+
+  if (!nivoValidateExternalPrefixLocation(rawPath, outErr)) return NO;
+  NSString *rawTrim = [rawPath stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+  NSString *path = [rawTrim stringByStandardizingPath];
+  struct stat preSt;
+  BOOL existed = (lstat(path.fileSystemRepresentation, &preSt) == 0);
+  NSError *err = nil;
+  if (!existed && ![NSFileManager.defaultManager createDirectoryAtPath:path withIntermediateDirectories:NO attributes:nil error:&err])
+    return nivoBottleFail(outErr, err.localizedDescription ?: @"Could not create the chosen folder.");
+  if (nivoPathHasSymlinkComponent(rawTrim) || !nivoIsRealDir(path)) {
+    if (!existed) rmdir(path.fileSystemRepresentation);
+    return nivoBottleFail(outErr, @"The chosen folder path is not a real directory.");
+  }
+  NSString *volName = nil;
+  NSString *volUuid = nivoVolumeUUIDForPath(path, &volName);
+  if (!volUuid.length) {
+    if (!existed) rmdir(path.fileSystemRepresentation);
+    return nivoBottleFail(outErr, @"Could not read the drive's APFS volume UUID. Choose a folder on a standard APFS volume.");
+  }
+  NSDictionary *info = @{
+    @"path": path,
+    @"volume_uuid": volUuid,
+    @"volume_name": volName ?: path.lastPathComponent,
+  };
+  [NSFileManager.defaultManager createDirectoryAtPath:nivoSupportDir() withIntermediateDirectories:YES attributes:nil error:nil];
+  if (![info writeToFile:nivoPrefixLocationFile() atomically:YES]) {
+    if (!existed) rmdir(path.fileSystemRepresentation);
+    return nivoBottleFail(outErr, @"Could not save the chosen Windows folder location.");
+  }
+  if ([nivoActiveBottle() isEqualToString:kMainBottle]) nivoWriteActivePrefix();
+  return YES;
 }
 
 // Never the first one or the one in use, and never deleted for good.
