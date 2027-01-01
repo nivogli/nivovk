@@ -204,6 +204,7 @@ static int nivoRunTask(NSString *exe, NSArray<NSString *> *args, NSDictionary *e
 static NSString *nivoPrefixDir(void);
 #include "bottles.h"
 #include "stutter.h"
+#include "thermal.h"
 
 static NSString *nivoPrefixDir(void) {
   NSString *override = nivoPrefixEnvOverride();
@@ -4523,7 +4524,7 @@ int main(int argc, const char *argv[]) {
           for (NSDictionary *g in nivoScanGames()) if ([g[@"appid"] isEqual:@(argv[2])]) game = g;
           if (!game) { fprintf(stderr, "nivovk report: no game with this id. `nivovk doctor` lists them.\n"); return 1; }
         }
-        printf("%s\n", nivoReportText(game, nivoLoadConfig(), @[]).UTF8String);
+        printf("%s\n", nivoReportText(game, nivoLoadConfig(), @[], nil).UTF8String);
         return 0;
       } else if ([cmd isEqualToString:@"__watch-launch"]) {
         return nivoWatchLaunch(argc, argv);

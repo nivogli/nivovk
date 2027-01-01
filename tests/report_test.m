@@ -98,7 +98,8 @@ int main(int argc, char **argv) {
         nivoLookForFreeze(log, c, part); nivoLookForFreeze(log, c + part, strlen(c) - part);
       }
       dispatch_sync(nivoFreezeQueue(), ^{});
-      NSString *rep = nivoReportText(nil, @{}, @[]);
+      NSString *rep = nivoReportText(nil, @{}, @[], @"It froze in /Users/somebody/Games");
+      OK(count(rep, @"== What happened ==") == 1 && count(rep, @"It froze in") == 1 && !count(rep, @"somebody"));
       for (NSTask *g in games) [g terminate];
       OK(count(rep, @"== What the game did while it was frozen") == 2 && count(rep, @"Call graph:") == 2 && count(rep, @"nanosleep") > 0 && !count(rep, @"Binary Images:"));
       OK(![fm fileExistsAtPath:[log stringByAppendingString:@".freeze3"]] && nivoLogs().count == 3);
@@ -107,8 +108,25 @@ int main(int argc, char **argv) {
       OK(nivoIsStoreProgram(@"C:\\Steam\\steamwebhelper.exe") && !nivoIsStoreProgram(@"D:\\Games\\DOOMTheDarkAges.exe"));
       // Also after five more starts
       for (int i = 0; i < 5; i++) [@"Steam\n" writeToFile:[nivoLogsDir() stringByAppendingPathComponent:[NSString stringWithFormat:@"20300101-00000%d-1-1.txt", i]] atomically:YES encoding:NSUTF8StringEncoding error:nil];
-      rep = nivoReportText(nil, @{}, @[]);
+      rep = nivoReportText(nil, @{}, @[], nil);
+      OK(!count(rep, @"== What happened =="));
       OK(count(rep, @"== What the game did while it was frozen") == 2 && count(rep, ([@"== Log " stringByAppendingString:log.lastPathComponent])) == 1);
+      // The ZIP: the report and the whole logs, cleaned as well
+      NSMutableString *big = [NSMutableString string];
+      for (int i = 0; i < 3000; i++) [big appendFormat:@"line %d\n", i];
+      [big appendString:@"-password hunter2\n"];
+      [big writeToFile:[nivoLogsDir() stringByAppendingPathComponent:@"20310101-000000-1-1.txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+      NSString *zip = [home stringByAppendingPathComponent:@"r.zip"], *un = [home stringByAppendingPathComponent:@"un"];
+      NSError *ze = nil;
+      OK(nivoSaveReport(nil, @{}, @[], @"Crash", [NSURL fileURLWithPath:zip], &ze) && !ze);
+      OK(nivoRunTask(@"/usr/bin/ditto", @[@"-x", @"-k", zip, un], nil, nil) == 0);
+      NSString *in = [un stringByAppendingPathComponent:@"NivoVK report"];
+      OK(count([NSString stringWithContentsOfFile:[in stringByAppendingPathComponent:@"report.txt"] encoding:NSUTF8StringEncoding error:nil], @"== What happened ==\nCrash") == 1);
+      NSString *whole = [NSString stringWithContentsOfFile:[in stringByAppendingPathComponent:@"logs/20310101-000000-1-1.txt"] encoding:NSUTF8StringEncoding error:nil];
+      OK(count(whole, @"line 1500\n") == 1 && !count(whole, @"hunter2"));
+      OK([fm contentsOfDirectoryAtPath:[in stringByAppendingPathComponent:@"logs"] error:nil].count == 3);
+      OK(!nivoSaveReport(nil, @{}, @[], nil, [NSURL fileURLWithPath:@"/nonexistent/r.zip"], &ze) && ze);
+      OK([nivoReportURL(nil, @"r.zip", @"It froze") .absoluteString containsString:@"It%20froze"] && nivoHappened([@"" stringByPaddingToLength:9000 withString:@"x" startingAtIndex:0]).length == 1501);
       [NSFileManager.defaultManager removeItemAtPath:home error:nil];
     }
     puts(fails ? "report test FAILED" : "report test OK");

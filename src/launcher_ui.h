@@ -83,6 +83,7 @@ static NSToolbarItemIdentifier const kTbSteam = @"steam", kTbPanel = @"panel", k
   NSArray<NSDictionary *> *known;    // the games tested by NivoVK, from the same file
   NSString *playedAppid, *askAppid;  // the running game; the one to ask about
   NSDate *playedSince, *playedLast, *lastPoll;
+  NSTimeInterval playedHot, playedLowPower;   // seconds of this session
   NSTextField *lbGame, *lbStatus, *lbEmptyTitle, *lbEmptyText;
   NSProgressIndicator *spin;
   NSButton *btnPlay, *btnEmpty, *btnEmptyImport, *btnEmptyAdd, *btnAdd;
@@ -306,36 +307,51 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
 - (void)reportGame:(NSDictionary *)g {
   NSSavePanel *sp = [NSSavePanel savePanel];
   sp.title = @"Report a Problem";
-  sp.message = [NSString stringWithFormat:@"Saves a report about %@ and opens a new GitHub issue (or an email draft to %@ if you don't have a GitHub account). Attach the saved file and describe the problem.", g ? g[@"name"] : @"NivoVK", kSupportEmail];
+  sp.message = [NSString stringWithFormat:@"Saves a report about %@ and opens a new GitHub issue (or an email draft to %@ if you don't have a GitHub account). Attach the ZIP file there. Names, folders and sign-in details are taken out.", g ? g[@"name"] : @"NivoVK", kSupportEmail];
   sp.prompt = @"Save Report";
   NSButton *chkEmail = [NSButton checkboxWithTitle:@"Send by email instead (no GitHub account)" target:nil action:nil];
   chkEmail.state = NSControlStateValueOff;
-  NSView *acc = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 420, 28)];
+  NSView *acc = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 420, 136)];
+  NSTextField *ask = nuiLabel(@"What happened? What did you do just before?", 12, NSFontWeightRegular, NSColor.labelColor);
+  ask.translatesAutoresizingMaskIntoConstraints = YES;
+  ask.frame = NSMakeRect(12, 112, 396, 18);
+  NSScrollView *box = [[NSScrollView alloc] initWithFrame:NSMakeRect(12, 30, 396, 78)];
+  box.borderType = NSBezelBorder;
+  box.hasVerticalScroller = YES;
+  NSTextView *happened = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, box.contentSize.width, box.contentSize.height)];
+  happened.richText = NO;
+  happened.font = [NSFont systemFontOfSize:12];
+  happened.autoresizingMask = NSViewWidthSizable;
+  happened.verticallyResizable = YES;
+  happened.accessibilityLabel = ask.stringValue;
+  box.documentView = happened;
+  [acc addSubview:ask];
+  [acc addSubview:box];
   chkEmail.frame = NSMakeRect(12, 4, 396, 20);
   [acc addSubview:chkEmail];
   sp.accessoryView = acc;
-  sp.allowedContentTypes = @[UTTypePlainText];
+  sp.allowedContentTypes = @[UTTypeZIP];
   NSString *safe = [[g[@"name"] componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"/:\\"]] componentsJoinedByString:@"-"];
-  sp.nameFieldStringValue = safe.length ? [NSString stringWithFormat:@"NivoVK report - %@.txt", safe] : @"NivoVK report.txt";
+  sp.nameFieldStringValue = safe.length ? [NSString stringWithFormat:@"NivoVK report - %@.zip", safe] : @"NivoVK report.zip";
   sp.directoryURL = [NSFileManager.defaultManager URLsForDirectory:NSDesktopDirectory inDomains:NSUserDomainMask].firstObject;
   [sp beginSheetModalForWindow:win completionHandler:^(NSModalResponse r) {
     if (r != NSModalResponseOK || !sp.URL) return;
     NSURL *to = sp.URL;
     BOOL useMail = (chkEmail.state == NSControlStateValueOn);
-    [self saveReportAbout:g to:to then:^{
-      [NSWorkspace.sharedWorkspace openURL:useMail ? nivoReportMailURL(g, to.lastPathComponent) : nivoReportURL(g, to.lastPathComponent)];
+    NSString *said = [happened.string copy];
+    [self saveReportAbout:g happened:said to:to then:^{
+      [NSWorkspace.sharedWorkspace openURL:useMail ? nivoReportMailURL(g, to.lastPathComponent, said) : nivoReportURL(g, to.lastPathComponent, said)];
       [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[to]];
     }];
   }];
 }
 
-- (void)saveReportAbout:(NSDictionary *)g to:(NSURL *)to then:(void (^)(void))then {
+- (void)saveReportAbout:(NSDictionary *)g happened:(NSString *)happened to:(NSURL *)to then:(void (^)(void))then {
   NSDictionary *c = [[NSDictionary alloc] initWithDictionary:cfg copyItems:YES];
   NSArray *said = [shownMessages copy] ?: @[];
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-    NSString *text = nivoReportText(g, c, said);
     NSError *e = nil;
-    BOOL ok = [text writeToURL:to atomically:YES encoding:NSUTF8StringEncoding error:&e];
+    BOOL ok = nivoSaveReport(g, c, said, happened, to, &e);
     dispatch_async(dispatch_get_main_queue(), ^{
       if (ok) then();
       else [self showError:e.localizedDescription title:@"The report could not be saved" in:self->win];
@@ -860,6 +876,7 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   else if (selCanCompanion) text = [NSString stringWithFormat:@"%@ is running. You can run this app alongside it.", [self nameFor:runningAppid]];
   else if (runningAppid) text = [NSString stringWithFormat:@"%@ is running.", [self nameFor:runningAppid]];
   else if (startNote) text = startNote;
+  else if (sel && NSProcessInfo.processInfo.lowPowerModeEnabled) text = nivoHeatText(NSProcessInfoThermalStateNominal, YES, NO);
   lbStatus.stringValue = text;
   lbStatus.hidden = !text.length;
   btnReport.hidden = !startNote || text != startNote;
@@ -935,7 +952,7 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   ] mutableCopy];
   if (canLoc) {
     NSButton *btnLoc = [NSButton buttonWithTitle:@"Choose location…" target:self action:@selector(onChoosePrefixLocationFromWelcome:)];
-    [setupRows addObject:[self rowTitle:@"Windows folder" caption:nuiCaption(prefixLoc) control:btnLoc]];
+    [setupRows addObject:[self rowTitle:@"Windows folder (experimental)" caption:nuiCaption(prefixLoc) control:btnLoc]];
   }
   NSView *g = [self groupWithRows:setupRows];
   [setupList addArrangedSubview:g];
@@ -1116,9 +1133,19 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
 // A game that Steam closed again, a Steam that went away, or three minutes of nothing: give Play back.
 // ---- How games run --------------------------------------------------------------------------
 
+static const NSTimeInterval kLongestLook = 60;   // seconds between two looks at the running game
+
 // After a game was played for ten minutes, its page asks once how it ran. No window, no second time.
 - (void)notePlaying:(NSString *)run {
-  if (run && [run isEqual:playedAppid]) { playedLast = NSDate.date; [self recordRun:run]; return; }
+  if (run && [run isEqual:playedAppid]) {
+    NSTimeInterval gone = MIN(MAX(-playedLast.timeIntervalSinceNow, 0), kLongestLook);   // a Mac that slept is not a hot one
+    NSProcessInfo *pi = NSProcessInfo.processInfo;
+    if (nivoIsHot(pi.thermalState)) playedHot += gone;
+    if (pi.lowPowerModeEnabled) playedLowPower += gone;
+    playedLast = NSDate.date;
+    [self recordRun:run];
+    return;
+  }
   NSArray *asked = [cfg[@"compat_asked"] isKindOfClass:NSArray.class] ? cfg[@"compat_asked"] : @[];
   if (playedAppid && [playedLast timeIntervalSinceDate:playedSince] >= 600 && ![asked containsObject:playedAppid]) {
     askAppid = playedAppid;
@@ -1128,6 +1155,7 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   if (playedAppid) [self recordRun:playedAppid];   // the last counts, written after the last look
   playedAppid = run;
   playedSince = playedLast = run ? NSDate.date : nil;
+  playedHot = playedLowPower = 0;
 }
 
 // Keep what the running game says in status.txt (d3dm_mako_hook.m) for its page. Vulkan games write none.
@@ -1143,6 +1171,8 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   date = [NSFileManager.defaultManager attributesOfItemAtPath:slow error:nil][NSFileModificationDate];
   if (date && playedSince && [date compare:playedSince] == NSOrderedDescending)
     now[@"slow_frames"] = nivoSlowFrames([NSData dataWithContentsOfFile:slow]);
+  if (playedHot >= kNivoHeatMinSeconds) now[@"hot_s"] = @((NSInteger)playedHot);
+  if (playedLowPower >= kNivoHeatMinSeconds) now[@"low_power_s"] = @((NSInteger)playedLowPower);
   if (!now[@"route"]) {
     NSString *gfx = nivoGameProfile(cfg, run)[@"gfx_backend"] ?: @"auto";
     if ([gfx isEqualToString:@"wined3d"]) now[@"route"] = @"wined3d";
@@ -1172,6 +1202,8 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   if (nrWhy) [t addObject:[@"NivoANE didn't run: " stringByAppendingString:nrWhy]];
   NSString *slow = nivoStutterText(l[@"slow_frames"]);
   if (slow) [t addObject:slow];
+  NSString *heat = nivoHeatLastText(l);
+  if (heat && !(slow && [nivoStutterCause(l[@"slow_frames"]) isEqual:@"heat"])) [t addObject:heat];   // said already
   return [t componentsJoinedByString:@"\n"];
 }
 

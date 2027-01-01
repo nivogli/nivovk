@@ -759,8 +759,20 @@ static NSString *nivoHardwareText(void) {
   return s;
 }
 
-// `game` nil = about NivoVK itself; `messages`: what the Launcher showed.
-static NSString *nivoReportText(NSDictionary *game, NSDictionary *cfg, NSArray<NSString *> *messages) {
+// The newest three logs of the game. `others`: it has none, so they are the newest ones of any game.
+static NSArray<NSString *> *nivoReportLogs(NSDictionary *game, NSSet<NSString *> *programs, BOOL *others) {
+  NSArray<NSString *> *logs = nivoLogs();
+  if (game && !nivoIsStoreApp(game)) {
+    NSMutableArray *mine = [NSMutableArray array];
+    for (NSString *l in logs) if (mine.count < 3 && nivoLogIsAbout(nivoReadLog(l), game[@"appid"], programs)) [mine addObject:l];
+    if (mine.count) logs = mine;
+    else if (others) *others = YES;
+  }
+  return [logs subarrayWithRange:NSMakeRange(0, MIN(logs.count, 3u))];
+}
+
+// `game` nil = about NivoVK itself; `messages`: what the Launcher showed; `happened`: in the user's words.
+static NSString *nivoReportText(NSDictionary *game, NSDictionary *cfg, NSArray<NSString *> *messages, NSString *happened) {
   NSMutableString *s = [NSMutableString string];
   void (^part)(NSString *, NSString *) = ^(NSString *title, NSString *text) {
     if (text.length) [s appendFormat:@"\n== %@ ==\n%@\n", title, [text stringByTrimmingCharactersInSet:NSCharacterSet.newlineCharacterSet]];
@@ -771,6 +783,7 @@ static NSString *nivoReportText(NSDictionary *game, NSDictionary *cfg, NSArray<N
   NSString *doctor = buf ? [[NSString alloc] initWithBytes:buf length:len encoding:NSUTF8StringEncoding] : nil;
   free(buf);
 
+  part(@"What happened", happened);
   part(@"System", [NSString stringWithFormat:@"%@\n%@\n%@", nivoMacText(), nivoMacOSText(), doctor ?: @""]);
   part(@"This Mac right now", nivoHardwareText());
   NSSet<NSString *> *programs = nivoGamePrograms(game);
@@ -795,14 +808,9 @@ static NSString *nivoReportText(NSDictionary *game, NSDictionary *cfg, NSArray<N
   part(@"Messages", [messages componentsJoinedByString:@"\n"]);
   for (NSString *c in nivoCrashes()) part(@"Crash", c);
   part(@"macOS about the graphics chip and memory", nivoSystemReports(programs));
-  NSArray<NSString *> *logs = nivoLogs();
-  if (game && !nivoIsStoreApp(game)) {
-    NSMutableArray *mine = [NSMutableArray array];
-    for (NSString *l in logs) if (mine.count < 3 && nivoLogIsAbout(nivoReadLog(l), game[@"appid"], programs)) [mine addObject:l];
-    if (mine.count) logs = mine;
-    else part(@"Logs", @"There is no log of this game, so these are the newest ones.");
-  }
-  logs = [logs subarrayWithRange:NSMakeRange(0, MIN(logs.count, 3u))];
+  BOOL others = NO;
+  NSArray<NSString *> *logs = nivoReportLogs(game, programs, &others);
+  if (others) part(@"Logs", @"There is no log of this game, so these are the newest ones.");
   if (!game || nivoIsStoreApp(game)) {   // a black Steam window
     NSString *steam = nivoSteamProcessLog().stringByDeletingLastPathComponent;
     part(@"Steam's windows", nivoTrimLog(nivoReadLog([steam stringByAppendingPathComponent:@"cef_log.txt"]), 0, 40));
@@ -837,11 +845,41 @@ static NSString *nivoReportText(NSDictionary *game, NSDictionary *cfg, NSArray<N
           stringByAppendingString:nivoRedact(s)];
 }
 
+// A ZIP with report.txt and the whole logs, which the report only has parts of. All of it goes through nivoRedact.
+static BOOL nivoSaveReport(NSDictionary *game, NSDictionary *cfg, NSArray<NSString *> *messages, NSString *happened, NSURL *to, NSError **e) {
+  NSFileManager *fm = NSFileManager.defaultManager;
+  NSString *tmp = [NSTemporaryDirectory() stringByAppendingPathComponent:[@"nivovk-report-" stringByAppendingString:NSUUID.UUID.UUIDString]];
+  NSString *dir = [tmp stringByAppendingPathComponent:@"NivoVK report"], *logDir = [dir stringByAppendingPathComponent:@"logs"];
+  NSString *zip = [tmp stringByAppendingPathComponent:@"report.zip"];
+  BOOL ok = [fm createDirectoryAtPath:logDir withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions: @0700} error:e] &&
+            [nivoReportText(game, cfg, messages, happened) writeToFile:[dir stringByAppendingPathComponent:@"report.txt"] atomically:YES encoding:NSUTF8StringEncoding error:e];
+  if (ok) for (NSString *l in nivoReportLogs(game, nivoGamePrograms(game), NULL)) {
+    ok = [nivoRedact(nivoReadLog(l)) writeToFile:[logDir stringByAppendingPathComponent:l.lastPathComponent] atomically:YES encoding:NSUTF8StringEncoding error:e];
+    if (!ok) break;
+  }
+  if (ok && nivoRunTask(@"/usr/bin/ditto", @[@"-c", @"-k", @"--norsrc", @"--keepParent", dir, zip], nil, nil) != 0) {
+    ok = NO;
+    if (e) *e = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteUnknownError userInfo:@{NSLocalizedDescriptionKey: @"The ZIP file could not be made."}];
+  }
+  if (ok) {
+    NSData *d = [NSData dataWithContentsOfFile:zip options:NSDataReadingMappedIfSafe error:e];
+    ok = d && [d writeToURL:to options:NSDataWritingAtomic error:e];
+  }
+  [fm removeItemAtPath:tmp error:nil];
+  return ok;
+}
+
+// The user's words for the web page or the mail. A link has little room; the report has all of it.
+static NSString *nivoHappened(NSString *happened) {
+  NSString *t = [happened stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
+  return t.length > 1500 ? [[t substringToIndex:[t rangeOfComposedCharacterSequenceAtIndex:1500].location] stringByAppendingString:@"…"] : t;
+}
+
 static NSString *const kSupportEmail = @"nivogli.nivovk@gmail.com";
 
-static NSURL *nivoReportURL(NSDictionary *game, NSString *file) {
+static NSURL *nivoReportURL(NSDictionary *game, NSString *file, NSString *happened) {
   NSMutableString *b = [NSMutableString stringWithFormat:
-    @"**What went wrong?**\n\n\n**What did you do just before? Does it happen every time?**\n\n\n**Report file**\nDrag “%@” from Finder into this box.\n\n---\n", file];
+    @"**What happened? What did you do just before?**\n%@\n\n**Does it happen every time?**\n\n\n**Report file**\nDrag “%@” from Finder into this box.\n\n---\n", nivoHappened(happened), file];
   if (game) [b appendFormat:@"Game: %@ (%@)\n", game[@"name"], nivoStoreText(game)];
   [b appendFormat:@"NivoVK %@, %@\n%@, %@\n", kNivoVKVersion, nivoWineText(), nivoMacOSText(), nivoMacText()];
   NSURLComponents *u = [NSURLComponents componentsWithString:@"https://github.com/nivogli/nivovk/issues/new"];
@@ -851,9 +889,9 @@ static NSURL *nivoReportURL(NSDictionary *game, NSString *file) {
   return u.URL;
 }
 
-static NSURL *nivoReportMailURL(NSDictionary *game, NSString *file) {
+static NSURL *nivoReportMailURL(NSDictionary *game, NSString *file, NSString *happened) {
   NSMutableString *b = [NSMutableString stringWithFormat:
-    @"What went wrong?\n\n\nWhat did you do just before? Does it happen every time?\n\n\nReport file: please attach “%@” from Finder.\n\n---\n", file];
+    @"What happened? What did you do just before?\n%@\n\nDoes it happen every time?\n\n\nReport file: please attach “%@” from Finder.\n\n---\n", nivoHappened(happened), file];
   if (game) [b appendFormat:@"Game: %@ (%@)\n", game[@"name"], nivoStoreText(game)];
   [b appendFormat:@"NivoVK %@, %@\n%@, %@\n", kNivoVKVersion, nivoWineText(), nivoMacOSText(), nivoMacText()];
   NSURLComponents *u = [[NSURLComponents alloc] init];

@@ -17,6 +17,13 @@ static NSDictionary *nivoSlowFrames(NSData *d) {
 }
 
 // One line, or nil when the game ran smoothly. Names a cause only if it explains more than half.
+// What came with more than half of the slow frames: a key of `s`, or nil.
+static NSString *nivoStutterCause(NSDictionary *s) {
+  if (![s isKindOfClass:NSDictionary.class]) return nil;
+  for (NSString *k in @[@"shaders", @"window", @"memory", @"heat"]) if ([s[k] longLongValue] * 2 > [s[@"slow"] longLongValue]) return k;
+  return nil;
+}
+
 static NSString *nivoStutterText(NSDictionary *s) {
   if (![s isKindOfClass:NSDictionary.class]) return nil;
   long long slow = [s[@"slow"] longLongValue];
@@ -27,7 +34,6 @@ static NSString *nivoStutterText(NSDictionary *s) {
     @"memory": @"Most came while graphics memory was almost full. Lower textures or close other apps.",
     @"heat": @"Most came while the Mac was hot. An FPS cap in the panel helps.",
   };
-  NSString *text = @"NivoVK found no clear cause.";
-  for (NSString *k in why) if ([s[k] longLongValue] * 2 > slow) text = why[k];
-  return [NSString stringWithFormat:@"%lld short stutters last time. %@", slow, text];
+  NSString *cause = nivoStutterCause(s);
+  return [NSString stringWithFormat:@"%lld short stutters last time. %@", slow, cause ? why[cause] : @"NivoVK found no clear cause."];
 }

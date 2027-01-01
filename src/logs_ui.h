@@ -744,7 +744,7 @@ static NSView *nivoCardRow(NSString *title, NSView *caption, NSView *control) {
         mainDir,
         canChoose ? @" · Choose an empty folder on an external APFS drive before installing Steam."
                   : @" · Only available for a new, empty install."];
-      [rows addObject:nivoCardRow(@"Windows folder location", nuiCaption(locCap),
+      [rows addObject:nivoCardRow(@"Windows folder location (experimental)", nuiCaption(locCap),
                                   nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 6, locBtns))];
       for (NSDictionary *b in bottles) {
         BOOL missing = [b[@"missing"] boolValue];

@@ -1,5 +1,6 @@
 // Drives the real Panel window on a throwaway NIVOVK_HOME and checks every control against ctrl.txt.
 // Copyright 2026 Sercan Firat, Nivogli · SPDX-License-Identifier: Apache-2.0
+#import <objc/runtime.h>
 #define main nivovk_main
 #include "../src/nivovk_panel.m"
 #undef main
@@ -86,6 +87,17 @@ static void spinFor(double s) { [NSRunLoop.currentRunLoop runUntilDate:[NSDate d
   [@"nr=metal3\nfg=noupscale\n" writeToFile:why atomically:YES encoding:NSUTF8StringEncoding error:nil]; spinFor(1.3);
   OK(!lbFgWhy.hidden && !lbAneWhy.hidden);
   [self shot:@"panel-why"];
+  // Heat and Low Power Mode, whatever this Mac reports now
+  Method heat = class_getInstanceMethod(NSProcessInfo.processInfo.class, @selector(thermalState)), low = class_getInstanceMethod(NSProcessInfo.processInfo.class, @selector(isLowPowerModeEnabled));
+  __block NSProcessInfoThermalState nowHeat = NSProcessInfoThermalStateFair;
+  __block BOOL nowLow = NO;
+  IMP heatWas = method_setImplementation(heat, imp_implementationWithBlock(^NSProcessInfoThermalState(id me) { (void)me; return nowHeat; }));
+  IMP lowWas = method_setImplementation(low, imp_implementationWithBlock(^BOOL(id me) { (void)me; return nowLow; }));
+  [self loadWhy]; OK(lbHeatWhy.hidden && rowHeatWhy.hidden);
+  nowLow = YES; [self loadWhy]; OK(!rowHeatWhy.hidden && [lbHeatWhy.stringValue hasPrefix:@"Low Power Mode"]);
+  nowHeat = NSProcessInfoThermalStateSerious; [self loadWhy]; OK([lbHeatWhy.stringValue containsString:@"hot"]);
+  [self shot:@"panel-heat"];
+  method_setImplementation(heat, heatWas); method_setImplementation(low, lowWas); [self loadWhy];
   for (NSView *v in stack.arrangedSubviews) if (!v.hidden) { NSRect r = [v alignmentRectForFrame:v.frame]; OK(NSMaxX(r) <= 320 - 13 && r.origin.x >= 13); }
   [NSFileManager.defaultManager setAttributes:@{NSFileModificationDate: [NSDate dateWithTimeIntervalSinceNow:-60]} ofItemAtPath:why error:nil];
   spinFor(1.3); OK(lbFgWhy.hidden && lbAneWhy.hidden);

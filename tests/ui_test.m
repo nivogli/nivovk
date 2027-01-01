@@ -252,15 +252,17 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
     if (![clean containsString:kept]) { fails++; fprintf(stderr, "FAIL not in the report: %s\n", kept.UTF8String); }
   OK([nivoTrimLog(@"a\nb\nb\nb\nc\nd\ne\nf", 2, 2) isEqual:@"a\nb\n… 3 lines left out …\ne\nf"]);
   NSDictionary *about = @{@"appid": @"1203620", @"name": @"C&A + Über"};
-  NSURLComponents *issue = [NSURLComponents componentsWithURL:nivoReportURL(about, @"r.txt") resolvingAgainstBaseURL:NO];
+  NSURLComponents *issue = [NSURLComponents componentsWithURL:nivoReportURL(about, @"r.zip", @"It froze") resolvingAgainstBaseURL:NO];
   OK([issue.host isEqual:@"github.com"] && [issue.path isEqual:@"/nivogli/nivovk/issues/new"] && [issue.queryItems[0].value isEqual:@"C&A + Über: "] &&
      [issue.queryItems[1].value containsString:@"Steam 1203620"] && [issue.percentEncodedQuery containsString:@"%2B"] && ![issue.percentEncodedQuery containsString:@"+"]);
-  NSURL *repo = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:@"nivovk-report.txt"]];
+  NSURL *repo = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:@"nivovk-report.zip"]];
   [self showError:@"It broke" title:@"Oh no" in:win]; [win endSheet:win.attachedSheet]; spinFor(0.5);
-  __block BOOL done = NO; [self saveReportAbout:about to:repo then:^{ done = YES; }]; for (int i = 0; i < 60 && !done; i++) spinFor(0.5);
-  NSString *rep = [NSString stringWithContentsOfURL:repo encoding:NSUTF8StringEncoding error:nil];
-  OK(done && [rep containsString:@"== System =="] && [rep containsString:@"Oh no: It broke"] && [rep containsString:kNivoVKVersion] && ![rep containsString:home] && ![rep containsString:@"Games:  "]);
-  [fm removeItemAtURL:repo error:nil];
+  __block BOOL done = NO; [self saveReportAbout:about happened:@"It froze" to:repo then:^{ done = YES; }]; for (int i = 0; i < 60 && !done; i++) spinFor(0.5);
+  NSString *repDir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"nivovk-report"];
+  nivoRunTask(@"/usr/bin/ditto", @[@"-x", @"-k", repo.path, repDir], nil, nil);
+  NSString *rep = [NSString stringWithContentsOfFile:[repDir stringByAppendingPathComponent:@"NivoVK report/report.txt"] encoding:NSUTF8StringEncoding error:nil];
+  OK(done && [rep containsString:@"== What happened ==\nIt froze"] && [rep containsString:@"== System =="] && [rep containsString:@"Oh no: It broke"] && [rep containsString:kNivoVKVersion] && ![rep containsString:home] && ![rep containsString:@"Games:  "]);
+  [fm removeItemAtURL:repo error:nil]; [fm removeItemAtPath:repDir error:nil];
   startNote = @"x"; [self refreshState]; OK(!btnReport.hidden); startNote = nil; [self refreshState]; OK(btnReport.hidden);
   [self reportGame:about]; spinFor(1); shot(win, @"report"); OK(win.attachedSheet); [(NSSavePanel *)win.attachedSheet cancel:nil]; spinFor(1); OK(!win.attachedSheet);
   // How games run: the list from compat/build.py, and the form NivoVK fills in
@@ -346,7 +348,7 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
     OK(pop.numberOfItems == 5); [pop selectItemAtIndex:1]; [self onRatingChosen:pop]; OK(btnRateOK.enabled && btnRateMail.enabled);
     [win endSheet:win.attachedSheet returnCode:NSAlertThirdButtonReturn]; spinFor(1); OK(!win.attachedSheet);
     NSURL *rmail = nivoCompatMailURL(cur, nivoGameProfile(cfg, cur[@"appid"]), @"Runs well", @"60");
-    NSURL *pmail = nivoReportMailURL(cur, @"report.txt");
+    NSURL *pmail = nivoReportMailURL(cur, @"report.txt", nil);
     OK([rmail.absoluteString hasPrefix:@"mailto:nivogli.nivovk@gmail.com?"] && [rmail.absoluteString containsString:@"Runs%20well"]);
     OK([pmail.absoluteString hasPrefix:@"mailto:nivogli.nivovk@gmail.com?"] && [pmail.absoluteString containsString:@"report.txt"]);
   } else { fails++; fprintf(stderr, "FAIL no game selected for the rating test\n"); }

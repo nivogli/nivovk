@@ -12,6 +12,7 @@
 
 #import "nivo_ui_kit.h"
 #include "mako_pin.h"
+#include "thermal.h"
 #include "phone.h"
 #include <libproc.h>
 #include <stdio.h>
@@ -191,7 +192,7 @@
 
 @interface NivoPanelController : NSObject <NSApplicationDelegate, NSWindowDelegate> {
   NSPanel *win;
-  NSStackView *stack, *rowFsrModel, *rowSpatialSharp, *rowSpatialWhy, *rowsMako, *rowWarp, *rowFpsCap, *rowTranslate, *rowsAne, *rowsPic, *rowLutStr, *rowFgWhy, *rowAneWhy, *rowMemWhy;
+  NSStackView *stack, *rowFsrModel, *rowSpatialSharp, *rowSpatialWhy, *rowsMako, *rowWarp, *rowFpsCap, *rowTranslate, *rowsAne, *rowsPic, *rowLutStr, *rowFgWhy, *rowAneWhy, *rowMemWhy, *rowHeatWhy;
   NSString *savedVramBudgetMB;
   NSTextField *lbGame;
   NSImageView *ivGame;
@@ -224,7 +225,7 @@
   NSTask *translator;
 
   NSTextField *lbStr, *lbTone, *lbGi, *lbSpec;
-  NSTextField *lbSat, *lbCon, *lbDet, *lbLutStr, *lbSplit, *lbSpatialSharp, *lbSpatialWhy, *lbStatus, *lbFgWhy, *lbAneWhy, *lbMemWhy;
+  NSTextField *lbSat, *lbCon, *lbDet, *lbLutStr, *lbSplit, *lbSpatialSharp, *lbSpatialWhy, *lbStatus, *lbFgWhy, *lbAneWhy, *lbMemWhy, *lbHeatWhy;
 
   NSTimer *syncTimer;
   ino_t lastIno;
@@ -508,15 +509,19 @@ static const int kFpsCaps[7] = {0, 30, 40, 45, 60, 90, 120};
     if ([mlines containsObject:@"pressure=critical"]) mem = @"Memory pressure: Critical — lowering VRAM budget and trimming idle caches.";
     else if ([mlines containsObject:@"pressure=warn"]) mem = @"Memory pressure: High — trimming idle caches.";
   }
-  if ([fg isEqualToString:lbFgWhy.stringValue] && [ane isEqualToString:lbAneWhy.stringValue] &&
+  NSProcessInfo *pi = NSProcessInfo.processInfo;
+  NSString *heat = nivoHeatText(pi.thermalState, pi.lowPowerModeEnabled, popFpsCap.indexOfSelectedItem > 0) ?: @"";
+  if ([heat isEqualToString:lbHeatWhy.stringValue] && [fg isEqualToString:lbFgWhy.stringValue] && [ane isEqualToString:lbAneWhy.stringValue] &&
       [mem isEqualToString:lbMemWhy.stringValue] && [sp isEqualToString:lbSpatialWhy.stringValue]) return;
   lbFgWhy.stringValue = fg;
   lbAneWhy.stringValue = ane;
   lbMemWhy.stringValue = mem;
+  lbHeatWhy.stringValue = heat;
   lbSpatialWhy.stringValue = sp;
   rowFgWhy.hidden = lbFgWhy.hidden = !fg.length;
   rowAneWhy.hidden = lbAneWhy.hidden = !ane.length;
   rowMemWhy.hidden = lbMemWhy.hidden = !mem.length;
+  rowHeatWhy.hidden = lbHeatWhy.hidden = !heat.length;
   rowSpatialWhy.hidden = lbSpatialWhy.hidden = !sp.length;
   [self fitWindow];
 }
@@ -798,7 +803,7 @@ static const int kFpsCaps[7] = {0, 30, 40, 45, 60, 90, 120};
     [rows addObject:d];
   }
   NSMutableArray *note = [NSMutableArray array];
-  for (NSTextField *l in @[lbStatus, lbFgWhy, lbAneWhy, lbMemWhy, lbSpatialWhy]) if (!l.hidden && l.stringValue.length) [note addObject:l.stringValue];
+  for (NSTextField *l in @[lbStatus, lbFgWhy, lbAneWhy, lbMemWhy, lbHeatWhy, lbSpatialWhy]) if (!l.hidden && l.stringValue.length) [note addObject:l.stringValue];
   return @{@"game": lbGame.stringValue, @"note": [note componentsJoinedByString:@" "], @"rows": rows};
 }
 
@@ -1048,8 +1053,10 @@ static BOOL nivoLauncherRuns(void) {
   lbAneWhy = nuiCaption(@"");
   lbMemWhy = nuiCaption(@"");
   lbMemWhy.textColor = NSColor.systemOrangeColor;
+  lbHeatWhy = nuiCaption(@"");
+  lbHeatWhy.textColor = NSColor.systemOrangeColor;
   lbSpatialWhy = nuiCaption(@"");
-  lbFgWhy.hidden = lbAneWhy.hidden = lbMemWhy.hidden = lbSpatialWhy.hidden = YES;
+  lbFgWhy.hidden = lbAneWhy.hidden = lbMemWhy.hidden = lbHeatWhy.hidden = lbSpatialWhy.hidden = YES;
   NSStackView *(^whyRow)(NSTextField *) = ^(NSTextField *lb) {
     NSImageView *ic = [NSImageView imageViewWithImage:nuiSymbol(@"info.circle", nil)];
     ic.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:11 weight:NSFontWeightRegular];
@@ -1063,6 +1070,7 @@ static BOOL nivoLauncherRuns(void) {
   rowFgWhy = whyRow(lbFgWhy);
   rowAneWhy = whyRow(lbAneWhy);
   rowMemWhy = whyRow(lbMemWhy);
+  rowHeatWhy = whyRow(lbHeatWhy);
   rowSpatialWhy = whyRow(lbSpatialWhy);
 
   // Performance
@@ -1137,7 +1145,7 @@ static BOOL nivoLauncherRuns(void) {
 
   NSView *l1 = [self line], *l2 = [self line];
   stack = nuiStack(NSUserInterfaceLayoutOrientationVertical, 8, @[
-    head, lbStatus, rowMemWhy,
+    head, lbStatus, rowMemWhy, rowHeatWhy,
     [self row:@"Upscaler" control:segUpscaler], rowFsrModel, [self row:@"Spatial" control:segSpatial], rowSpatialSharp, rowSpatialWhy, [self row:@"Frame gen" control:popFg], rowWarp, rowFgWhy, rowsMako, rowFpsCap, rowTranslate, l1,
     [self header:@"NivoANE" accessories:@[btnResetAne, btnAneFold, swAne]], rowAneWhy, rowsAne, l2,
     [self header:@"Picture" accessories:@[btnReset, btnPicFold]], rowsPic]);

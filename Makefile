@@ -16,11 +16,11 @@ all: $(BUILD_DIR)/nivovk $(BUILD_DIR)/nivovk-panel $(BUILD_DIR)/nivovk-translate
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-$(BUILD_DIR)/nivovk: src/nivovk_launcher.m src/launcher_ui.h src/logs_ui.h src/watch.h src/game_compat.h src/pe_check.h src/libraries.h src/steam_options.h src/shared_images.h src/storage.h src/stutter.h src/controller.h src/report.h src/compat.h src/store_apps.h src/mako_pin.h src/nivo_ui_kit.h | $(BUILD_DIR)
+$(BUILD_DIR)/nivovk: src/nivovk_launcher.m src/launcher_ui.h src/logs_ui.h src/watch.h src/game_compat.h src/pe_check.h src/libraries.h src/steam_options.h src/shared_images.h src/storage.h src/stutter.h src/thermal.h src/controller.h src/report.h src/compat.h src/store_apps.h src/mako_pin.h src/nivo_ui_kit.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $<
 	codesign --force --sign - $@
 
-$(BUILD_DIR)/nivovk-panel: src/nivovk_panel.m src/mako_pin.h src/nivo_ui_kit.h src/phone.h | $(BUILD_DIR)
+$(BUILD_DIR)/nivovk-panel: src/nivovk_panel.m src/mako_pin.h src/thermal.h src/nivo_ui_kit.h src/phone.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(LDFLAGS) $(PHONE_LIBS) -o $@ $<
 	codesign --force --sign - $@
 
