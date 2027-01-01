@@ -100,7 +100,7 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
     [popGfx selectItemAtIndex:i]; [self onOptionChanged:popGfx];
     OK([saved(appid)[@"gfx_backend"] isEqual:gfx[(NSUInteger)i]]);
     [self showSelectedGame];
-    OK(popGfx.indexOfSelectedItem == i && swHdr.enabled == (i != 1 && i != 3) && popCompiler.enabled == (i == 0));
+    OK(popGfx.indexOfSelectedItem == i && swHdr.enabled == (i == 0) && popCompiler.enabled == (i == 0));
   }
   [popGfx selectItemAtIndex:0]; [self onOptionChanged:popGfx];
   for (NSInteger i = 1; i >= 0; i--) {
@@ -277,6 +277,7 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
   OK([nivoCompatSettings(@{@"retina": @NO, @"dlss_hook": @YES, @"extra_args": @"-secret"}, @"mode=on\nfg=2x\n") isEqual:@"Graphics: Automatic, Retina off, DLSS on, Frame generation"] && [nivoCompatSettings(@{}, @"mode=off\nfg=2x") isEqual:@"Graphics: Automatic, Retina on"]);
   // The settings in a rating are the rated game's, not those of the game that was started last
   NSString *preset = [nivoSupportDir() stringByAppendingPathComponent:@"presets/local-rated.txt"];
+  [NSFileManager.defaultManager createDirectoryAtPath:preset.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
   [@"mode=on\nfg=x2\n" writeToFile:preset atomically:YES encoding:NSUTF8StringEncoding error:nil];
   OK([nivoCompatFormURL(@{@"appid": @"local-rated", @"name": @"R"}, @{}, @"Runs well", @"").absoluteString containsString:@"Frame%20generation"]);
   [NSFileManager.defaultManager removeItemAtPath:preset error:nil];
@@ -617,6 +618,7 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
   [@"" writeToFile:[deepDlss stringByAppendingPathComponent:@"nvngx_dlss.dll"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
   NSDictionary *pr = nivoProbeGameFiles(probeDir);
   OK([pr[@"dx12"] boolValue] && [pr[@"dlss"] boolValue] && ![pr[@"vulkan"] boolValue]);
+  nivoGameProfile(cfg, @"local-pre-test")[@"dlss_hook"] = @NO;   // on by default, and then there is nothing to suggest
   NSArray *preTips = [self suggestedTipsFor:@{@"appid": @"local-pre-test", @"name": @"PreTest", @"dir": probeDir}];
   OK(preTips.count == 2 && [preTips[0][@"id"] isEqual:@"pre_dx12_d3dmetal"] && [preTips[1][@"id"] isEqual:@"pre_dlss"]);
   // KosmicKrisp last_run (no observed api/upscale) still shows file-based DLSS hint, and low_fps_retina respects fps_cap=30
