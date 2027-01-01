@@ -17,6 +17,9 @@ typedef void (*mtl_mako_drawable_cb)(void *ctx, void *drawable);
 
 bool mtl_mako_enabled(void);
 
+/* Whether MAKO or NivoFG presented a generated frame in the last ns nanoseconds. */
+bool mtl_mako_generated_within(uint64_t ns);
+
 struct mtl_mako_session *
 mtl_mako_create(mtl_device *device, uint32_t width, uint32_t height,
                 uint32_t vk_format, uint32_t vk_colorspace, float pq_scale,

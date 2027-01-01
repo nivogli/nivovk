@@ -19,6 +19,7 @@
 
 #include <math.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -344,6 +345,17 @@ mako_now_ns(void)
    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 }
 
+/* When a generated frame last went to the screen, in any session. */
+static _Atomic uint64_t g_last_gen_ns;
+
+bool
+mtl_mako_generated_within(uint64_t ns)
+{
+   const uint64_t last = atomic_load_explicit(&g_last_gen_ns, memory_order_relaxed);
+   const uint64_t now = mako_now_ns();
+   return last && (now < last || now - last < ns);
+}
+
 static bool
 mako_map_format(uint32_t vk_format, uint32_t vk_colorspace,
                 MAKOFGEncoding *enc, uint32_t *fourcc,
@@ -554,9 +566,16 @@ mako_stream_ready_or_start_open(struct mtl_mako_session *s)
    bool need_fresh = s->need_fresh_surfaces;
    pthread_mutex_unlock(&s->conn_mu);
 
-   /* Major 4: allocate fresh IOSurfaces after a timeout before reopening. */
-   if (need_fresh && !mako_alloc_surfaces(s))
+   /* The IOSurfaces are only for MAKO's helper, NivoFG and NivoANE never read
+    * them: made at the first open, and again after a timeout. */
+   if ((need_fresh || s->surface_count == 0) && !mako_alloc_surfaces(s)) {
+      fprintf(stderr, "[kk-mako-fg] no memory for the %ux%u surfaces\n", s->width, s->height);
+      pthread_mutex_lock(&s->conn_mu);
+      s->last_fail_ns = mako_now_ns();
+      s->reconnect_attempts++;
+      pthread_mutex_unlock(&s->conn_mu);
       return false;
+   }
 
    id<MTLSharedEvent> in_ev = [s->dev newSharedEvent];
    id<MTLSharedEvent> out_ev = [s->dev newSharedEvent];
@@ -1008,6 +1027,7 @@ mako_process_job(struct mtl_mako_session *s, struct mako_job *j)
             s->show_seq++;
             s->show_n = o.gens + 1;
             if (o.gens) {
+               atomic_store_explicit(&g_last_gen_ns, mako_now_ns(), memory_order_relaxed);
                const double hz_dt = (j->hz_dt_s > 0.002) ? j->hz_dt_s : (1.0 / 60.0);
                hold = hz_dt * 0.80;
                if (s->dt_ema_s > 0.0) {
@@ -1213,6 +1233,8 @@ mako_process_job(struct mtl_mako_session *s, struct mako_job *j)
       if ((s->factor >= 4 || direct_real) && slice_hold_s > hz_dt * 0.80)
          slice_hold_s = hz_dt * 0.80;
 
+      if (times.count)
+         atomic_store_explicit(&g_last_gen_ns, mako_now_ns(), memory_order_relaxed);
       for (NSUInteger i = 0; i < times.count; i++) {
          s->stat_gen++;
          const bool last_gen = (i + 1 == times.count);
@@ -1381,9 +1403,6 @@ mtl_mako_create(mtl_device *device, uint32_t width, uint32_t height,
                  err ? err.localizedDescription.UTF8String : "unknown");
          goto fail;
       }
-
-      if (!mako_alloc_surfaces(s))
-         goto fail;
 
       if (pthread_create(&s->worker, NULL, mako_worker_main, s) != 0)
          goto fail;

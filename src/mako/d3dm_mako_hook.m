@@ -2180,7 +2180,9 @@ static void d3dm_report_status_ex(enum d3dm_nr_why nr, bool native_mtl4, bool is
     uint64_t up = atomic_load(&g_last_upscale_ns);
     const char *fg = "off";
     if (atomic_load_explicit(&g_want_warp, memory_order_relaxed))
-      fg = (up && (t < up || t - up < 5000000000ull)) ? "ok" : (t - first_ns < 5000000000ull) ? "wait" : "noupscale";
+      /* An upscale alone is not enough: NivoFG can still be without memory or a usable depth. */
+      fg = mtl_mako_generated_within(5000000000ull) ? "ok"
+           : ((up && (t < up || t - up < 5000000000ull)) || t - first_ns < 5000000000ull) ? "wait" : "noupscale";
     const char *dxmt = getenv("NIVOVK_DXMT_HOOK");
     bool is_dxmt = (dxmt && dxmt[0] != '\0');
     const char *route = is_kk ? "kosmickrisp" : (is_dxmt ? "dxmt" : "d3dmetal");
