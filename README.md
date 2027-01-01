@@ -16,7 +16,13 @@
 
 On top of these come upscaling (**MetalFX** or **FSR 4**), frame generation (**NivoFG 2×/3×/4×**, **MetalFX 2×** or **MAKO FG**), **Open NivoANE v1.0** and a cap on real FPS. The [compatibility matrix](#feature-compatibility-matrix) shows what works with which. Windows itself comes from **Mach9 Wine**, with **FEX** or Apple's **CrossArchitecture** for the processor. D3DMetal 4 and CrossArchitecture (both from Apple's **Game Porting Toolkit 4**), FSR 4 and MAKO FG are optional 1-click downloads.
 
-> **Status: `v0.5.6`**
+> **Status: `v0.5.6.1`**
+> **What’s new in `v0.5.6.1`:**
+>
+> - **Removed the built-in list of game rules.** It came from [Mast](https://github.com/metalsharp/mast)'s `games.conf` (AGPL-3.0) and was included unintentionally. I only noticed after v0.5.6 was live and removed it right away. Sorry to the Mast developers.
+> - **Direct launch (skip launcher)** stays, but is now off by default: you choose the game's `.exe` yourself.
+> - The graphics driver is the same as in `v0.5.6`, so games don't compile their shaders again.
+>
 > **What’s new in `v0.5.6`:**
 >
 > **Vulkan & DirectX 12 (KosmicKrisp driver)**

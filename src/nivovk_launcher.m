@@ -35,7 +35,7 @@
 #include "pe_check.h"
 #include "storage.h"
 
-static NSString *const kNivoVKVersion = @"0.5.6";
+static NSString *const kNivoVKVersion = @"0.5.6.1";
 
 // --- Paths & Config Helpers ---
 
