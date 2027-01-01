@@ -33,7 +33,8 @@ struct d3dm_fgw_out {
 /* For entry (d3dm_fgw_take's result) and the presented image src, ready at
  * kk_ev >= kk_val: copies src, signals img_ev = img_val once src was read, and
  * says what to present: want_gens generated frames if there is memory for
- * them. false: nothing was done, present src as usual. */
+ * them (0: only the real one, the next pair starts from it). false: nothing
+ * was done, present src as usual. */
 bool d3dm_fgw_frame(int entry, id<MTLTexture> src, id<MTLSharedEvent> kk_ev, uint64_t kk_val,
                     id<MTLSharedEvent> img_ev, uint64_t img_val, unsigned want_gens,
                     struct d3dm_fgw_out *o);

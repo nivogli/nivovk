@@ -76,7 +76,8 @@ int main(void) {
         [q4 commit:&cb count:1]; d3dm_fgw_commit(q4, &cb, 1); [q4 signalEvent:gone value:f];
         ready.signaledValue = f;
         struct d3dm_fgw_out o;
-        const unsigned want = plan[k];
+        // The third frame of each round is a stutter: only the real frame, and the next pair must start from it.
+        const unsigned want = i == 2 ? 0 : plan[k];
         OK(d3dm_fgw_frame(d3dm_fgw_take(), s.colorTexture, ready, f, img, f, want, &o), "frame %llu", f);
         OK(o.gens == (s.reset || f == 1 ? 0 : want), "frame %llu: %u of %u", f, o.gens, want);
         double px, pw;

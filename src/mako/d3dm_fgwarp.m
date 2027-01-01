@@ -535,6 +535,8 @@ bool d3dm_fgw_frame(int e, id<MTLTexture> src, id<MTLSharedEvent> kk_ev, uint64_
       why = R_FIRST;
    else if (f->reset)
       why = R_RESET;
+   else if (!want_gens)
+      why = R_SKIP;
    if (why == R_GEN) {
       struct fgw_entry *pf = &G.e[G.prev_e];
       if (!G.logged_size && (f->ow != W || f->oh != H)) {

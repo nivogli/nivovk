@@ -282,6 +282,7 @@ struct mtl_mako_session {
    long ctrl_mtime_nsec;
    uint64_t ctrl_last_poll_ns;
    double dt_ema_s;
+   double slow_s; /* fg_slow: nothing is generated for a frame that took longer */
    /* NivoFG's frames for each real one: at most warp_factor (the panel's 2x to
     * 4x), as many as fit on the screen (warp_n). */
    int warp_factor, warp_n, warp_want, warp_agree;
@@ -887,6 +888,9 @@ mako_log_maybe(struct mtl_mako_session *s)
    s->stat_gpu_s = 0.0;
 }
 
+/* As in the driver (mtl_nr.m). */
+#define FG_SLOW_DEFAULT_S 0.10
+
 static void
 mako_poll_ctrl(struct mtl_mako_session *s)
 {
@@ -921,6 +925,7 @@ mako_poll_ctrl(struct mtl_mako_session *s)
    int new_period = s->period;
    float new_flow = s->flow;
    bool new_half_res = s->half_res;
+   double new_slow_s = FG_SLOW_DEFAULT_S;
 
    char line[256];
    while (fgets(line, sizeof(line), fp)) {
@@ -962,6 +967,10 @@ mako_poll_ctrl(struct mtl_mako_session *s)
             new_flow = fl;
       } else if (strcmp(k, "mako_res") == 0) {
          new_half_res = strcmp(v, "half") == 0;
+      } else if (strcmp(k, "fg_slow") == 0) {
+         const double ms = atof(v);
+         if (isfinite(ms) && ms > 0.0)
+            new_slow_s = ms * 1e-3;
       }
    }
    fclose(fp);
@@ -984,6 +993,7 @@ mako_poll_ctrl(struct mtl_mako_session *s)
    s->period = new_period;
    s->flow = new_flow;
    s->half_res = new_half_res;
+   s->slow_s = new_slow_s;
    if (need_reopen) {
       mako_close_stream(s);
       pthread_mutex_lock(&s->conn_mu);
@@ -1008,6 +1018,10 @@ mako_process_job(struct mtl_mako_session *s, struct mako_job *j)
          fprintf(stderr, "[kk-mako-fg] FIFO present mode active; FG requires IMMEDIATE/MAILBOX (passthrough)\n");
       }
 
+      /* After a stutter the two frames are far apart: a frame between them looks
+       * wrong and only delays the real one. */
+      const bool slow = j->dt_s > (s->slow_s > 0.0 ? s->slow_s : FG_SLOW_DEFAULT_S);
+
       const uint32_t img = j->image_index;
       pthread_mutex_lock(&s->mu);
       uint64_t img_sig_val = ++s->img_done_seq;
@@ -1018,7 +1032,7 @@ mako_process_job(struct mtl_mako_session *s, struct mako_job *j)
          struct d3dm_fgw_out o;
          const int n = warp_frames(s, j->hz_dt_s);
          if (d3dm_fgw_frame(j->fgw_slot - 1, j->src_tex, s->kk_done_event, j->copy_ready_val,
-                            s->img_done_event, img_sig_val, (unsigned)(n - 1), &o)) {
+                            s->img_done_event, img_sig_val, slow ? 0 : (unsigned)(n - 1), &o)) {
             pthread_mutex_lock(&s->mu);
             if (s->img_pending[img] > 0)
                s->img_pending[img]--;
@@ -1153,7 +1167,7 @@ mako_process_job(struct mtl_mako_session *s, struct mako_job *j)
       pthread_mutex_unlock(&s->mu);
 
       NSMutableArray<NSNumber *> *times = [NSMutableArray array];
-      if (seq > 1) {
+      if (seq > 1 && !slow) {
          for (int p = 1; p < s->factor; p++)
             [times addObject:@((float)p / (float)s->factor)];
       }
