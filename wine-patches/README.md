@@ -1,7 +1,7 @@
 # Wine patches for NivoVK
 
-NivoVK downloads Mach9's Wine as it is and replaces two files in its own copy, Wine's server and `ncrypt.dll`. These
-patches are their source, together with `src/wineserver/` and `src/ncrypt/`:
+NivoVK downloads Mach9's Wine as it is and replaces some files in its own copy: Wine's server, `ncrypt.dll`,
+`advapi32.dll` and, for one experimental switch, `ntdll.so`. These patches are their source, together with `src/wineserver/` and `src/ncrypt/`:
 
 | | |
 |---|---|
@@ -13,7 +13,7 @@ patches are their source, together with `src/wineserver/` and `src/ncrypt/`:
 ```sh
 git clone https://github.com/athei/wine.git
 scripts/build_wine_parts.sh wine <llvm-mingw folder>
-scripts/build_wine_ntdll.sh wine <llvm-mingw folder>   # only for 0004; also needs bison 3 and flex
+scripts/build_wine_dlls.sh wine <llvm-mingw folder>   # for 0003 and 0004; also needs bison 3 and flex
 ```
 
 The server and the rest of Wine must come from the same commit, so NivoVK only uses these files with the Mach9 release
@@ -30,7 +30,8 @@ their folder is named after. With any other Wine, such as Mach9 0.4.0 on macOS 2
   DP-06.
 - **0002: `ncrypt.dll` stores named keys.** They go into the user's `AppData`, encrypted with Wine's `CryptProtectData`.
   Epic keeps its sign-in with one; without it you have to sign in at every start.
-
+- **0003: `advapi32.dll` finds saved sign-ins.** `CredEnumerateW` with a name filter failed when the Mac's keychain had no
+  matching entry, although Wine had already found the program's own. Gears 5 repeated its Xbox sign-in without end.
 - **0004: `ntdll.so` shares large DLLs between processes** *(experimental, off by default)*. Wine can't map a DLL whose
   sections are not page-aligned in the file, so each of Steam's six web processes reads 200 MB and more into memory of
   its own. With this, they share one file in `runtime/images`. Only used with **Settings → General → Share Steam's

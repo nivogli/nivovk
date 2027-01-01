@@ -16,9 +16,9 @@ Mach9:
 The Wine and FEX build that NivoVK downloads is Mach9 by Alexander Theissen (https://github.com/athei/mach9).
 
 Wine:
-NivoVK's runtime has two files built from Wine (https://www.winehq.org) with NivoVK's changes: its server (wineserver)
-and ncrypt.dll. They are NOT covered by NivoVK's Apache-2.0 licence but by Wine's, the GNU LGPL 2.1 or later. The changes
-and the script that builds them are in wine-patches/ and scripts/build_wine_parts.sh. NivoVK also downloads the Wine
+NivoVK's runtime has files built from Wine (https://www.winehq.org) with NivoVK's changes: its server (wineserver),
+ncrypt.dll, advapi32.dll and ntdll.so. They are NOT covered by NivoVK's Apache-2.0 licence but by Wine's, the GNU LGPL 2.1 or later. The changes
+and the script that builds them are in wine-patches/ and scripts/build_wine_*.sh. NivoVK also downloads the Wine
 project's Wine Mono from dl.winehq.org when the Epic Games Launcher or Run Installer is first used, or when the user asks
 for it in Settings; it has its own licences (mostly MIT and LGPL).
 

@@ -6,7 +6,7 @@
 #
 # <kk-build-dir>   a finished KK build, e.g. builds/KK-base6-fsr4 in the KK checkout
 # <tools-dir>      source of the NR runtime: nr-metal/lib, nr-open, ane-probe
-# build/wine       from scripts/build_wine_parts.sh and scripts/build_wine_ntdll.sh, run first
+# build/wine       from scripts/build_wine_parts.sh and scripts/build_wine_dlls.sh, run first
 # MESA_SRC         Mesa checkout the KK build came from, for its licenses/ folder
 #                  (default: <tools-dir>/../src/mesa)
 # Output: dist/nivovk-runtime-<version>.tar.gz and its SHA-256 (paste it into the formula).
@@ -53,7 +53,7 @@ for f in "$R/nr/lib/"*.dylib "$R/nr/bin/nr_ane5_daemon"; do codesign -f -s - "$f
 
 # --- Our parts of Wine, built with wine-patches/ ---
 for f in wineserver ncrypt.dll advapi32.dll advapi32-i386.dll ntdll.so; do
-  ls "$HERE"/build/wine/*/$f > /dev/null || { echo "run scripts/build_wine_parts.sh and build_wine_ntdll.sh first" >&2; exit 1; }
+  ls "$HERE"/build/wine/*/$f > /dev/null || { echo "run scripts/build_wine_parts.sh and build_wine_dlls.sh first" >&2; exit 1; }
 done
 cp -R "$HERE/build/wine" "$R/wine"
 
