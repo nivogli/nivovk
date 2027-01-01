@@ -599,9 +599,7 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   tfDllOverrides.stringValue = [p[@"dll_overrides"] isKindOfClass:NSString.class] ? p[@"dll_overrides"] : @"";
   rowDllOverrides.hidden = isStore;
   swSteamBackground.state = nivoStartsSteamInBackground(p) ? NSControlStateValueOn : NSControlStateValueOff;
-  NSNumber *overlay = nivoOverlayChoice(p);
-  NSString *steamDir = [nivoPrefixDir() stringByAppendingPathComponent:@"drive_c/Program Files (x86)/Steam"];
-  swSteamOverlay.state = (overlay ? overlay.boolValue : nivoSteamOverlayOn(steamDir, g[@"appid"])) ? NSControlStateValueOn : NSControlStateValueOff;
+  swSteamOverlay.state = nivoWantsSteamOverlay(p) ? NSControlStateValueOn : NSControlStateValueOff;
   [self syncOptions];
   [self refreshSteamItem];
   [self refreshState];
@@ -715,7 +713,7 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   gAdv.hidden = isStore || !advExpanded;
 
   BOOL viaSteam = g && !isStore && !g[@"exe"] && nivoIsSteamAppid(g[@"appid"]);
-  int steamCount = (swSteamBackground.state == NSControlStateValueOff) + (swSteamOverlay.state == NSControlStateValueOff);
+  int steamCount = (swSteamBackground.state == NSControlStateValueOn) + (swSteamOverlay.state == NSControlStateValueOn);
   lbSteamBadge.stringValue = steamCount ? [NSString stringWithFormat:@"Set here: %d", steamCount] : @"";
   lbSteamBadge.hidden = !steamCount;
   btnSteamToggle.image = nuiSymbol(steamExpanded ? @"chevron.down" : @"chevron.right", @"Steam Optimizations");
@@ -3442,7 +3440,7 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   secSteamRow = nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 8, @[btnSteamToggle, steamGap, lbSteamBadge]);
   gSteam = [self groupWithRows:@[
     [self rowTitle:@"Start Steam in the background" caption:nuiCaption(@"Play keeps Steam's own window closed. Uses about 250 MB less memory.") control:swSteamBackground],
-    [self rowTitle:@"Steam overlay" caption:nuiCaption(@"Off uses about 350 MB less memory, but Shift-Tab, friends and chat don't work in this game. After a change, Play restarts Steam if it's open.") control:swSteamOverlay],
+    [self rowTitle:@"Steam overlay" caption:nuiCaption(@"Needed for Shift-Tab, friends and chat in this game. Uses about 350 MB more memory. After a change, Play restarts Steam if it's open.") control:swSteamOverlay],
   ]];
   gSteam.hidden = YES;
 

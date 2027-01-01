@@ -169,16 +169,17 @@ static void test_steam_options(void) {
   NSString *cfgDir = [dir stringByAppendingPathComponent:@"userdata/1/config"], *f = [cfgDir stringByAppendingPathComponent:@"localconfig.vdf"];
   [NSFileManager.defaultManager createDirectoryAtPath:cfgDir withIntermediateDirectories:YES attributes:nil error:nil];
   [s writeToFile:f atomically:YES encoding:NSUTF8StringEncoding error:nil];
-  CHECK(!nivoSteamOverlayNeedsChange(dir, @"420", @{}) && nivoApplySteamOverlay(dir, @"420", @{}), "no choice: Steam's setting stays");
-  CHECK([[NSString stringWithContentsOfFile:f encoding:NSUTF8StringEncoding error:nil] isEqualToString:s], "file untouched without a choice");
-  CHECK(nivoSteamOverlayNeedsChange(dir, @"42", @{@"steam_overlay": @NO}), "change needed");
-  CHECK(nivoApplySteamOverlay(dir, @"42", @{@"steam_overlay": @NO}) && !nivoSteamOverlayOn(dir, @"42"), "applied");
-  CHECK(!nivoSteamOverlayNeedsChange(dir, @"42", @{@"steam_overlay": @NO}), "applied once, no second restart");
+  CHECK(!nivoSteamOverlayNeedsChange(dir, @"420", @{}) && nivoApplySteamOverlay(dir, @"420", @{}), "already off: nothing to change");
+  CHECK([[NSString stringWithContentsOfFile:f encoding:NSUTF8StringEncoding error:nil] isEqualToString:s], "file untouched when nothing changes");
+  CHECK(nivoSteamOverlayNeedsChange(dir, @"42", @{}) && !nivoSteamOverlayNeedsChange(dir, @"42", @{@"steam_overlay": @YES}), "off is the default");
+  CHECK(nivoApplySteamOverlay(dir, @"42", @{}) && !nivoOverlayOnInText([NSString stringWithContentsOfFile:f encoding:NSUTF8StringEncoding error:nil], @"42"), "turned off");
+  CHECK(!nivoSteamOverlayNeedsChange(dir, @"42", @{}), "applied once, no second restart");
   CHECK([[NSString stringWithContentsOfFile:[f stringByAppendingString:@".nivovk.bak"] encoding:NSUTF8StringEncoding error:nil] isEqualToString:s], "backup of the original");
-  CHECK(!nivoSteamOverlayNeedsChange(dir, @"local-1", @{@"steam_overlay": @NO}), "only Steam games");
+  CHECK(nivoSteamOverlayNeedsChange(dir, @"42", @{@"steam_overlay": @YES}) && nivoApplySteamOverlay(dir, @"42", @{@"steam_overlay": @YES}) && nivoOverlayOnInText([NSString stringWithContentsOfFile:f encoding:NSUTF8StringEncoding error:nil], @"42"), "turned on again");
+  CHECK(!nivoSteamOverlayNeedsChange(dir, @"local-1", @{}), "only Steam games");
   [NSFileManager.defaultManager removeItemAtPath:dir error:nil];
 
-  CHECK(nivoStartsSteamInBackground(@{}) && !nivoStartsSteamInBackground(@{@"steam_background": @NO}), "background start is the default");
+  CHECK(!nivoStartsSteamInBackground(@{}) && nivoStartsSteamInBackground(@{@"steam_background": @YES}), "background start is off by default");
   CHECK(nivoSteamSignsInByItself(@"x\n[Software\\\\Valve\\\\Steam] 1\n#time=1\n\"AutoLoginUser\"=\"me\"\n\n[Other]\n"), "saved sign-in");
   CHECK(!nivoSteamSignsInByItself(@"x\n[Software\\\\Valve\\\\Steam] 1\n\"AutoLoginUser\"=\"\"\n\n[Other]\n\"AutoLoginUser\"=\"me\"\n"), "no saved sign-in: show the window");
 }

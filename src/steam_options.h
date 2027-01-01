@@ -86,42 +86,35 @@ static NSArray<NSString *> *nivoSteamLocalConfigs(NSString *steamDir) {
   }];
 }
 
-// What Steam has now, for the account used last.
-static BOOL nivoSteamOverlayOn(NSString *steamDir, NSString *appid) {
-  NSString *f = nivoSteamLocalConfigs(steamDir).firstObject;
-  NSString *s = f ? [NSString stringWithContentsOfFile:f encoding:NSUTF8StringEncoding error:nil] : nil;
-  return !s || nivoOverlayOnInText(s, appid);
-}
-
-// The choice made in NivoVK, or nil: then Steam's own setting is left alone.
-static NSNumber *nivoOverlayChoice(NSDictionary *profile) {
-  return [profile[@"steam_overlay"] isKindOfClass:NSNumber.class] ? profile[@"steam_overlay"] : nil;
+// Both are off until the player turns them on for a game.
+static BOOL nivoWantsSteamOverlay(NSDictionary *profile) {
+  return [profile[@"steam_overlay"] isKindOfClass:NSNumber.class] && [profile[@"steam_overlay"] boolValue];
 }
 
 static BOOL nivoStartsSteamInBackground(NSDictionary *profile) {
-  return ![profile[@"steam_background"] isKindOfClass:NSNumber.class] || [profile[@"steam_background"] boolValue];
+  return [profile[@"steam_background"] isKindOfClass:NSNumber.class] && [profile[@"steam_background"] boolValue];
 }
 
 static BOOL nivoSteamOverlayNeedsChange(NSString *steamDir, NSString *appid, NSDictionary *profile) {
-  NSNumber *want = nivoOverlayChoice(profile);
-  if (!want || !nivoIsSteamAppid(appid)) return NO;
+  BOOL want = nivoWantsSteamOverlay(profile);
+  if (!nivoIsSteamAppid(appid)) return NO;
   for (NSString *f in nivoSteamLocalConfigs(steamDir)) {
     NSString *s = [NSString stringWithContentsOfFile:f encoding:NSUTF8StringEncoding error:nil];
-    if (s && nivoOverlayOnInText(s, appid) != want.boolValue && nivoTextWithOverlay(s, appid, want.boolValue)) return YES;
+    if (s && nivoOverlayOnInText(s, appid) != want && nivoTextWithOverlay(s, appid, want)) return YES;
   }
   return NO;
 }
 
 // Only while Steam is closed. Returns NO when a file could not be changed; the game can start anyway.
 static BOOL nivoApplySteamOverlay(NSString *steamDir, NSString *appid, NSDictionary *profile) {
-  NSNumber *want = nivoOverlayChoice(profile);
-  if (!want || !nivoIsSteamAppid(appid)) return YES;
+  BOOL want = nivoWantsSteamOverlay(profile);
+  if (!nivoIsSteamAppid(appid)) return YES;
   BOOL ok = YES;
   for (NSString *f in nivoSteamLocalConfigs(steamDir)) {
     NSString *s = [NSString stringWithContentsOfFile:f encoding:NSUTF8StringEncoding error:nil];
-    if (s && nivoOverlayOnInText(s, appid) == want.boolValue) continue;
-    NSString *t = s ? nivoTextWithOverlay(s, appid, want.boolValue) : nil;
-    if (!t || nivoOverlayOnInText(t, appid) != want.boolValue) { ok = NO; continue; }
+    if (s && nivoOverlayOnInText(s, appid) == want) continue;
+    NSString *t = s ? nivoTextWithOverlay(s, appid, want) : nil;
+    if (!t || nivoOverlayOnInText(t, appid) != want) { ok = NO; continue; }
     NSString *bak = [f stringByAppendingString:@".nivovk.bak"];   // the file as it was before NivoVK's first change
     if (![NSFileManager.defaultManager fileExistsAtPath:bak]) [NSFileManager.defaultManager copyItemAtPath:f toPath:bak error:nil];
     if (![t writeToFile:f atomically:YES encoding:NSUTF8StringEncoding error:nil]) ok = NO;
