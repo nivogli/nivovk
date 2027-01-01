@@ -114,7 +114,7 @@ footer a:hover{text-decoration:underline;text-underline-offset:4px}
 <main id="top">
 <header class="hero in">
   <h1>Windows games.<br>On your Mac.</h1>
-  <p>NivoVK opens your Steam games — plus early support for Epic, GOG, Battle.net and standalone games — on Apple silicon, with smart suggestions and live picture tuning. It’s free and open source.</p>
+  <p>NivoVK opens your Steam games on Apple silicon, with early support for Epic, GOG, Battle.net and standalone games. It has smart suggestions and live picture tuning, and it’s free and open source.</p>
   <div class="go"><a class="btn" href="#get">Install</a><a class="txt" href="https://github.com/nivogli/nivovk">View on GitHub</a></div>
   <div class="film">
     <video id="film" poster="poster.jpg" width="1920" height="1246" muted loop playsinline preload="metadata" aria-label="Path of Exile 2 running on a Mac with the NivoVK control panel open"><source src="showcase-small.mp4" type="video/mp4" media="(max-width:760px)"><source src="showcase.mp4" type="video/mp4"></video>
@@ -125,7 +125,7 @@ footer a:hover{text-decoration:underline;text-underline-offset:4px}
 
 <section class="in">
   <h2>One frame from the game.<br>More from NivoFG.</h2>
-  <p class="lead">NivoFG is our own frame generation. It reads the game’s depth and motion, then draws one, two or three frames that belong in between: 2×, 3× or 4×.</p>
+  <p class="lead">NivoFG is frame generation made for NivoVK. It reads the game’s depth and motion, then draws one, two or three frames that belong in between: 2×, 3× or 4×.</p>
   <canvas id="motion" role="img" aria-label="Two balls crossing the screen. The upper one moves in large steps. The lower one, with NivoFG, has an extra position between every step and moves smoothly."></canvas>
   <div class="facts">
     <p><b>About 1.5 ms per generated frame</b>GPU time at 3024 × 1964 on an M5 Pro.</p>
@@ -163,17 +163,17 @@ footer a:hover{text-decoration:underline;text-underline-offset:4px}
     <li><strong>Enshrouded</strong><span>Vulkan</span></li>
     <li><strong>Windrose</strong><span>DirectX 12</span></li>
     <li><strong>Hearthstone</strong><span>DirectX 11 · Battle.net</span></li>
-    <li><strong>DOOM: The Dark Ages</strong><span>Vulkan with ray tracing · Experimental, can freeze on M3</span></li>
+    <li><strong>DOOM: The Dark Ages</strong><span>Vulkan with ray tracing · Experimental</span></li>
     <li><strong>Detroit: Become Human</strong><span>Vulkan · Experimental, uses 13–15 GB of memory</span></li>
   </ul>
-  <p>We test on a MacBook Pro with M5 Pro. Other games may work too. Turn DLSS upscaling off in games with anti-cheat. Browse community ratings and the full feature matrix on <a href="https://nivogli.github.io/nivovk-compat/">Games in NivoVK</a>, or rate a game right from the Launcher.</p>
+  <p>All games were tested on a MacBook Pro with M5 Pro. Other games may work too. Turn DLSS upscaling off in games with anti-cheat. Browse community ratings and the full feature matrix on <a href="https://nivogli.github.io/nivovk-compat/">Games in NivoVK</a>, or rate a game right from the Launcher.</p>
 </section>
 
 <section class="now in" id="status">
   <h2>What’s new.</h2>
-  <p class="lead">The current version is 0.5.6, from 31 December 2026.</p>
+  <p class="lead">The current version is 0.5.6.1, from 1 January 2027. It removes a built-in list of game rules; everything below came with 0.5.6.</p>
   <dl>
-    <div><dt>DirectX 12 on Vulkan</dt><dd>Full Shader Model 6.6 and device-generated commands on KosmicKrisp — DirectX 12 games like Path of Exile 2 (DX12) and Gears 5 now run on the Vulkan route too.</dd></div>
+    <div><dt>DirectX 12 on Vulkan</dt><dd>Full Shader Model 6.6 and device-generated commands on KosmicKrisp. DirectX 12 games like Path of Exile 2 (DX12) and Gears 5 now run on the Vulkan route too.</dd></div>
     <div><dt>DOOM: The Dark Ages fixed on M3</dt><dd>Auto-enables the Apple9 Metal 4 workaround on M3-family Macs so DOOM runs without freezing.</dd></div>
     <div><dt>Non-DLSS scaling &amp; Memory Guard</dt><dd>MetalFX Spatial and CAS scaling plus an Intel XeSS stand-in for games without DLSS, and an optional Memory Guard toggle for macOS memory-pressure trimming and VRAM limits.</dd></div>
     <div><dt>Bottles, Controller &amp; Live Translation</dt><dd>Separate Windows bottles, a PlayStation USB / DualSense mode picker, and on-device live screen translation in the Control Panel.</dd></div>
@@ -185,13 +185,13 @@ footer a:hover{text-decoration:underline;text-underline-offset:4px}
 <section class="get" id="get">
   <div class="in">
     <h2>Yours in a few lines.</h2>
-    <p class="lead">Paste this into Terminal. You need <a href="https://brew.sh">Homebrew</a> first — NivoVK sets up Wine and Steam from the window.</p>
+    <p class="lead">Paste this into Terminal. You need <a href="https://brew.sh">Homebrew</a> first. NivoVK sets up Wine and Steam from the window.</p>
     <div class="code"><pre id="cmd">brew tap nivogli/tap
 brew trust --formula nivogli/tap/nivovk
 brew install nivovk
 nivovk</pre></div>
     <button class="copy" id="copy" type="button">Copy</button>
-    <p class="need">Apple silicon, M3 or later recommended. macOS 26.4 or later, macOS 27 recommended.<br>DirectX 12 through D3DMetal and CrossArch use Apple’s Game Porting Toolkit 4 — a one-click add-on in Settings.</p>
+    <p class="need">Apple silicon, M3 or later recommended. macOS 26.4 or later, macOS 27 recommended.<br>DirectX 12 through D3DMetal and CrossArch use Apple’s Game Porting Toolkit 4, a one-click add-on in Settings.</p>
   </div>
 </section>
 </main>
