@@ -30,6 +30,7 @@
 
 #include "store_apps.h"
 #include "libraries.h"
+#include "steam_options.h"
 #include "watch.h"
 #include "game_compat.h"
 #include "pe_check.h"
@@ -3872,8 +3873,10 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
   // its NivoVK settings differ from this launch's (never while a game from the prefix is running).
   NSDictionary *runningEnv = nil;
   BOOL steamRunning = nivoFindSteam(&runningEnv) != 0;
+  NSString *steamDir = [nivoPrefixDir() stringByAppendingPathComponent:@"drive_c/Program Files (x86)/Steam"];
   if (steamRunning) {
     NSArray *diff = nivoManagedEnvDiff(runningEnv, env);
+    if (nivoSteamOverlayNeedsChange(steamDir, appid, profile)) diff = [diff arrayByAddingObject:@"Steam overlay"];
     if (diff.count) {
       if (nivoFindGame(@"")) {
         if (outErr) *outErr = @"A game is still running with other NivoVK settings. Quit it first, then press Play again.";
@@ -3899,6 +3902,12 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
   nivoStartWineServer(wine);
   if (!steamRunning) {
     nivoSteamKeepGpuWebViews(wine);
+    if (appid.length > 0) {
+      if (!nivoApplySteamOverlay(steamDir, appid, profile)) fprintf(stderr, "nivovk: could not change Steam's overlay setting for this game\n");
+      // In front of -applaunch: everything behind the game's id is handed to the game.
+      NSString *reg = [NSString stringWithContentsOfFile:[nivoPrefixDir() stringByAppendingPathComponent:@"user.reg"] encoding:NSUTF8StringEncoding error:nil];
+      if (nivoStartsSteamInBackground(profile) && nivoSteamSignsInByItself(reg)) [args insertObject:@"-silent" atIndex:1];
+    }
     // Register any mounted external Steam libraries in libraryfolders.vdf while Steam is closed.
     NSString *vdf = [nivoPrefixDir() stringByAppendingPathComponent:@"drive_c/Program Files (x86)/Steam/steamapps/libraryfolders.vdf"];
     if ([NSFileManager.defaultManager fileExistsAtPath:vdf]) {

@@ -105,10 +105,12 @@ static NSToolbarItemIdentifier const kTbSteam = @"steam", kTbPanel = @"panel", k
   NSString *shownAppid;   // the game whose options are on screen; the table's selection changes first
   NSTextField *tfArgs, *tfDllOverrides, *lbArgsNote, *capGfx, *capCpu, *capCompiler, *capRt, *capMetal3, *capDlss, *capMako, *capHdr, *capMemGuard, *capSpatial;
   NSTextField *lbAntiCheat, *capDirect, *capNextGfx, *lbAdvBadge;
-  NSButton *btnAdvToggle;
-  BOOL advExpanded;
+  NSButton *btnAdvToggle, *btnSteamToggle;
+  BOOL advExpanded, steamExpanded;
+  NSSwitch *swSteamBackground, *swSteamOverlay;
+  NSTextField *lbSteamBadge;
   NSView *rowHdr, *rowVDesk, *rowRes, *rowDlss, *rowMako, *rowRt, *rowMetal3, *rowCompiler, *rowDriver, *rowMemGuard, *rowMemLimit, *rowSpatial, *rowDirect, *rowNextGfx, *rowDllOverrides;
-  NSView *gDisplay, *gPerf, *gCompat, *gAdv, *gStore, *secAdvRow;
+  NSView *gDisplay, *gPerf, *gCompat, *gAdv, *gStore, *secAdvRow, *gSteam, *secSteamRow;
   NSTextField *secPerf, *secCompat, *secStore;
   NSStackView *tipRows;
   NSTextField *lbTipHead;
@@ -580,6 +582,10 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   if (storeManaged) lbArgsNote.stringValue = g[@"bnet"] ? @"Set in Battle.net" : @"Set in Epic";
   tfDllOverrides.stringValue = [p[@"dll_overrides"] isKindOfClass:NSString.class] ? p[@"dll_overrides"] : @"";
   rowDllOverrides.hidden = isStore;
+  swSteamBackground.state = nivoStartsSteamInBackground(p) ? NSControlStateValueOn : NSControlStateValueOff;
+  NSNumber *overlay = nivoOverlayChoice(p);
+  NSString *steamDir = [nivoPrefixDir() stringByAppendingPathComponent:@"drive_c/Program Files (x86)/Steam"];
+  swSteamOverlay.state = (overlay ? overlay.boolValue : nivoSteamOverlayOn(steamDir, g[@"appid"])) ? NSControlStateValueOn : NSControlStateValueOff;
   [self syncOptions];
   [self refreshSteamItem];
   [self refreshState];
@@ -692,6 +698,14 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   secAdvRow.hidden = isStore;
   gAdv.hidden = isStore || !advExpanded;
 
+  BOOL viaSteam = g && !isStore && !g[@"exe"] && nivoIsSteamAppid(g[@"appid"]);
+  int steamCount = (swSteamBackground.state == NSControlStateValueOff) + (swSteamOverlay.state == NSControlStateValueOff);
+  lbSteamBadge.stringValue = steamCount ? [NSString stringWithFormat:@"Set here: %d", steamCount] : @"";
+  lbSteamBadge.hidden = !steamCount;
+  btnSteamToggle.image = nuiSymbol(steamExpanded ? @"chevron.down" : @"chevron.right", @"Steam Optimizations");
+  secSteamRow.hidden = !viaSteam;
+  gSteam.hidden = !viaSteam || !steamExpanded;
+
   [self syncGroupHairlines:gDisplay];
   BOOL anyPerf = !isStore && [self syncGroupHairlines:gPerf];
   secPerf.hidden = gPerf.hidden = !anyPerf;
@@ -705,6 +719,15 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
   (void)sender;
   advExpanded = !advExpanded;
   [self syncOptions];
+}
+
+- (void)onToggleSteam:(id)sender {
+  (void)sender;
+  steamExpanded = !steamExpanded;
+  [self syncOptions];
+  if (gSteam.hidden) return;
+  [win.contentView layoutSubtreeIfNeeded];   // it is the last section: bring the new rows into view
+  [gSteam scrollRectToVisible:gSteam.bounds];
 }
 
 - (void)onOptionChanged:(id)sender {
@@ -754,6 +777,8 @@ static NSArray<NSString *> *const kAddons = @[@"fsr4", @"mako", @"gptk"];   // o
     if (idx <= 0) nivoClearNextLaunchOverride(cfg);
     else cfg[kNextOverrideKey] = @{@"appid": shownAppid ?: @"*", @"gfx_backend": @[@"", @"auto", @"d3dmetal", @"wined3d", @"mach9_kk"][(NSUInteger)idx]};
   }
+  else if (sender == swSteamBackground) p[@"steam_background"] = @(swSteamBackground.state == NSControlStateValueOn);
+  else if (sender == swSteamOverlay) p[@"steam_overlay"] = @(swSteamOverlay.state == NSControlStateValueOn);
   else if (sender == tfArgs) p[@"extra_args"] = tfArgs.stringValue ?: @"";
   else if (sender == tfDllOverrides) {
     NSString *norm = nivoSanitizeDllOverrides(tfDllOverrides.stringValue ?: @"");
@@ -3355,6 +3380,25 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   ]];
   gAdv.hidden = YES;
 
+  // Steam Optimizations (collapsed by default, only for games that start through Steam)
+  swSteamBackground = [self makeSwitch];
+  swSteamOverlay = [self makeSwitch];
+  btnSteamToggle = [NSButton buttonWithTitle:@"Steam Optimizations" image:nuiSymbol(@"chevron.right", nil)
+                                      target:self action:@selector(onToggleSteam:)];
+  btnSteamToggle.imagePosition = NSImageLeading;
+  btnSteamToggle.bordered = NO;
+  btnSteamToggle.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
+  lbSteamBadge = nuiLabel(@"", 11, NSFontWeightMedium, NSColor.controlAccentColor);
+  lbSteamBadge.hidden = YES;
+  NSView *steamGap = [[NSView alloc] init];
+  [steamGap setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+  secSteamRow = nuiStack(NSUserInterfaceLayoutOrientationHorizontal, 8, @[btnSteamToggle, steamGap, lbSteamBadge]);
+  gSteam = [self groupWithRows:@[
+    [self rowTitle:@"Start Steam in the background" caption:nuiCaption(@"Play keeps Steam's own window closed. Uses about 250 MB less memory.") control:swSteamBackground],
+    [self rowTitle:@"Steam overlay" caption:nuiCaption(@"Off uses about 350 MB less memory, but Shift-Tab, friends and chat don't work in this game. After a change, Play restarts Steam if it's open.") control:swSteamOverlay],
+  ]];
+  gSteam.hidden = YES;
+
   // Suggestion card (lists all applicable suggestions stacked vertically)
   tipBox = [[NSBox alloc] init];
   tipBox.boxType = NSBoxCustom;
@@ -3393,6 +3437,7 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
     secPerf, gPerf,
     secCompat, gCompat,
     secAdvRow, gAdv,
+    secSteamRow, gSteam,
   ]);
   [s setCustomSpacing:16 afterView:art];
   [s setCustomSpacing:16 afterView:head];

@@ -148,10 +148,46 @@ static void test_external_prefix(void) {
   else unsetenv("NIVOVK_HOME");
 }
 
+static void test_steam_options(void) {
+  NSString *s = @"\"UserLocalConfigStore\"\n{\n\t\"system\"\n\t{\n\t\t\"note\"\t\t\"a \\\" } quote\"\n\t}\n"
+                 "\t\"Software\"\n\t{\n\t\t\"Valve\"\n\t\t{\n\t\t\t\"Steam\"\n\t\t\t{\n\t\t\t\t\"apps\"\n\t\t\t\t{\n\t\t\t\t\t\"42\"\n\t\t\t\t\t{\n\t\t\t\t\t\t\"OverlayAppEnable\"\t\t\"0\"\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n"
+                 "\t\"Apps\"\n\t{\n\t\t\"42\"\n\t\t{\n\t\t\t\"Playtime\"\t\t\"7\"\n\t\t}\n\t\t\"420\"\n\t\t{\n\t\t\t\"OverlayAppEnable\"\t\t\"0\"\n\t\t}\n\t}\n}\n";
+  CHECK(nivoOverlayOnInText(s, @"42"), "missing key means on, and the same id elsewhere or a longer id is not used");
+  CHECK(!nivoOverlayOnInText(s, @"420"), "0 means off");
+  CHECK(nivoOverlayOnInText(s, @"7"), "unknown game means on");
+  NSString *off = nivoTextWithOverlay(s, @"42", NO);
+  CHECK(off && !nivoOverlayOnInText(off, @"42") && [off containsString:@"\"Playtime\"\t\t\"7\""], "turned off, the game's other values kept");
+  CHECK([nivoTextWithOverlay(off, @"42", YES) isEqualToString:[off stringByReplacingCharactersInRange:nivoVdfFind(off, [nivoSteamAppsPath() arrayByAddingObjectsFromArray:@[@"42", @"OverlayAppEnable"]]) withString:@"1"]], "back on changes one value only");
+  NSString *fresh = nivoTextWithOverlay(s, @"99", NO);
+  CHECK(fresh && !nivoOverlayOnInText(fresh, @"99") && !nivoOverlayOnInText(fresh, @"420") && nivoOverlayOnInText(fresh, @"42"), "a game without a section gets one");
+  CHECK(!nivoTextWithOverlay([s substringToIndex:s.length - 4], @"42", NO), "a cut-off file is left alone");
+  NSString *first = nivoTextWithOverlay(@"\"UserLocalConfigStore\"\n{\n}\n", @"42", NO);
+  CHECK(first && !nivoOverlayOnInText(first, @"42"), "the first game with a setting of its own");
+  CHECK(!nivoTextWithOverlay(@"\"Other\"\n{\n}\n", @"42", NO), "another kind of file: left alone");
+
+  NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:[@"nivovk-steam-" stringByAppendingString:NSUUID.UUID.UUIDString]];
+  NSString *cfgDir = [dir stringByAppendingPathComponent:@"userdata/1/config"], *f = [cfgDir stringByAppendingPathComponent:@"localconfig.vdf"];
+  [NSFileManager.defaultManager createDirectoryAtPath:cfgDir withIntermediateDirectories:YES attributes:nil error:nil];
+  [s writeToFile:f atomically:YES encoding:NSUTF8StringEncoding error:nil];
+  CHECK(!nivoSteamOverlayNeedsChange(dir, @"420", @{}) && nivoApplySteamOverlay(dir, @"420", @{}), "no choice: Steam's setting stays");
+  CHECK([[NSString stringWithContentsOfFile:f encoding:NSUTF8StringEncoding error:nil] isEqualToString:s], "file untouched without a choice");
+  CHECK(nivoSteamOverlayNeedsChange(dir, @"42", @{@"steam_overlay": @NO}), "change needed");
+  CHECK(nivoApplySteamOverlay(dir, @"42", @{@"steam_overlay": @NO}) && !nivoSteamOverlayOn(dir, @"42"), "applied");
+  CHECK(!nivoSteamOverlayNeedsChange(dir, @"42", @{@"steam_overlay": @NO}), "applied once, no second restart");
+  CHECK([[NSString stringWithContentsOfFile:[f stringByAppendingString:@".nivovk.bak"] encoding:NSUTF8StringEncoding error:nil] isEqualToString:s], "backup of the original");
+  CHECK(!nivoSteamOverlayNeedsChange(dir, @"local-1", @{@"steam_overlay": @NO}), "only Steam games");
+  [NSFileManager.defaultManager removeItemAtPath:dir error:nil];
+
+  CHECK(nivoStartsSteamInBackground(@{}) && !nivoStartsSteamInBackground(@{@"steam_background": @NO}), "background start is the default");
+  CHECK(nivoSteamSignsInByItself(@"x\n[Software\\\\Valve\\\\Steam] 1\n#time=1\n\"AutoLoginUser\"=\"me\"\n\n[Other]\n"), "saved sign-in");
+  CHECK(!nivoSteamSignsInByItself(@"x\n[Software\\\\Valve\\\\Steam] 1\n\"AutoLoginUser\"=\"\"\n\n[Other]\n\"AutoLoginUser\"=\"me\"\n"), "no saved sign-in: show the window");
+}
+
 int main(void) {
   @autoreleasepool {
     test_dll_overrides();
     test_companion_eligibility();
+    test_steam_options();
     test_external_prefix();
     printf("v057_test: %d/%d checks PASS\n", g_pass, g_pass);
   }

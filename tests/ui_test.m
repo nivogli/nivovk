@@ -44,6 +44,22 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
   for (NSString *f in @[exe.stringByDeletingLastPathComponent, out]) [NSFileManager.defaultManager removeItemAtPath:f error:nil];
   spinFor(0.5);
 }
+// The collapsed section at the bottom, only for games that start through Steam
+- (void)testSteamSection {
+  NSString *appid = [self selectedAppId];
+  OK(!secSteamRow.hidden && gSteam.hidden && !steamExpanded);
+  [self onToggleSteam:nil]; OK(!gSteam.hidden);
+  OK(swSteamBackground.state == NSControlStateValueOn && swSteamOverlay.state == NSControlStateValueOn && lbSteamBadge.hidden && !saved(appid)[@"steam_overlay"]);
+  swSteamBackground.state = NSControlStateValueOff; [self onOptionChanged:swSteamBackground];
+  OK([saved(appid)[@"steam_background"] isEqual:@NO] && !saved(appid)[@"steam_overlay"]);
+  swSteamOverlay.state = NSControlStateValueOff; [self onOptionChanged:swSteamOverlay];
+  OK([saved(appid)[@"steam_overlay"] isEqual:@NO] && [lbSteamBadge.stringValue isEqual:@"Set here: 2"]);
+  [self showSelectedGame]; OK(swSteamBackground.state == NSControlStateValueOff && swSteamOverlay.state == NSControlStateValueOff);
+  swSteamBackground.state = NSControlStateValueOn; [self onOptionChanged:swSteamBackground];
+  OK(NSContainsRect(NSInsetRect(gSteam.visibleRect, -1, -1), gSteam.bounds)); shot(win, @"launcher-steam");
+  [[self profile] removeObjectForKey:@"steam_overlay"]; [[self profile] removeObjectForKey:@"steam_background"]; nivoSaveConfig(cfg);
+  [self showSelectedGame]; [self onToggleSteam:nil]; OK(gSteam.hidden && lbSteamBadge.hidden);
+}
 - (void)test {
   // Options: only the changed key is written
   NSString *appid = [self selectedAppId];
@@ -64,6 +80,7 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
   OK([saved(appid)[@"mako_fg"] boolValue] && [saved(appid)[@"hud"] isEqual:@"full"]);
   hasMako = YES; segHud.selectedSegment = 1; [self onOptionChanged:segHud]; [self showSelectedGame];
   if (!rowDirect.hidden) [self testDirectLaunch];
+  if (!secSteamRow.hidden) [self testSteamSection];
   // Every pop-up choice round-trips
   NSArray *gfx = @[@"auto", @"d3dmetal", @"wined3d", @"mach9_kk"];
   for (NSInteger i = 0; i < 4; i++) {
