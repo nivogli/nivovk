@@ -72,7 +72,7 @@ int main(void) {
         }
         fill(s.colorTexture, bc); fill(s.depthTexture, bd); fill(s.motionTexture, bm);
         id<MTL4CommandAllocator> al = [[dev newCommandAllocator] autorelease]; id<MTL4CommandBuffer> cb = [[dev newCommandBuffer] autorelease];
-        [cb beginCommandBufferWithAllocator:al]; d3dm_fgw_upscale(s, cb); [cb endCommandBuffer];
+        [cb beginCommandBufferWithAllocator:al]; d3dm_fgw_upscale(s, cb, false); [cb endCommandBuffer];
         [q4 commit:&cb count:1]; d3dm_fgw_commit(q4, &cb, 1); [q4 signalEvent:gone value:f];
         ready.signaledValue = f;
         struct d3dm_fgw_out o;
@@ -104,7 +104,7 @@ int main(void) {
         @autoreleasepool {
           for (; n <= ahead; n++) {
             cbs[n] = [dev newCommandBuffer]; [cbs[n] beginCommandBufferWithAllocator:[dev newCommandAllocator]];
-            d3dm_fgw_upscale(s, cbs[n]); [cbs[n] endCommandBuffer];
+            d3dm_fgw_upscale(s, cbs[n], false); [cbs[n] endCommandBuffer];
           }
           [q4 commit:&cbs[0] count:1]; d3dm_fgw_commit(q4, &cbs[0], 1);
           for (int p = 0; p < (i == 100 ? 2 : 1); p++) {
