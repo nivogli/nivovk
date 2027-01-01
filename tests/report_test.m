@@ -45,6 +45,7 @@ int main(int argc, char **argv) {
     OK(!count(r, @"hunter2") && !count(r, @"bob") && !count(r, @"a b") && count(r, @"-windowed") == 1 && count(r, @"-novid") == 1);
     OK(!count(r, @"2a02") && !count(r, @"fe80") && !count(r, @"10.1.2.3") && count(r, @"<IP address>") == 3);
     OK(count(r, @"12:34:56 0024:err:x std::vector::size version 1.0.1.2 v2.0.3.4") == 1);
+    OK([nivoRedact(@"NivoVK 0.5.6.1 on 10.1.2.3") isEqual:@"NivoVK 0.5.6.1 on <IP address>"]);
     // The network log: only known functions, and nothing of headers, data, queries and names
     if (getenv("NETLOG_SAMPLE")) for (NSString *l in [[NSString stringWithContentsOfFile:@(getenv("NETLOG_SAMPLE")) encoding:NSISOLatin1StringEncoding error:nil] componentsSeparatedByString:@"\n"]) {
       NSString *k = nivoNetLine(l.UTF8String, strlen(l.UTF8String));

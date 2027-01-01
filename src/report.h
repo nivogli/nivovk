@@ -226,7 +226,7 @@ static NSString *nivoRedact(NSString *text) {
   nivoReplace(s, @"(?<![a-z0-9])[0-9a-f]{32,}(?![a-z0-9])", @"<removed>");
   nivoReplace(s, @"\\b(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}\\b", @"<MAC address>");
   nivoHideIPv6(s);
-  nivoReplace(s, @"(?<![\\d.])(?<!version )(?<!version=)(?<!version: )(?<![a-z]v)(?<!\\bv)(?:(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)\\.){3}(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)(?![\\d.])", @"<IP address>");
+  nivoReplace(s, @"(?<![\\d.])(?<!version )(?<!NivoVK )(?<!version=)(?<!version: )(?<![a-z]v)(?<!\\bv)(?:(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)\\.){3}(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)(?![\\d.])", @"<IP address>");
   // This Mac and its user
   [s replaceOccurrencesOfString:NSHomeDirectory() withString:@"~" options:NSCaseInsensitiveSearch range:NSMakeRange(0, s.length)];
   nivoReplace(s, @"([\\\\/]users[\\\\/]+)(?!shared\\b|public\\b)[^\\\\/\\r\\n\"':*?<>|]+", @"$1<user>");
