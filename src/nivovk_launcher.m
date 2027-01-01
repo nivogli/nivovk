@@ -1634,17 +1634,20 @@ static void nivoFixBattleNetAgentPerms(void) {
 // - Battle.net checks the memory of Windows' own files, which it has changed, and closes unless that reads as plain
 //   writable (PAGE_READWRITE), as it does on Windows. Wine always says PAGE_WRITECOPY, because its table of names has that
 //   for the four kinds of changed memory. Only when Battle.net is there, since every program sees the new answer.
-static void nivoFixWineNtdll(void) {
+static BOOL nivoFixNtdllCode(NSMutableData *d) {
   static const uint32_t bad[] = {0xd53b4401, 0xd53b4422, 0xb3407c41};   // mrs x1, fpcr; mrs x2, fpsr; bfi x1, x2, #0, #32
   static const uint32_t good = 0xb3607c41;
   static const uint8_t names[] = {1, 2, 4, 4, 0x10, 0x20, 0x40, 0x40, 8, 8, 8, 8, 0x80, 0x80, 0x80, 0x80};   // VIRTUAL_Win32Flags
   static const uint8_t readWrite[] = {4, 4, 4, 4};
-  NSString *lib = [nivoInstalledWineDir() stringByAppendingPathComponent:@"lib/wine/aarch64-unix/ntdll.so"];
-  NSMutableData *d = [NSMutableData dataWithContentsOfFile:lib];
-  if (!d) return;
   BOOL changed = nivoPatchCode(d, bad, sizeof bad, 8, &good);
   if (nivoHasBattleNet() && nivoPatchCode(d, names, sizeof names, 8, readWrite)) changed = YES;
-  if (changed) nivoReplaceWineFile(lib, d, YES);
+  return changed;
+}
+
+static void nivoFixWineNtdll(void) {
+  NSString *lib = [nivoInstalledWineDir() stringByAppendingPathComponent:@"lib/wine/aarch64-unix/ntdll.so"];
+  NSMutableData *d = [NSMutableData dataWithContentsOfFile:lib];
+  if (d && nivoFixNtdllCode(d)) nivoReplaceWineFile(lib, d, YES);
 }
 
 // Corrects one thing in Wine's Mac driver. When a minimized window comes back, macdrv_ShowWindow gives it the size that it
@@ -1698,6 +1701,8 @@ static NSString *nivoFindWinePart(NSString *name) {
   }
   return nil;
 }
+
+#include "shared_images.h"
 
 // Wine's ncrypt.dll doesn't store named keys, and the Epic Games Launcher keeps its sign-in with one. On a Mac, its
 // advapi32.dll never finds a saved credential by name, so games can't find the sign-in they stored.
@@ -3869,6 +3874,10 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
     }
   }
 
+  BOOL share = nivoSharesImages(nivoLoadConfig(), wine);
+  if (share) env[kImageCacheEnv] = nivoSharedImagesDir();
+  else [env removeObjectForKey:kImageCacheEnv];
+
   // A Steam that is already running hands every game its own environment, not ours. Restart it when
   // its NivoVK settings differ from this launch's (never while a game from the prefix is running).
   NSDictionary *runningEnv = nil;
@@ -3915,6 +3924,11 @@ static BOOL nivoLaunchSteamOrGame(NSString *appid, NSDictionary *profile, NSStri
         if (nivoSteamLibraryIsMounted(extraRoot)) nivoRegisterLibraryInSteamVdf(vdf, extraRoot, nil);
       }
     }
+    // Last, so that the copy has everything that was changed in the installed Wine above.
+    NSString *shared = share ? nivoPrepareSharedWine() : nil;
+    if (shared) wine = shared;
+    else if (share) fprintf(stderr, "nivovk: could not prepare the Wine that shares Steam's files, so Steam starts without it\n");
+    else nivoRemoveSharedWine();
   }
   NSTask *t = [[NSTask alloc] init];
   t.executableURL = [NSURL fileURLWithPath:wine];

@@ -60,6 +60,18 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
   [[self profile] removeObjectForKey:@"steam_overlay"]; [[self profile] removeObjectForKey:@"steam_background"]; nivoSaveConfig(cfg);
   [self showSelectedGame]; [self onToggleSteam:nil]; OK(gSteam.hidden && lbSteamBadge.hidden);
 }
+// The switch for all Steam games, in Settings. Off and disabled without NivoVK's own ntdll.so for the installed Wine.
+- (void)testShareSwitch {
+  [self openSettingsTab:0];
+  OK(swShareImages.enabled == nivoCanShareImages() && (swShareImages.enabled || swShareImages.state == NSControlStateValueOff));
+  NSControlStateValue was = swShareImages.state;
+  for (NSNumber *on in @[@YES, @NO]) {
+    swShareImages.state = on.boolValue; [self onToggleShareImages:swShareImages];
+    OK([nivoLoadConfig()[kShareImagesKey] isEqual:on]);
+  }
+  swShareImages.state = was; [self onToggleShareImages:swShareImages];
+  shot(settingsWin, @"settings-general"); [settingsWin orderOut:nil];
+}
 - (void)test {
   // Options: only the changed key is written
   NSString *appid = [self selectedAppId];
@@ -81,6 +93,7 @@ static NSDictionary *saved(NSString *appid) { return nivoGameProfile(nivoLoadCon
   hasMako = YES; segHud.selectedSegment = 1; [self onOptionChanged:segHud]; [self showSelectedGame];
   if (!rowDirect.hidden) [self testDirectLaunch];
   if (!secSteamRow.hidden) [self testSteamSection];
+  [self testShareSwitch];
   // Every pop-up choice round-trips
   NSArray *gfx = @[@"auto", @"d3dmetal", @"wined3d", @"mach9_kk"];
   for (NSInteger i = 0; i < 4; i++) {

@@ -122,7 +122,7 @@ static NSToolbarItemIdentifier const kTbSteam = @"steam", kTbPanel = @"panel", k
   NSStackView *addonList, *steamLibsBox;
   NivoStorageTabController *storageCtrl;
   NivoLogsTabController *logsCtrl;
-  NSSwitch *swAutoUpdate;
+  NSSwitch *swAutoUpdate, *swShareImages;
   NSButton *btnUpdate;
   NSTextField *capUpdate, *capController;
   NSButton *btnControllerRestart;
@@ -2599,6 +2599,12 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
   nivoSaveConfig(cfg);
 }
 
+- (void)onToggleShareImages:(id)sender {
+  (void)sender;
+  cfg[kShareImagesKey] = @(swShareImages.state == NSControlStateValueOn);
+  nivoSaveConfig(cfg);
+}
+
 - (void)offerUpdateIn:(NSWindow *)w {
   BOOL app = [self hasAppUpdate], wine = [self hasWineUpdate];
   if ((!app && !wine) || gettingWine) return;
@@ -2880,6 +2886,10 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
     swAutoUpdate = [self makeSwitch];
     swAutoUpdate.action = @selector(onToggleAutoUpdate:);
     swAutoUpdate.state = (cfg[@"auto_check_updates"] == nil || [cfg[@"auto_check_updates"] boolValue]);
+    swShareImages = [self makeSwitch];
+    swShareImages.action = @selector(onToggleShareImages:);
+    swShareImages.enabled = nivoCanShareImages();
+    swShareImages.state = swShareImages.enabled && [cfg[kShareImagesKey] boolValue];
     btnUpdate = [NSButton buttonWithTitle:@"Check Now" target:self action:@selector(onCheckUpdates:)];
     capUpdate = nuiCaption(@"");
     popController = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
@@ -2912,6 +2922,11 @@ NSOpenPanel *op = [NSOpenPanel openPanel];
     NSView *steamCard = [self groupWithRows:@[
       [self rowTitle:@"Steam" caption:nuiCaption(@"If Steam's window stays black or Steam won't start. Keeps your games and their settings.")
              control:[NSButton buttonWithTitle:@"Reinstall…" target:self action:@selector(onReinstallSteam:)]],
+      [self rowTitle:@"Share Steam's browser files (experimental)"
+             caption:nuiCaption(nivoCanShareImages()
+               ? @"Steam uses about 1.3 GB less memory, and about 700 MB more on the disk. For all Steam games, from the next time you press Play. Turn it off if Steam or a game doesn't start."
+               : @"Steam would use less memory. Not available with the installed version of Wine.")
+             control:swShareImages],
     ]];
 
     NSView *(^scrollWrap)(NSStackView *) = ^NSView *(NSStackView *stack) {

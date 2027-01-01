@@ -183,11 +183,64 @@ static void test_steam_options(void) {
   CHECK(!nivoSteamSignsInByItself(@"x\n[Software\\\\Valve\\\\Steam] 1\n\"AutoLoginUser\"=\"\"\n\n[Other]\n\"AutoLoginUser\"=\"me\"\n"), "no saved sign-in: show the window");
 }
 
+static void test_shared_images(void) {
+  NSFileManager *fm = NSFileManager.defaultManager;
+  NSString *home = [NSTemporaryDirectory() stringByAppendingPathComponent:[@"nivovk-share-" stringByAppendingString:NSUUID.UUID.UUIDString]];
+  NSString *saved = NSProcessInfo.processInfo.environment[@"NIVOVK_HOME"];
+  setenv("NIVOVK_HOME", home.UTF8String, 1);
+  NSString *wine = [nivoInstalledWineDir() stringByAppendingPathComponent:@"bin/wine"];
+  NSString *unixDir = [nivoInstalledWineDir() stringByAppendingPathComponent:@"lib/wine/aarch64-unix"];
+  [fm createDirectoryAtPath:wine.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+  [fm createDirectoryAtPath:unixDir withIntermediateDirectories:YES attributes:nil error:nil];
+  [fm copyItemAtPath:@"/bin/sleep" toPath:wine error:nil];
+  [@"original" writeToFile:[unixDir stringByAppendingPathComponent:@"ntdll.so"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+  CHECK(!nivoCanShareImages() && !nivoSharesImages(@{kShareImagesKey: @YES}, wine), "not with a Wine that has no matching part");
+  CHECK(!nivoPrepareSharedWine() && ![fm fileExistsAtPath:nivoSharedWineDir()], "without the part: no copy left behind");
+
+  NSString *tag = @"test-tag", *own = NSBundle.mainBundle.executablePath.stringByResolvingSymlinksInPath.stringByDeletingLastPathComponent;
+  NSString *partDir = [NSString pathWithComponents:@[own, @"wine", tag]];
+  [fm createDirectoryAtPath:partDir withIntermediateDirectories:YES attributes:nil error:nil];
+  [fm copyItemAtPath:@"/bin/sleep" toPath:[partDir stringByAppendingPathComponent:@"ntdll.so"] error:nil];   // any file that can be signed
+  [[tag stringByAppendingString:@"\n"] writeToFile:[nivoInstalledWineDir() stringByAppendingPathComponent:@"NIVOVK-SOURCE.txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+  CHECK(!nivoSharesImages(@{}, wine) && nivoSharesImages(@{kShareImagesKey: @YES}, wine), "off unless turned on");
+  CHECK(!nivoSharesImages(@{kShareImagesKey: @YES}, @"/opt/other/bin/wine"), "only with the installed Wine");
+
+  NSString *shared = nivoPrepareSharedWine(), *copy = [nivoSharedWineDir() stringByAppendingPathComponent:@"lib/wine/aarch64-unix/ntdll.so"];
+  CHECK(shared && [fm isExecutableFileAtPath:shared], "the copy is there");
+  CHECK([[NSString stringWithContentsOfFile:[unixDir stringByAppendingPathComponent:@"ntdll.so"] encoding:NSUTF8StringEncoding error:nil] isEqualToString:@"original"], "the installed Wine is not changed");
+  CHECK([NSData dataWithContentsOfFile:copy].length > 1000, "the copy has the part");
+  CHECK([[fm attributesOfItemAtPath:nivoSharedImagesDir() error:nil][NSFilePosixPermissions] intValue] == 0700, "nobody else can write shared files");
+
+  NSString *old = [nivoSharedImagesDir() stringByAppendingPathComponent:@"old"], *recent = [nivoSharedImagesDir() stringByAppendingPathComponent:@"recent"];
+  for (NSString *f in @[old, recent]) [@"x" writeToFile:f atomically:YES encoding:NSUTF8StringEncoding error:nil];
+  [fm setAttributes:@{NSFileModificationDate: [NSDate dateWithTimeIntervalSinceNow:-kSharedImageMaxAge - 60]} ofItemAtPath:old error:nil];
+  [@"new" writeToFile:[nivoInstalledWineDir() stringByAppendingPathComponent:@"new"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+  CHECK([nivoPrepareSharedWine() isEqualToString:shared] && [fm fileExistsAtPath:[nivoSharedWineDir() stringByAppendingPathComponent:@"new"]], "made again with what changed in the installed Wine");
+  CHECK(![fm fileExistsAtPath:old] && [fm fileExistsAtPath:recent], "only files unused for 30 days are removed");
+
+  NSTask *t = [[NSTask alloc] init];
+  t.executableURL = [NSURL fileURLWithPath:shared];
+  t.arguments = @[@"30"];
+  CHECK([t launchAndReturnError:nil] && nivoRunsFromDir(nivoSharedWineDir()), "sees a program that runs from the copy");
+  nivoRemoveSharedWine();
+  CHECK([nivoPrepareSharedWine() isEqualToString:shared] && [fm fileExistsAtPath:recent], "a copy in use is neither removed nor replaced");
+  [t terminate];
+  [t waitUntilExit];
+  nivoRemoveSharedWine();
+  CHECK(![fm fileExistsAtPath:nivoSharedWineDir()] && ![fm fileExistsAtPath:nivoSharedImagesDir()] && [fm fileExistsAtPath:wine], "turned off: copy and shared files are gone, the installed Wine stays");
+
+  [fm removeItemAtPath:partDir error:nil];
+  [fm removeItemAtPath:home error:nil];
+  if (saved) setenv("NIVOVK_HOME", saved.UTF8String, 1);
+  else unsetenv("NIVOVK_HOME");
+}
+
 int main(void) {
   @autoreleasepool {
     test_dll_overrides();
     test_companion_eligibility();
     test_steam_options();
+    test_shared_images();
     test_external_prefix();
     printf("v057_test: %d/%d checks PASS\n", g_pass, g_pass);
   }

@@ -1,0 +1,200 @@
+From: Sercan Firat <224451320+nivogli@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 15:00:00 +0300
+Subject: [PATCH] ntdll: Share large images that can't be mapped from their file.
+
+Sections that are not page-aligned in the file are read into private memory,
+so each of Steam's six web processes holds its own copy of libcef.dll and
+other large DLLs. With NIVOVK_IMAGE_CACHE set to a private folder, save such
+an image there as it is in memory, and map it copy-on-write in every process.
+---
+ dlls/ntdll/unix/virtual.c | 149 ++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 149 insertions(+)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index b058ded0..b84d8729 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -26,6 +26,7 @@
+ 
+ #include <assert.h>
+ #include <errno.h>
++#include <limits.h>
+ #include <fcntl.h>
+ #include <stdarg.h>
+ #include <stdio.h>
+@@ -3177,6 +3178,135 @@ static IMAGE_BASE_RELOCATION *process_relocation_block( char *page, IMAGE_BASE_R
+ }
+ 
+ 
++#ifdef __APPLE__
++
++/* Large images whose sections are not page-aligned in their file can't be mapped from it, so every process
++ * would hold a private copy. Steam's libcef.dll takes over 200 MB in each of six processes that way.
++ *
++ * When NIVOVK_IMAGE_CACHE names a folder, the first process that loads such an image also saves it there as it is
++ * in memory, before relocation. That file is page-aligned, so all processes can map it copy-on-write, and only the
++ * pages that they change are private. Any failure leaves the image as it was loaded. */
++
++#define IMAGE_CACHE_MIN_SIZE  0x1000000  /* smaller images are not worth a file */
++#define IMAGE_CACHE_FORMAT    1          /* increment when the contents of the files change */
++#define IMAGE_CACHE_PAGE_MASK 0x3fff     /* processes with 4k and 16k host pages use the same files */
++
++/***********************************************************************
++ *           get_image_cache_path
++ *
++ * Build the name of the saved image, which changes with the original file. The device number is left out: macOS can
++ * give a volume another one after a restart, and the inode, size and times are enough to tell two files apart.
++ */
++static BOOL get_image_cache_path( char *path, size_t len, const struct stat *st, SIZE_T size )
++{
++    const char *dir = getenv( "NIVOVK_IMAGE_CACHE" );
++    struct stat dir_st;
++    int ret;
++
++    if (!dir || dir[0] != '/') return FALSE;
++    /* the files end up as code in other processes, so nobody else may be able to change them */
++    if (lstat( dir, &dir_st ) || !S_ISDIR( dir_st.st_mode )) return FALSE;
++    if (dir_st.st_uid != geteuid() || (dir_st.st_mode & 077)) return FALSE;
++
++    ret = snprintf( path, len, "%s/v%u-%llx-%llx-%llx.%lx-%llx.%lx-%lx", dir, IMAGE_CACHE_FORMAT,
++                    (unsigned long long)st->st_ino, (unsigned long long)st->st_size,
++                    (unsigned long long)st->st_mtimespec.tv_sec, st->st_mtimespec.tv_nsec,
++                    (unsigned long long)st->st_ctimespec.tv_sec, st->st_ctimespec.tv_nsec, size );
++    return ret > 0 && ret < len;
++}
++
++/***********************************************************************
++ *           is_image_cacheable
++ *
++ * Check for a large DLL that can't be mapped from its own file, and whose sections fill the whole image.
++ */
++static BOOL is_image_cacheable( const struct pe_image_info *image_info, const IMAGE_NT_HEADERS *nt,
++                                const IMAGE_SECTION_HEADER *sec, SIZE_T header_size, SIZE_T total_size,
++                                SIZE_T align_mask )
++{
++    SIZE_T pos = ROUND_SIZE( 0, header_size, align_mask );
++    BOOL aligned = TRUE;
++    int i;
++
++    if (total_size < IMAGE_CACHE_MIN_SIZE) return FALSE;
++    if (image_info->wine_builtin || image_info->wine_fakedll || image_info->is_hybrid) return FALSE;
++    if (!(nt->FileHeader.Characteristics & IMAGE_FILE_DLL)) return FALSE;
++
++    for (i = 0; i < nt->FileHeader.NumberOfSections; i++)
++    {
++        SIZE_T size = sec[i].Misc.VirtualSize ? sec[i].Misc.VirtualSize : sec[i].SizeOfRawData;
++
++        if ((sec[i].Characteristics & IMAGE_SCN_MEM_SHARED) &&
++            (sec[i].Characteristics & IMAGE_SCN_MEM_WRITE)) return FALSE;
++        if (sec[i].VirtualAddress != pos) return FALSE;
++        if (size > total_size - pos) return FALSE;
++        pos += ROUND_SIZE( 0, size, align_mask );
++        if (sec[i].SizeOfRawData && (sec[i].PointerToRawData & host_page_mask)) aligned = FALSE;
++    }
++    return !aligned && pos == total_size;
++}
++
++/***********************************************************************
++ *           map_cached_image
++ *
++ * Replace the contents of a view by the saved image, if there is one.
++ * virtual_mutex must be held by caller.
++ */
++static BOOL map_cached_image( struct file_view *view, const char *path )
++{
++    struct stat st;
++    BOOL ret = FALSE;
++    int fd = open( path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC );
++
++    if (fd == -1) return FALSE;
++    if (!fstat( fd, &st ) && S_ISREG( st.st_mode ) && st.st_uid == geteuid() && !(st.st_mode & 022) &&
++        st.st_size == ROUND_SIZE( 0, view->size, IMAGE_CACHE_PAGE_MASK ))
++    {
++        ret = mmap( view->base, ROUND_SIZE( 0, view->size, host_page_mask ), PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE, fd, 0 ) != MAP_FAILED;
++        if (ret) futimens( fd, NULL );  /* lets the launcher see which files are still in use */
++        else WARN_(module)( "could not map %s: %s\n", debugstr_a(path), strerror(errno) );
++    }
++    close( fd );
++    return ret;
++}
++
++/***********************************************************************
++ *           save_cached_image
++ *
++ * Save an image that was just loaded and not changed yet.
++ * virtual_mutex must be held by caller.
++ */
++static BOOL save_cached_image( const struct file_view *view, const char *path )
++{
++    SIZE_T pos = 0, size = ROUND_SIZE( 0, view->size, IMAGE_CACHE_PAGE_MASK );
++    char tmp[PATH_MAX];
++    BOOL ret = FALSE;
++    int fd;
++
++    if (snprintf( tmp, sizeof(tmp), "%s.XXXXXX", path ) >= sizeof(tmp)) return FALSE;
++    if ((fd = mkostemp( tmp, O_CLOEXEC )) == -1) return FALSE;  /* mode 0600 */
++
++    while (pos < view->size)
++    {
++        ssize_t count = pwrite( fd, (char *)view->base + pos, min( view->size - pos, 0x1000000 ), pos );
++        if (count == -1 && errno == EINTR) continue;
++        if (count <= 0) break;
++        pos += count;
++    }
++    /* the contents must reach the disk before the name does, or a crash could leave a broken file behind */
++    if (pos == view->size && !ftruncate( fd, size ) && !fcntl( fd, F_BARRIERFSYNC ))
++        ret = !rename( tmp, path );
++    if (!ret)
++    {
++        WARN_(module)( "could not save %s: %s\n", debugstr_a(path), strerror(errno) );
++        unlink( tmp );
++    }
++    close( fd );
++    return ret;
++}
++
++#endif  /* __APPLE__ */
++
+ /***********************************************************************
+  *           map_image_into_view
+  *
+@@ -3200,6 +3330,10 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
+     SIZE_T header_size, header_map_size, total_size = view->size;
+     SIZE_T align_mask = max( image_info->alignment - 1, page_mask );
+     INT_PTR delta;
++#ifdef __APPLE__
++    char cache_path[PATH_MAX - 16];
++    BOOL cacheable;
++#endif
+ 
+     TRACE_(module)( "mapping PE file %s at %p-%p\n", debugstr_us(nt_name), ptr, ptr + total_size );
+ 
+@@ -3257,6 +3391,16 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
+     }
+ 
+ 
++#ifdef __APPLE__
++    cacheable = !removable && is_image_cacheable( image_info, nt, sec, header_size, total_size, align_mask ) &&
++                get_image_cache_path( cache_path, sizeof(cache_path), &st, total_size );
++    if (cacheable && map_cached_image( view, cache_path ))
++    {
++        TRACE_(module)( "%s mapped from %s\n", debugstr_us(nt_name), debugstr_a(cache_path) );
++        goto sections_mapped;
++    }
++#endif
++
+     /* map all the sections */
+ 
+     for (i = pos = 0; i < nt->FileHeader.NumberOfSections; i++)
+@@ -3347,6 +3491,11 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
+         }
+     }
+ 
++#ifdef __APPLE__
++    if (cacheable && save_cached_image( view, cache_path )) map_cached_image( view, cache_path );
++sections_mapped:
++#endif
++
+ #ifdef __aarch64__
+     if ((dir = get_data_dir( nt, total_size, IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG )))
+     {

@@ -23,7 +23,8 @@ MIN=26.0
 
 W="$(mktemp -d)"
 trap 'rm -rf "$W"' EXIT
-git -C "$WINE" archive "$COMMIT" server include dlls/ncrypt | tar -x -C "$W"
+git -C "$WINE" archive "$COMMIT" server include dlls/ncrypt dlls/advapi32 dlls/ntdll/unix |   # all that the patches touch
+  tar -x -C "$W"
 for p in "$HERE"/wine-patches/*.patch; do patch -s -d "$W" -p1 < "$p"; done
 mkdir -p "$OUT" "$W/srv/include" "$W/nc"
 
