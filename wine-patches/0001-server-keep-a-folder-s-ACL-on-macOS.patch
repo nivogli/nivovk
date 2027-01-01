@@ -1,19 +1,31 @@
 diff --git a/server/change.c b/server/change.c
-index a81a39d..80adf09 100644
 --- a/server/change.c
 +++ b/server/change.c
-@@ -315,6 +315,76 @@ static int get_dir_unix_fd( struct dir *dir )
+@@ -313,8 +313,91 @@
+ static int get_dir_unix_fd( struct dir *dir )
+ {
      return get_unix_fd( dir->fd );
- }
- 
++}
++
 +#ifdef __APPLE__
 +/* Unix permissions can't hold every entry of a folder's ACL. Programs read back what they set (Epic's launcher gives
 + * Users full access to a game's folder and installs nothing unless it finds that entry), so the ACL is also kept in an
-+ * extended attribute, with the mode it led to: after a chmod it no longer counts. */
++ * extended attribute, with the mode it led to: after a chmod it no longer counts. Entries from the parent folder are
++ * kept too: SetSecurityInfo takes what a file inherits from here, and without them the file ends up with no access. */
 +#include <sys/xattr.h>
 +#define DACL_XATTR "user.nivovk.dacl"
 +#define DACL_XATTR_MAX 4096
 +
++static int has_ace( const struct acl *acl, const struct ace *find )
++{
++    const struct ace *ace = (const struct ace *)(acl + 1);
++    unsigned int i;
++
++    for (i = 0; i < acl->count; i++, ace = ace_next( ace ))
++        if (ace->size == find->size && !memcmp( ace, find, ace->size )) return 1;
++    return 0;
+ }
+ 
 +static void store_dacl( int unix_fd, const struct security_descriptor *sd )
 +{
 +    char buffer[DACL_XATTR_MAX];
@@ -38,9 +50,9 @@ index a81a39d..80adf09 100644
 +    {
 +        struct ace *copy = (struct ace *)end;
 +
-+        if (ace->flags & INHERITED_ACE) continue;  /* the client adds the parent's again each time */
 +        memcpy( copy, ace, ace->size );
 +        copy->mask = map_access( ace->mask, &file_type.mapping );
++        if (has_ace( new_dacl, copy )) continue;  /* the client adds the parent's again each time */
 +        end += ace->size;
 +        new_dacl->count++;
 +    }
@@ -61,6 +73,8 @@ index a81a39d..80adf09 100644
 +    if (len < (ssize_t)(sizeof(mode) + sizeof(struct acl))) return sd;
 +    memcpy( &mode, buffer, sizeof(mode) );
 +    if (mode != (st_mode & (S_IRWXU|S_IRWXG|S_IRWXO))) return sd;
++    /* an empty list gives no access: with access bits it is from an older version, which left out inherited entries */
++    if (mode && !((struct acl *)(buffer + sizeof(mode)))->count) return sd;
 +    len -= sizeof(mode);
 +    if (!(new_sd = malloc( head + len ))) return sd;
 +    memcpy( new_sd, sd, head );
@@ -79,7 +93,7 @@ index a81a39d..80adf09 100644
  static struct security_descriptor *dir_get_sd( struct object *obj )
  {
      struct dir *dir = (struct dir *)obj;
-@@ -338,6 +408,9 @@ static struct security_descriptor *dir_get_sd( struct object *obj )
+@@ -338,6 +421,9 @@
                       security_unix_uid_to_sid( st.st_uid ),
                       token_get_primary_group( current->process->token ));
      if (!sd) return obj->sd;
@@ -89,7 +103,7 @@ index a81a39d..80adf09 100644
  
      dir->mode = st.st_mode;
      dir->uid = st.st_uid;
-@@ -390,6 +463,11 @@ static int dir_set_sd( struct object *obj, const struct security_descriptor *sd,
+@@ -390,6 +476,11 @@
              file_set_error();
              return 0;
          }

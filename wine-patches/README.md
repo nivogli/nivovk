@@ -23,7 +23,8 @@ their folder is named after. With any other Wine, such as Mach9 0.4.0 on macOS 2
 
 - **0001: a folder keeps its access list on macOS.** The server stores it in an extended attribute
   (`user.nivovk.dacl`). Epic checks that the folder it makes for a game has the access list it asked for, and otherwise
-  stops with error DP-07.
+  stops with error DP-07. Entries that came from the parent folder are stored too: Battle.net lets its files inherit
+  their rights, and without those entries the files end up with no access. `tests/folder_rights.c` checks both.
 - **Folder changes on macOS** (`src/wineserver/inotify.c`, no patch needed): the server learns about changes in a folder
   from Linux's inotify. This stands in for it, with kqueue. Epic waits for such a change and otherwise stops with error
   DP-06.
